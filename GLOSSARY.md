@@ -1,0 +1,69 @@
+# Void
+
+A type-safe fullstack framework in Flick sharing typed contracts across Go + JS and Flick VM + JS targets.
+
+## Submission & Draft Lifecycle
+
+**Draft**:
+The user's current, unsubmitted form input held by one form instance before it becomes a confirmed server record.
+_Avoid_: Buffer, form state, raw input
+
+**Draft Revision**:
+A monotonically increasing identifier of edits to a draft, used to match field validation errors to the exact snapshot that was submitted and to preserve newer edits during concurrent submission.
+_Avoid_: Request version, row version, counter
+
+**Form Instance**:
+A mounted lifecycle scope of one form bound to a specific session and target resource; remounting or switching context starts a new instance.
+_Avoid_: Screen, widget, session
+
+**Submission Attempt**:
+One user-initiated intent to execute a write operation from a specific draft revision; duplicate clicks while an attempt is in flight do not create a new attempt.
+_Avoid_: Request, call, auto-retry
+
+**Command Generation**:
+A monotonic identifier assigned to each dispatched submission attempt within a form instance so stale responses delivered after a newer attempt or context switch are discarded.
+_Avoid_: Version, sequence, draft revision
+
+**Validated Value**:
+A domain value that has passed explicit validation and is wrapped in an opaque type boundary so unvalidated drafts cannot reach a wire encoder.
+_Avoid_: Clean string, trimmed text, alias
+
+**Confirmed Failure**:
+A server or transport outcome that reliably proves the write did not take effect (such as validation rejection `422`, `401`, or `404`), allowing the user to fix and submit a new attempt.
+_Avoid_: Error, timeout, generic failure
+
+**Uncertain Outcome**:
+A write outcome where the server may have committed the mutation but no authoritative response was observed (such as a dropped connection, timeout, or unconfirmed `5xx`); requires read reconciliation and explicit user decision, never an automatic write retry.
+_Avoid_: Failed request, network error, retryable write
+
+**Committed Without Payload**:
+A write outcome where the server reliably confirmed persistence of the mutation, yet the full resulting entity body is unavailable and must be obtained by reading rather than re-submitting.
+_Avoid_: Partial success, uncertain outcome
+
+## Read Model & Collections
+
+**Thread Scope**:
+The isolated partition key `(session, article slug)` that owns a comment list snapshot so separate articles or user sessions never share or overwrite each other's comments.
+_Avoid_: Global cache, shared store
+
+**Read Version**:
+A monotonic marker for a thread scope advanced by confirmed local writes so an older in-flight read snapshot cannot roll back newer confirmed mutations.
+_Avoid_: Draft revision, row version, command generation
+
+**Cold Snapshot**:
+A thread scope whose initial server list has never been loaded yet, distinct from a warm empty list; confirming a write on a cold snapshot triggers a full read.
+_Avoid_: Empty list, null cache
+
+**Warm Snapshot**:
+A thread scope holding a previously loaded server list where confirmed writes can be applied locally and coalesced with background reloads.
+_Avoid_: Cached array, local copy
+
+**Row Version**:
+A server-side optimistic concurrency token on a stored database record used to detect conflicting concurrent writes.
+_Avoid_: Read version, draft revision
+
+## Security Boundaries
+
+**Credential Marker**:
+A transparent type alias (such as `Credential String`) that documents secret intent in signatures without providing runtime redaction or isolation.
+_Avoid_: Encrypted token, protected secret

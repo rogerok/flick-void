@@ -5,8 +5,10 @@ These instructions apply throughout the repository. Read the nearest area doc or
 
 ## Start here
 
+- Follow [docs/agents/workflow.md](docs/agents/workflow.md) for every task — including **Step 0: pre-implementation grilling** (`/grill-me`) before coding a non-trivial issue.
 - Read [docs/agents/flick-testing.md](docs/agents/flick-testing.md) before writing Flick code or tests.
 - Use the [validation matrix](docs/agents/validation.md) to select checks by affected behavior, not just edited paths.
+- Align public names with [GLOSSARY.md](GLOSSARY.md) and check accepted ADRs in [docs/adr/](docs/adr/).
 - Active first vertical slice: **`Void.Submit`** ([docs/submit/README.md](docs/submit/README.md), [docs/submit/acceptance.md](docs/submit/acceptance.md), Epic `#1`, sub-issues `#2`–`#8`).
 - Inspect the current branch and working tree before editing. Treat existing changes and other worktrees as someone else's work; do not overwrite or clean them.
 - Local research notes and architectural proposals (`docs/decisions/`) are design context, not proof of what is implemented. Verify claims against this checkout and the pinned Flick revision (`1595f62`). Do not publish private plans or notes.
@@ -15,12 +17,21 @@ These instructions apply throughout the repository. Read the nearest area doc or
 
 | Area | Location |
 |---|---|
-| Architectural proposals (№1–163) | `docs/decisions/01-contract-data.md` … `07-repo-tests.md` |
+| Domain glossary (ubiquitous language) | `GLOSSARY.md` |
+| Accepted Architecture Decision Records (ADRs) | `docs/adr/0001-*.md` … |
+| Architectural proposals (№1–163, pre-code context) | `docs/decisions/01-contract-data.md` … `07-repo-tests.md` |
 | Module roadmap (38 domains) | `docs/modules.md` |
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
-| Agent testing & validation guides | `docs/agents/` |
-| Sych repository review policy | `.sych/config.yaml` |
+| Agent workflow, Flick testing & validation guides | `docs/agents/` |
+| Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
 | PR review & upstream sync automation | `scripts/`, `.github/workflows/` |
+
+## Issues, Proposals, ADRs, and Glossary
+
+- **GitHub Issues** track *what* to implement next and its acceptance criteria. Always **grill** open design branches (`/grill-me`) before starting code on a non-trivial issue.
+- **`docs/decisions/`** holds pre-code architectural proposals (№1–163). Never renumber existing proposals; assign the next free number when clarifying or superseding one.
+- **`docs/adr/`** records accepted, implemented decisions — create a numbered ADR (`0002-slug.md`, etc.) sparingly, only when a decision is **hard to reverse**, **surprising without context**, and the result of a **genuine trade-off** (e.g. [ADR-0001](docs/adr/0001-opaque-types-over-refined-types.md)).
+- **`GLOSSARY.md`** defines canonical domain terms and `_Avoid_` synonyms (zero implementation details). Update it inline whenever a domain term is resolved.
 
 ## Bilingual GitHub Issues (Mandatory)
 

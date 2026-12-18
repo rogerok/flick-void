@@ -5,9 +5,11 @@ Concise reference adapted from `bondiano/flick-lang` (`reference/testing.md`, `C
 ## Flick coding rules
 
 - **Formatting & warnings:** format every `.fl` file with `flick fmt` (checked via `flick fmt --check`) and keep `flick check --warnings-as-errors` clean.
+- **Keep default `[lint]` thresholds unweakened:** do not add `lint.allow`, `no-let-assert = false`, or relaxed thresholds in `flick.toml`, and never use `let assert` in `.fl` code or tests (handle fallible paths explicitly with `match` or `let ... else`). Stay within Flick's default limits (`max-function-lines <= 60`, `max-nesting <= 4`, `max-complexity <= 10`, `max-params <= 5`, preferring `<= 4`).
 - **Target portability:** keep shared contracts and pure state machines portable across **JS**, **Go**, and **Flick VM**. Avoid foreign JS/Go bindings unless an adapter explicitly owns host interop.
 - **No reliance on storage identity or record field order:** never depend on reference identity of pure Flick data (ADTs, unboxed/untagged types, structural records, tuples) or written field order of structural records. Only explicit mutable cells (`Ref`, `RcRef`, `ScopedRef`, `Atom`) and foreign handles have identity.
-- **Real type boundaries for safety:** when a rule forbids passing unvalidated data to an encoder (e.g. `T12`), enforce it with a distinct nominal/opaque type boundary — not two transparent aliases of `String`. Remember that a transparent alias such as `token : Credential String` is only a marker and does not prevent accidental logging or serialization; never store secrets/tokens in model state or diagnostic output.
+- **`opaque type` over `refined type` ([ADR-0001](../adr/0001-opaque-types-over-refined-types.md)):** encode invariant-bearing domain boundaries (such as validated drafts for `T12`) as `opaque` types hiding their constructors with `parse -> Result <DomainError> T` — not `refined type` (rejected by Flick 0.3's Go backend with `FLICK-P012`) and not transparent `type alias` of `String`. Reserve transparent `type alias` records for read-only projections, wire DTOs, or option records. Remember that a transparent alias such as `token : Credential String` is only a marker and does not prevent accidental logging or serialization; never store secrets/tokens in model state or diagnostic output.
+- **Checkable doc examples:** document public modules, types, and functions with `///` comments and verify fenced examples with `flick doc --check-examples`.
 - **Shipped Flick UI only:** verify current `Form`, `component`, and `ui {}` APIs against the pinned Flick revision (`1595f62`) before writing UI code. Do not invent legacy `screen` DSL or unshipped syntax.
 - **Deterministic transitions:** keep state transitions pure (`update` returns next state + effect descriptions/commands). Never perform network, DOM, DB, or timer effects inside a transition function.
 
@@ -92,14 +94,16 @@ For type-safety guarantees like `T12` (passing an unvalidated draft or wrong val
 ```sh
 flick fmt --check
 flick check --warnings-as-errors
-flick test --forbid-only                    # default JS runtime (--runtime rt)
-flick test --forbid-only --runtime effect   # JS Effect adapter (when applicable)
+flick test --forbid-only --target vm        # Flick VM target
 flick test --forbid-only --target go        # Go target
+flick test --forbid-only --target js        # JS target (--runtime rt by default; --runtime effect when applicable)
+flick doc --check-examples --out-dir .flick/doc-check --target vm
 ```
 
-Useful `flick test` flags:
+Useful `flick test` flags and patterns:
 - `--filter <text>` — run only cases whose full name (`Module > suite > case`) contains `<text>`.
 - `--list` — print selected case names without running them.
 - `--forbid-only` — **mandatory in CI** and before handoff; fails with exit code `1` if any `test.only` / `suite.only` was left behind.
+- `Test.property` with `Gen` generators — use alongside unit tests for algebraic/state-machine invariants (`--seed <n>` reproduces failures).
 - `--jobs <n>`, `--seed <n>`, `--timeout <duration>`, `--reporter human|json`, `--watch`.
 - Never leave `test.skip` / `suite.skip` to hide broken behavior; if a target lacks a capability, report the exact skipped target and reason explicitly.
