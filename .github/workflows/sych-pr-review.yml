@@ -1,0 +1,133 @@
+name: Sych PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  # issue_comment используется только для ручного `/sych` от OWNER/MEMBER/COLLABORATOR;
+  # workflow всегда чекаутит только default_branch и никогда не исполняет код PR.
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: sych-pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Sych review
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    if: >-
+      (
+        github.event_name == 'pull_request' &&
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository
+      ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        startsWith(github.event.comment.body, '/sych')
+      )
+
+    steps:
+      - name: Resolve PR trigger
+        id: trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          HAS_OPENCODE_KEY: ${{ secrets.SYCH_OPENCODE_GO_KEY != '' }}
+        run: |
+          set -euo pipefail
+
+          if [ "$HAS_OPENCODE_KEY" != "true" ]; then
+            echo "::warning::Secret SYCH_OPENCODE_GO_KEY is not configured; skipping Sych review."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            if ! printf '%s' "$COMMENT_BODY" | grep -Eq '^[[:space:]]*/sych([[:space:]]+(review|rerun))?[[:space:]]*$'; then
+              echo "Comment does not match /sych command; skipping."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "pr_number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "comment_id=$COMMENT_ID" >> "$GITHUB_OUTPUT"
+          else
+            echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "comment_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      # Всегда чекаутим доверенную основную ветку: PR не может подменить скрипт ревью или sych-ci.yaml.
+      - name: Checkout trusted default branch
+        if: steps.trigger.outputs.should_run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Install pinned Sych 0.3.0
+        if: steps.trigger.outputs.should_run == 'true'
+        env:
+          SYCH_VERSION: "0.3.0"
+          SYCH_TARGET: "x86_64-unknown-linux-gnu"
+          SYCH_SHA256: "cdfcda3f514163cfbb8939bf9a344a13c24603279e322f2a75214c370134e6be"
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="sych-${SYCH_VERSION}-${SYCH_TARGET}.tar.gz"
+          url="https://github.com/bondiano/sych/releases/download/v${SYCH_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$tmp/$archive"
+          echo "${SYCH_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          tar -xzf "$tmp/$archive" -C "$tmp"
+          install -m 0755 "$tmp/sych-${SYCH_VERSION}-${SYCH_TARGET}/sych" "${RUNNER_TEMP}/sych-bin"
+          "${RUNNER_TEMP}/sych-bin" --version
+
+      - name: Run Sych review and publish PR comments
+        id: sych
+        if: steps.trigger.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYCH_OPENCODE_GO_KEY: ${{ secrets.SYCH_OPENCODE_GO_KEY }}
+          SYCH_DATABASE_URL: sqlite://${{ runner.temp }}/sych-state/sych.db
+          PR_NUMBER: ${{ steps.trigger.outputs.pr_number }}
+          COMMENT_ID: ${{ steps.trigger.outputs.comment_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sych-ci-artifacts "${RUNNER_TEMP}/sych-state" "${RUNNER_TEMP}/sych-output"
+          "${RUNNER_TEMP}/sych-bin" db migrate --config scripts/sych-ci.yaml
+
+          args=(
+            "$PR_NUMBER"
+            --repo "$GITHUB_REPOSITORY"
+            --config scripts/sych-ci.yaml
+            --models cheap_go
+            --out-dir "${RUNNER_TEMP}/sych-output"
+            --sych-bin "${RUNNER_TEMP}/sych-bin"
+          )
+          if [ -n "$COMMENT_ID" ]; then
+            args+=(--comment-id "$COMMENT_ID")
+          fi
+
+          python3 scripts/sych-pr-review.py "${args[@]}"
+
+      - name: Upload Sych report bundle
+        if: steps.trigger.outputs.should_run == 'true' && steps.sych.outputs.run_dir != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sych-review-pr-${{ steps.trigger.outputs.pr_number }}
+          path: ${{ steps.sych.outputs.run_dir }}
+          retention-days: 14
