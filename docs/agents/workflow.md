@@ -7,6 +7,7 @@ Modeled after `bondiano/flick-lang/docs/agents/compiler-workflow.md` and adapted
 Before writing code for a GitHub issue (especially `S0`–`S6` or any contract/architecture task), stress-test the task with the owner (recommended: `/grill-me`):
 
 - Read the issue's **English specification** (`<!-- lang:en:start -->` … `<!-- lang:en:end -->`), the referenced `docs/submit/` or `docs/decisions/` sections, [GLOSSARY.md](../../GLOSSARY.md), and existing ADRs in [docs/adr/](../adr/).
+- When designing APIs, CLI ergonomics, test harnesses, or module shapes, actively draw on our prior-art references in `AGENTS.md` (**Loco.rs**, **Lustre (Gleam)**, **Phoenix**, **Ecto**, **Laravel**, old **Void**) rather than inventing unfamiliar abstractions from scratch.
 - Verify assumptions against the actual checkout and the pinned Flick revision (`1595f62`) instead of guessing APIs.
 - Walk through every unresolved design branch one question at a time (public signatures, error boundaries, target differences across JS/Go/VM, host limitations, and non-happy paths).
 - Challenge ambiguous or overloaded terms against `GLOSSARY.md`.

@@ -33,6 +33,19 @@ These instructions apply throughout the repository. Read the nearest area doc or
 - **`docs/adr/`** records accepted, implemented decisions — create a numbered ADR (`0002-slug.md`, etc.) sparingly, only when a decision is **hard to reverse**, **surprising without context**, and the result of a **genuine trade-off** (e.g. [ADR-0001](docs/adr/0001-opaque-types-over-refined-types.md)).
 - **`GLOSSARY.md`** defines canonical domain terms and `_Avoid_` synonyms (zero implementation details). Update it inline whenever a domain term is resolved.
 
+## Prior Art & Design References
+
+Do not reinvent wheels from scratch — freely borrow proven APIs, implementation patterns, module layouts, testing helpers, and developer ergonomics from these reference frameworks, adapting them idiomatically to Flick's type/effect system and Void's invariants:
+
+| Reference | What to borrow |
+|---|---|
+| **[Loco.rs](https://loco.rs/docs/tutorials/your-first-app/)** | Fullstack Rust DX: `AppContext`, app lifecycle hooks/initializers, controllers & routing ergonomics, background workers, CLI tasks, generators, `doctor`, and in-process request testing harnesses |
+| **[Lustre (Gleam)](https://hexdocs.pm/lustre/)** | Pure MVU (`Model` / `Msg` / `update` / `Effect`), typed UI/HTML composition, server components, SSR & hydration |
+| **[Phoenix (Elixir)](https://hexdocs.pm/phoenix/)** | Domain contexts, router & plug/middleware pipelines, realtime channels & presence |
+| **Ecto / Laravel / [Void (Janet)](https://bondiano.github.io/void-old/)** | Typed changesets & repositories (Ecto), CLI/dev tooling (Laravel), package modularity & extension points (old Void) |
+
+When adopting a pattern from a reference framework, preserve Void's rules (`.sych/rules.yaml`, `GLOSSARY.md`, `ADR-0001`): keep pure cores portable across JS/Go/VM, enforce invariants with `opaque` types rather than runtime conventions, and keep effects explicit.
+
 ## Bilingual GitHub Issues (Mandatory)
 
 Every GitHub issue and epic in `rogerok/flick-void` carries **two versions**:

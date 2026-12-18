@@ -38,7 +38,7 @@ Void — проект типобезопасного fullstack-фреймвор�
 
 Для UI рассматриваем `component` и `ui {}` из Flick UI, а не отдельный `screen` DSL. Обозначение `token : Credential String` использует прозрачный псевдоним как маркер, не как защиту значения. Остальные замены аннотаций открыты. `repository`, `projection`, `endpoints`, `collection`, `compose`, `Submit.to` и `scenario` описывают будущий интерфейс Void.
 
-[Старый Void на Janet](https://bondiano.github.io/void-old/) служит ориентиром для модульности и расширений. Другие источники идей: Lustre — MVU, Phoenix — контексты и маршрутизация, Ecto — изменения и репозитории, Laravel — инструменты разработчика.
+[Старый Void на Janet](https://bondiano.github.io/void-old/) служит ориентиром для модульности и расширений. Другие ключевые источники идей, API и паттернов реализации: [Loco.rs](https://loco.rs/docs/tutorials/your-first-app/) — fullstack-эргономика (`AppContext`, контроллеры, воркеры, CLI-задачи, in-process тесты), [Lustre (Gleam)](https://hexdocs.pm/lustre/) — MVU и эффекты, [Phoenix](https://hexdocs.pm/phoenix/) — контексты, пайплайны и маршрутизация, Ecto — изменения и репозитории, Laravel — инструменты разработчика.
 
 ## Как уточнять решения
 
