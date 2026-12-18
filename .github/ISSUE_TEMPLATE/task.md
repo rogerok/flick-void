@@ -1,17 +1,14 @@
 ---
 name: Bilingual Task / Epic (EN + RU)
-about: Task or epic with English agent specification and Russian human mirror
+about: Task or epic with English agent specification and collapsed Russian mirror
 title: "[Scope] Short English title (Краткое название)"
 labels: []
 assignees: []
 ---
 
-> 🤖 **Coding agents:** read the **English** section (`<!-- lang:en -->`) as the canonical task specification and skip the Russian section below (`<!-- lang:ru -->`).
-> 👤 **Для человека:** русская версия задачи расположена ниже под разделителем.
+> 🤖 **Coding agents:** read the English specification (`<!-- lang:en -->`) and skip the collapsed `<details>` block below.
 
 <!-- lang:en:start -->
-## English (Agent Spec)
-
 ### Context
 - **Spec / Docs:**
 - **Related decisions:**
@@ -25,10 +22,9 @@ assignees: []
 - [ ]
 <!-- lang:en:end -->
 
----
-
 <!-- lang:ru:start -->
-## Русская версия
+<details>
+<summary>По-русски</summary>
 
 ### Контекст
 - **Спецификация / Доки:**
@@ -41,4 +37,6 @@ assignees: []
 
 ### Критерии готовности (DoD)
 - [ ]
+
+</details>
 <!-- lang:ru:end -->

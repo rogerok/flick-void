@@ -6,11 +6,11 @@ Void is a type-safe fullstack framework written in **Flick**, targeting **Go + J
 
 Every GitHub issue and epic in `rogerok/flick-void` carries **two versions**:
 
-1. **Reading issues:** always read the **English section** (`## English (Agent Spec)`, delimited by `<!-- lang:en:start -->` … `<!-- lang:en:end -->`) as the canonical task specification. Skip `## Русская версия` (`<!-- lang:ru:start -->` … `<!-- lang:ru:end -->`) to avoid wasting context tokens.
+1. **Reading issues:** always read the **English specification** (delimited by `<!-- lang:en:start -->` … `<!-- lang:en:end -->`) as the canonical task specification. Skip the collapsed Russian `<details>` block (`<!-- lang:ru:start -->` … `<!-- lang:ru:end -->`) to avoid wasting context tokens.
 2. **Creating or updating issues:** always keep both versions in sync inside the same issue, following `.github/ISSUE_TEMPLATE/task.md`:
    - Title: concise English title with a short Russian summary in parentheses, e.g. `[S1] Pure submission core (Чистое ядро отправки)`.
-   - Top section: `## English (Agent Spec)` inside `<!-- lang:en:start -->` … `<!-- lang:en:end -->`.
-   - Divider `---` followed by `## Русская версия` inside `<!-- lang:ru:start -->` … `<!-- lang:ru:end -->` for the human owner.
+   - Top section: English specification inside `<!-- lang:en:start -->` … `<!-- lang:en:end -->`.
+   - Below: Russian mirror for the human owner collapsed inside `<details><summary>По-русски</summary> … </details>` (within `<!-- lang:ru:start -->` … `<!-- lang:ru:end -->`), with blank lines after `</summary>` and before `</details>` so Markdown renders cleanly. Do not add a `"Русская версия"` heading.
 
 ## Development Workflow
 
