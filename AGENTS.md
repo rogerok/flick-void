@@ -1,29 +1,68 @@
-# Agent Instructions (`flick-void`)
+# Working on Void (`flick-void`)
 
 Void is a type-safe fullstack framework written in **Flick**, targeting **Go + JS** and **Flick VM + JS**.
+These instructions apply throughout the repository. Read the nearest area doc or `AGENTS.md` (if present) before editing there.
+
+## Start here
+
+- Read [docs/agents/flick-testing.md](docs/agents/flick-testing.md) before writing Flick code or tests.
+- Use the [validation matrix](docs/agents/validation.md) to select checks by affected behavior, not just edited paths.
+- Active first vertical slice: **`Void.Submit`** ([docs/submit/README.md](docs/submit/README.md), [docs/submit/acceptance.md](docs/submit/acceptance.md), Epic `#1`, sub-issues `#2`–`#8`).
+- Inspect the current branch and working tree before editing. Treat existing changes and other worktrees as someone else's work; do not overwrite or clean them.
+- Local research notes and architectural proposals (`docs/decisions/`) are design context, not proof of what is implemented. Verify claims against this checkout and the pinned Flick revision (`1595f62`). Do not publish private plans or notes.
+
+## Repository map
+
+| Area | Location |
+|---|---|
+| Architectural proposals (№1–163) | `docs/decisions/01-contract-data.md` … `07-repo-tests.md` |
+| Module roadmap (38 domains) | `docs/modules.md` |
+| `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
+| Agent testing & validation guides | `docs/agents/` |
+| Sych repository review policy | `.sych/config.yaml` |
+| PR review & upstream sync automation | `scripts/`, `.github/workflows/` |
 
 ## Bilingual GitHub Issues (Mandatory)
 
 Every GitHub issue and epic in `rogerok/flick-void` carries **two versions**:
 
 1. **Reading issues:** always read the **English specification** (delimited by `<!-- lang:en:start -->` … `<!-- lang:en:end -->`) as the canonical task specification. Skip the collapsed Russian `<details>` block (`<!-- lang:ru:start -->` … `<!-- lang:ru:end -->`) to avoid wasting context tokens.
-2. **Creating or updating issues:** always keep both versions in sync inside the same issue, following `.github/ISSUE_TEMPLATE/task.md`:
+2. **Creating or updating issues:** always keep both versions in sync inside the same issue, following [.github/ISSUE_TEMPLATE/task.md](.github/ISSUE_TEMPLATE/task.md):
    - Title: concise English title with a short Russian summary in parentheses, e.g. `[S1] Pure submission core (Чистое ядро отправки)`.
    - Top section: English specification inside `<!-- lang:en:start -->` … `<!-- lang:en:end -->`.
    - Below: Russian mirror for the human owner collapsed inside `<details><summary>По-русски</summary> … </details>` (within `<!-- lang:ru:start -->` … `<!-- lang:ru:end -->`), with blank lines after `</summary>` and before `</details>` so Markdown renders cleanly. Do not add a `"Русская версия"` heading.
 
-## Development Workflow
+## Preserve the contracts
 
-- Active first vertical slice: **`Void.Submit`** (`docs/submit/README.md`, `docs/submit/acceptance.md`, Epic `#1`, sub-issues `#2`–`#8`).
-- Respect exclusive write scopes for parallel tasks (`S1`–`S5`). Only the `S0`/`S6` integrator edits shared contracts, manifests, lockfiles, and app wiring.
-- Architectural proposals live in `docs/decisions/01-contract-data.md` through `07-repo-tests.md`. Never renumber existing proposals; assign the next free number when clarifying or superseding a proposal.
-- Test pure core logic deterministically across **JS, Go, and Flick VM** (controlled event ordering, no timers). Never treat a skipped target as supported.
+- **Reproduce first, assert expected behavior:** reproduce a bug and add a regression test before fixing it. Assert the independently justified expected behavior, not merely agreement between JS, Go, and Flick VM — backend agreement alone can preserve the same bug twice.
+- **Keep pure Flick portable:** keep core logic in pure Flick without unnecessary foreign JS/Go bindings, and never couple pure cores to UI, JWT, DB, or specific app models.
+- **No shortcuts to pass checks:** do not weaken tests, leave `test.only`/`test.skip` in commits, loosen lint thresholds, add compatibility shims around mismatched contracts, or modify third-party RealWorld specs merely to get a green run. Propose contract changes explicitly (through the `S0` integrator for `Void.Submit`).
+- **Respect exclusive write scopes:** for parallel tasks (`S1`–`S5`), edit only your assigned write scope against one pinned `S0` contract version. Only the `S0`/`S6` integrator edits shared contracts, manifests, lockfiles, and app wiring.
+- **Inspect generated diffs & proposals:** review snapshot or generated-file changes before accepting them; never replace expected outputs with observed output without a contract reason. Never renumber existing architectural proposals in `docs/decisions/`; assign the next free number when clarifying or superseding one.
+- **Git safety:** do not commit, push, publish, or merge unless explicitly requested.
 
-## Code Review with Sych
+## Commit messages
 
-- PRs are reviewed automatically by Sych (`0.3.0`) via `.github/workflows/sych-pr-review.yml` (and manually via `/sych` comment from maintainers).
-- Repository policy lives in `.sych/config.yaml` on `main` (`target_tip`); PRs cannot weaken their own policy.
-- Before pushing locally, run `sych review --models cheap_go` (or `./scripts/sych-pr-review.py <PR> --dry-run`):
-  - Fix real defects and re-run review.
-  - Do not bend code to silence a false positive; explain why in the PR description.
-  - Report `coverage: PARTIAL` and open `UNKNOWN` obligations honestly — never summarize them as "no problems".
+- Use Conventional Commits for every commit: `<type>[optional scope][!]: <summary>`.
+  Examples: `feat(submit): handle uncertain write outcome`, `test(binding): reject whitespace-only comments`.
+- Allowed types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
+- Write a concise English summary in the imperative, without a trailing period.
+
+## PR flow and Sych review
+
+1. Work on a dedicated branch off a fresh `origin/main` (unless explicitly asked otherwise).
+2. Before pushing, run the required checks from [docs/agents/validation.md](docs/agents/validation.md), and optionally run a local Sych check (`sych review --models cheap_go` or `./scripts/sych-pr-review.py <PR> --dry-run`).
+3. PRs are reviewed automatically by Sych (`0.3.0`) via `.github/workflows/sych-pr-review.yml` (and manually via `/sych` comment from maintainers). Repository policy lives in `.sych/config.yaml` on `main` (`target_tip`); PRs cannot weaken their own policy.
+4. Address every finding and `UNKNOWN` obligation in the Sych summary:
+   - **Real defect:** fix it, push, and verify the updated review.
+   - **False positive / noise:** do not bend code to silence the reviewer; explain why in the PR discussion.
+   - **Incomplete coverage (`coverage: PARTIAL`) or gaps:** list them explicitly in your report — never present them as "no problems".
+
+## Finish and hand off
+
+Run the checks for every affected area, not just the edited files. In your final handoff report:
+- summarize the change and affected guarantees;
+- list exact commands and outcomes per target (**JS**, **Go**, **Flick VM**);
+- list skipped or unavailable checks with reasons — **never call unrun checks passing**;
+- state remaining risks and limitations honestly.
+When sharing work between parallel agents, agree on file ownership and contract changes first; a separate worktree does not prevent design conflicts.
