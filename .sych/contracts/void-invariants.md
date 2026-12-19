@@ -5,6 +5,7 @@ This contract summarizes the non-negotiable invariants enforced by Sych across `
 ## 1. Pure Core Portability & Isolation (`VOID-01`)
 - Pure core and shared contract packages (`packages/void-submit-contract/**`, `packages/void-submit-core/**`, `examples/conduit/contract/**`, `examples/conduit/thread/**`) must contain zero `foreign` declarations.
 - Pure cores (`packages/void-submit-contract/**`, `packages/void-submit-core/**`) must never import Conduit app/binding/transport modules, Flick UI packages, HTTP packages, JWT/auth implementations, or database drivers.
+- Conduit pure contract and thread packages (`examples/conduit/contract/**`, `examples/conduit/thread/**`) must never import UI, HTTP, Conduit app/binding/transport, JWT/auth, or DB modules.
 - Pure cores must remain deterministic: no network, DOM, DB, or wall-clock timer effects inside state transition functions.
 
 ## 2. Unweakened Compiler Lints & Exhaustive Safety (`VOID-02`)

@@ -30,7 +30,7 @@ import Conduit.ThreadContract exposing (
   next_read_version,
   read_version_value,
 )
-import Void.Submit.Identity exposing (SessionId(..))
+import Void.Submit.Identity exposing (SessionId(..), parse_viewer_key)
 
 sample_comment : Comment
 let sample_comment = {
@@ -69,14 +69,24 @@ suite "Conduit.Comment paths and identifiers" {
   test "validates article slugs and rejects unsafe segments" {
     expect (parse_article_slug "") |> to.equal (Err BlankSlug)
     expect (parse_article_slug "   ") |> to.equal (Err BlankSlug)
+    expect (parse_article_slug ".") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "..") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug " .. ") |> to.equal (Err InvalidSlugCharacters)
     expect (parse_article_slug "a/b") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\\b") |> to.equal (Err InvalidSlugCharacters)
     expect (parse_article_slug "a?x=1") |> to.equal (Err InvalidSlugCharacters)
-    match parse_article_slug "how-to-train-your-dragon" with
+    expect (parse_article_slug "a#frag") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a%2fb") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a b") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\tb") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\nb") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\rb") |> to.equal (Err InvalidSlugCharacters)
+    match parse_article_slug "how-to-train-your-dragon.v2" with
     | Ok slug ->
-      expect (article_slug_text slug) |> to.equal "how-to-train-your-dragon"
-      expect (comments_path slug) |> to.equal "/api/articles/how-to-train-your-dragon/comments"
+      expect (article_slug_text slug) |> to.equal "how-to-train-your-dragon.v2"
+      expect (comments_path slug) |> to.equal "/api/articles/how-to-train-your-dragon.v2/comments"
       expect (comment_item_path slug (comment_id 7)) |> to.equal
-        "/api/articles/how-to-train-your-dragon/comments/7"
+        "/api/articles/how-to-train-your-dragon.v2/comments/7"
     | Err _ -> expect false |> to.be_true
   }
 
@@ -111,12 +121,20 @@ suite "Conduit.ThreadContract" {
   }
 
   test "constructs distinct ThreadScope and ThreadMutation values" {
-    match parse_article_slug "post-1" with
-    | Ok slug ->
-      let thread_scope = { session = Anonymous; article = slug }
-      let mutation = AppendComment sample_comment
-      expect (thread_scope.session == Anonymous) |> to.be_true
-      expect (mutation == AppendComment sample_comment) |> to.be_true
-    | Err _ -> expect false |> to.be_true
+    match (parse_article_slug "post-1", parse_article_slug "post-2", parse_viewer_key "alice") with
+    | (Ok slug_1, Ok slug_2, Ok viewer) ->
+      let anon_post_1 = { session = Anonymous; article = slug_1 }
+      let anon_post_2 = { session = Anonymous; article = slug_2 }
+      let auth_post_1 = { session = Authenticated viewer; article = slug_1 }
+      let appended = AppendComment sample_comment
+      let replaced = ReplaceComment sample_comment
+      let upserted = UpsertComment sample_comment
+      let removed = RemoveComment (comment_id 42)
+      expect (anon_post_1 == anon_post_2) |> to.equal false
+      expect (anon_post_1 == auth_post_1) |> to.equal false
+      expect (appended == replaced) |> to.equal false
+      expect (appended == upserted) |> to.equal false
+      expect (appended == removed) |> to.equal false
+    | _ -> expect false |> to.be_true
   }
 }

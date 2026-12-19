@@ -14,6 +14,6 @@ All invariant-bearing form and domain boundaries in `flick-void` that require a 
 
 ## Consequences
 
-- Every validated form or domain input crossing into a wire encoder uses an `opaque` type hiding its constructors and exposes a `Result`-returning smart constructor with domain-specific errors.
-- Simple single-base primitives whose contract only needs `SchemaError` (such as route segments or wire schema constraints) may use `refined type` across Go, Flick VM, and JS.
+- Every validated form or domain input crossing into a wire encoder (or needing custom `<DomainError>` / multi-field invariants, such as `T12`) uses an `opaque` type hiding its constructors and exposes a `Result`-returning smart constructor with domain-specific errors.
+- Simple single-base primitives outside custom-error form boundaries — where `SchemaError` alone suffices (such as non-empty schema strings or bounded integers on wire DTOs) — may use `refined type` across Go, Flick VM, and JS.
 - Transparent `type alias` records remain allowed only for plain read-only projections (e.g. `SubmitView`), wire DTOs, or option records — never as unchecked domain-invariant inputs.
