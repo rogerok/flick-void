@@ -1,0 +1,117 @@
+/// Conduit comment submission contract: slug and comment identifiers,
+/// draft shape, typed field ADT, operation errors, and safe API path builders.
+module Conduit.Comment exposing (
+  SlugError(..),
+  ArticleSlug,
+  parse_article_slug,
+  article_slug_text,
+  CommentId,
+  comment_id,
+  comment_id_value,
+  comment_id_of,
+  CommentDraft,
+  empty_comment_draft,
+  CommentField(..),
+  CommentOperationError(..),
+  comments_path,
+  comment_item_path,
+  resolve_api_url,
+)
+
+import Conduit.Model exposing (Comment, ErrorProblems)
+
+/// Validation errors when constructing an `ArticleSlug`.
+type SlugError = BlankSlug | InvalidSlugCharacters
+  deriving Eq, Show
+
+/// Opaque non-empty article slug safe for `/api/articles/{slug}/comments`.
+opaque unboxed type ArticleSlug = ArticleSlug String
+  deriving Eq, Show
+
+/// Opaque server-assigned comment identifier.
+opaque unboxed type CommentId = CommentId Int
+  deriving Eq, Ord, Show
+
+/// Unvalidated comment form draft held by `SubmitModel`.
+type alias CommentDraft = { body : String }
+
+/// Typed field key for the comment submission form.
+type CommentField = Body
+  deriving Eq, Show
+
+/// General non-field operation errors for Conduit comment submission and reload.
+type CommentOperationError =
+  | Unauthenticated String
+  | ForbiddenAction String
+  | ArticleNotFound ArticleSlug
+  | UnmappedValidation ErrorProblems
+  | ServerError { status : Int; detail : String }
+  | TransportFailure String
+  | UnexpectedStatus { status : Int; detail : String }
+  | ResponseDecodeFailure String
+  deriving Eq, Show
+
+/// Checks whether a candidate slug contains characters disallowed in a single path segment.
+has_forbidden_slug_char : String -> Bool
+let has_forbidden_slug_char text =
+  String.contains "/" text
+    || String.contains "?" text
+    || String.contains "#" text
+    || String.contains " " text
+
+/// Validates and wraps an `ArticleSlug`.
+parse_article_slug : String -> Result SlugError ArticleSlug
+let parse_article_slug text =
+  let trimmed = String.trim text
+  if String.length trimmed == 0 then
+    Err BlankSlug
+  else if has_forbidden_slug_char trimmed then
+    Err InvalidSlugCharacters
+  else
+    Ok (ArticleSlug trimmed)
+
+/// Extracts the raw slug segment text.
+article_slug_text : ArticleSlug -> String
+let article_slug_text (ArticleSlug text) = text
+
+/// Wraps an integer comment identifier.
+comment_id : Int -> CommentId
+let comment_id value = CommentId value
+
+/// Extracts the integer value of a `CommentId`.
+comment_id_value : CommentId -> Int
+let comment_id_value (CommentId value) = value
+
+/// Extracts the `CommentId` from a wire `Comment`.
+comment_id_of : Comment -> CommentId
+let comment_id_of item = CommentId item.id
+
+/// Empty initial draft for a new comment form instance.
+empty_comment_draft : CommentDraft
+let empty_comment_draft = { body = "" }
+
+/// Canonical Conduit API path for listing or creating comments on an article.
+comments_path : ArticleSlug -> String
+let comments_path slug = "/api/articles/" ++ article_slug_text slug ++ "/comments"
+
+/// Canonical Conduit API path for one comment on an article.
+comment_item_path : ArticleSlug -> CommentId -> String
+let comment_item_path slug id = comments_path slug ++ "/" ++ show (comment_id_value id)
+
+/// Strips a trailing slash when present.
+strip_trailing_slash : String -> String
+let strip_trailing_slash text =
+  if String.ends_with "/" text then String.slice 0 (String.length text - 1) text else text
+
+/// Strips a trailing `/api` suffix so joining with `/api/...` never doubles `/api`.
+normalize_base_url : String -> String
+let normalize_base_url base_url =
+  let clean = strip_trailing_slash (String.trim base_url)
+  if String.ends_with "/api" clean then String.slice 0 (String.length clean - 4) clean else clean
+
+/// Joins a base URL (with or without trailing `/` or `/api`) and an API path
+/// starting with `/api/`, guaranteeing `/api` is never doubled.
+resolve_api_url : String -> String -> String
+let resolve_api_url base_url api_path =
+  let base = normalize_base_url base_url
+  if String.length base == 0 then api_path else base ++ api_path

@@ -2,7 +2,7 @@
 
 [Индекс](../../README.md) · Архитектурные предложения, не описание готового API.
 
-Существующие механизмы: [модули](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/docs/src/content/docs/ru/reference/modules.md), [плагины](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/docs/src/content/docs/ru/reference/plugins.md), [WIT](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/flick-plugin/wit/compiler.wit). Прототипы: `MODULES.md`, `Storage.fl`, `Commands.fl`.
+Существующие механизмы: [модули](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/docs/src/content/docs/ru/reference/modules.md), [плагины](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/docs/src/content/docs/ru/reference/plugins.md), [WIT](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/flick-plugin/wit/compiler.wit). Прототипы: `MODULES.md`, `Storage.fl`, `Commands.fl`.
 
 ## Типы, модули, расширения
 

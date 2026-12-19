@@ -2,7 +2,7 @@
 
 [Индекс](../../README.md) · Архитектурные предложения, не описание готового API.
 
-Поведение: [Accounts.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/server/src/Conduit/Server/Accounts.fl), [Session.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/server/src/Conduit/Server/Session.fl). Проект: `Accounts.fl`, `Publishing.fl`, `Discussion.fl`, `Main.fl`.
+Поведение: [Accounts.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/server/src/Conduit/Server/Accounts.fl), [Session.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/server/src/Conduit/Server/Session.fl). Проект: `Accounts.fl`, `Publishing.fl`, `Discussion.fl`, `Main.fl`.
 
 ## Учётные записи
 
