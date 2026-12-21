@@ -12,6 +12,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 - Active first vertical slice: **`Void.Submit`** ([docs/submit/README.md](docs/submit/README.md), [docs/submit/acceptance.md](docs/submit/acceptance.md), Epic `#1`, sub-issues `#2`–`#8`).
 - Inspect the current branch and working tree before editing. Treat existing changes and other worktrees as someone else's work; do not overwrite or clean them.
 - Local research notes and architectural proposals (`docs/decisions/`) are design context, not proof of what is implemented. Verify claims against this checkout and the pinned Flick 0.4.0 revision (`0ee625f`). Do not publish private plans or notes.
+- **Ecosystem dependency direction:** `bondiano/flick-lang` → `bondiano/flick-ui` (`packages/ui-core` MVU primitives and higher-level UI layers) → `rogerok/flick-void`. Void pulls UI primitives and add-ons **from** `bondiano/flick-ui` (via tagged/tarball Flick dependencies as they land) rather than syncing `flick-void` upstream into `flick-ui`.
 
 ## Repository map
 
@@ -24,7 +25,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
 | Agent workflow, Flick testing & validation guides | `docs/agents/` |
 | Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
-| PR review & upstream sync automation | `scripts/`, `.github/workflows/` |
+| PR review & compile-fail check automation | `scripts/`, `.github/workflows/` |
 
 ## Issues, Proposals, ADRs, and Glossary
 
