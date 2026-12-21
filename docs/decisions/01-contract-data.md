@@ -2,7 +2,7 @@
 
 [Индекс](../../README.md) · Архитектурные предложения, не описание готового API.
 
-Сверять с [Api.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/contract/src/Conduit/Api.fl), [Route.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/contract/src/Conduit/Route.fl) и [Input.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/contract/src/Conduit/Input.fl) рабочего Conduit. Слова `find`, `pick`, `preload` ниже обозначают проект Void.
+Сверять с [Api.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/contract/src/Conduit/Api.fl), [Route.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/contract/src/Conduit/Route.fl) и [Input.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/contract/src/Conduit/Input.fl) рабочего Conduit. Слова `find`, `pick`, `preload` ниже обозначают проект Void.
 
 ## Граница HTTP и предметной области
 

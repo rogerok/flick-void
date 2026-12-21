@@ -28,6 +28,14 @@ _Avoid_: Version, sequence, draft revision
 A domain value that has passed explicit validation and is wrapped in an opaque type boundary so unvalidated drafts cannot reach a wire encoder.
 _Avoid_: Clean string, trimmed text, alias
 
+**Edit Policy**:
+The rule governing whether a user may modify a draft while a submission attempt is in flight, locking input by default or preserving concurrent edits.
+_Avoid_: Readonly flag, disabled state
+
+**Field Error**:
+A validation problem bound to a specific field identity and its dependent fields so editing any affected field hides stale errors without discarding unrelated errors.
+_Avoid_: String error, form error
+
 **Confirmed Failure**:
 A server or transport outcome that reliably proves the write did not take effect (such as validation rejection `422`, `401`, or `404`), allowing the user to fix and submit a new attempt.
 _Avoid_: Error, timeout, generic failure
@@ -63,6 +71,10 @@ A server-side optimistic concurrency token on a stored database record used to d
 _Avoid_: Read version, draft revision
 
 ## Security Boundaries
+
+**Viewer Key**:
+A non-secret, opaque identifier representing an authenticated user in session partitions and thread scopes, never containing or derived from raw auth credentials.
+_Avoid_: Auth token, JWT, user secret
 
 **Credential Marker**:
 A transparent type alias (such as `Credential String`) that documents secret intent in signatures without providing runtime redaction or isolation.

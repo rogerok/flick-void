@@ -11,7 +11,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 - Align public names with [GLOSSARY.md](GLOSSARY.md) and check accepted ADRs in [docs/adr/](docs/adr/).
 - Active first vertical slice: **`Void.Submit`** ([docs/submit/README.md](docs/submit/README.md), [docs/submit/acceptance.md](docs/submit/acceptance.md), Epic `#1`, sub-issues `#2`–`#8`).
 - Inspect the current branch and working tree before editing. Treat existing changes and other worktrees as someone else's work; do not overwrite or clean them.
-- Local research notes and architectural proposals (`docs/decisions/`) are design context, not proof of what is implemented. Verify claims against this checkout and the pinned Flick revision (`1595f62`). Do not publish private plans or notes.
+- Local research notes and architectural proposals (`docs/decisions/`) are design context, not proof of what is implemented. Verify claims against this checkout and the pinned Flick 0.4.0 revision (`0ee625f`). Do not publish private plans or notes.
 
 ## Repository map
 

@@ -2,7 +2,7 @@
 
 [Индекс](../../README.md) · Архитектурные предложения, не описание готового API.
 
-Эталон: [Article.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/client/src/Conduit/Client/Article.fl), [Settings.fl](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/examples/conduit/client/src/Conduit/Client/Settings.fl). Проект: `Forms.fl`, `Data.fl`, `Discussion.fl`. Реальные возможности [Form](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/docs/src/content/docs/ru/reference/form.md) не равны будущему Submit.
+Эталон: [Article.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/client/src/Conduit/Client/Article.fl), [Settings.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/client/src/Conduit/Client/Settings.fl). Проект: `Forms.fl`, `Data.fl`, `Discussion.fl`. Реальные возможности [Form](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/docs/src/content/docs/ru/reference/form.md) не равны будущему Submit.
 
 ## Состояние, навигация и сессия
 

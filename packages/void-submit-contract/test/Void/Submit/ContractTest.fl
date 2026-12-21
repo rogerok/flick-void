@@ -1,0 +1,111 @@
+/// Contract unit tests for `Void.Submit.Identity` and `Void.Submit.Contract`.
+module Void.Submit.ContractTest
+
+import Test exposing (expect, to)
+import Void.Submit.Identity exposing (
+  IdentityError(..),
+  command_generation_value,
+  draft_revision_value,
+  form_instance_value,
+  initial_command_generation,
+  initial_draft_revision,
+  initial_form_instance,
+  next_command_generation,
+  next_draft_revision,
+  next_form_instance,
+  parse_viewer_key,
+  viewer_key_text,
+)
+import Void.Submit.Contract exposing (
+  EditPolicy(..),
+  ReloadState(..),
+  SubmitEffect(..),
+  SubmitOutcome(..),
+  SubmitPhase(..),
+  contract_version,
+  cross_field_error,
+  default_edit_policy,
+  field_error,
+  fresh_field_errors,
+)
+
+type SampleField = Title | Body | Summary
+  deriving Eq, Show
+
+suite "Void.Submit.Identity" {
+  test "rejects blank or whitespace-only viewer key" {
+    expect (parse_viewer_key "") |> to.equal (Err BlankViewerKey)
+    expect (parse_viewer_key "   \t\n  ") |> to.equal (Err BlankViewerKey)
+  }
+
+  test "trims valid non-secret viewer key" {
+    match parse_viewer_key "  alice  " with
+    | Ok key -> expect (viewer_key_text key) |> to.equal "alice"
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "monotonic identifiers advance deterministically" {
+    let i1 = initial_form_instance
+    let i2 = next_form_instance i1
+    let r1 = next_draft_revision initial_draft_revision
+    let r2 = next_draft_revision r1
+    let g1 = next_command_generation initial_command_generation
+    expect (form_instance_value i1) |> to.equal 1
+    expect (form_instance_value i2) |> to.equal 2
+    expect (draft_revision_value r2) |> to.equal 2
+    expect (command_generation_value g1) |> to.equal 1
+    expect (r1 < r2) |> to.be_true
+  }
+}
+
+suite "Void.Submit.Contract" {
+  test "pins contract version and default edit policy" {
+    expect contract_version |> to.equal "s0-v1"
+    expect default_edit_policy |> to.equal LockDuringSubmit
+  }
+
+  test "cross_field_error always includes primary field in depends_on" {
+    let err = cross_field_error Body [Title] "must mention title"
+    expect err.field |> to.equal Body
+    expect err.depends_on |> to.equal [Body, Title]
+  }
+
+  test "fresh_field_errors hides edited and dependent fields while keeping unrelated errors" {
+    let r0 = initial_draft_revision
+    let r1 = next_draft_revision r0
+    let r2 = next_draft_revision r1
+    let recorded = [
+      { issue = field_error Title "required"; submitted_revision = r1 },
+      { issue = field_error Body "too short"; submitted_revision = r1 },
+      { issue = cross_field_error Summary [Title, Body] "mismatch"; submitted_revision = r1 },
+    ]
+    let field_revs = [{ field = Body; revision = r2 }]
+    let visible = fresh_field_errors r0 field_revs recorded
+    expect visible |> to.equal [field_error Title "required"]
+  }
+
+  test "whole-draft edit invalidates all earlier field errors" {
+    let r1 = next_draft_revision initial_draft_revision
+    let r2 = next_draft_revision r1
+    let recorded = [{ issue = field_error Title "required"; submitted_revision = r1 }]
+    expect (fresh_field_errors r2 [] recorded) |> to.equal []
+  }
+
+  test "models reconciliation states and correlated effects with Eq and Show" {
+    let attempt = {
+      form_instance = initial_form_instance
+      generation = next_command_generation initial_command_generation
+      revision = next_draft_revision initial_draft_revision
+    }
+    let effect : SubmitEffect String String String =
+      ReloadScope { attempt = attempt; scope_key = "s" }
+    let phase : SubmitPhase String =
+      ReconcilingUncertain { attempt = attempt; reason = "timeout"; reload = ReloadInFlight }
+    let outcome : SubmitOutcome String SampleField String = CommittedWithoutPayload
+    expect (effect == ReloadScope { attempt = attempt; scope_key = "s" }) |> to.be_true
+    expect
+      (phase == ReconcilingUncertain { attempt = attempt; reason = "timeout"; reload = ReloadInFlight })
+      |> to.be_true
+    expect (outcome == CommittedWithoutPayload) |> to.be_true
+  }
+}

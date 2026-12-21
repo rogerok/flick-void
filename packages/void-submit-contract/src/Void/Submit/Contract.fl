@@ -1,0 +1,233 @@
+/// Shared pure contract for `Void.Submit` (`S0`).
+/// Defines policies, typed field errors, explicit `Binding`, MVU messages,
+/// 4-variant write outcomes, 3-variant effects, model state, and read-only
+/// `SubmitView` projection with zero UI, HTTP, JWT, DB, or `foreign` coupling.
+module Void.Submit.Contract exposing (
+  contract_version,
+  EditPolicy(..),
+  default_edit_policy,
+  AfterSuccess(..),
+  FieldError,
+  field_error,
+  cross_field_error,
+  ChangedFields(..),
+  FieldRevision,
+  RecordedFieldError,
+  Binding,
+  FailureKind(..),
+  SubmitOutcome(..),
+  ReloadOutcome(..),
+  ReloadState(..),
+  SubmitPhase(..),
+  SubmitEffect(..),
+  SubmitMsg(..),
+  SubmitModel,
+  Transition,
+  RecoveryAction(..),
+  ViewStatus(..),
+  SubmitView,
+  is_field_error_fresh,
+  fresh_field_errors,
+)
+
+import Void.Submit.Identity exposing (
+  AttemptRef,
+  CommandGeneration,
+  DraftRevision,
+  FormInstanceId,
+  initial_draft_revision,
+)
+
+/// Pinned S0 contract version shared by `S1`–`S6`.
+contract_version : String
+let contract_version = "s0-v1"
+
+/// Whether user edits are blocked or allowed while a submission attempt is in flight.
+type EditPolicy = LockDuringSubmit | AllowEditDuringSubmit
+  deriving Eq, Show
+
+/// Default edit policy: lock input while a write is in flight (`T02`).
+default_edit_policy : EditPolicy
+let default_edit_policy = LockDuringSubmit
+
+/// Policy applied to the draft after a confirmed write succeeds, provided
+/// `draft_revision` has not advanced past `attempt.revision`.
+type AfterSuccess output draft =
+  | ClearIfUnchanged
+  | KeepServerValue (output -> draft)
+  | Custom (output -> draft -> draft)
+
+/// Typed validation error attached to a specific field ADT key and its
+/// dependency set (at minimum `[field]`) so edits invalidate stale errors.
+type alias FieldError field = {
+  field : field
+  message : String
+  depends_on : List field
+}
+
+/// Builds a single-field validation error whose `depends_on` is `[field]`.
+field_error : field -> String -> FieldError field
+let field_error field message = { field = field; message = message; depends_on = [field] }
+
+/// Builds a cross-field validation error ensuring `field` is present in `depends_on`.
+cross_field_error : Eq field => field -> List field -> String -> FieldError field
+let cross_field_error field extra_deps message =
+  let deps =
+    if List.any (== field) extra_deps then extra_deps else List.concat [[field], extra_deps]
+  { field = field; message = message; depends_on = deps }
+
+/// Which fields changed in a `DraftChanged` event.
+type ChangedFields field = SpecificFields (List field) | WholeDraft
+  deriving Eq, Show
+
+/// Latest draft revision at which a specific field was edited.
+type alias FieldRevision field = { field : field; revision : DraftRevision }
+
+/// Field validation error tagged with the draft revision of the submission
+/// attempt that produced it.
+type alias RecordedFieldError field = {
+  issue : FieldError field
+  submitted_revision : DraftRevision
+}
+
+/// Explicit binding between a domain form and `Void.Submit`.
+/// Keeps `draft` and `valid` as distinct polymorphic type parameters so
+/// unvalidated drafts cannot be passed to `encode` (`T12`).
+type alias Binding draft valid wire_in wire_out output field = {
+  initial : draft
+  validate : draft -> Result (List (FieldError field)) valid
+  encode : valid -> wire_in
+  extract : wire_out -> output
+  after_success : AfterSuccess output draft
+}
+
+/// Confirmed rejection reasons that prove the server write did not take effect.
+type FailureKind field op_err =
+  | ValidationRejected { field_errors : List (FieldError field); operation_error : Option op_err }
+  | OperationRejected op_err
+  deriving Eq, Show
+
+/// Authoritative 4-variant classification of a write attempt (`T03`–`T08`).
+type SubmitOutcome output field op_err =
+  | Accepted output
+  | ConfirmedFailure (FailureKind field op_err)
+  | CommittedWithoutPayload
+  | UncertainOutcome op_err
+  deriving Eq, Show
+
+/// Outcome of a read reconciliation triggered after `UncertainOutcome` or
+/// `CommittedWithoutPayload`.
+type ReloadOutcome op_err = ReloadSucceeded | ReloadFailed op_err
+  deriving Eq, Show
+
+/// Progress of an active reconciliation reload inside `SubmitPhase`.
+type ReloadState op_err = ReloadInFlight | ReloadAwaitingRetry op_err
+  deriving Eq, Show
+
+/// Lifecycle phase of a form instance.
+type SubmitPhase op_err =
+  | Editing
+  | Submitting AttemptRef
+  | ReconcilingUncertain { attempt : AttemptRef; reason : op_err; reload : ReloadState op_err }
+  | AwaitingUserDecision { attempt : AttemptRef; reason : op_err }
+  | RefreshingCommitted { attempt : AttemptRef; reload : ReloadState op_err }
+  deriving Eq, Show
+
+/// Minimal 3-variant effect descriptions returned by pure transitions.
+type SubmitEffect scope_key wire_in output =
+  | SendWrite { attempt : AttemptRef; scope_key : scope_key; payload : wire_in }
+  | ReloadScope { attempt : AttemptRef; scope_key : scope_key }
+  | ApplyCommitted { attempt : AttemptRef; scope_key : scope_key; output : output }
+  deriving Eq, Show
+
+/// Events processed by the pure submission state machine.
+type SubmitMsg scope_key draft output field op_err =
+  | DraftChanged { changed : ChangedFields field; draft : draft }
+  | SubmitRequested
+  | WriteCompleted { attempt : AttemptRef; outcome : SubmitOutcome output field op_err }
+  | ReloadCompleted { attempt : AttemptRef; outcome : ReloadOutcome op_err }
+  | RetryReload
+  | ResumeEditingKeepDraft
+  | ConfirmAlreadySaved
+  | ContextReset { scope_key : scope_key }
+  deriving Eq, Show
+
+/// Pure MVU model for one mounted form instance.
+type alias SubmitModel scope_key draft field op_err = {
+  scope_key : scope_key
+  form_instance : FormInstanceId
+  generation : CommandGeneration
+  edit_policy : EditPolicy
+  draft : draft
+  draft_revision : DraftRevision
+  whole_draft_revision : DraftRevision
+  field_revisions : List (FieldRevision field)
+  phase : SubmitPhase op_err
+  field_errors : List (RecordedFieldError field)
+  operation_error : Option op_err
+}
+
+/// Output of a pure `update` step: next model and exact emitted effects.
+type alias Transition scope_key draft wire_in output field op_err = {
+  model : SubmitModel scope_key draft field op_err
+  effects : List (SubmitEffect scope_key wire_in output)
+}
+
+/// Explicit recovery actions surfaced to the user during reconciliation.
+type RecoveryAction = ActionRetryReload | ActionResumeEditingKeepDraft | ActionConfirmAlreadySaved
+  deriving Eq, Show
+
+/// Presentation status derived from `SubmitPhase` for UI rendering (`S4`).
+type ViewStatus op_err =
+  | StatusIdle
+  | StatusSubmitting
+  | StatusReconcilingUncertain { reason : op_err; reload : ReloadState op_err }
+  | StatusAwaitingUserDecision { reason : op_err }
+  | StatusRefreshingCommitted { reload : ReloadState op_err }
+  deriving Eq, Show
+
+/// Read-only UI projection (`Core -> UI`): single source of truth for draft,
+/// fresh field errors, general operation error, lock/disable flags, and
+/// allowed recovery actions.
+type alias SubmitView draft field op_err = {
+  draft : draft
+  status : ViewStatus op_err
+  field_errors : List (FieldError field)
+  operation_error : Option op_err
+  is_input_locked : Bool
+  can_submit : Bool
+  recovery_actions : List RecoveryAction
+}
+
+/// Looks up the latest recorded edit revision for `target`, defaulting to
+/// `initial_draft_revision` when the field has not been edited separately.
+lookup_field_revision : Eq field => field -> List (FieldRevision field) -> DraftRevision
+let lookup_field_revision target revisions =
+  match List.find (_.field == target) revisions with
+  | Some entry -> entry.revision
+  | None -> initial_draft_revision
+
+/// Returns `true` when neither a whole-draft edit nor any field in
+/// `depends_on` has advanced past the error's `submitted_revision`.
+is_field_error_fresh :
+  Eq field => DraftRevision -> List (FieldRevision field) -> RecordedFieldError field -> Bool
+let is_field_error_fresh whole_rev field_revs recorded =
+  let whole_unchanged = whole_rev <= recorded.submitted_revision
+  let deps_unchanged =
+    List.all
+      (fun dep -> lookup_field_revision dep field_revs <= recorded.submitted_revision)
+      recorded.issue.depends_on
+  whole_unchanged && deps_unchanged
+
+/// Filters recorded field errors down to those still fresh for the current
+/// draft and per-field revisions.
+fresh_field_errors :
+  Eq field =>
+  DraftRevision ->
+  List (FieldRevision field) ->
+  List (RecordedFieldError field) ->
+  List (FieldError field)
+let fresh_field_errors whole_rev field_revs recorded_errors =
+  recorded_errors
+  |> List.filter (is_field_error_fresh whole_rev field_revs)
+  |> List.map .issue

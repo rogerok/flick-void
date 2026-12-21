@@ -1,0 +1,140 @@
+/// Contract tests for `Conduit.Model`, `Conduit.Comment`, and
+/// `Conduit.ThreadContract`, including independent reference JSON checks.
+module Conduit.ContractTest
+
+import Test exposing (expect, to)
+import Conduit.Comment exposing (
+  CommentField(..),
+  SlugError(..),
+  article_slug_text,
+  comment_id,
+  comment_id_of,
+  comment_id_value,
+  comment_item_path,
+  comments_path,
+  empty_comment_draft,
+  parse_article_slug,
+  resolve_api_url,
+)
+import Conduit.Model exposing (
+  Comment,
+  decode_comment_body_json,
+  decode_comments_body_json,
+  decode_error_body_json,
+  encode_new_comment_json,
+)
+import Conduit.ThreadContract exposing (
+  SnapshotState(..),
+  ThreadMutation(..),
+  initial_read_version,
+  next_read_version,
+  read_version_value,
+)
+import Void.Submit.Identity exposing (SessionId(..), parse_viewer_key)
+
+sample_comment : Comment
+let sample_comment = {
+  id = 42
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  body = "First comment"
+  author = { username = "alice"; bio = None; image = None; following = false }
+}
+
+suite "Conduit.Model JSON wire contract" {
+  test "encodes NewCommentBody to exact RealWorld JSON" {
+    let payload = { comment = { body = Some "First comment" } }
+    expect (encode_new_comment_json payload) |> to.equal (Ok "{\"comment\":{\"body\":\"First comment\"}}")
+  }
+
+  test "decodes independent RealWorld CommentBody JSON fixture" {
+    let wire =
+      "{\"comment\":{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}}"
+    expect (decode_comment_body_json wire) |> to.equal (Ok { comment = sample_comment })
+  }
+
+  test "decodes independent RealWorld CommentsBody JSON fixture" {
+    let wire =
+      "{\"comments\":[{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}]}"
+    expect (decode_comments_body_json wire) |> to.equal (Ok { comments = [sample_comment] })
+  }
+
+  test "decodes independent RealWorld ErrorBody JSON fixture" {
+    let wire = "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+    expect (decode_error_body_json wire) |> to.equal (Ok { errors = [("body", ["can't be blank"])] })
+  }
+}
+
+suite "Conduit.Comment paths and identifiers" {
+  test "validates article slugs and rejects unsafe segments" {
+    expect (parse_article_slug "") |> to.equal (Err BlankSlug)
+    expect (parse_article_slug "   ") |> to.equal (Err BlankSlug)
+    expect (parse_article_slug ".") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "..") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug " .. ") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a/b") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\\b") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a?x=1") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a#frag") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a%2fb") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a b") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\tb") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\nb") |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug "a\rb") |> to.equal (Err InvalidSlugCharacters)
+    match parse_article_slug "how-to-train-your-dragon.v2" with
+    | Ok slug ->
+      expect (article_slug_text slug) |> to.equal "how-to-train-your-dragon.v2"
+      expect (comments_path slug) |> to.equal "/api/articles/how-to-train-your-dragon.v2/comments"
+      expect (comment_item_path slug (comment_id 7)) |> to.equal
+        "/api/articles/how-to-train-your-dragon.v2/comments/7"
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "resolve_api_url never doubles /api prefix" {
+    let path = "/api/articles/hello/comments"
+    expect (resolve_api_url "" path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url "http://localhost:8037" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "http://localhost:8037/" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "http://localhost:8037/api" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "http://localhost:8037/api/" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
+  }
+
+  test "provides draft, field key, and comment id helpers" {
+    expect empty_comment_draft.body |> to.equal ""
+    expect (show Body) |> to.equal "Body"
+    expect (comment_id_value (comment_id_of sample_comment)) |> to.equal 42
+  }
+}
+
+suite "Conduit.ThreadContract" {
+  test "separates Cold from Warm empty list and advances ReadVersion" {
+    let v0 = initial_read_version
+    let v1 = next_read_version v0
+    expect (read_version_value v0) |> to.equal 0
+    expect (read_version_value v1) |> to.equal 1
+    expect (v0 < v1) |> to.be_true
+    expect (Cold == Warm []) |> to.equal false
+  }
+
+  test "constructs distinct ThreadScope and ThreadMutation values" {
+    match (parse_article_slug "post-1", parse_article_slug "post-2", parse_viewer_key "alice") with
+    | (Ok slug_1, Ok slug_2, Ok viewer) ->
+      let anon_post_1 = { session = Anonymous; article = slug_1 }
+      let anon_post_2 = { session = Anonymous; article = slug_2 }
+      let auth_post_1 = { session = Authenticated viewer; article = slug_1 }
+      let appended = AppendComment sample_comment
+      let replaced = ReplaceComment sample_comment
+      let upserted = UpsertComment sample_comment
+      let removed = RemoveComment (comment_id 42)
+      expect (anon_post_1 == anon_post_2) |> to.equal false
+      expect (anon_post_1 == auth_post_1) |> to.equal false
+      expect (appended == replaced) |> to.equal false
+      expect (appended == upserted) |> to.equal false
+      expect (appended == removed) |> to.equal false
+    | _ -> expect false |> to.be_true
+  }
+}

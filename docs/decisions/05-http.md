@@ -2,7 +2,7 @@
 
 [Индекс](../../README.md) · Архитектурные предложения, не описание готового API.
 
-Основа: [HttpApi.Derive](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/packages/http/src/HttpApi/Derive.fl) и [HttpApi](https://github.com/bondiano/flick-lang/blob/1595f62ca5aa120ad515248563a4bc2ae731e617/packages/http/src/HttpApi.fl). Проект: `Api.fl`. `endpoints.mjs` знает конкретные формы и имена Conduit; это не реализация универсального контракта.
+Основа: [HttpApi.Derive](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/packages/http/src/HttpApi/Derive.fl) и [HttpApi](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/packages/http/src/HttpApi.fl). Проект: `Api.fl`. `endpoints.mjs` знает конкретные формы и имена Conduit; это не реализация универсального контракта.
 
 ## Операции и генерация
 

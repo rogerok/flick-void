@@ -8,7 +8,7 @@ Before writing code for a GitHub issue (especially `S0`–`S6` or any contract/a
 
 - Read the issue's **English specification** (`<!-- lang:en:start -->` … `<!-- lang:en:end -->`), the referenced `docs/submit/` or `docs/decisions/` sections, [GLOSSARY.md](../../GLOSSARY.md), and existing ADRs in [docs/adr/](../adr/).
 - When designing APIs, CLI ergonomics, test harnesses, or module shapes, actively draw on our prior-art references in `AGENTS.md` (**Loco.rs**, **Lustre (Gleam)**, **Phoenix**, **Ecto**, **Laravel**, old **Void**) rather than inventing unfamiliar abstractions from scratch.
-- Verify assumptions against the actual checkout and the pinned Flick revision (`1595f62`) instead of guessing APIs.
+- Verify assumptions against the actual checkout and the pinned Flick 0.4.0 revision (`0ee625f`) instead of guessing APIs.
 - Walk through every unresolved design branch one question at a time (public signatures, error boundaries, target differences across JS/Go/VM, host limitations, and non-happy paths).
 - Challenge ambiguous or overloaded terms against `GLOSSARY.md`.
 - **Do not write implementation code while material design branches remain open.** Record settled decisions back into the issue (keeping both EN and collapsed RU sections in sync) and, if warranted, into a new ADR.
@@ -40,9 +40,9 @@ If any of the three is missing, keep the decision in the issue or PR description
 
 - Put the logic in the layer that owns the rule; never special-case a test fixture or add a compatibility shim around a mismatched contract.
 - Follow [docs/agents/flick-testing.md](flick-testing.md) and the Sych invariants in [.sych/rules.yaml](../../.sych/rules.yaml):
-  - `opaque type` + `parse -> Result` instead of `refined type` ([ADR-0001](../adr/0001-opaque-types-over-refined-types.md));
+  - `opaque type` + `parse -> Result` for form/domain boundaries requiring custom errors or multi-field invariants, with `refined type` reserved for single-base primitives where `SchemaError` suffices ([ADR-0001](../adr/0001-opaque-types-over-refined-types.md));
   - no `let assert` and no weakened `[lint]` thresholds in `flick.toml`;
-  - keep functions within default Flick lint limits (`<= 60` lines, nesting `<= 4`, complexity `<= 10`, `<= 5` params);
+  - keep functions within default Flick 0.4.0 lint limits (`<= 60` lines, nesting `<= 4`, complexity `<= 10`, `<= 4` params);
   - no `foreign` declarations or UI/DB/JWT imports in pure core packages;
   - no automatic write retry on `Uncertain` outcomes and no tokens in state/logs.
 

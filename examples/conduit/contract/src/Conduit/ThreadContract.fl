@@ -1,0 +1,75 @@
+/// Thread scope, read version, snapshot state, and mutation contract (`S5`).
+/// Separates cold vs. warm snapshots and isolates comment threads strictly
+/// by `(session, article)` without sharing generations across keys.
+module Conduit.ThreadContract exposing (
+  ThreadScope,
+  ReadVersion,
+  initial_read_version,
+  next_read_version,
+  read_version_value,
+  SnapshotState(..),
+  ThreadMutation(..),
+  ThreadEffect(..),
+  ThreadEvent(..),
+)
+
+import Conduit.Comment exposing (ArticleSlug, CommentId, CommentOperationError)
+import Conduit.Model exposing (Comment)
+import Void.Submit.Identity exposing (SessionId)
+
+/// Isolated partition key owning one comment list snapshot (`T09`–`T10`).
+type alias ThreadScope = {
+  session : SessionId
+  article : ArticleSlug
+}
+
+/// Opaque monotonic read version advanced by confirmed writes within one
+/// `ThreadScope` so older in-flight reads cannot roll back newer mutations.
+opaque unboxed type ReadVersion = ReadVersion Int
+  deriving Eq, Ord, Show
+
+/// Cold vs. warm state of a thread snapshot.
+/// `Cold` means no initial server snapshot has been loaded yet; `Warm []`
+/// means the server confirmed an empty comment list.
+type SnapshotState = Cold | Warm (List Comment)
+  deriving Eq, Show
+
+/// Local collection mutations keyed by `CommentId` (`T11`).
+type ThreadMutation =
+  | AppendComment Comment
+  | ReplaceComment Comment
+  | UpsertComment Comment
+  | RemoveComment CommentId
+  deriving Eq, Show
+
+/// Pure read intents emitted by the thread reducer.
+type ThreadEffect = FetchThread { thread_scope : ThreadScope; read_version : ReadVersion }
+  deriving Eq, Show
+
+/// Events processed by the pure thread state machine (`S5`).
+type ThreadEvent =
+  | SnapshotRequested ThreadScope
+  | SnapshotLoaded {
+    thread_scope : ThreadScope
+    read_version : ReadVersion
+    comments : List Comment
+  }
+  | SnapshotLoadFailed {
+    thread_scope : ThreadScope
+    read_version : ReadVersion
+    cause : CommentOperationError
+  }
+  | CommittedMutation { thread_scope : ThreadScope; mutation : ThreadMutation }
+  deriving Eq, Show
+
+/// Initial read version for a fresh `ThreadScope`.
+initial_read_version : ReadVersion
+let initial_read_version = ReadVersion 0
+
+/// Advances a `ReadVersion` after a confirmed local mutation.
+next_read_version : ReadVersion -> ReadVersion
+let next_read_version (ReadVersion n) = ReadVersion (n + 1)
+
+/// Numeric value of a `ReadVersion`.
+read_version_value : ReadVersion -> Int
+let read_version_value (ReadVersion n) = n
