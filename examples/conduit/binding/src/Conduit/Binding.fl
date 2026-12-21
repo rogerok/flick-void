@@ -1,41 +1,100 @@
-/// Scaffold for `S2` (`examples/conduit/binding`).
-/// Pins the `T12` compile-time boundary (`opaque unboxed type ValidatedComment`)
-/// while full Conduit form binding, server error mapping, and `T01`–`T04` tests
-/// will be completed in Issue #4.
+/// Conduit comment form binding (`S2`) over the pinned `s0-v1` contract.
+/// Pure Flick module with zero UI, HTTP, JWT, DB, or `foreign` dependencies:
+/// - keeps raw `CommentDraft`, opaque `ValidatedComment`, and wire `NewCommentBody`
+///   distinct at compile time (`T12`);
+/// - rejects empty or whitespace-only comment text with a `Body` field error while
+///   preserving non-blank user text verbatim (`T01`);
+/// - encodes validated comments into `NewCommentBody` with a present `body` (`T02`)
+///   and extracts server `Comment` records from `CommentBody` (`T03`);
+/// - maps RealWorld `422` `ErrorBody` entries strictly by exact key `"body"`,
+///   preserving all `"body"` messages and never dropping unmapped or empty entries (`T04`).
 module Conduit.Binding exposing (
   ValidatedComment,
   parse_comment,
   validated_comment_text,
   encode_comment,
   extract_comment,
+  map_error_body,
+  comment_binding,
 )
 
-import Conduit.Comment exposing (CommentDraft, CommentField(..))
-import Conduit.Model exposing (Comment, CommentBody, NewCommentBody)
-import Void.Submit.Contract exposing (FieldError, field_error)
+import Conduit.Comment exposing (
+  CommentDraft,
+  CommentField(..),
+  CommentOperationError(..),
+  empty_comment_draft,
+)
+import Conduit.Model exposing (Comment, CommentBody, ErrorBody, NewCommentBody)
+import Void.Submit.Contract exposing (
+  AfterSuccess(..),
+  Binding,
+  FailureKind(..),
+  FieldError,
+  field_error,
+)
 
 /// Opaque validated comment body that cannot be constructed without `parse_comment` (`T12`).
 opaque unboxed type ValidatedComment = ValidatedComment String
   deriving Eq, Show
 
-/// Trims and validates a `CommentDraft`, rejecting empty or whitespace-only input
-/// and storing the trimmed text inside `ValidatedComment`.
+/// Rejects empty or whitespace-only comment drafts (`T01`), preserving raw non-blank
+/// text verbatim inside `ValidatedComment`. Scoped strictly to comment `body`.
 parse_comment : CommentDraft -> Result (List (FieldError CommentField)) ValidatedComment
 let parse_comment draft =
-  let trimmed = String.trim draft.body
-  if String.length trimmed == 0 then
+  if String.length (String.trim draft.body) == 0 then
     Err [field_error Body "can't be blank"]
   else
-    Ok (ValidatedComment trimmed)
+    Ok (ValidatedComment draft.body)
 
 /// Extracts the validated text from a `ValidatedComment`.
 validated_comment_text : ValidatedComment -> String
 let validated_comment_text (ValidatedComment text) = text
 
-/// Encodes only a `ValidatedComment` into the RealWorld `NewCommentBody` envelope (`T12`).
+/// Encodes only a `ValidatedComment` into the RealWorld `NewCommentBody` envelope (`T02`, `T12`).
 encode_comment : ValidatedComment -> NewCommentBody
 let encode_comment (ValidatedComment text) = { comment = { body = Some text } }
 
-/// Extracts the server `Comment` record from a decoded `CommentBody`.
+/// Extracts the server `Comment` record from a decoded `CommentBody` (`T03`).
 extract_comment : CommentBody -> Comment
 let extract_comment envelope = envelope.comment
+
+/// Returns `true` only for exact `"body"` entries carrying at least one message.
+/// Entries with empty message lists (`("body", [])`) return `false` so they stay
+/// in `UnmappedValidation` rather than being dropped.
+is_body_error_entry : (String, List String) -> Bool
+let is_body_error_entry (key, messages) = key == "body" && not (List.is_empty messages)
+
+/// Converts one recognized `"body"` entry into per-message `FieldError` records.
+map_body_entry : (String, List String) -> List (FieldError CommentField)
+let map_body_entry (_, messages) = List.map (field_error Body) messages
+
+/// Maps a RealWorld `422` `ErrorBody` into `FailureKind` (`T04`).
+/// Returns `ValidationRejected` when at least one `"body"` error is present (keeping
+/// any remaining entries in `UnmappedValidation`), or `OperationRejected` otherwise.
+map_error_body : ErrorBody -> FailureKind CommentField CommentOperationError
+let map_error_body error_body =
+  let field_errors =
+    error_body.errors
+    |> List.filter is_body_error_entry
+    |> List.flat_map map_body_entry
+  let unmapped = List.filter (fun entry -> not (is_body_error_entry entry)) error_body.errors
+  match (field_errors, unmapped) with
+  | ([], rest) -> OperationRejected (UnmappedValidation rest)
+  | (errors, []) -> ValidationRejected { field_errors = errors; operation_error = None }
+  | (errors, rest) ->
+    ValidationRejected {
+      field_errors = errors
+      operation_error = Some (UnmappedValidation rest)
+    }
+
+/// Explicit `s0-v1` binding for creating a Conduit comment.
+/// Uses `ClearIfUnchanged` so only the submitted draft version is cleared on success (`T03`).
+comment_binding :
+  Binding CommentDraft ValidatedComment NewCommentBody CommentBody Comment CommentField
+let comment_binding = {
+  initial = empty_comment_draft
+  validate = parse_comment
+  encode = encode_comment
+  extract = extract_comment
+  after_success = ClearIfUnchanged
+}
