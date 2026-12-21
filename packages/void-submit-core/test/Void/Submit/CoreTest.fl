@@ -1,11 +1,612 @@
-/// Scaffold smoke test for `packages/void-submit-core` (`S1`).
+/// Deterministic unit tests for `Void.Submit.Core` (`S1`, `T01`–`T09`).
 module Void.Submit.CoreTest
 
+import String
 import Test exposing (expect, to)
-import Void.Submit.Core exposing (pinned_contract_version)
+import Void.Submit.Contract exposing (
+  AfterSuccess(..),
+  Binding,
+  ChangedFields(..),
+  EditPolicy(..),
+  FailureKind(..),
+  RecoveryAction(..),
+  ReloadOutcome(..),
+  ReloadState(..),
+  SubmitEffect(..),
+  SubmitModel,
+  SubmitMsg(..),
+  SubmitOutcome(..),
+  SubmitPhase(..),
+  Transition,
+  ViewStatus(..),
+  contract_version,
+  cross_field_error,
+  default_edit_policy,
+  field_error,
+)
+import Void.Submit.Core exposing (init, pinned_contract_version, to_view, update)
+import Void.Submit.Identity exposing (
+  AttemptRef,
+  initial_command_generation,
+  initial_draft_revision,
+  initial_form_instance,
+  next_command_generation,
+  next_draft_revision,
+  next_form_instance,
+)
 
-suite "Void.Submit.Core scaffold" {
+type SampleField = Body | Title | Summary
+  deriving Eq, Show
+
+type SampleOpError = Offline | ReadFailed | Unauthorized | NotFound
+  deriving Eq, Show
+
+opaque type ValidText = ValidText String
+  deriving Eq, Show
+
+sample_binding : Binding String ValidText String String String SampleField
+let sample_binding = {
+  initial = ""
+  validate = fun text ->
+    let trimmed = String.trim text
+    if String.length trimmed == 0 then
+      Err [field_error Body "cannot be blank"]
+    else
+      Ok (ValidText trimmed)
+  encode = fun (ValidText text) -> "wire:" ++ text
+  extract = ("out:" ++)
+  after_success = ClearIfUnchanged
+}
+
+init_sample : EditPolicy -> SubmitModel String String SampleField SampleOpError
+let init_sample = init "article-1" _ sample_binding
+
+edit_body :
+  String ->
+  SubmitModel String String SampleField SampleOpError ->
+  SubmitModel String String SampleField SampleOpError
+let edit_body text model =
+  (update sample_binding (DraftChanged { changed = SpecificFields [Body]; draft = text }) model).model
+
+submit_model :
+  SubmitModel String String SampleField SampleOpError ->
+  Transition String String String String SampleField SampleOpError
+let submit_model = update sample_binding SubmitRequested
+
+first_attempt : AttemptRef
+let first_attempt = {
+  form_instance = initial_form_instance
+  generation = next_command_generation initial_command_generation
+  revision = next_draft_revision initial_draft_revision
+}
+
+suite "Void.Submit.Core contract pin" {
   test "links pinned S0 contract version" {
+    expect pinned_contract_version |> to.equal contract_version
     expect pinned_contract_version |> to.equal "s0-v1"
+  }
+}
+
+suite "Void.Submit.Core: validation and locking (T01, T02)" {
+  test "T01: blank and whitespace-only drafts record Body error and emit no effects" {
+    let m0 = init_sample default_edit_policy
+    let tr_empty = submit_model m0
+    expect tr_empty.effects |> to.equal []
+    expect tr_empty.model.phase |> to.equal Editing
+    expect tr_empty.model.generation |> to.equal initial_command_generation
+    expect (to_view tr_empty.model).field_errors |> to.equal [field_error Body "cannot be blank"]
+    expect (to_view tr_empty.model).is_input_locked |> to.equal false
+    expect (to_view tr_empty.model).can_submit |> to.be_true
+
+    let m_ws = edit_body "   \t  " tr_empty.model
+    let tr_ws = submit_model m_ws
+    expect tr_ws.effects |> to.equal []
+    expect tr_ws.model.draft |> to.equal "   \t  "
+    expect (to_view tr_ws.model).field_errors |> to.equal [field_error Body "cannot be blank"]
+  }
+
+  test "T02: valid draft dispatches one SendWrite, locks input, ignores duplicate submit and edits" {
+    let m1 = edit_body "  First  " (init_sample LockDuringSubmit)
+    let tr1 = submit_model m1
+    let view1 = to_view tr1.model
+    expect tr1.effects |> to.equal [
+      SendWrite { attempt = first_attempt; scope_key = "article-1"; payload = "wire:First" }
+    ]
+    expect tr1.model.phase |> to.equal (Submitting first_attempt)
+    expect view1.status |> to.equal StatusSubmitting
+    expect view1.is_input_locked |> to.be_true
+    expect view1.can_submit |> to.equal false
+
+    let tr_dup = submit_model tr1.model
+    expect tr_dup.effects |> to.equal []
+    expect tr_dup.model |> to.equal tr1.model
+
+    let tr_edit =
+      update
+        sample_binding
+        (DraftChanged { changed = SpecificFields [Body]; draft = "Blocked" })
+        tr1.model
+    expect tr_edit.effects |> to.equal []
+    expect tr_edit.model |> to.equal tr1.model
+  }
+}
+
+suite "Void.Submit.Core: accepted and AfterSuccess policies (T03, T06)" {
+  test "T03: Accepted emits ApplyCommitted and ClearIfUnchanged resets untouched draft" {
+    let m1 = edit_body "First" (init_sample default_edit_policy)
+    let tr_send = submit_model m1
+    let tr_ok =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-1" })
+        tr_send.model
+    expect tr_ok.effects |> to.equal [
+      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = "srv-1" }
+    ]
+    expect tr_ok.model.phase |> to.equal Editing
+    expect tr_ok.model.draft |> to.equal ""
+    expect (to_view tr_ok.model).status |> to.equal StatusIdle
+  }
+
+  test "KeepServerValue and Custom policies transform untouched draft" {
+    let keep_binding = { ...sample_binding; after_success = KeepServerValue ("kept:" ++) }
+    let m_keep : SubmitModel String String SampleField SampleOpError =
+      (update
+        keep_binding
+        (DraftChanged { changed = SpecificFields [Body]; draft = "First" })
+        (init "article-1" default_edit_policy keep_binding)).model
+    let tr_keep =
+      update
+        keep_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-2" })
+        (update keep_binding SubmitRequested m_keep).model
+    expect tr_keep.model.draft |> to.equal "kept:srv-2"
+
+    let custom_binding = { ...sample_binding; after_success = Custom (_2 ++ "|" ++ _1) }
+    let m_custom : SubmitModel String String SampleField SampleOpError =
+      (update
+        custom_binding
+        (DraftChanged { changed = SpecificFields [Body]; draft = "First" })
+        (init "article-1" default_edit_policy custom_binding)).model
+    let tr_custom =
+      update
+        custom_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-3" })
+        (update custom_binding SubmitRequested m_custom).model
+    expect tr_custom.model.draft |> to.equal "First|srv-3"
+  }
+
+  test "T06: concurrent edit survives Accepted while ApplyCommitted still emits" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    expect (to_view tr_send.model).is_input_locked |> to.equal false
+    expect (to_view tr_send.model).can_submit |> to.equal false
+
+    let m2 = edit_body "v2" tr_send.model
+    let tr_ok =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-v1" })
+        m2
+    expect tr_ok.effects |> to.equal [
+      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = "srv-v1" }
+    ]
+    expect tr_ok.model.phase |> to.equal Editing
+    expect tr_ok.model.draft |> to.equal "v2"
+  }
+}
+
+suite "Void.Submit.Core: confirmed failures and field freshness (T04, T05, T06)" {
+  test "T04: ValidationRejected keeps draft, attaches errors to attempt revision, allows retry" {
+    let m1 = edit_body "bad" (init_sample default_edit_policy)
+    let tr_send = submit_model m1
+    let tr_fail =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome =
+            ConfirmedFailure (
+              ValidationRejected {
+                field_errors = [
+                  field_error Title "missing title",
+                  field_error Body "too short",
+                  cross_field_error Summary [Title, Body] "mismatch",
+                ]
+                operation_error = Some Offline
+              }
+            )
+        })
+        tr_send.model
+    expect tr_fail.effects |> to.equal []
+    expect tr_fail.model.phase |> to.equal Editing
+    expect tr_fail.model.draft |> to.equal "bad"
+
+    let m2 = edit_body "better" tr_fail.model
+    let view2 = to_view m2
+    expect view2.field_errors |> to.equal [field_error Title "missing title"]
+    expect view2.operation_error |> to.equal (Some Offline)
+
+    let tr_retry = submit_model m2
+    let gen2 = next_command_generation first_attempt.generation
+    let attempt2 = {
+      form_instance = initial_form_instance
+      generation = gen2
+      revision = m2.draft_revision
+    }
+    expect tr_retry.effects |> to.equal [
+      SendWrite { attempt = attempt2; scope_key = "article-1"; payload = "wire:better" }
+    ]
+    expect tr_retry.model.operation_error |> to.equal None
+  }
+
+  test "T06: ValidationRejected from v1 hides Body error under v2 while keeping Title and op error" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    let m2 = edit_body "v2" tr_send.model
+    let tr_fail =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome =
+            ConfirmedFailure (
+              ValidationRejected {
+                field_errors = [field_error Body "bad v1", field_error Title "keep me"]
+                operation_error = Some Offline
+              }
+            )
+        })
+        m2
+    let view = to_view tr_fail.model
+    expect tr_fail.effects |> to.equal []
+    expect view.field_errors |> to.equal [field_error Title "keep me"]
+    expect view.operation_error |> to.equal (Some Offline)
+  }
+
+  test "T05: OperationRejected keeps draft, shows op error once, emits no retry" {
+    let m1 = edit_body "keep" (init_sample default_edit_policy)
+    let tr_send = submit_model m1
+    let tr_401 =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome = ConfirmedFailure (OperationRejected Unauthorized)
+        })
+        tr_send.model
+    expect tr_401.effects |> to.equal []
+    expect tr_401.model.phase |> to.equal Editing
+    expect tr_401.model.draft |> to.equal "keep"
+    expect (to_view tr_401.model).operation_error |> to.equal (Some Unauthorized)
+
+    let tr_404 =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome = ConfirmedFailure (OperationRejected NotFound)
+        })
+        tr_401.model
+    expect tr_404.effects |> to.equal []
+    expect tr_404.model |> to.equal tr_401.model
+  }
+
+  test "WholeDraft hides all prior field errors while keeping operation_error" {
+    let r1 = next_draft_revision initial_draft_revision
+    let m0 = init_sample default_edit_policy
+    let with_errors = {
+      ...m0
+      draft = "bad"
+      draft_revision = r1
+      field_errors = [{ issue = field_error Title "missing title"; submitted_revision = r1 }]
+      operation_error = Some Unauthorized
+    }
+    let tr =
+      update
+        sample_binding
+        (DraftChanged { changed = WholeDraft; draft = "replaced" })
+        with_errors
+    let view = to_view tr.model
+    expect tr.model.whole_draft_revision |> to.equal (next_draft_revision r1)
+    expect view.field_errors |> to.equal []
+    expect view.operation_error |> to.equal (Some Unauthorized)
+  }
+}
+
+suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)" {
+  test "T07: UncertainOutcome reloads, RetryReload only on ReadFailed, explicit decision after reload" {
+    let m1 = edit_body "maybe" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    let tr_uncertain =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        tr_send.model
+    expect tr_uncertain.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+    expect tr_uncertain.model.draft |> to.equal "maybe"
+    expect (to_view tr_uncertain.model).is_input_locked |> to.be_true
+    expect (to_view tr_uncertain.model).can_submit |> to.equal false
+    expect (to_view tr_uncertain.model).recovery_actions |> to.equal []
+    expect (to_view tr_uncertain.model).status |> to.equal (
+      StatusReconcilingUncertain { reason = Offline; reload = ReloadInFlight }
+    )
+
+    let tr_edit_blocked =
+      update
+        sample_binding
+        (DraftChanged { changed = SpecificFields [Body]; draft = "blocked" })
+        tr_uncertain.model
+    expect tr_edit_blocked.model |> to.equal tr_uncertain.model
+
+    let tr_read_fail =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadFailed ReadFailed })
+        tr_uncertain.model
+    expect tr_read_fail.effects |> to.equal []
+    expect (to_view tr_read_fail.model).recovery_actions |> to.equal [ActionRetryReload]
+    expect (update sample_binding ResumeEditingKeepDraft tr_read_fail.model).model
+      |> to.equal tr_read_fail.model
+    expect (submit_model tr_read_fail.model).effects |> to.equal []
+    let tr_awaiting_reply =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_read_fail.model
+    expect tr_awaiting_reply.effects |> to.equal []
+    expect tr_awaiting_reply.model |> to.equal tr_read_fail.model
+
+    let tr_retry = update sample_binding RetryReload tr_read_fail.model
+    expect tr_retry.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+    expect (update sample_binding RetryReload tr_retry.model).effects |> to.equal []
+
+    let tr_loaded =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_retry.model
+    expect tr_loaded.effects |> to.equal []
+    expect (to_view tr_loaded.model).status |> to.equal (
+      StatusAwaitingUserDecision { reason = Offline }
+    )
+    expect (to_view tr_loaded.model).recovery_actions |> to.equal [
+      ActionResumeEditingKeepDraft,
+      ActionConfirmAlreadySaved,
+    ]
+
+    let tr_resume = update sample_binding ResumeEditingKeepDraft tr_loaded.model
+    expect tr_resume.effects |> to.equal []
+    expect tr_resume.model.phase |> to.equal Editing
+    expect tr_resume.model.draft |> to.equal "maybe"
+    expect tr_resume.model.operation_error |> to.equal None
+
+    let tr_saved = update sample_binding ConfirmAlreadySaved tr_loaded.model
+    expect tr_saved.effects |> to.equal []
+    expect tr_saved.model.phase |> to.equal Editing
+    expect tr_saved.model.draft |> to.equal ""
+    expect tr_saved.model.operation_error |> to.equal None
+  }
+
+  test "T08: CommittedWithoutPayload refreshes without re-submitting and clears untouched draft" {
+    let m1 = edit_body "committed" (init_sample default_edit_policy)
+    let tr_send = submit_model m1
+    let tr_committed =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = CommittedWithoutPayload })
+        tr_send.model
+    expect tr_committed.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+    expect (to_view tr_committed.model).status |> to.equal (
+      StatusRefreshingCommitted { reload = ReloadInFlight }
+    )
+
+    let tr_fail =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadFailed ReadFailed })
+        tr_committed.model
+    expect (to_view tr_fail.model).recovery_actions |> to.equal [ActionRetryReload]
+    let tr_awaiting_reply =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_fail.model
+    expect tr_awaiting_reply.effects |> to.equal []
+    expect tr_awaiting_reply.model |> to.equal tr_fail.model
+
+    let tr_retry = update sample_binding RetryReload tr_fail.model
+    expect tr_retry.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+
+    let tr_done =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_retry.model
+    expect tr_done.effects |> to.equal []
+    expect tr_done.model.phase |> to.equal Editing
+    expect tr_done.model.draft |> to.equal ""
+  }
+
+  test "T08: CommittedWithoutPayload preserves draft under KeepServerValue when output is absent" {
+    let keep_binding = { ...sample_binding; after_success = KeepServerValue ("srv:" ++) }
+    let m0 : SubmitModel String String SampleField SampleOpError =
+      init "article-1" default_edit_policy keep_binding
+    let m1 =
+      (update keep_binding (DraftChanged { changed = SpecificFields [Body]; draft = "keep" }) m0).model
+    let tr_committed =
+      update
+        keep_binding
+        (WriteCompleted { attempt = first_attempt; outcome = CommittedWithoutPayload })
+        (update keep_binding SubmitRequested m1).model
+    let tr_done =
+      update
+        keep_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_committed.model
+    expect tr_done.model.phase |> to.equal Editing
+    expect tr_done.model.draft |> to.equal "keep"
+  }
+
+  test "T07: ConfirmAlreadySaved preserves concurrent edit made during Submitting" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    let m2 = edit_body "v2" tr_send.model
+    let tr_uncertain =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        m2
+    let tr_loaded =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_uncertain.model
+    expect (to_view tr_loaded.model).operation_error |> to.equal (Some Offline)
+
+    let tr_saved = update sample_binding ConfirmAlreadySaved tr_loaded.model
+    expect tr_saved.effects |> to.equal []
+    expect tr_saved.model.phase |> to.equal Editing
+    expect tr_saved.model.draft |> to.equal "v2"
+    expect tr_saved.model.operation_error |> to.equal None
+  }
+
+  test "T07: ConfirmAlreadySaved clears untouched draft even under KeepServerValue" {
+    let keep_binding = { ...sample_binding; after_success = KeepServerValue ("srv:" ++) }
+    let m0 : SubmitModel String String SampleField SampleOpError =
+      init "article-1" default_edit_policy keep_binding
+    let m1 =
+      (update keep_binding (DraftChanged { changed = SpecificFields [Body]; draft = "v1" }) m0).model
+    let tr_send = update keep_binding SubmitRequested m1
+    let tr_uncertain =
+      update
+        keep_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        tr_send.model
+    let tr_loaded =
+      update
+        keep_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_uncertain.model
+    let tr_saved = update keep_binding ConfirmAlreadySaved tr_loaded.model
+    expect tr_saved.effects |> to.equal []
+    expect tr_saved.model.phase |> to.equal Editing
+    expect tr_saved.model.draft |> to.equal ""
+    expect tr_saved.model.operation_error |> to.equal None
+  }
+
+  test "T08: CommittedWithoutPayload preserves concurrent edit made during Submitting" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    let m2 = edit_body "v2" tr_send.model
+    let tr_committed =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = CommittedWithoutPayload })
+        m2
+    let tr_done =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_committed.model
+    expect tr_done.effects |> to.equal []
+    expect tr_done.model.phase |> to.equal Editing
+    expect tr_done.model.draft |> to.equal "v2"
+  }
+}
+
+suite "Void.Submit.Core: stale replies and remounts (T09)" {
+  test "T09: late reply from prior generation or mismatched revision is ignored" {
+    let m1 = edit_body "a1" (init_sample default_edit_policy)
+    let tr1 = submit_model m1
+    let tr_fail =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome = ConfirmedFailure (OperationRejected Offline)
+        })
+        tr1.model
+    let m2 = edit_body "a2" tr_fail.model
+    let tr2 = submit_model m2
+
+    let stale_gen =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "late-1" })
+        tr2.model
+    expect stale_gen.effects |> to.equal []
+    expect stale_gen.model |> to.equal tr2.model
+
+    let wrong_rev = {
+      form_instance = initial_form_instance
+      generation = tr2.model.generation
+      revision = initial_draft_revision
+    }
+    let stale_rev =
+      update
+        sample_binding
+        (WriteCompleted { attempt = wrong_rev; outcome = Accepted "bad-rev" })
+        tr2.model
+    expect stale_rev.effects |> to.equal []
+    expect stale_rev.model |> to.equal tr2.model
+  }
+
+  test "T09: ContextReset on article switch or same-scope remount discards prior in-flight replies" {
+    let m1 = edit_body "old-draft" (init_sample default_edit_policy)
+    let tr_old_send = submit_model m1
+
+    let tr_remount =
+      update sample_binding (ContextReset { scope_key = "article-1" }) tr_old_send.model
+    expect tr_remount.effects |> to.equal []
+    expect tr_remount.model.form_instance |> to.equal (next_form_instance initial_form_instance)
+    expect tr_remount.model.generation |> to.equal initial_command_generation
+    expect tr_remount.model.draft |> to.equal ""
+
+    let m_new = edit_body "new-draft" tr_remount.model
+    let tr_new_send = submit_model m_new
+    let stale_reply =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "ghost" })
+        tr_new_send.model
+    expect stale_reply.effects |> to.equal []
+    expect stale_reply.model |> to.equal tr_new_send.model
+
+    let tr_switch =
+      update sample_binding (ContextReset { scope_key = "article-2" }) tr_new_send.model
+    expect tr_switch.model.scope_key |> to.equal "article-2"
+    expect tr_switch.model.form_instance |> to.equal (
+      next_form_instance (next_form_instance initial_form_instance)
+    )
+  }
+
+  test "T09: stale ReloadCompleted from old attempt is ignored" {
+    let m1 = edit_body "maybe" (init_sample default_edit_policy)
+    let tr_send = submit_model m1
+    let tr_uncertain =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        tr_send.model
+    let other_attempt = {
+      ...first_attempt
+      generation = next_command_generation first_attempt.generation
+    }
+    let tr_stale =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = other_attempt; outcome = ReloadSucceeded })
+        tr_uncertain.model
+    expect tr_stale.effects |> to.equal []
+    expect tr_stale.model |> to.equal tr_uncertain.model
   }
 }

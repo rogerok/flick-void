@@ -1,9 +1,475 @@
-/// Scaffold placeholder for `S1` (`packages/void-submit-core`).
-/// Pure MVU transitions (`init`, `update`, `to_view`) will be implemented in Issue #3.
-module Void.Submit.Core exposing (pinned_contract_version)
+/// Pure MVU core for `Void.Submit` (`S1`).
+/// Provides deterministic `init`, `update`, and `to_view` transitions against
+/// the pinned `s0-v1` contract with zero network, DOM, DB, timer, or `foreign`
+/// coupling.
+module Void.Submit.Core exposing (
+  pinned_contract_version,
+  init,
+  update,
+  to_view,
+)
 
-import Void.Submit.Contract exposing (contract_version)
+import List
+import Void.Submit.Contract exposing (
+  AfterSuccess(..),
+  Binding,
+  ChangedFields(..),
+  EditPolicy(..),
+  FailureKind(..),
+  FieldError,
+  FieldRevision,
+  RecordedFieldError,
+  RecoveryAction(..),
+  ReloadOutcome(..),
+  ReloadState(..),
+  SubmitEffect(..),
+  SubmitModel,
+  SubmitMsg(..),
+  SubmitOutcome(..),
+  SubmitPhase(..),
+  SubmitView,
+  Transition,
+  ViewStatus(..),
+  contract_version,
+  fresh_field_errors,
+)
+import Void.Submit.Identity exposing (
+  AttemptRef,
+  DraftRevision,
+  initial_command_generation,
+  initial_draft_revision,
+  initial_form_instance,
+  next_command_generation,
+  next_draft_revision,
+  next_form_instance,
+)
 
 /// Exposes the pinned `Void.Submit.Contract` version linked by `void-submit-core`.
 pinned_contract_version : String
 let pinned_contract_version = contract_version
+
+/// Builds the initial pure submission model for a newly mounted form instance.
+init :
+  scope_key ->
+  EditPolicy ->
+  Binding draft valid wire_in wire_out output field ->
+  SubmitModel scope_key draft field op_err
+let init scope_key edit_policy binding = {
+  scope_key = scope_key
+  form_instance = initial_form_instance
+  generation = initial_command_generation
+  edit_policy = edit_policy
+  draft = binding.initial
+  draft_revision = initial_draft_revision
+  whole_draft_revision = initial_draft_revision
+  field_revisions = []
+  phase = Editing
+  field_errors = []
+  operation_error = None
+}
+
+no_change :
+  SubmitModel scope_key draft field op_err -> Transition scope_key draft wire_in output field op_err
+let no_change model = { model = model; effects = [] }
+
+record_errors_at : DraftRevision -> List (FieldError field) -> List (RecordedFieldError field)
+let record_errors_at submitted_rev errs =
+  List.map ({ issue = _; submitted_revision = submitted_rev }) errs
+
+is_locked_for : EditPolicy -> SubmitPhase op_err -> Bool
+let is_locked_for edit_policy phase =
+  match (edit_policy, phase) with
+  | (_, Editing) -> false
+  | (AllowEditDuringSubmit, Submitting _) -> false
+  | _ -> true
+
+record_field_revisions :
+  Eq field =>
+  DraftRevision -> List field -> List (FieldRevision field) -> List (FieldRevision field)
+let record_field_revisions rev fields existing =
+  let kept = List.filter (fun entry -> not (List.any (== entry.field) fields)) existing
+  let updated = List.map ({ field = _; revision = rev }) fields
+  List.concat [updated, kept]
+
+handle_draft_changed :
+  Eq field =>
+  ChangedFields field ->
+  draft ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_draft_changed changed draft model =
+  if is_locked_for model.edit_policy model.phase then
+    no_change model
+  else
+    let next_rev = next_draft_revision model.draft_revision
+    let next_model =
+      match changed with
+      | WholeDraft -> {
+        ...model
+        draft = draft
+        draft_revision = next_rev
+        whole_draft_revision = next_rev
+      }
+      | SpecificFields fields -> {
+        ...model
+        draft = draft
+        draft_revision = next_rev
+        field_revisions = record_field_revisions next_rev fields model.field_revisions
+      }
+    no_change next_model
+
+dispatch_submit :
+  valid ->
+  Binding draft valid wire_in wire_out output field ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let dispatch_submit valid_value binding model =
+  let next_gen = next_command_generation model.generation
+  let attempt = {
+    form_instance = model.form_instance
+    generation = next_gen
+    revision = model.draft_revision
+  }
+  let next_model = {
+    ...model
+    generation = next_gen
+    phase = Submitting attempt
+    field_errors = []
+    operation_error = None
+  }
+  let effect =
+    SendWrite {
+      attempt = attempt
+      scope_key = model.scope_key
+      payload = binding.encode valid_value
+    }
+  { model = next_model; effects = [effect] }
+
+handle_submit_requested :
+  Binding draft valid wire_in wire_out output field ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_submit_requested binding model =
+  match model.phase with
+  | Editing ->
+    match binding.validate model.draft with
+    | Ok valid_value -> dispatch_submit valid_value binding model
+    | Err errs ->
+      let next_model = {
+        ...model
+        field_errors = record_errors_at model.draft_revision errs
+        operation_error = None
+      }
+      no_change next_model
+  | _ -> no_change model
+
+apply_after_success :
+  Binding draft valid wire_in wire_out output field ->
+  DraftRevision ->
+  output ->
+  SubmitModel scope_key draft field op_err ->
+  draft
+let apply_after_success binding attempt_rev output model =
+  if model.draft_revision == attempt_rev then
+    match binding.after_success with
+    | ClearIfUnchanged -> binding.initial
+    | KeepServerValue to_draft -> to_draft output
+    | Custom transform -> transform output model.draft
+  else
+    model.draft
+
+/// Clears an untouched draft after `CommittedWithoutPayload` only under
+/// `ClearIfUnchanged`; `KeepServerValue` and `Custom` require an `output`
+/// payload, so the draft is preserved rather than fabricating one.
+clear_without_output :
+  Binding draft valid wire_in wire_out output field ->
+  DraftRevision ->
+  SubmitModel scope_key draft field op_err ->
+  draft
+let clear_without_output binding attempt_rev model =
+  if model.draft_revision == attempt_rev then
+    match binding.after_success with
+    | ClearIfUnchanged -> binding.initial
+    | _ -> model.draft
+  else
+    model.draft
+
+apply_write_outcome :
+  Binding draft valid wire_in wire_out output field ->
+  AttemptRef ->
+  SubmitOutcome output field op_err ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let apply_write_outcome binding active outcome model =
+  match outcome with
+  | Accepted output ->
+    let next_model = {
+      ...model
+      draft = apply_after_success binding active.revision output model
+      phase = Editing
+      field_errors = []
+      operation_error = None
+    }
+    let effect = ApplyCommitted { attempt = active; scope_key = model.scope_key; output = output }
+    { model = next_model; effects = [effect] }
+  | ConfirmedFailure (ValidationRejected err) ->
+    let next_model = {
+      ...model
+      phase = Editing
+      field_errors = record_errors_at active.revision err.field_errors
+      operation_error = err.operation_error
+    }
+    no_change next_model
+  | ConfirmedFailure (OperationRejected err) ->
+    let next_model = {
+      ...model
+      phase = Editing
+      field_errors = []
+      operation_error = Some err
+    }
+    no_change next_model
+  | CommittedWithoutPayload ->
+    let next_model = {
+      ...model
+      phase = RefreshingCommitted { attempt = active; reload = ReloadInFlight }
+    }
+    let effect = ReloadScope { attempt = active; scope_key = model.scope_key }
+    { model = next_model; effects = [effect] }
+  | UncertainOutcome err ->
+    let next_model = {
+      ...model
+      phase = ReconcilingUncertain { attempt = active; reason = err; reload = ReloadInFlight }
+      operation_error = Some err
+    }
+    let effect = ReloadScope { attempt = active; scope_key = model.scope_key }
+    { model = next_model; effects = [effect] }
+
+handle_write_completed :
+  Binding draft valid wire_in wire_out output field ->
+  AttemptRef ->
+  SubmitOutcome output field op_err ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_write_completed binding incoming outcome model =
+  match model.phase with
+  | Submitting active ->
+    if active == incoming then
+      apply_write_outcome binding incoming outcome model
+    else
+      no_change model
+  | _ -> no_change model
+
+/// Keeps `operation_error` intact in `AwaitingUserDecision` so the user still
+/// sees why manual confirmation is required; recovery actions clear it.
+handle_reload_uncertain :
+  AttemptRef ->
+  op_err ->
+  ReloadOutcome op_err ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_reload_uncertain active reason outcome model =
+  let next_phase =
+    match outcome with
+    | ReloadSucceeded -> AwaitingUserDecision { attempt = active; reason = reason }
+    | ReloadFailed read_err ->
+      ReconcilingUncertain {
+        attempt = active
+        reason = reason
+        reload = ReloadAwaitingRetry read_err
+      }
+  no_change { ...model; phase = next_phase }
+
+handle_reload_committed :
+  Binding draft valid wire_in wire_out output field ->
+  AttemptRef ->
+  ReloadOutcome op_err ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_reload_committed binding active outcome model =
+  match outcome with
+  | ReloadSucceeded ->
+    let next_model = {
+      ...model
+      draft = clear_without_output binding active.revision model
+      phase = Editing
+      field_errors = []
+      operation_error = None
+    }
+    no_change next_model
+  | ReloadFailed read_err ->
+    let next_phase =
+      RefreshingCommitted {
+        attempt = active
+        reload = ReloadAwaitingRetry read_err
+      }
+    no_change { ...model; phase = next_phase }
+
+handle_reload_completed :
+  Binding draft valid wire_in wire_out output field ->
+  AttemptRef ->
+  ReloadOutcome op_err ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_reload_completed binding incoming outcome model =
+  match model.phase with
+  | ReconcilingUncertain state ->
+    match state.reload with
+    | ReloadInFlight ->
+      if state.attempt == incoming then
+        handle_reload_uncertain state.attempt state.reason outcome model
+      else
+        no_change model
+    | ReloadAwaitingRetry _ -> no_change model
+  | RefreshingCommitted state ->
+    match state.reload with
+    | ReloadInFlight ->
+      if state.attempt == incoming then
+        handle_reload_committed binding state.attempt outcome model
+      else
+        no_change model
+    | ReloadAwaitingRetry _ -> no_change model
+  | _ -> no_change model
+
+copy_attempt : AttemptRef -> AttemptRef
+let copy_attempt attempt = {
+  form_instance = attempt.form_instance
+  generation = attempt.generation
+  revision = attempt.revision
+}
+
+handle_retry_reload :
+  SubmitModel scope_key draft field op_err -> Transition scope_key draft wire_in output field op_err
+let handle_retry_reload model =
+  match model.phase with
+  | ReconcilingUncertain state ->
+    match state.reload with
+    | ReloadAwaitingRetry _ ->
+      let next_phase =
+        ReconcilingUncertain {
+          attempt = state.attempt
+          reason = state.reason
+          reload = ReloadInFlight
+        }
+      let effect = ReloadScope { attempt = copy_attempt state.attempt; scope_key = model.scope_key }
+      { model = { ...model; phase = next_phase }; effects = [effect] }
+    | ReloadInFlight -> no_change model
+  | RefreshingCommitted state ->
+    match state.reload with
+    | ReloadAwaitingRetry _ ->
+      let next_phase = RefreshingCommitted { attempt = state.attempt; reload = ReloadInFlight }
+      let effect = ReloadScope { attempt = copy_attempt state.attempt; scope_key = model.scope_key }
+      { model = { ...model; phase = next_phase }; effects = [effect] }
+    | ReloadInFlight -> no_change model
+  | _ -> no_change model
+
+handle_resume_editing :
+  SubmitModel scope_key draft field op_err -> Transition scope_key draft wire_in output field op_err
+let handle_resume_editing model =
+  match model.phase with
+  | AwaitingUserDecision _ ->
+    let next_model = { ...model; phase = Editing; field_errors = []; operation_error = None }
+    no_change next_model
+  | _ -> no_change model
+
+/// Discards an untouched draft unconditionally regardless of `AfterSuccess`,
+/// because `ConfirmAlreadySaved` is an explicit user choice to clear the
+/// already-saved submission (keeping it is `ResumeEditingKeepDraft`). Newer
+/// edits made during `AllowEditDuringSubmit` are still preserved.
+handle_confirm_saved :
+  Binding draft valid wire_in wire_out output field ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_confirm_saved binding model =
+  match model.phase with
+  | AwaitingUserDecision state ->
+    let next_draft =
+      if model.draft_revision == state.attempt.revision then binding.initial else model.draft
+    let next_model = {
+      ...model
+      draft = next_draft
+      phase = Editing
+      field_errors = []
+      operation_error = None
+    }
+    no_change next_model
+  | _ -> no_change model
+
+handle_context_reset :
+  Binding draft valid wire_in wire_out output field ->
+  scope_key ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let handle_context_reset binding scope_key model =
+  let next_model = {
+    scope_key = scope_key
+    form_instance = next_form_instance model.form_instance
+    generation = initial_command_generation
+    edit_policy = model.edit_policy
+    draft = binding.initial
+    draft_revision = initial_draft_revision
+    whole_draft_revision = initial_draft_revision
+    field_revisions = []
+    phase = Editing
+    field_errors = []
+    operation_error = None
+  }
+  no_change next_model
+
+/// Applies one event deterministically and returns the next model together with
+/// the exact list of pure effect descriptions.
+update :
+  Eq field =>
+  Binding draft valid wire_in wire_out output field ->
+  SubmitMsg scope_key draft output field op_err ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let update binding msg model =
+  match msg with
+  | DraftChanged event -> handle_draft_changed event.changed event.draft model
+  | SubmitRequested -> handle_submit_requested binding model
+  | WriteCompleted event -> handle_write_completed binding event.attempt event.outcome model
+  | ReloadCompleted event -> handle_reload_completed binding event.attempt event.outcome model
+  | RetryReload -> handle_retry_reload model
+  | ResumeEditingKeepDraft -> handle_resume_editing model
+  | ConfirmAlreadySaved -> handle_confirm_saved binding model
+  | ContextReset event -> handle_context_reset binding event.scope_key model
+
+view_status_of : SubmitPhase op_err -> ViewStatus op_err
+let view_status_of phase =
+  match phase with
+  | Editing -> StatusIdle
+  | Submitting _ -> StatusSubmitting
+  | ReconcilingUncertain state ->
+    StatusReconcilingUncertain { reason = state.reason; reload = state.reload }
+  | AwaitingUserDecision state -> StatusAwaitingUserDecision { reason = state.reason }
+  | RefreshingCommitted state -> StatusRefreshingCommitted { reload = state.reload }
+
+recovery_actions_for : SubmitPhase op_err -> List RecoveryAction
+let recovery_actions_for phase =
+  match phase with
+  | ReconcilingUncertain state ->
+    match state.reload with
+    | ReloadAwaitingRetry _ -> [ActionRetryReload]
+    | ReloadInFlight -> []
+  | RefreshingCommitted state ->
+    match state.reload with
+    | ReloadAwaitingRetry _ -> [ActionRetryReload]
+    | ReloadInFlight -> []
+  | AwaitingUserDecision _ -> [ActionResumeEditingKeepDraft, ActionConfirmAlreadySaved]
+  | _ -> []
+
+/// Projects the read-only UI view from the authoritative `SubmitModel`.
+to_view : Eq field => SubmitModel scope_key draft field op_err -> SubmitView draft field op_err
+let to_view model = {
+  draft = model.draft
+  status = view_status_of model.phase
+  field_errors =
+    fresh_field_errors model.whole_draft_revision model.field_revisions model.field_errors
+  operation_error = model.operation_error
+  is_input_locked = is_locked_for model.edit_policy model.phase
+  can_submit =
+    match model.phase with
+    | Editing -> true
+    | _ -> false
+  recovery_actions = recovery_actions_for model.phase
+}
