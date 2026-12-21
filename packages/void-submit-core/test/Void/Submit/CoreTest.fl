@@ -80,7 +80,7 @@ let first_attempt = {
   revision = next_draft_revision initial_draft_revision
 }
 
-suite "Void.Submit.Core scaffold" {
+suite "Void.Submit.Core contract pin" {
   test "links pinned S0 contract version" {
     expect pinned_contract_version |> to.equal contract_version
     expect pinned_contract_version |> to.equal "s0-v1"
@@ -351,6 +351,13 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
     expect (update sample_binding ResumeEditingKeepDraft tr_read_fail.model).model
       |> to.equal tr_read_fail.model
     expect (submit_model tr_read_fail.model).effects |> to.equal []
+    let tr_awaiting_reply =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_read_fail.model
+    expect tr_awaiting_reply.effects |> to.equal []
+    expect tr_awaiting_reply.model |> to.equal tr_read_fail.model
 
     let tr_retry = update sample_binding RetryReload tr_read_fail.model
     expect tr_retry.effects |> to.equal [
@@ -406,6 +413,13 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
         (ReloadCompleted { attempt = first_attempt; outcome = ReloadFailed ReadFailed })
         tr_committed.model
     expect (to_view tr_fail.model).recovery_actions |> to.equal [ActionRetryReload]
+    let tr_awaiting_reply =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_fail.model
+    expect tr_awaiting_reply.effects |> to.equal []
+    expect tr_awaiting_reply.model |> to.equal tr_fail.model
 
     let tr_retry = update sample_binding RetryReload tr_fail.model
     expect tr_retry.effects |> to.equal [
@@ -440,6 +454,72 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
         tr_committed.model
     expect tr_done.model.phase |> to.equal Editing
     expect tr_done.model.draft |> to.equal "keep"
+  }
+
+  test "T07: ConfirmAlreadySaved preserves concurrent edit made during Submitting" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    let m2 = edit_body "v2" tr_send.model
+    let tr_uncertain =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        m2
+    let tr_loaded =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_uncertain.model
+    expect (to_view tr_loaded.model).operation_error |> to.equal (Some Offline)
+
+    let tr_saved = update sample_binding ConfirmAlreadySaved tr_loaded.model
+    expect tr_saved.effects |> to.equal []
+    expect tr_saved.model.phase |> to.equal Editing
+    expect tr_saved.model.draft |> to.equal "v2"
+    expect tr_saved.model.operation_error |> to.equal None
+  }
+
+  test "T07: ConfirmAlreadySaved clears untouched draft even under KeepServerValue" {
+    let keep_binding = { ...sample_binding; after_success = KeepServerValue ("srv:" ++) }
+    let m0 : SubmitModel String String SampleField SampleOpError =
+      init "article-1" default_edit_policy keep_binding
+    let m1 =
+      (update keep_binding (DraftChanged { changed = SpecificFields [Body]; draft = "v1" }) m0).model
+    let tr_send = update keep_binding SubmitRequested m1
+    let tr_uncertain =
+      update
+        keep_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        tr_send.model
+    let tr_loaded =
+      update
+        keep_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_uncertain.model
+    let tr_saved = update keep_binding ConfirmAlreadySaved tr_loaded.model
+    expect tr_saved.effects |> to.equal []
+    expect tr_saved.model.phase |> to.equal Editing
+    expect tr_saved.model.draft |> to.equal ""
+    expect tr_saved.model.operation_error |> to.equal None
+  }
+
+  test "T08: CommittedWithoutPayload preserves concurrent edit made during Submitting" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send = submit_model m1
+    let m2 = edit_body "v2" tr_send.model
+    let tr_committed =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = CommittedWithoutPayload })
+        m2
+    let tr_done =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        tr_committed.model
+    expect tr_done.effects |> to.equal []
+    expect tr_done.model.phase |> to.equal Editing
+    expect tr_done.model.draft |> to.equal "v2"
   }
 }
 
