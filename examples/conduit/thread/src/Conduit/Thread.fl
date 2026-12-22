@@ -1,10 +1,318 @@
-/// Scaffold placeholder for `S5` (`examples/conduit/thread`).
-/// Pure comment thread reducer, read-version guards, and key operations will
-/// be implemented in Issue #7.
-module Conduit.Thread exposing (empty_snapshot)
+/// Pure comment thread reducer, read-version guards, and keyed collection mutations (`S5`).
+/// Keeps comment snapshots isolated by `(SessionId, ArticleSlug)`, distinguishes
+/// `Cold` vs. `Warm []`, deduplicates in-flight reads, coalesces stale reloads
+/// after confirmed writes (`T03`, `T09`–`T11`), and contains zero network, DOM,
+/// timer, or `foreign` dependencies.
+module Conduit.Thread exposing (
+  pinned_contract_version,
+  empty_snapshot,
+  ThreadStore,
+  empty_store,
+  ThreadView,
+  ThreadTransition,
+  update,
+  request_fresh_snapshot,
+  evict_session,
+  scope_view,
+  snapshot_for,
+)
 
-import Conduit.ThreadContract exposing (SnapshotState(..))
+import Conduit.Comment exposing (
+  CommentId,
+  CommentOperationError,
+  article_slug_text,
+  comment_id_of,
+)
+import Conduit.Model exposing (Comment)
+import Conduit.ThreadContract exposing (
+  ReadVersion,
+  SnapshotState(..),
+  ThreadEffect(..),
+  ThreadEvent(..),
+  ThreadMutation(..),
+  ThreadScope,
+  initial_read_version,
+  next_read_version,
+)
+import List
+import Void.Submit.Contract exposing (contract_version)
+import Void.Submit.Identity exposing (SessionId(..), viewer_key_text)
+
+/// Pinned `Void.Submit.Contract` version linked by `conduit-thread`.
+pinned_contract_version : String
+let pinned_contract_version = contract_version
 
 /// Initial unloaded state of a `ThreadScope` before the first server read.
 empty_snapshot : SnapshotState
 let empty_snapshot = Cold
+
+type alias ScopeEntry = {
+  thread_scope : ThreadScope
+  snapshot : SnapshotState
+  read_version : ReadVersion
+  in_flight : Option ReadVersion
+  pending_reload : Bool
+  last_error : Option CommentOperationError
+}
+
+/// Isolated multi-scope store keyed by `ThreadScope = (SessionId, ArticleSlug)`.
+/// Entries are kept in canonical `ThreadScope` order so `Eq` and `Show` are
+/// independent of insertion or update history.
+opaque type ThreadStore = ThreadStore (List ScopeEntry)
+  deriving Eq, Show
+
+/// Read-only projection of one `ThreadScope` inside a `ThreadStore`.
+type alias ThreadView = {
+  thread_scope : ThreadScope
+  snapshot : SnapshotState
+  read_version : ReadVersion
+  is_loading : Bool
+  has_pending_reload : Bool
+  last_error : Option CommentOperationError
+}
+
+/// Output of a pure `Conduit.Thread` transition: next store and read effects.
+type alias ThreadTransition = {
+  store : ThreadStore
+  effects : List ThreadEffect
+}
+
+/// Empty store containing no loaded or active `ThreadScope` entries.
+empty_store : ThreadStore
+let empty_store = ThreadStore []
+
+initial_entry : ThreadScope -> ScopeEntry
+let initial_entry thread_scope = {
+  thread_scope = thread_scope
+  snapshot = Cold
+  read_version = initial_read_version
+  in_flight = None
+  pending_reload = false
+  last_error = None
+}
+
+lookup_entry : ThreadScope -> ThreadStore -> Option ScopeEntry
+let lookup_entry target (ThreadStore entries) = List.find (_.thread_scope == target) entries
+
+find_or_init : ThreadScope -> ThreadStore -> ScopeEntry
+let find_or_init target store =
+  match lookup_entry target store with
+  | Some entry -> entry
+  | None -> initial_entry target
+
+scope_lt : ThreadScope -> ThreadScope -> Bool
+let scope_lt a b =
+  let slug_a = article_slug_text a.article
+  let slug_b = article_slug_text b.article
+  match (a.session, b.session) with
+  | (Anonymous, Authenticated _) -> true
+  | (Authenticated _, Anonymous) -> false
+  | (Anonymous, Anonymous) -> slug_a < slug_b
+  | (Authenticated ka, Authenticated kb) ->
+    let va = viewer_key_text ka
+    let vb = viewer_key_text kb
+    if va == vb then slug_a < slug_b else va < vb
+
+insert_sorted_entry : ScopeEntry -> List ScopeEntry -> List ScopeEntry
+let rec insert_sorted_entry next_entry entries =
+  match entries with
+  | [] -> [next_entry]
+  | [head, ...tail] ->
+    if scope_lt next_entry.thread_scope head.thread_scope then
+      List.concat [[next_entry], entries]
+    else
+      List.concat [[head], insert_sorted_entry next_entry tail]
+
+save_entry : ScopeEntry -> ThreadStore -> ThreadStore
+let save_entry next_entry (ThreadStore entries) =
+  let rest = List.filter (_.thread_scope != next_entry.thread_scope) entries
+  ThreadStore (insert_sorted_entry next_entry rest)
+
+no_change : ThreadStore -> ThreadTransition
+let no_change store = { store = store; effects = [] }
+
+commit_entry : ThreadStore -> (ScopeEntry, List ThreadEffect) -> ThreadTransition
+let commit_entry store (next_entry, effects) = {
+  store = save_entry next_entry store
+  effects = effects
+}
+
+start_fetch : ScopeEntry -> (ScopeEntry, List ThreadEffect)
+let start_fetch entry =
+  let next_entry = {
+    ...entry
+    in_flight = Some entry.read_version
+    pending_reload = false
+    last_error = None
+  }
+  (
+    next_entry,
+    [FetchThread { thread_scope = entry.thread_scope; read_version = entry.read_version }],
+  )
+
+finish_stale_read : ScopeEntry -> (ScopeEntry, List ThreadEffect)
+let finish_stale_read entry =
+  if entry.pending_reload then
+    start_fetch entry
+  else
+    ({ ...entry; in_flight = None; last_error = None }, [])
+
+has_comment_id : CommentId -> List Comment -> Bool
+let has_comment_id target comments = List.any (fun item -> comment_id_of item == target) comments
+
+replace_by_id : Comment -> List Comment -> List Comment
+let replace_by_id updated comments =
+  List.map (if comment_id_of _1 == comment_id_of updated then updated else _1) comments
+
+apply_list_mutation : ThreadMutation -> List Comment -> List Comment
+let apply_list_mutation mutation comments =
+  match mutation with
+  | AppendComment item ->
+    if has_comment_id (comment_id_of item) comments then
+      comments
+    else
+      List.concat [comments, [item]]
+  | ReplaceComment item ->
+    if has_comment_id (comment_id_of item) comments then replace_by_id item comments else comments
+  | UpsertComment item ->
+    if has_comment_id (comment_id_of item) comments then
+      replace_by_id item comments
+    else
+      List.concat [comments, [item]]
+  | RemoveComment target -> List.filter (fun item -> comment_id_of item != target) comments
+
+apply_mutation : ThreadMutation -> SnapshotState -> SnapshotState
+let apply_mutation mutation snapshot =
+  match snapshot with
+  | Cold -> Cold
+  | Warm comments -> Warm (apply_list_mutation mutation comments)
+
+dedupe_comments : List Comment -> List Comment
+let dedupe_comments = List.dedupe_with (fun a b -> comment_id_of a == comment_id_of b)
+
+handle_snapshot_requested : ThreadScope -> ThreadStore -> ThreadTransition
+let handle_snapshot_requested thread_scope store =
+  let entry = find_or_init thread_scope store
+  match entry.in_flight with
+  | Some _ -> no_change store
+  | None -> commit_entry store (start_fetch entry)
+
+handle_committed_mutation : ThreadScope -> ThreadMutation -> ThreadStore -> ThreadTransition
+let handle_committed_mutation thread_scope mutation store =
+  let entry = find_or_init thread_scope store
+  let bumped = {
+    ...entry
+    read_version = next_read_version entry.read_version
+    snapshot = apply_mutation mutation entry.snapshot
+  }
+  match (bumped.in_flight, bumped.snapshot) with
+  | (Some _, _) -> commit_entry store ({ ...bumped; pending_reload = true }, [])
+  | (None, Cold) -> commit_entry store (start_fetch bumped)
+  | (None, Warm _) -> commit_entry store (bumped, [])
+
+resolve_in_flight :
+  ThreadScope ->
+  ReadVersion ->
+  (ScopeEntry -> (ScopeEntry, List ThreadEffect)) ->
+  ThreadStore ->
+  ThreadTransition
+let resolve_in_flight thread_scope read_ver on_fresh store =
+  match lookup_entry thread_scope store with
+  | None -> no_change store
+  | Some entry ->
+    if entry.in_flight != Some read_ver then
+      no_change store
+    else if read_ver == entry.read_version then
+      commit_entry store (on_fresh entry)
+    else
+      commit_entry store (finish_stale_read entry)
+
+handle_snapshot_loaded :
+  ThreadScope -> ReadVersion -> List Comment -> ThreadStore -> ThreadTransition
+let handle_snapshot_loaded thread_scope read_ver comments store =
+  resolve_in_flight
+    thread_scope
+    read_ver
+    (fun entry ->
+      let next_entry = {
+        ...entry
+        snapshot = Warm (dedupe_comments comments)
+        in_flight = None
+        pending_reload = false
+        last_error = None
+      }
+      (next_entry, [])
+    )
+    store
+
+handle_snapshot_load_failed :
+  ThreadScope -> ReadVersion -> CommentOperationError -> ThreadStore -> ThreadTransition
+let handle_snapshot_load_failed thread_scope read_ver cause store =
+  resolve_in_flight
+    thread_scope
+    read_ver
+    (fun entry ->
+      let next_entry = {
+        ...entry
+        in_flight = None
+        pending_reload = false
+        last_error = Some cause
+      }
+      (next_entry, [])
+    )
+    store
+
+/// Applies one `ThreadEvent` deterministically, returning the next
+/// `ThreadStore` and any coalesced `FetchThread` effects.
+update : ThreadEvent -> ThreadStore -> ThreadTransition
+let update event store =
+  match event with
+  | SnapshotRequested thread_scope -> handle_snapshot_requested thread_scope store
+  | SnapshotLoaded loaded ->
+    handle_snapshot_loaded loaded.thread_scope loaded.read_version loaded.comments store
+  | SnapshotLoadFailed failed ->
+    handle_snapshot_load_failed failed.thread_scope failed.read_version failed.cause store
+  | CommittedMutation committed ->
+    handle_committed_mutation committed.thread_scope committed.mutation store
+
+/// Advances `ReadVersion` for `thread_scope` without altering its `Cold`/`Warm`
+/// items and schedules a fresh `FetchThread`, invalidating any pre-write in-flight
+/// read (for `UncertainOutcome` / `CommittedWithoutPayload` reconciliation).
+request_fresh_snapshot : ThreadScope -> ThreadStore -> ThreadTransition
+let request_fresh_snapshot thread_scope store =
+  let entry = find_or_init thread_scope store
+  let bumped = {
+    ...entry
+    read_version = next_read_version entry.read_version
+    last_error = None
+  }
+  match bumped.in_flight with
+  | Some _ -> commit_entry store ({ ...bumped; pending_reload = true }, [])
+  | None -> commit_entry store (start_fetch bumped)
+
+/// Drops every cached `ThreadScope` belonging to `session` (e.g., on logout)
+/// while preserving all other sessions.
+evict_session : SessionId -> ThreadStore -> ThreadStore
+let evict_session session (ThreadStore entries) =
+  ThreadStore (List.filter (_.thread_scope.session != session) entries)
+
+/// Projects the read-only state view of one `ThreadScope`.
+scope_view : ThreadScope -> ThreadStore -> ThreadView
+let scope_view thread_scope store =
+  let entry = find_or_init thread_scope store
+  let loading =
+    match entry.in_flight with
+    | Some _ -> true
+    | None -> false
+  {
+    thread_scope = entry.thread_scope
+    snapshot = entry.snapshot
+    read_version = entry.read_version
+    is_loading = loading
+    has_pending_reload = entry.pending_reload
+    last_error = entry.last_error
+  }
+
+/// Returns the current `SnapshotState` (`Cold` or `Warm`) for `thread_scope`.
+snapshot_for : ThreadScope -> ThreadStore -> SnapshotState
+let snapshot_for thread_scope store = (scope_view thread_scope store).snapshot
