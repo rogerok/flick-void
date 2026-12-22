@@ -1,18 +1,501 @@
-/// Scaffold placeholder for `S3` (`examples/conduit/transport`).
-/// Pure HTTP write-outcome classifier and thin `Http.Client` adapter with JWT
-/// injection will be implemented in Issue #5.
-module Conduit.Transport exposing (pinned_contract_version, has_response_status)
+/// Conduit comment HTTP transport (`S3`, pinned to `s0-v1`).
+///
+/// Separates pure request building and raw HTTP status classification from the
+/// thin `Http.Client` executor (`ADR-0002`). Never mutates draft or collection
+/// state directly, never retries `POST`, never adds unsupported idempotency
+/// headers, and never stores auth tokens in `TransportConfig`, `SessionId`,
+/// model state, or error diagnostics.
+///
+/// ## Documented host/adapter limitations (`flick 0.4.0`, №147, №161)
+///
+/// - `Http.Client` (`clientOfTransport` in `runtime-go/flickrt/http_client.go`)
+///   requires an absolute URL (`Http.Url.Url`); relative `/api/...` URLs fail
+///   with `InvalidUrlError` before send. Browser/origin callers must supply the
+///   origin as `base_url`.
+/// - `Http.FetchClient` (`runtime-go/flickrt/http_fetch.go`) collapses DNS
+///   failures, connection refused, timeouts, redirect limits, and dropped
+///   responses into `TransportError { description = Some "fetch failed" }`.
+///   Because the host cannot prove the write never reached the server, every
+///   `TransportError` maps to `UncertainOutcome`.
+/// - Conduit's RealWorld API has no idempotency-key protocol, so `POST` is
+///   never auto-retried; reconciliation uses a separate `GET` command.
+/// - `HttpApi.Inject` exposes typed results instead of raw HTTP statuses, so
+///   this adapter uses `Http.Client` directly rather than `HttpApi.call`.
+/// - `Http.ClientResponse` has no public Flick constructor, so
+///   `RawHttpResponse` provides the deterministic VM/Go/JS test seam for raw
+///   status classification. Live loopback checks against `Http.Server` belong
+///   to `S6` (`Http.Server` is unavailable on browser JS targets).
+/// - On Flick `0.4.0` VM, `Conduit.Transport` itself builds (`flick build --target vm`),
+///   but `Conduit.TransportTest` fails VM lowering (`FLICK-P012`) because
+///   `flick:http/HttpClientRequest.flickHeaders` (used by `Http.ClientRequest.headers`
+///   and `Show ClientRequest` assertions) is not yet lowered by the VM backend.
+module Conduit.Transport exposing (
+  pinned_contract_version,
+  has_response_status,
+  ValidationMapper,
+  default_validation_mapper,
+  TransportConfig,
+  transport_config,
+  RawHttpResponse,
+  WriteCommand,
+  ReloadCommand,
+  ReloadResult,
+  to_reload_completed,
+  comments_url,
+  build_add_comment_request,
+  build_list_comments_request,
+  classify_write_response,
+  classify_write_error,
+  classify_read_response,
+  classify_read_error,
+  execute_write_with,
+  execute_reload_with,
+  execute_write,
+  execute_reload,
+)
 
-import Http.ClientError exposing (HttpClientError)
-import Void.Submit.Contract exposing (contract_version)
+import Conduit.Comment exposing (
+  ArticleSlug,
+  CommentDraft,
+  CommentField,
+  CommentOperationError(..),
+  comments_path,
+  resolve_api_url,
+)
+import Conduit.Model exposing (
+  Comment,
+  CommentBody,
+  ErrorProblems,
+  NewCommentBody,
+  decode_comment_body_json,
+  decode_comments_body_json,
+  decode_error_body_json,
+  encode_new_comment_json,
+)
+import Conduit.ThreadContract exposing (ThreadScope)
+import Http.Client exposing (Client)
+import Http.ClientError exposing (ClientErrorReason(..), HttpClientError(..))
+import Http.ClientRequest exposing (ClientRequest)
+import Http.ClientResponse
+import Redacted
+import Void.Submit.Contract exposing (
+  FailureKind(..),
+  ReloadOutcome(..),
+  SubmitMsg(..),
+  SubmitOutcome(..),
+  contract_version,
+)
+import Void.Submit.Identity exposing (AttemptRef, SessionId(..))
 
 /// Exposes the pinned `Void.Submit.Contract` version linked by `conduit-transport`.
 pinned_contract_version : String
 let pinned_contract_version = contract_version
 
-/// Minimal smoke helper verifying `Http.ClientError` links cleanly in `conduit-transport`.
+/// Reports whether an `HttpClientError` carries an observed HTTP status code.
 has_response_status : HttpClientError -> Bool
 let has_response_status failure =
   match Http.ClientError.status failure with
   | Some _ -> true
   | None -> false
+
+/// Maps decoded RealWorld `422` `ErrorProblems` into `Void.Submit`'s `FailureKind`.
+/// Injected by the integrator (`S6`) from `S2` so `conduit-transport` never imports
+/// `conduit-binding`.
+type alias ValidationMapper = ErrorProblems -> FailureKind CommentField CommentOperationError
+
+/// Default validation mapper preserving all `422` entries as `UnmappedValidation`.
+default_validation_mapper : ValidationMapper
+let default_validation_mapper problems = OperationRejected (UnmappedValidation problems)
+
+/// Non-secret configuration for the Conduit comment HTTP transport.
+/// Auth tokens are never stored here; callers pass `Option (Redacted String)` per call.
+type alias TransportConfig = {
+  base_url : String
+  map_validation : ValidationMapper
+}
+
+/// Builds a `TransportConfig` with `default_validation_mapper`.
+transport_config : String -> TransportConfig
+let transport_config base_url = {
+  base_url = base_url
+  map_validation = default_validation_mapper
+}
+
+/// Raw HTTP status and body seam for deterministic VM/Go/JS status testing.
+type alias RawHttpResponse = {
+  status : Int
+  body : String
+}
+
+/// Input payload matching `Void.Submit.Contract.SendWrite` for Conduit comments.
+type alias WriteCommand = {
+  attempt : AttemptRef
+  scope_key : ThreadScope
+  payload : NewCommentBody
+}
+
+/// Input payload matching `Void.Submit.Contract.ReloadScope` for Conduit comments.
+type alias ReloadCommand = {
+  attempt : AttemptRef
+  scope_key : ThreadScope
+}
+
+/// Correlated outcome of `GET /api/articles/{slug}/comments`.
+/// Feeds both `S1` (`to_reload_completed`) and `S5` (`SnapshotLoaded` / `SnapshotLoadFailed`).
+type alias ReloadResult = {
+  attempt : AttemptRef
+  scope_key : ThreadScope
+  result : Result CommentOperationError (List Comment)
+}
+
+/// Converts a correlated `ReloadResult` into a `Void.Submit` `ReloadCompleted` message.
+to_reload_completed : ReloadResult -> SubmitMsg scope_key draft output field CommentOperationError
+let to_reload_completed reload =
+  let outcome =
+    match reload.result with
+    | Ok _ -> ReloadSucceeded
+    | Err err -> ReloadFailed err
+  ReloadCompleted { attempt = reload.attempt; outcome = outcome }
+
+/// Resolves the comments endpoint URL without doubling a trailing `/api` prefix.
+comments_url : String -> ArticleSlug -> String
+let comments_url base_url slug = resolve_api_url base_url (comments_path slug)
+
+session_token : SessionId -> Option (Redacted String) -> Option (Redacted String)
+let session_token session auth_token =
+  match session with
+  | Anonymous -> None
+  | Authenticated _ -> auth_token
+
+authorization_header : Option (Redacted String) ->{} Option String
+let authorization_header auth_token =
+  match auth_token with
+  | None -> None
+  | Some secret ->
+    let trimmed = String.trim (Redacted.reveal secret)
+    if String.length trimmed == 0 then None else Some ("Token " ++ trimmed)
+
+apply_auth : Option (Redacted String) -> ClientRequest ->{} ClientRequest
+let apply_auth auth_token req =
+  match authorization_header auth_token with
+  | Some header -> Http.ClientRequest.set_header "Authorization" header req
+  | None -> req
+
+/// Builds the `POST /api/articles/{slug}/comments` request without custom
+/// idempotency headers. Blank or missing tokens omit `Authorization`.
+build_add_comment_request :
+  String ->
+  ArticleSlug ->
+  Option (Redacted String) ->
+  NewCommentBody ->{}
+  Result SchemaError ClientRequest
+let build_add_comment_request base_url slug auth_token payload =
+  let url = comments_url base_url slug
+  match encode_new_comment_json payload with
+  | Err err -> Err err
+  | Ok json_body ->
+    let base_req =
+      Http.ClientRequest.post url
+      |> Http.ClientRequest.accept_json
+      |> Http.ClientRequest.body_text json_body (Some "application/json")
+    Ok (apply_auth auth_token base_req)
+
+/// Builds the `GET /api/articles/{slug}/comments` request.
+build_list_comments_request : String -> ArticleSlug -> Option (Redacted String) ->{} ClientRequest
+let build_list_comments_request base_url slug auth_token =
+  let url = comments_url base_url slug
+  let base_req = Http.ClientRequest.get url |> Http.ClientRequest.accept_json
+  apply_auth auth_token base_req
+
+is_server_error : Int -> Bool
+let is_server_error status = status >= 500 && status < 600
+
+detail_or : String -> Option String -> String
+let detail_or fallback description =
+  match description with
+  | Some text -> if String.length (String.trim text) == 0 then fallback else text
+  | None -> fallback
+
+token_needle : Option (Redacted String) ->{} Option String
+let token_needle auth_token =
+  match auth_token with
+  | None -> None
+  | Some secret ->
+    let trimmed = String.trim (Redacted.reveal secret)
+    if String.length trimmed > 0 then Some trimmed else None
+
+redact_detail : Option String -> String -> String -> String
+let redact_detail needle fallback detail =
+  match needle with
+  | Some secret -> if String.contains secret detail then fallback else detail
+  | None -> detail
+
+redact_field_error :
+  Option String ->
+  Void.Submit.Contract.FieldError CommentField ->
+  Void.Submit.Contract.FieldError CommentField
+let redact_field_error needle issue = {
+  field = issue.field
+  message = redact_detail needle "validation error" issue.message
+  depends_on = issue.depends_on
+}
+
+redact_problems : Option String -> ErrorProblems -> ErrorProblems
+let redact_problems needle problems =
+  List.map
+    (fun (key, msgs) -> (
+      redact_detail needle "field" key,
+      List.map (redact_detail needle "validation error") msgs,
+    ))
+    problems
+
+redact_op_error : Option String -> CommentOperationError -> CommentOperationError
+let redact_op_error needle err =
+  match err with
+  | Unauthenticated detail ->
+    Unauthenticated (redact_detail needle "authentication required" detail)
+  | ForbiddenAction detail -> ForbiddenAction (redact_detail needle "forbidden" detail)
+  | ArticleNotFound slug -> ArticleNotFound slug
+  | UnmappedValidation problems -> UnmappedValidation (redact_problems needle problems)
+  | ServerError info ->
+    ServerError { status = info.status; detail = redact_detail needle "server error" info.detail }
+  | TransportFailure detail -> TransportFailure (redact_detail needle "transport failure" detail)
+  | UnexpectedStatus info ->
+    UnexpectedStatus {
+      status = info.status
+      detail = redact_detail needle "unexpected status" info.detail
+    }
+  | ResponseDecodeFailure detail ->
+    ResponseDecodeFailure (redact_detail needle "response decode failure" detail)
+
+sanitize_op_error : Option (Redacted String) -> CommentOperationError ->{} CommentOperationError
+let sanitize_op_error auth_token err = redact_op_error (token_needle auth_token) err
+
+sanitize_write_outcome :
+  Option (Redacted String) ->
+  SubmitOutcome CommentBody CommentField CommentOperationError ->{}
+  SubmitOutcome CommentBody CommentField CommentOperationError
+let sanitize_write_outcome auth_token outcome =
+  let needle = token_needle auth_token
+  match outcome with
+  | ConfirmedFailure (OperationRejected err) ->
+    ConfirmedFailure (OperationRejected (redact_op_error needle err))
+  | ConfirmedFailure (ValidationRejected info) ->
+    ConfirmedFailure
+      (ValidationRejected {
+        field_errors = List.map (redact_field_error needle) info.field_errors
+        operation_error = Option.map (redact_op_error needle) info.operation_error
+      })
+  | UncertainOutcome err -> UncertainOutcome (redact_op_error needle err)
+  | Accepted payload -> Accepted payload
+  | CommittedWithoutPayload -> CommittedWithoutPayload
+
+classify_created_body : String -> SubmitOutcome CommentBody CommentField CommentOperationError
+let classify_created_body body =
+  if String.length (String.trim body) == 0 then
+    CommittedWithoutPayload
+  else
+    match decode_comment_body_json body with
+    | Ok decoded -> Accepted decoded
+    | Err _ -> CommittedWithoutPayload
+
+classify_validation_body :
+  ValidationMapper -> String -> SubmitOutcome CommentBody CommentField CommentOperationError
+let classify_validation_body map_validation body =
+  match decode_error_body_json body with
+  | Ok decoded -> ConfirmedFailure (map_validation decoded.errors)
+  | Err _ ->
+    ConfirmedFailure (OperationRejected (ResponseDecodeFailure "invalid 422 error payload"))
+
+classify_write_status_without_body :
+  ArticleSlug -> Int -> String -> SubmitOutcome CommentBody CommentField CommentOperationError
+let classify_write_status_without_body slug status detail =
+  if status == 201 then
+    CommittedWithoutPayload
+  else if status == 401 then
+    ConfirmedFailure (OperationRejected (Unauthenticated "authentication required"))
+  else if status == 403 then
+    ConfirmedFailure (OperationRejected (ForbiddenAction "forbidden"))
+  else if status == 404 then
+    ConfirmedFailure (OperationRejected (ArticleNotFound slug))
+  else if status == 422 then
+    ConfirmedFailure (OperationRejected (ResponseDecodeFailure detail))
+  else if is_server_error status then
+    UncertainOutcome (ServerError { status = status; detail = detail })
+  else
+    UncertainOutcome (UnexpectedStatus { status = status; detail = detail })
+
+/// Classifies a raw HTTP response to `POST /api/articles/{slug}/comments`.
+/// Keeps `Accepted` payloads as `CommentBody` so `S2` owns `extract_comment`.
+classify_write_response :
+  TransportConfig ->
+  ArticleSlug ->
+  RawHttpResponse ->
+  SubmitOutcome CommentBody CommentField CommentOperationError
+let classify_write_response config slug response =
+  if response.status == 201 then
+    classify_created_body response.body
+  else if response.status == 422 then
+    classify_validation_body config.map_validation response.body
+  else
+    classify_write_status_without_body
+      slug
+      response.status
+      (
+        if is_server_error response.status then
+          "server error; write outcome unconfirmed"
+        else
+          "unexpected status; write outcome unconfirmed"
+      )
+
+/// Classifies an `HttpClientError` from `POST /api/articles/{slug}/comments`.
+/// Pre-send errors (`InvalidUrlError`, `EncodeError`) yield `ConfirmedFailure`;
+/// `TransportError` always yields `UncertainOutcome`.
+classify_write_error :
+  ArticleSlug -> HttpClientError -> SubmitOutcome CommentBody CommentField CommentOperationError
+let classify_write_error slug (HttpClientError reason) =
+  match reason with
+  | InvalidUrlError d ->
+    ConfirmedFailure
+      (OperationRejected (TransportFailure (detail_or "invalid request url" d.description)))
+  | EncodeError d ->
+    ConfirmedFailure
+      (OperationRejected (TransportFailure (detail_or "request encode failed" d.description)))
+  | TransportError d ->
+    UncertainOutcome (TransportFailure (detail_or "transport failure" d.description))
+  | StatusCodeError d ->
+    classify_write_status_without_body slug d.status (detail_or "unexpected status" d.description)
+  | DecodeError d ->
+    classify_write_status_without_body
+      slug
+      d.status
+      (detail_or "response body decode failed" d.description)
+  | EmptyBodyError d ->
+    classify_write_status_without_body slug d.status (detail_or "empty response body" d.description)
+
+classify_read_status_without_body : ArticleSlug -> Int -> String -> CommentOperationError
+let classify_read_status_without_body slug status detail =
+  if status == 401 then
+    Unauthenticated "authentication required"
+  else if status == 403 then
+    ForbiddenAction "forbidden"
+  else if status == 404 then
+    ArticleNotFound slug
+  else if status == 422 then
+    ResponseDecodeFailure detail
+  else if is_server_error status then
+    ServerError { status = status; detail = detail }
+  else
+    UnexpectedStatus { status = status; detail = detail }
+
+/// Classifies a raw HTTP response to `GET /api/articles/{slug}/comments`.
+classify_read_response :
+  ArticleSlug -> RawHttpResponse -> Result CommentOperationError (List Comment)
+let classify_read_response slug response =
+  if response.status == 200 then
+    match decode_comments_body_json response.body with
+    | Ok decoded -> Ok decoded.comments
+    | Err _ -> Err (ResponseDecodeFailure "invalid comments response payload")
+  else if response.status == 422 then
+    match decode_error_body_json response.body with
+    | Ok decoded -> Err (UnmappedValidation decoded.errors)
+    | Err _ -> Err (ResponseDecodeFailure "invalid 422 error payload")
+  else
+    let detail =
+      if is_server_error response.status then
+        "server error while loading comments"
+      else
+        "unexpected status while loading comments"
+    Err (classify_read_status_without_body slug response.status detail)
+
+classify_read_body_error : ArticleSlug -> Int -> String -> CommentOperationError
+let classify_read_body_error slug status detail =
+  if status == 200 then
+    ResponseDecodeFailure detail
+  else
+    classify_read_status_without_body slug status detail
+
+/// Classifies an `HttpClientError` from `GET /api/articles/{slug}/comments`.
+classify_read_error : ArticleSlug -> HttpClientError -> CommentOperationError
+let classify_read_error slug (HttpClientError reason) =
+  match reason with
+  | InvalidUrlError d -> TransportFailure (detail_or "invalid request url" d.description)
+  | EncodeError d -> TransportFailure (detail_or "request encode failed" d.description)
+  | TransportError d -> TransportFailure (detail_or "transport failure" d.description)
+  | StatusCodeError d ->
+    classify_read_status_without_body slug d.status (detail_or "unexpected status" d.description)
+  | DecodeError d ->
+    classify_read_body_error slug d.status (detail_or "response body decode failed" d.description)
+  | EmptyBodyError d ->
+    classify_read_body_error slug d.status (detail_or "empty response body" d.description)
+
+send_with_client :
+  Client none {HttpClientError} -> ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let send_with_client client req =
+  let response = Http.Client.execute_with client req
+  let body = Http.ClientResponse.text response
+  { status = Http.ClientResponse.status response; body = body }
+
+/// Executes one `POST /api/articles/{slug}/comments` command via `send` without
+/// automatic retries, returning a correlated `WriteCompleted` event.
+/// When `scope_key.session` is `Anonymous`, `auth_token` is always ignored.
+execute_write_with :
+  TransportConfig ->
+  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  Option (Redacted String) ->
+  WriteCommand ->{Async}
+  SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
+let execute_write_with config send auth_token cmd =
+  let slug = cmd.scope_key.article
+  let effective_token = session_token cmd.scope_key.session auth_token
+  let outcome =
+    match build_add_comment_request config.base_url slug effective_token cmd.payload with
+    | Err _ -> ConfirmedFailure (OperationRejected (TransportFailure "request encode failed"))
+    | Ok req ->
+      let raw_outcome =
+        try classify_write_response config slug (send req) with
+        | HttpClientError reason -> classify_write_error slug (HttpClientError reason)
+      sanitize_write_outcome effective_token raw_outcome
+  WriteCompleted { attempt = cmd.attempt; outcome = outcome }
+
+/// Executes one `GET /api/articles/{slug}/comments` command via `send`,
+/// returning a correlated `ReloadResult`.
+/// When `scope_key.session` is `Anonymous`, `auth_token` is always ignored.
+execute_reload_with :
+  TransportConfig ->
+  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  Option (Redacted String) ->
+  ReloadCommand ->{Async}
+  ReloadResult
+let execute_reload_with config send auth_token cmd =
+  let slug = cmd.scope_key.article
+  let effective_token = session_token cmd.scope_key.session auth_token
+  let req = build_list_comments_request config.base_url slug effective_token
+  let raw_result =
+    try classify_read_response slug (send req) with
+    | HttpClientError reason -> Err (classify_read_error slug (HttpClientError reason))
+  let result =
+    match raw_result with
+    | Ok comments -> Ok comments
+    | Err err -> Err (sanitize_op_error effective_token err)
+  { attempt = cmd.attempt; scope_key = cmd.scope_key; result = result }
+
+/// Executes one `POST /api/articles/{slug}/comments` command over `Http.Client`.
+execute_write :
+  TransportConfig ->
+  Client none {HttpClientError} ->
+  Option (Redacted String) ->
+  WriteCommand ->{Async}
+  SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
+let execute_write config client auth_token cmd =
+  execute_write_with config (send_with_client client) auth_token cmd
+
+/// Executes one `GET /api/articles/{slug}/comments` command over `Http.Client`.
+execute_reload :
+  TransportConfig ->
+  Client none {HttpClientError} ->
+  Option (Redacted String) ->
+  ReloadCommand ->{Async}
+  ReloadResult
+let execute_reload config client auth_token cmd =
+  execute_reload_with config (send_with_client client) auth_token cmd
