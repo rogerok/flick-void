@@ -1,10 +1,172 @@
-/// Scaffold placeholder for `S4` (`packages/void-submit-ui`, JS-only).
-/// Browser Flick UI components over `SubmitView` will be implemented in Issue #6.
+/// Browser Flick UI components and bindings for `Void.Submit` (`S4`, JS-only).
+/// Renders a polymorphic form over `Void.Submit.Contract.SubmitView` and
+/// dispatches `SubmitMsg` events with zero direct HTTP commands and zero
+/// duplicate draft state.
+///
+/// ## Documented `ui = "0.4.0"` host workaround
+///
+/// Flick `0.4.0` `Ui.textarea`, `Ui.field_area`, and `Ui.Host` do not expose an
+/// HTML `disabled` or `readOnly` attribute, and `Ui.textarea` binds React
+/// `defaultValue` without clearing DOM text on external resets. To enforce true
+/// HTML `disabled` (`T02`, `T07`) and synchronize external resets (`ClearIfUnchanged`,
+/// `ConfirmAlreadySaved`, `ContextReset`, `T03`, `T09`) while preserving caret
+/// position during concurrent editing (`T06`), `Void.Submit.Ui` wraps `Ui.textarea`
+/// with a minimal JS-only React `SyncTextarea` element adapter (`@when "js"`).
+/// `render_status_label` remains pure `Ui` compatible with `Ui.Server.to_html`.
 @when "js"
-module Void.Submit.Ui exposing (render_status_label)
+module Void.Submit.Ui exposing (
+  pinned_contract_version,
+  render_status_label,
+  FormClasses,
+  default_form_classes,
+  FormLabels,
+  default_comment_labels,
+  FormConfig,
+  form_config,
+  SubmitFormProps,
+  submit_form,
+)
 
+import Action
+import Atom
+import List
 import Ui
-import Void.Submit.Contract exposing (ViewStatus(..))
+import Void.Submit.Contract exposing (
+  ChangedFields(..),
+  FieldError,
+  RecoveryAction(..),
+  ReloadState(..),
+  SubmitMsg(..),
+  SubmitView,
+  ViewStatus(..),
+  contract_version,
+)
+
+foreign module inline """
+  import { createElement, useLayoutEffect, useRef } from "react";
+
+  function SyncTextarea(props) {
+    const {
+      value,
+      _voidDraft,
+      _voidApplyWrite,
+      onChange,
+      onCompositionStart,
+      onCompositionEnd,
+      ...rest
+    } = props;
+    const ref = useRef(null);
+    const typedQueueRef = useRef([]);
+    const lastPropRef = useRef(value);
+    const specDraftRef = useRef(_voidDraft);
+    const composingRef = useRef(false);
+
+    const handleChange = (event) => {
+      const nextValue = event && event.target ? String(event.target.value ?? "") : "";
+      let accepted = true;
+      let expectedValue = nextValue;
+      if (typeof _voidApplyWrite === "function") {
+        const result = _voidApplyWrite(nextValue, specDraftRef.current);
+        specDraftRef.current = result[1];
+        expectedValue = result[0];
+        accepted = expectedValue === nextValue;
+      }
+      if (accepted) {
+        typedQueueRef.current.push(nextValue);
+        if (typedQueueRef.current.length > 64) {
+          typedQueueRef.current.shift();
+        }
+      }
+      if (typeof onChange === "function") {
+        onChange(event);
+      }
+      if (!accepted && !composingRef.current && ref.current !== null && ref.current.value === nextValue) {
+        ref.current.value = expectedValue;
+      }
+    };
+
+    const handleCompositionStart = (event) => {
+      composingRef.current = true;
+      if (typeof onCompositionStart === "function") {
+        onCompositionStart(event);
+      }
+    };
+
+    const handleCompositionEnd = (event) => {
+      composingRef.current = false;
+      if (typeof onCompositionEnd === "function") {
+        onCompositionEnd(event);
+      }
+    };
+
+    useLayoutEffect(() => {
+      const queue = typedQueueRef.current;
+      const idx = queue.indexOf(value);
+      if (idx !== -1) {
+        const remaining = queue.slice(idx + 1);
+        typedQueueRef.current = remaining;
+        lastPropRef.current = value;
+        if (remaining.length === 0) {
+          specDraftRef.current = _voidDraft;
+        }
+        return;
+      }
+      if (lastPropRef.current !== value) {
+        lastPropRef.current = value;
+        typedQueueRef.current = [];
+        specDraftRef.current = _voidDraft;
+        if (!composingRef.current && ref.current !== null && ref.current.value !== value) {
+          ref.current.value = value;
+        }
+        return;
+      }
+      if (typedQueueRef.current.length === 0) {
+        specDraftRef.current = _voidDraft;
+        if (!composingRef.current && ref.current !== null && ref.current.value !== value) {
+          ref.current.value = value;
+        }
+      }
+    });
+
+    return createElement("textarea", {
+      ...rest,
+      ref,
+      defaultValue: value,
+      onChange: handleChange,
+      onCompositionStart: handleCompositionStart,
+      onCompositionEnd: handleCompositionEnd,
+    });
+  }
+"""
+
+type alias SyncTextareaMeta = {
+  disabled : Bool
+  value : String
+}
+
+upgrade_textarea : SyncTextareaMeta -> draft -> (String -> draft -> (String, draft)) -> Ui^c -> Ui^c
+foreign pure upgrade_textarea from inline """
+  (meta, draft, applyWrite, node) => {
+    if (!node || node.kind !== "element") return node;
+    const { defaultValue: _drop, ...rest } = node.attrs || {};
+    return Object.freeze({
+      ...node,
+      tag: SyncTextarea,
+      attrs: Object.freeze({
+        ...rest,
+        value: meta.value,
+        disabled: meta.disabled,
+        _voidDraft: draft,
+        _voidApplyWrite: applyWrite,
+      }),
+    });
+  }
+"""
+  retention call
+
+/// Pinned `Void.Submit.Contract` version linked by `void-submit-ui`.
+pinned_contract_version : String
+let pinned_contract_version = contract_version
 
 /// Minimal JS-only view helper confirming `Ui` and `SubmitView` link cleanly.
 render_status_label : ViewStatus op_err -> Ui
@@ -15,3 +177,333 @@ let render_status_label status =
   | StatusReconcilingUncertain _ -> Ui.text "reconciling"
   | StatusAwaitingUserDecision _ -> Ui.text "awaiting decision"
   | StatusRefreshingCommitted _ -> Ui.text "refreshing"
+
+/// CSS class hooks for styling `submit_form` across apps (defaults match Conduit).
+type alias FormClasses = {
+  container : String
+  field_group : String
+  field_label : String
+  input : String
+  field_error : String
+  operation_error : String
+  status_banner : String
+  recovery_group : String
+  submit_button : String
+  recovery_button : String
+}
+
+/// Default CSS classes aligned with Conduit RealWorld comment selectors.
+default_form_classes : FormClasses
+let default_form_classes = {
+  container = "card comment-form"
+  field_group = "card-block"
+  field_label = "void-submit-label"
+  input = "form-control"
+  field_error = "error-messages void-submit-field-error"
+  operation_error = "error-messages void-submit-op-error"
+  status_banner = "void-submit-status"
+  recovery_group = "void-submit-recovery"
+  submit_button = "btn btn-sm btn-primary"
+  recovery_button = "btn btn-sm btn-outline-secondary"
+}
+
+/// Visible text and accessibility labels for `submit_form`.
+type alias FormLabels = {
+  field_label : String
+  placeholder : String
+  submit_label : String
+  submitting_label : String
+  reconciling_label : String
+  reconciling_failed_label : String
+  awaiting_decision_label : String
+  refreshing_label : String
+  refreshing_failed_label : String
+  retry_reload_label : String
+  resume_editing_label : String
+  confirm_saved_label : String
+}
+
+/// Default English accessible labels aligned with RealWorld comment placeholders.
+default_comment_labels : FormLabels
+let default_comment_labels = {
+  field_label = "Comment"
+  placeholder = "Write a comment..."
+  submit_label = "Post Comment"
+  submitting_label = "Posting..."
+  reconciling_label = "Write outcome unconfirmed; checking server..."
+  reconciling_failed_label = "Could not verify whether the write was saved:"
+  awaiting_decision_label =
+    "Server list refreshed. Review it, then keep editing or discard your draft."
+  refreshing_label = "Saved on server; refreshing..."
+  refreshing_failed_label = "Saved, but refresh failed:"
+  retry_reload_label = "Retry check"
+  resume_editing_label = "Keep editing draft"
+  confirm_saved_label = "Discard draft (already saved)"
+}
+
+/// Domain adapter describing how a single-input form reads/writes `draft` and
+/// formats general operation errors without coupling `Void.Submit.Ui` to `Conduit.*`.
+type alias FormConfig draft field op_err = {
+  primary_field : field
+  is_primary_field : field -> Bool
+  field_id : String
+  field_name : String
+  read_text : draft -> String
+  write_text : String -> draft -> draft
+  format_op_error : op_err -> String
+  labels : FormLabels
+  classes : FormClasses
+}
+
+/// Builds a `FormConfig` with `default_comment_labels` and `default_form_classes`.
+form_config :
+  Eq field =>
+  field ->
+  (draft -> String) ->
+  (String -> draft -> draft) ->
+  (op_err -> String) ->
+  FormConfig draft field op_err
+let form_config primary_field read_text write_text format_op_error = {
+  primary_field = primary_field
+  is_primary_field = (== primary_field)
+  field_id = "comment-body"
+  field_name = "comment"
+  read_text = read_text
+  write_text = write_text
+  format_op_error = format_op_error
+  labels = default_comment_labels
+  classes = default_form_classes
+}
+
+/// Props passed to `submit_form`.
+/// `instance_key` isolates React DOM subtrees across remounts and `ContextReset`.
+type alias SubmitFormProps scope_key draft output field op_err = {
+  instance_key : String
+  view : SubmitView draft field op_err
+  config : FormConfig draft field op_err
+  on_msg : SubmitMsg scope_key draft output field op_err ->{Atom.Write} Unit
+}
+
+type alias InputDispatch scope_key draft output field op_err = {
+  is_locked : Bool
+  primary_field : field
+  draft : draft
+  write_text : String -> draft -> draft
+  on_msg : SubmitMsg scope_key draft output field op_err ->{Atom.Write} Unit
+}
+
+type alias MsgDispatch scope_key draft output field op_err = {
+  on_msg : SubmitMsg scope_key draft output field op_err ->{Atom.Write} Unit
+  msg : SubmitMsg scope_key draft output field op_err
+}
+
+run_input_dispatch :
+  InputDispatch scope_key draft output field op_err -> Ui.InputSnapshot ->{Atom.Write} Unit
+let run_input_dispatch payload snap =
+  if not payload.is_locked then
+    let next_draft = payload.write_text snap.value payload.draft
+    payload.on_msg
+      (DraftChanged { changed = SpecificFields [payload.primary_field]; draft = next_draft })
+
+run_msg_dispatch : MsgDispatch scope_key draft output field op_err ->{Atom.Write} Unit
+let run_msg_dispatch payload = payload.on_msg payload.msg
+
+input_action : Action.Action (InputDispatch scope_key draft output field op_err, Ui.InputSnapshot)
+let input_action = Action.queue 64 (fun (payload, snap) -> task { run_input_dispatch payload snap })
+
+form_submit_action : Action.Action (MsgDispatch scope_key draft output field op_err, Unit)
+let form_submit_action = Action.exhaust (fun (payload, ()) -> task { run_msg_dispatch payload })
+
+button_click_action :
+  Action.Action (MsgDispatch scope_key draft output field op_err, Ui.ClickSnapshot)
+let button_click_action = Action.exhaust (fun (payload, _) -> task { run_msg_dispatch payload })
+
+status_slug : ViewStatus op_err -> String
+let status_slug status =
+  match status with
+  | StatusIdle -> "idle"
+  | StatusSubmitting -> "submitting"
+  | StatusReconcilingUncertain _ -> "reconciling-uncertain"
+  | StatusAwaitingUserDecision _ -> "awaiting-user-decision"
+  | StatusRefreshingCommitted _ -> "refreshing-committed"
+
+status_message : FormLabels -> (op_err -> String) -> ViewStatus op_err -> Option String
+let status_message labels format_op_error status =
+  match status with
+  | StatusIdle -> None
+  | StatusSubmitting -> Some labels.submitting_label
+  | StatusReconcilingUncertain info ->
+    match info.reload with
+    | ReloadInFlight -> Some labels.reconciling_label
+    | ReloadAwaitingRetry read_err ->
+      Some (labels.reconciling_failed_label ++ " " ++ format_op_error read_err)
+  | StatusAwaitingUserDecision _ -> Some labels.awaiting_decision_label
+  | StatusRefreshingCommitted info ->
+    match info.reload with
+    | ReloadInFlight -> Some labels.refreshing_label
+    | ReloadAwaitingRetry read_err ->
+      Some (labels.refreshing_failed_label ++ " " ++ format_op_error read_err)
+
+render_status_banner : FormClasses -> FormLabels -> (op_err -> String) -> ViewStatus op_err -> Ui
+let render_status_banner classes labels format_op_error status =
+  match status_message labels format_op_error status with
+  | None -> Ui.empty
+  | Some message ->
+    Ui.with_host
+      {
+        ...Ui.host
+        role = Some "status"
+        aria_live = Some Ui.Polite
+        data = [("void-status", status_slug status)]
+      }
+      (Ui.div { class_name = classes.status_banner } [Ui.text message])
+
+render_error_items : List String -> List Ui
+let render_error_items = List.map (fun msg -> Ui.item [Ui.text msg]) _
+
+render_field_error_slot : FormClasses -> String -> List (FieldError field) -> Ui
+let render_field_error_slot classes error_id errs =
+  if List.is_empty errs then
+    Ui.with_host
+      { ...Ui.host; id = Some error_id; aria_hidden = Some true }
+      (Ui.div { class_name = "" } [])
+  else
+    let messages = List.map .message errs
+    Ui.with_host
+      {
+        ...Ui.host
+        id = Some error_id
+        role = Some "alert"
+        data = [("void-role", "field-error")]
+      }
+      (Ui.div { class_name = classes.field_error } [Ui.list (render_error_items messages)])
+
+render_operation_error_banner : FormClasses -> (op_err -> String) -> Option op_err -> Ui
+let render_operation_error_banner classes format_op_error op_err =
+  match op_err with
+  | None -> Ui.empty
+  | Some err ->
+    Ui.with_host
+      { ...Ui.host; role = Some "alert"; data = [("void-role", "operation-error")] }
+      (Ui.div { class_name = classes.operation_error } [Ui.text (format_op_error err)])
+
+recovery_button_spec : FormLabels -> RecoveryAction -> (String, String, SubmitMsg s d o f e)
+let recovery_button_spec labels action =
+  match action with
+  | ActionRetryReload -> ("retry-reload", labels.retry_reload_label, RetryReload)
+  | ActionResumeEditingKeepDraft -> (
+    "resume-editing",
+    labels.resume_editing_label,
+    ResumeEditingKeepDraft,
+  )
+  | ActionConfirmAlreadySaved -> ("confirm-saved", labels.confirm_saved_label, ConfirmAlreadySaved)
+
+render_recovery_controls : SubmitFormProps scope_key draft output field op_err -> Ui
+let render_recovery_controls props =
+  let actions = props.view.recovery_actions
+  if List.is_empty actions then
+    Ui.empty
+  else
+    let buttons =
+      List.map
+        (fun action ->
+          let (key, label, msg) = recovery_button_spec props.config.labels action
+          let click_handler = Action.with button_click_action { on_msg = props.on_msg; msg = msg }
+          let btn =
+            Ui.with_host
+              { ...Ui.host; class_name = Some props.config.classes.recovery_button }
+              (Ui.button { disabled = false; on_click = click_handler } [Ui.text label])
+          Ui.keyed key btn
+        )
+        actions
+    Ui.div { class_name = props.config.classes.recovery_group } buttons
+
+render_textarea_field : SubmitFormProps scope_key draft output field op_err -> String -> Bool -> Ui
+let render_textarea_field props error_id has_field_error =
+  let config = props.config
+  let text_value = config.read_text props.view.draft
+  let input_payload = {
+    is_locked = props.view.is_input_locked
+    primary_field = config.primary_field
+    draft = props.view.draft
+    write_text = config.write_text
+    on_msg = props.on_msg
+  }
+  let base_textarea =
+    Ui.textarea {
+      value = text_value
+      placeholder = config.labels.placeholder
+      on_input = Action.with input_action input_payload
+    }
+  let hosted =
+    Ui.with_host
+      {
+        ...Ui.host
+        id = Some config.field_id
+        name = Some config.field_name
+        class_name = Some config.classes.input
+        aria_label = Some config.labels.field_label
+        aria_describedby = Some error_id
+        aria_invalid = Some has_field_error
+      }
+      base_textarea
+  let apply_write = fun next_text current_draft ->
+    let next_draft = config.write_text next_text current_draft
+    (config.read_text next_draft, next_draft)
+  upgrade_textarea
+    { disabled = props.view.is_input_locked; value = text_value }
+    props.view.draft
+    apply_write
+    hosted
+
+/// Renders the accessible form, field/operation error separation, submit
+/// locking, and explicit `Uncertain`/`Committed` recovery controls from `SubmitView`.
+submit_form : SubmitFormProps scope_key draft output field op_err -> Ui
+let submit_form props =
+  let config = props.config
+  let view = props.view
+  let error_id = config.field_id ++ "-error"
+  let primary_errors = List.filter (config.is_primary_field _.field) view.field_errors
+  let other_errors =
+    List.filter (fun err -> not (config.is_primary_field err.field)) view.field_errors
+  let locked_flag = if view.is_input_locked then "true" else "false"
+  let submit_handler =
+    Action.with form_submit_action { on_msg = props.on_msg; msg = SubmitRequested }
+  let extra_errors_node =
+    if List.is_empty other_errors then
+      Ui.empty
+    else
+      render_field_error_slot config.classes (error_id ++ "-other") other_errors
+  let root =
+    Ui.with_host
+      {
+        ...Ui.host
+        data = [
+          ("void-instance", props.instance_key),
+          ("void-status", status_slug view.status),
+          ("void-locked", locked_flag),
+        ]
+      }
+      (Ui.div { class_name = config.classes.container } [
+        render_status_banner config.classes config.labels config.format_op_error view.status,
+        render_operation_error_banner config.classes config.format_op_error view.operation_error,
+        Ui.form { on_submit = submit_handler } [
+          Ui.div { class_name = config.classes.field_group } [
+            Ui.span { class_name = config.classes.field_label } [
+              Ui.text config.labels.field_label,
+            ],
+            render_textarea_field props error_id (not (List.is_empty primary_errors)),
+            render_field_error_slot config.classes error_id primary_errors,
+            extra_errors_node,
+          ],
+          Ui.div { class_name = "card-footer" } [
+            Ui.with_host
+              { ...Ui.host; class_name = Some config.classes.submit_button }
+              (Ui.submit { disabled = not view.can_submit } [
+                Ui.text config.labels.submit_label,
+              ]),
+            render_recovery_controls props,
+          ],
+        ],
+      ])
+  Ui.keyed props.instance_key root

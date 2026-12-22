@@ -1,19 +1,519 @@
-/// Scaffold smoke test for `packages/void-submit-ui` (`S4`, JS-only).
+/// Tests for `Void.Submit.Ui` (`S4`, JS-only): covers `T01`–`T07` and `T09`
+/// via `Ui.Server.to_html`, React 19 SSR (`Ui.Server.render`), and interactive
+/// `Atom`-backed handler dispatch; live DOM reset sync is verified in Chromium.
 @when "js"
 module Void.Submit.UiTest
 
+import Atom
+import List
+import String
 import Test exposing (expect, to)
+import Ui
 import Ui.Server
-import Void.Submit.Contract exposing (ViewStatus(..), contract_version)
-import Void.Submit.Ui exposing (render_status_label)
+import Void.Submit.Contract exposing (
+  ChangedFields(..),
+  RecoveryAction(..),
+  ReloadState(..),
+  SubmitMsg(..),
+  SubmitView,
+  ViewStatus(..),
+  contract_version,
+  field_error,
+)
+import Void.Submit.Ui exposing (
+  FormConfig,
+  SubmitFormProps,
+  default_comment_labels,
+  default_form_classes,
+  form_config,
+  pinned_contract_version,
+  render_status_label,
+  submit_form,
+)
 
-suite "Void.Submit.Ui scaffold" {
-  test "renders status placeholder and links S0 contract on JS" {
-    let idle_html = Ui.Server.to_html (render_status_label (StatusIdle : ViewStatus String))
-    let submitting_html =
-      Ui.Server.to_html (render_status_label (StatusSubmitting : ViewStatus String))
-    expect idle_html |> to.equal "idle"
-    expect submitting_html |> to.equal "submitting"
-    expect contract_version |> to.equal "s0-v1"
+type SampleField = Body | Title
+  deriving Eq, Show
+
+type alias SampleDraft = { body : String }
+
+type alias SampleProps = SubmitFormProps String SampleDraft String SampleField String
+
+sample_config : FormConfig SampleDraft SampleField String
+let sample_config = form_config Body .body (fun text _ -> { body = text }) identity
+
+idle_view : String -> SubmitView SampleDraft SampleField String
+let idle_view text = {
+  draft = { body = text }
+  status = StatusIdle
+  field_errors = []
+  operation_error = None
+  is_input_locked = false
+  can_submit = true
+  recovery_actions = []
+}
+
+render_props_html : SampleProps ->{Async} String
+let render_props_html props = provide Atom.layer { Ui.Server.render (submit_form props) }
+
+type alias ReactiveProps = {
+  instance_key : String
+  view_atom : Atom.Writable (SubmitView SampleDraft SampleField String)
+  on_msg : SubmitMsg String SampleDraft String SampleField String ->{Atom.Write} Unit
+}
+
+component sample_reactive_form (props : ReactiveProps) =
+  ui {
+    submit_form {
+      instance_key = props.instance_key
+      view = Atom.value props.view_atom
+      config = sample_config
+      on_msg = props.on_msg
+    }
+  }
+
+render_view_component_html : SampleProps ->{Async} String
+let render_view_component_html props =
+  let view_atom = Atom.fresh props.view
+  provide Atom.layer {
+    Ui.Server.render
+      (Ui.render sample_reactive_form {
+        instance_key = props.instance_key
+        view_atom = view_atom
+        on_msg = props.on_msg
+      })
+  }
+
+foreign module inline """
+  function walkElements(node, visit) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const child of node) walkElements(child, visit);
+      return;
+    }
+    if (node.kind === "keyed") {
+      walkElements(node.node, visit);
+      return;
+    }
+    if (node.kind === "fragment" || node.kind === "element") {
+      visit(node);
+      if (Array.isArray(node.children)) walkElements(node.children, visit);
+    }
+  }
+
+  function findByEvent(node, eventName) {
+    let found = null;
+    walkElements(node, (el) => {
+      if (found === null && el.events && el.events[eventName]) {
+        found = el;
+      }
+    });
+    return found;
+  }
+
+  function findButtonByText(node, label) {
+    let found = null;
+    walkElements(node, (el) => {
+      if (found === null && el.tag === "button" && el.events && el.events.onClick) {
+        const text = (el.children || [])
+          .filter((c) => c && c.kind === "text")
+          .map((c) => c.value)
+          .join("");
+        if (text === label) found = el;
+      }
+    });
+    return found;
+  }
+"""
+
+has_event : Ui -> String -> Bool
+foreign pure has_event from inline "(node, name) => findByEvent(node, name) !== null"
+
+has_enabled_button : Ui -> String -> Bool
+foreign pure has_enabled_button from inline """
+  (node, label) => {
+    const el = findButtonByText(node, label);
+    return el !== null && !el.attrs?.disabled;
+  }
+"""
+
+exec_input_event : Ui -> String ->{Async, Atom.Write} Unit
+foreign effect exec_input_event from inline """
+  (node, text) => {
+    const el = findByEvent(node, "onChange");
+    const eff = el.events.onChange.handler.run({ value: text });
+    return typeof eff === "function" ? eff() : eff;
+  }
+"""
+
+exec_submit_event : Ui ->{Async, Atom.Write} Unit
+foreign effect exec_submit_event from inline """
+  (node) => {
+    const el = findByEvent(node, "onSubmit");
+    const eff = el.events.onSubmit.handler.run(undefined);
+    return typeof eff === "function" ? eff() : eff;
+  }
+"""
+
+exec_button_click : Ui -> String ->{Async, Atom.Write} Unit
+foreign effect exec_button_click from inline """
+  (node, label) => {
+    const el = findButtonByText(node, label);
+    const eff = el.events.onClick.handler.run({
+      button: 0,
+      alt: false,
+      ctrl: false,
+      shift: false,
+      meta: false,
+    });
+    return typeof eff === "function" ? eff() : eff;
+  }
+"""
+
+dispatch_input_event : Ui -> String ->{Async, Atom.Write} Bool
+let dispatch_input_event node text =
+  if has_event node "onChange" then
+    exec_input_event node text
+    true
+  else
+    false
+
+dispatch_submit_event : Ui ->{Async, Atom.Write} Bool
+let dispatch_submit_event node =
+  if has_event node "onSubmit" then
+    exec_submit_event node
+    true
+  else
+    false
+
+dispatch_button_click : Ui -> String ->{Async, Atom.Write} Bool
+let dispatch_button_click node label =
+  if has_enabled_button node label then
+    exec_button_click node label
+    true
+  else
+    false
+
+noop_dispatch : SubmitMsg String SampleDraft String SampleField String ->{Atom.Write} Unit
+let noop_dispatch _ = ()
+
+make_props : String -> SubmitView SampleDraft SampleField String -> SampleProps
+let make_props instance_key view = {
+  instance_key = instance_key
+  view = view
+  config = sample_config
+  on_msg = noop_dispatch
+}
+
+suite "Void.Submit.Ui scaffold and contract pin" {
+  test "links pinned S0 contract version and preserves render_status_label on Ui.Server.to_html" {
+    expect pinned_contract_version |> to.equal contract_version
+    expect pinned_contract_version |> to.equal "s0-v1"
+    expect default_form_classes.container |> to.equal "card comment-form"
+    expect default_form_classes.input |> to.equal "form-control"
+    expect (Ui.Server.to_html (render_status_label (StatusIdle : ViewStatus String))) |> to.equal
+      "idle"
+    expect (Ui.Server.to_html (render_status_label (StatusSubmitting : ViewStatus String)))
+    |> to.equal
+      "submitting"
+    expect
+      (Ui.Server.to_html
+        (render_status_label (StatusReconcilingUncertain { reason = "x"; reload = ReloadInFlight })))
+    |> to.equal "reconciling"
+    expect
+      (Ui.Server.to_html (render_status_label (StatusAwaitingUserDecision { reason = "x" })))
+    |> to.equal "awaiting decision"
+    expect
+      (Ui.Server.to_html (render_status_label (StatusRefreshingCommitted { reload = ReloadInFlight })))
+    |> to.equal "refreshing"
+  }
+}
+
+suite "Void.Submit.Ui: React rendering across T01–T07 and T09" {
+  test "T01: renders accessible label, textarea attributes, and validation error alert" {
+    let valid_html = render_props_html (make_props "inst-1" (idle_view ""))
+    expect (String.contains "Comment" valid_html) |> to.be_true
+    expect (String.contains "id=\"comment-body\"" valid_html) |> to.be_true
+    expect (String.contains "name=\"comment\"" valid_html) |> to.be_true
+    expect (String.contains "placeholder=\"Write a comment...\"" valid_html) |> to.be_true
+    expect (String.contains "aria-label=\"Comment\"" valid_html) |> to.be_true
+    expect (String.contains "aria-describedby=\"comment-body-error\"" valid_html) |> to.be_true
+    expect (String.contains "aria-invalid=\"false\"" valid_html) |> to.be_true
+    expect (String.contains "Post Comment" valid_html) |> to.be_true
+
+    let err_view = {
+      ...(idle_view "   ")
+      field_errors = [field_error Body "can't be blank"]
+    }
+    let err_html = render_view_component_html (make_props "inst-1" err_view)
+    expect (String.contains "aria-invalid=\"true\"" err_html) |> to.be_true
+    expect (String.contains "id=\"comment-body-error\"" err_html) |> to.be_true
+    expect (String.contains "role=\"alert\"" err_html) |> to.be_true
+    expect (String.contains "can&#x27;t be blank" err_html || String.contains "can't be blank" err_html)
+    |> to.be_true
+    expect (String.contains ">   </textarea>" err_html) |> to.be_true
+    expect (String.contains "data-void-role=\"operation-error\"" err_html) |> to.equal false
+  }
+
+  test "T02: LockDuringSubmit disables both textarea and submit button" {
+    let view = {
+      draft = { body = "Первый" }
+      status = StatusSubmitting
+      field_errors = []
+      operation_error = None
+      is_input_locked = true
+      can_submit = false
+      recovery_actions = []
+    }
+    let html = render_props_html (make_props "inst-1" view)
+    expect (String.contains "data-void-status=\"submitting\"" html) |> to.be_true
+    expect (String.contains "disabled=\"\">Первый</textarea>" html) |> to.be_true
+    expect (String.contains "<button type=\"submit\" disabled=\"\" class=\"btn btn-sm btn-primary\">Post Comment</button>" html)
+    |> to.be_true
+    expect (String.contains "data-void-locked=\"true\"" html) |> to.be_true
+  }
+
+  test "T04 and T05: renders field errors separately from general operation error" {
+    let view_422 = {
+      ...(idle_view "bad")
+      field_errors = [field_error Body "is too short"]
+      operation_error = Some "extra server problem"
+    }
+    let html_422 = render_props_html (make_props "inst-1" view_422)
+    expect (String.contains "is too short" html_422) |> to.be_true
+    expect (String.contains "extra server problem" html_422) |> to.be_true
+    expect (String.contains "data-void-role=\"field-error\"" html_422) |> to.be_true
+    expect (String.contains "data-void-role=\"operation-error\"" html_422) |> to.be_true
+
+    let view_401 = {
+      ...(idle_view "Keep my draft")
+      operation_error = Some "authentication required"
+    }
+    let html_401 = render_props_html (make_props "inst-1" view_401)
+    expect (String.contains "aria-invalid=\"false\"" html_401) |> to.be_true
+    expect (String.contains "authentication required" html_401) |> to.be_true
+    expect (String.contains "Keep my draft</textarea>" html_401) |> to.be_true
+    expect (String.contains "data-void-role=\"field-error\"" html_401) |> to.equal false
+  }
+
+  test "T06: AllowEditDuringSubmit keeps textarea enabled while disabling submit" {
+    let view = {
+      draft = { body = "Edited mid-flight" }
+      status = StatusSubmitting
+      field_errors = []
+      operation_error = None
+      is_input_locked = false
+      can_submit = false
+      recovery_actions = []
+    }
+    let html = render_props_html (make_props "inst-1" view)
+    expect (String.contains "name=\"comment\">Edited mid-flight</textarea>" html) |> to.be_true
+    expect (String.contains "disabled=\"\">Edited mid-flight</textarea>" html) |> to.equal false
+    expect (String.contains "<button type=\"submit\" disabled=\"\" class=\"btn btn-sm btn-primary\">Post Comment</button>" html)
+    |> to.be_true
+    expect (String.contains "data-void-locked=\"false\"" html) |> to.be_true
+  }
+
+  test "T07 and T08: renders Uncertain distinctly with retry-read only and explicit user decision actions" {
+    let reconciling_inflight = {
+      draft = { body = "Lost response draft" }
+      status = StatusReconcilingUncertain { reason = "network timeout"; reload = ReloadInFlight }
+      field_errors = []
+      operation_error = Some "network timeout"
+      is_input_locked = true
+      can_submit = false
+      recovery_actions = []
+    }
+    let html_inflight = render_props_html (make_props "inst-1" reconciling_inflight)
+    expect (String.contains "data-void-status=\"reconciling-uncertain\"" html_inflight) |> to.be_true
+    expect (String.contains "network timeout" html_inflight) |> to.be_true
+    expect (String.contains default_comment_labels.retry_reload_label html_inflight) |> to.equal false
+
+    let reconciling_retry = {
+      ...reconciling_inflight
+      status =
+        StatusReconcilingUncertain {
+          reason = "network timeout"
+          reload = ReloadAwaitingRetry "GET failed (503)"
+        }
+      recovery_actions = [ActionRetryReload]
+    }
+    let html_retry = render_props_html (make_props "inst-1" reconciling_retry)
+    expect (String.contains "GET failed (503)" html_retry) |> to.be_true
+    expect (String.contains default_comment_labels.retry_reload_label html_retry) |> to.be_true
+    expect (String.contains default_comment_labels.resume_editing_label html_retry) |> to.equal false
+
+    let decision_view = {
+      ...reconciling_inflight
+      status = StatusAwaitingUserDecision { reason = "network timeout" }
+      recovery_actions = [ActionResumeEditingKeepDraft, ActionConfirmAlreadySaved]
+    }
+    let html_decision = render_props_html (make_props "inst-1" decision_view)
+    expect (String.contains "data-void-status=\"awaiting-user-decision\"" html_decision) |> to.be_true
+    expect (String.contains default_comment_labels.resume_editing_label html_decision) |> to.be_true
+    expect (String.contains default_comment_labels.confirm_saved_label html_decision) |> to.be_true
+    expect (String.contains default_comment_labels.retry_reload_label html_decision) |> to.equal false
+
+    let committed_refresh = {
+      draft = { body = "Saved without body" }
+      status = StatusRefreshingCommitted { reload = ReloadAwaitingRetry "GET failed" }
+      field_errors = []
+      operation_error = None
+      is_input_locked = true
+      can_submit = false
+      recovery_actions = [ActionRetryReload]
+    }
+    let html_committed = render_props_html (make_props "inst-1" committed_refresh)
+    expect (String.contains "data-void-status=\"refreshing-committed\"" html_committed) |> to.be_true
+    expect (String.contains default_comment_labels.retry_reload_label html_committed) |> to.be_true
+  }
+}
+
+suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T07, T09)" {
+  test "dispatches DraftChanged, SubmitRequested, and recovery messages without duplicate draft state" {
+    let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
+      Atom.make []
+    provide Atom.layer {
+      let record_msg = fun msg -> Atom.update dispatched (List.concat [_, [msg]])
+      let base_props = {
+        instance_key = "inst-alice-post-1"
+        view = idle_view "hello"
+        config = sample_config
+        on_msg = record_msg
+      }
+      let ui_idle = submit_form base_props
+      let did_type = dispatch_input_event ui_idle "hello world"
+      let did_submit = dispatch_submit_event ui_idle
+      expect did_type |> to.be_true
+      expect did_submit |> to.be_true
+
+      let locked_props = {
+        ...base_props
+        view = { ...base_props.view; is_input_locked = true; can_submit = false }
+      }
+      let ui_locked = submit_form locked_props
+      let ignored_type = dispatch_input_event ui_locked "should not mutate"
+      expect ignored_type |> to.be_true
+
+      let retry_props = {
+        ...base_props
+        view = {
+          ...base_props.view
+          is_input_locked = true
+          can_submit = false
+          status =
+            StatusReconcilingUncertain {
+              reason = "timeout"
+              reload = ReloadAwaitingRetry "GET failed"
+            }
+          recovery_actions = [ActionRetryReload]
+        }
+      }
+      let did_retry =
+        dispatch_button_click (submit_form retry_props) default_comment_labels.retry_reload_label
+      expect did_retry |> to.be_true
+
+      let decision_props = {
+        ...base_props
+        view = {
+          ...base_props.view
+          is_input_locked = true
+          can_submit = false
+          status = StatusAwaitingUserDecision { reason = "timeout" }
+          recovery_actions = [ActionResumeEditingKeepDraft, ActionConfirmAlreadySaved]
+        }
+      }
+      let ui_decision = submit_form decision_props
+      let did_resume =
+        dispatch_button_click ui_decision default_comment_labels.resume_editing_label
+      let did_confirm =
+        dispatch_button_click ui_decision default_comment_labels.confirm_saved_label
+      expect did_resume |> to.be_true
+      expect did_confirm |> to.be_true
+
+      let recorded = Atom.current dispatched
+      expect recorded |> to.equal
+        [
+          DraftChanged { changed = SpecificFields [Body]; draft = { body = "hello world" } },
+          SubmitRequested,
+          RetryReload,
+          ResumeEditingKeepDraft,
+          ConfirmAlreadySaved,
+        ]
+    }
+  }
+
+  test "renders non-primary field errors separately without marking primary textarea aria-invalid" {
+    let view = {
+      ...(idle_view "draft")
+      field_errors = [field_error Title "missing heading"]
+    }
+    let html = render_props_html (make_props "inst-1" view)
+    expect (String.contains "aria-invalid=\"false\"" html) |> to.be_true
+    expect (String.contains "id=\"comment-body-error-other\"" html) |> to.be_true
+    expect (String.contains "missing heading" html) |> to.be_true
+  }
+
+  test "T03 and T02: sample_reactive_form reflects Atom view transitions across submit and clear" {
+    let view_atom = Atom.fresh (idle_view "before")
+    let reactive_ui =
+      Ui.render sample_reactive_form {
+        instance_key = "inst-reactive"
+        view_atom = view_atom
+        on_msg = noop_dispatch
+      }
+    provide Atom.layer {
+      let html1 = Ui.Server.render reactive_ui
+      expect (String.contains ">before</textarea>" html1) |> to.be_true
+      expect (String.contains "aria-invalid=\"false\"" html1) |> to.be_true
+      expect (String.contains "_voidDraft" html1) |> to.equal false
+
+      Atom.set view_atom {
+        draft = { body = "before" }
+        status = StatusSubmitting
+        field_errors = []
+        operation_error = None
+        is_input_locked = true
+        can_submit = false
+        recovery_actions = []
+      }
+      let html2 = Ui.Server.render reactive_ui
+      expect (String.contains "data-void-status=\"submitting\"" html2) |> to.be_true
+      expect (String.contains "disabled=\"\">before</textarea>" html2) |> to.be_true
+
+      Atom.set view_atom (idle_view "")
+      let html3 = Ui.Server.render reactive_ui
+      expect (String.contains "data-void-status=\"idle\"" html3) |> to.be_true
+      expect (String.contains "></textarea>" html3) |> to.be_true
+      expect (String.contains "before" html3) |> to.equal false
+    }
+  }
+
+  test "rejecting write_text FormConfig preserves existing draft on DraftChanged" {
+    let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
+      Atom.make []
+    let readonly_config = form_config Body .body (fun _ current -> current) identity
+    provide Atom.layer {
+      let ui_readonly =
+        submit_form {
+          instance_key = "inst-ro"
+          view = idle_view "init"
+          config = readonly_config
+          on_msg = fun msg -> Atom.update dispatched (List.concat [_, [msg]])
+        }
+      let did_type = dispatch_input_event ui_readonly "ignored"
+      expect did_type |> to.be_true
+      expect (Atom.current dispatched) |> to.equal
+        [DraftChanged { changed = SpecificFields [Body]; draft = { body = "init" } }]
+    }
+  }
+
+  test "T09: instance_key switch isolates remounted or context-reset subtree" {
+    let html_alice =
+      render_props_html (make_props "inst-1:alice:post-1" (idle_view "Alice private draft"))
+    let html_bob = render_props_html (make_props "inst-2:bob:post-2" (idle_view ""))
+    expect (String.contains "data-void-instance=\"inst-1:alice:post-1\"" html_alice) |> to.be_true
+    expect (String.contains "Alice private draft" html_alice) |> to.be_true
+    expect (String.contains "data-void-instance=\"inst-2:bob:post-2\"" html_bob) |> to.be_true
+    expect (String.contains "Alice private draft" html_bob) |> to.equal false
   }
 }
