@@ -1,7 +1,9 @@
 /// Deterministic transport tests for `examples/conduit/transport` (`S3`).
-/// Covers `T02`–`T05` and `T07`–`T09` across VM, Go, and JS via pure request
+/// Covers `T02`–`T05` and `T07`–`T09` on Go and JS (`rt`) via pure request
 /// building, the `RawHttpResponse` status seam, `HttpClientError` mapping,
 /// secret redaction checks, and real `Http.Client.make` pre-send behavior.
+/// Flick `0.4.0` VM builds `Conduit.Transport` cleanly, while this test suite
+/// hits `FLICK-P012` on `flick:http/HttpClientRequest.flickHeaders`.
 module Conduit.TransportTest
 
 import Conduit.Comment exposing (
@@ -136,16 +138,16 @@ let injected_config = {
     | other -> OperationRejected (UnmappedValidation other)
 }
 
-req_details : String -> Option String -> Http.ClientError.RequestDetails
-let req_details url description = {
-  method = Http.Method.POST
+req_details : Http.Method.Method -> String -> Option String -> Http.ClientError.RequestDetails
+let req_details method url description = {
+  method = method
   url = url
   description = description
 }
 
-resp_details : Int -> Option String -> Http.ClientError.ResponseDetails
-let resp_details status description = {
-  method = Http.Method.POST
+resp_details : Http.Method.Method -> Int -> Option String -> Http.ClientError.ResponseDetails
+let resp_details method status description = {
+  method = method
   url = "http://localhost:8037/api/articles/hello-world/comments"
   status = status
   description = description
@@ -306,17 +308,28 @@ suite "Conduit.Transport HttpClientError and read classification" {
     with_slug "hello-world" (fun slug ->
       let invalid_url =
         HttpClientError (
-          InvalidUrlError (req_details "/api/articles/hello-world/comments" (Some "bad url"))
+          InvalidUrlError (
+            req_details Http.Method.POST "/api/articles/hello-world/comments" (Some "bad url")
+          )
         )
       let encode_err =
-        HttpClientError (EncodeError (req_details "http://localhost:8037" (Some "bad body")))
+        HttpClientError (
+          EncodeError (req_details Http.Method.POST "http://localhost:8037" (Some "bad body"))
+        )
       let lost_resp =
-        HttpClientError (TransportError (req_details "http://localhost:8037" (Some "fetch failed")))
-      let decode_201 = HttpClientError (DecodeError (resp_details 201 (Some "truncated")))
-      let empty_201 = HttpClientError (EmptyBodyError (resp_details 201 None))
-      let status_404 = HttpClientError (StatusCodeError (resp_details 404 None))
-      let status_503 = HttpClientError (StatusCodeError (resp_details 503 (Some "down")))
-      let status_408 = HttpClientError (StatusCodeError (resp_details 408 (Some "timeout")))
+        HttpClientError (
+          TransportError (
+            req_details Http.Method.POST "http://localhost:8037" (Some "fetch failed")
+          )
+        )
+      let decode_201 =
+        HttpClientError (DecodeError (resp_details Http.Method.POST 201 (Some "truncated")))
+      let empty_201 = HttpClientError (EmptyBodyError (resp_details Http.Method.POST 201 None))
+      let status_404 = HttpClientError (StatusCodeError (resp_details Http.Method.POST 404 None))
+      let status_503 =
+        HttpClientError (StatusCodeError (resp_details Http.Method.POST 503 (Some "down")))
+      let status_408 =
+        HttpClientError (StatusCodeError (resp_details Http.Method.POST 408 (Some "timeout")))
 
       expect (has_response_status invalid_url) |> to.equal false
       expect (has_response_status lost_resp) |> to.equal false
@@ -350,11 +363,35 @@ suite "Conduit.Transport HttpClientError and read classification" {
         (Err (ForbiddenAction "forbidden"))
       expect (classify_read_response slug { status = 404; body = "" }) |> to.equal
         (Err (ArticleNotFound slug))
+      expect (
+        classify_read_response
+          slug
+          { status = 422; body = "{\"errors\":{\"slug\":[\"not found\"]}}" }
+      )
+      |> to.equal (Err (UnmappedValidation [("slug", ["not found"])]))
+      expect (classify_read_response slug { status = 422; body = "{broken" }) |> to.equal
+        (Err (ResponseDecodeFailure "invalid 422 error payload"))
       expect (classify_read_response slug { status = 502; body = "" }) |> to.equal
         (Err (ServerError { status = 502; detail = "server error while loading comments" }))
       let read_err =
-        HttpClientError (TransportError (req_details "http://localhost:8037" (Some "fetch failed")))
+        HttpClientError (
+          TransportError (
+            req_details Http.Method.GET "http://localhost:8037" (Some "fetch failed")
+          )
+        )
+      let read_decode_200 =
+        HttpClientError (DecodeError (resp_details Http.Method.GET 200 (Some "truncated")))
+      let read_empty_200 =
+        HttpClientError (EmptyBodyError (resp_details Http.Method.GET 200 None))
+      let read_status_200 =
+        HttpClientError (StatusCodeError (resp_details Http.Method.GET 200 (Some "bad filter")))
       expect (classify_read_error slug read_err) |> to.equal (TransportFailure "fetch failed")
+      expect (classify_read_error slug read_decode_200) |> to.equal
+        (ResponseDecodeFailure "truncated")
+      expect (classify_read_error slug read_empty_200) |> to.equal
+        (ResponseDecodeFailure "empty response body")
+      expect (classify_read_error slug read_status_200) |> to.equal
+        (UnexpectedStatus { status = 200; detail = "bad filter" })
     )
   }
 }
@@ -374,7 +411,10 @@ suite "Conduit.Transport executor correlation, retry, and secret boundaries" {
         let url = Http.ClientRequest.url req
         let _ = Ref.modify calls (_1, _1 + 1)
         let _ = Ref.set captured_url url
-        Fail.fail (HttpClientError (TransportError (req_details url (Some ("echo " ++ secret)))))
+        Fail.fail
+          (HttpClientError (
+            TransportError (req_details Http.Method.POST url (Some ("echo " ++ secret)))
+          ))
       let msg : TestMsg = execute_write_with base_config send (Some (Redacted.make secret)) cmd
       expect (Ref.get calls) |> to.equal 1
       expect (Ref.get captured_url) |> to.equal
@@ -442,6 +482,83 @@ suite "Conduit.Transport executor correlation, retry, and secret boundaries" {
     )
   }
 
+  test "redacts echoed auth token on GET and POST error variants" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      let secret = "jwt-redact-everywhere"
+      let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
+      let write_cmd : WriteCommand = {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        payload = sample_payload
+      }
+      let leak_get req =
+        Fail.fail
+          (HttpClientError (
+            TransportError (
+              req_details
+                Http.Method.GET
+                (Http.ClientRequest.url req)
+                (Some ("leaked " ++ secret))
+            )
+          ))
+      let leak_500 _req =
+        Fail.fail
+          (HttpClientError (
+            StatusCodeError (
+              resp_details Http.Method.POST 500 (Some ("leaked " ++ secret))
+            )
+          ))
+      let leak_decode _req =
+        Fail.fail
+          (HttpClientError (
+            DecodeError (
+              resp_details Http.Method.POST 422 (Some ("leaked " ++ secret))
+            )
+          ))
+      let leak_422_body _req = {
+        status = 422
+        body = "{\"errors\":{\"body\":[\"bad " ++ secret ++ "\"]}}"
+      }
+      let read_res =
+        execute_reload_with base_config leak_get (Some (Redacted.make secret)) read_cmd
+      let err_500 : TestMsg =
+        execute_write_with base_config leak_500 (Some (Redacted.make secret)) write_cmd
+      let err_decode : TestMsg =
+        execute_write_with base_config leak_decode (Some (Redacted.make secret)) write_cmd
+      let err_422 : TestMsg =
+        execute_write_with injected_config leak_422_body (Some (Redacted.make secret)) write_cmd
+      expect read_res |> to.equal {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        result = Err (TransportFailure "transport failure")
+      }
+      expect err_500 |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = UncertainOutcome (ServerError { status = 500; detail = "server error" })
+        })
+      expect err_decode |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = ConfirmedFailure (
+            OperationRejected (ResponseDecodeFailure "response decode failure")
+          )
+        })
+      expect err_422 |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = ConfirmedFailure (
+            ValidationRejected {
+              field_errors = [field_error Body "validation error"]
+              operation_error = None
+            }
+          )
+        })
+      expect (String.contains secret (show read_res)) |> to.equal false
+      expect (String.contains secret (show err_422)) |> to.equal false
+    )
+  }
+
   test "Http.Client rejects relative /api URL before send with InvalidUrlError" {
     with_auth_scope "alice" "hello-world" (fun thread_scope ->
       let relative_cfg = transport_config ""
@@ -449,7 +566,12 @@ suite "Conduit.Transport executor correlation, retry, and secret boundaries" {
         Http.Client.make (fun req _url ->
           Fail.fail
             (HttpClientError (
-              TransportError (req_details (Http.ClientRequest.url req) (Some "client-was-called"))
+              TransportError (
+                req_details
+                  Http.Method.POST
+                  (Http.ClientRequest.url req)
+                  (Some "client-was-called")
+              )
             ))
         )
       let write_cmd : WriteCommand = {

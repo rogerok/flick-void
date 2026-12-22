@@ -216,53 +216,79 @@ let detail_or fallback description =
   | Some text -> if String.length (String.trim text) == 0 then fallback else text
   | None -> fallback
 
-sanitize_detail : Option (Redacted String) -> String -> String ->{} String
-let sanitize_detail auth_token fallback detail =
+token_needle : Option (Redacted String) ->{} Option String
+let token_needle auth_token =
   match auth_token with
-  | None -> detail
+  | None -> None
   | Some secret ->
     let trimmed = String.trim (Redacted.reveal secret)
-    if String.length trimmed > 0 && String.contains trimmed detail then fallback else detail
+    if String.length trimmed > 0 then Some trimmed else None
 
-sanitize_op_error : Option (Redacted String) -> CommentOperationError ->{} CommentOperationError
-let sanitize_op_error auth_token err =
+redact_detail : Option String -> String -> String -> String
+let redact_detail needle fallback detail =
+  match needle with
+  | Some secret -> if String.contains secret detail then fallback else detail
+  | None -> detail
+
+redact_field_error :
+  Option String ->
+  Void.Submit.Contract.FieldError CommentField ->
+  Void.Submit.Contract.FieldError CommentField
+let redact_field_error needle issue = {
+  field = issue.field
+  message = redact_detail needle "validation error" issue.message
+  depends_on = issue.depends_on
+}
+
+redact_problems : Option String -> ErrorProblems -> ErrorProblems
+let redact_problems needle problems =
+  List.map
+    (fun (key, msgs) -> (
+      redact_detail needle "field" key,
+      List.map (redact_detail needle "validation error") msgs,
+    ))
+    problems
+
+redact_op_error : Option String -> CommentOperationError -> CommentOperationError
+let redact_op_error needle err =
   match err with
+  | Unauthenticated detail ->
+    Unauthenticated (redact_detail needle "authentication required" detail)
+  | ForbiddenAction detail -> ForbiddenAction (redact_detail needle "forbidden" detail)
+  | ArticleNotFound slug -> ArticleNotFound slug
+  | UnmappedValidation problems -> UnmappedValidation (redact_problems needle problems)
   | ServerError info ->
-    ServerError {
-      status = info.status
-      detail = sanitize_detail auth_token "server error" info.detail
-    }
-  | TransportFailure detail ->
-    TransportFailure (sanitize_detail auth_token "transport failure" detail)
+    ServerError { status = info.status; detail = redact_detail needle "server error" info.detail }
+  | TransportFailure detail -> TransportFailure (redact_detail needle "transport failure" detail)
   | UnexpectedStatus info ->
     UnexpectedStatus {
       status = info.status
-      detail = sanitize_detail auth_token "unexpected status" info.detail
+      detail = redact_detail needle "unexpected status" info.detail
     }
   | ResponseDecodeFailure detail ->
-    ResponseDecodeFailure (sanitize_detail auth_token "response decode failure" detail)
-  | other -> other
+    ResponseDecodeFailure (redact_detail needle "response decode failure" detail)
+
+sanitize_op_error : Option (Redacted String) -> CommentOperationError ->{} CommentOperationError
+let sanitize_op_error auth_token err = redact_op_error (token_needle auth_token) err
 
 sanitize_write_outcome :
   Option (Redacted String) ->
   SubmitOutcome CommentBody CommentField CommentOperationError ->{}
   SubmitOutcome CommentBody CommentField CommentOperationError
 let sanitize_write_outcome auth_token outcome =
+  let needle = token_needle auth_token
   match outcome with
   | ConfirmedFailure (OperationRejected err) ->
-    ConfirmedFailure (OperationRejected (sanitize_op_error auth_token err))
+    ConfirmedFailure (OperationRejected (redact_op_error needle err))
   | ConfirmedFailure (ValidationRejected info) ->
-    let sanitized_op_err =
-      match info.operation_error with
-      | Some op_err -> Some (sanitize_op_error auth_token op_err)
-      | None -> None
     ConfirmedFailure
       (ValidationRejected {
-        field_errors = info.field_errors
-        operation_error = sanitized_op_err
+        field_errors = List.map (redact_field_error needle) info.field_errors
+        operation_error = Option.map (redact_op_error needle) info.operation_error
       })
-  | UncertainOutcome err -> UncertainOutcome (sanitize_op_error auth_token err)
-  | other -> other
+  | UncertainOutcome err -> UncertainOutcome (redact_op_error needle err)
+  | Accepted payload -> Accepted payload
+  | CommittedWithoutPayload -> CommittedWithoutPayload
 
 classify_created_body : String -> SubmitOutcome CommentBody CommentField CommentOperationError
 let classify_created_body body =
@@ -382,6 +408,13 @@ let classify_read_response slug response =
         "unexpected status while loading comments"
     Err (classify_read_status_without_body slug response.status detail)
 
+classify_read_body_error : ArticleSlug -> Int -> String -> CommentOperationError
+let classify_read_body_error slug status detail =
+  if status == 200 then
+    ResponseDecodeFailure detail
+  else
+    classify_read_status_without_body slug status detail
+
 /// Classifies an `HttpClientError` from `GET /api/articles/{slug}/comments`.
 classify_read_error : ArticleSlug -> HttpClientError -> CommentOperationError
 let classify_read_error slug (HttpClientError reason) =
@@ -392,12 +425,9 @@ let classify_read_error slug (HttpClientError reason) =
   | StatusCodeError d ->
     classify_read_status_without_body slug d.status (detail_or "unexpected status" d.description)
   | DecodeError d ->
-    classify_read_status_without_body
-      slug
-      d.status
-      (detail_or "response body decode failed" d.description)
+    classify_read_body_error slug d.status (detail_or "response body decode failed" d.description)
   | EmptyBodyError d ->
-    classify_read_status_without_body slug d.status (detail_or "empty response body" d.description)
+    classify_read_body_error slug d.status (detail_or "empty response body" d.description)
 
 send_with_client :
   Client none {HttpClientError} -> ClientRequest ->{Async; HttpClientError} RawHttpResponse
