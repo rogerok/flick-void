@@ -53,6 +53,7 @@ type alias ScopeEntry = {
   in_flight : Option ReadVersion
   pending_reload : Bool
   last_error : Option CommentOperationError
+  has_revoked_in_flight : Bool
 }
 
 /// Isolated multi-scope store keyed by `ThreadScope = (SessionId, ArticleSlug)`.
@@ -89,6 +90,7 @@ let initial_entry thread_scope = {
   in_flight = None
   pending_reload = false
   last_error = None
+  has_revoked_in_flight = false
 }
 
 lookup_entry : ThreadScope -> ThreadStore -> Option ScopeEntry
@@ -290,11 +292,34 @@ let request_fresh_snapshot thread_scope store =
   | Some _ -> commit_entry store ({ ...bumped; pending_reload = true }, [])
   | None -> commit_entry store (start_fetch bumped)
 
-/// Drops every cached `ThreadScope` belonging to `session` (e.g., on logout)
-/// while preserving all other sessions.
+evict_entry : SessionId -> ScopeEntry -> Option ScopeEntry
+let evict_entry session entry =
+  if entry.thread_scope.session != session then
+    Some entry
+  else
+    match entry.in_flight with
+    | Some _ ->
+      Some {
+        thread_scope = entry.thread_scope
+        snapshot = Cold
+        read_version = next_read_version entry.read_version
+        in_flight = None
+        pending_reload = false
+        last_error = None
+        has_revoked_in_flight = true
+      }
+    | None ->
+      if entry.has_revoked_in_flight then
+        Some { ...entry; snapshot = Cold; pending_reload = false; last_error = None }
+      else
+        None
+
+/// Drops cached `ThreadScope` state belonging to `session` (e.g., on logout)
+/// while preserving other sessions and advancing `ReadVersion` if a fetch was
+/// in flight so late pre-logout responses cannot be accepted after re-login.
 evict_session : SessionId -> ThreadStore -> ThreadStore
 let evict_session session (ThreadStore entries) =
-  ThreadStore (List.filter (_.thread_scope.session != session) entries)
+  ThreadStore (List.filter_map (evict_entry session) entries)
 
 /// Projects the read-only state view of one `ThreadScope`.
 scope_view : ThreadScope -> ThreadStore -> ThreadView

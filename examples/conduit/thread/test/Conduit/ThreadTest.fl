@@ -233,6 +233,53 @@ suite "Conduit.Thread: scope isolation and session switching (T09)" {
     )
   }
 
+  test "evict_session while fetch is in flight advances ReadVersion and rejects stale replies after re-login" {
+    with_session "alice" (fun alice ->
+      with_scope alice "relogin-post" (fun ts ->
+        let c_stale = make_comment 1 "alice" "Pre-logout stale comment"
+        let c_fresh = make_comment 2 "alice" "Fresh post-login comment"
+
+        let t_req1 = update (SnapshotRequested ts) empty_store
+        expect t_req1.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+
+        let evicted = evict_session alice (evict_session alice t_req1.store)
+        expect (snapshot_for ts evicted) |> to.equal Cold
+        expect (scope_view ts evicted).is_loading |> to.equal false
+        expect (scope_view ts evicted).read_version |> to.equal v1
+
+        let t_req2 = update (SnapshotRequested ts) evicted
+        expect t_req2.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
+
+        let t_old_loaded =
+          step
+            (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c_stale] })
+            t_req2
+        expect t_old_loaded.effects |> to.equal []
+        expect (snapshot_for ts t_old_loaded.store) |> to.equal Cold
+        expect (scope_view ts t_old_loaded.store).is_loading |> to.be_true
+
+        let t_old_failed =
+          step
+            (SnapshotLoadFailed {
+              thread_scope = ts
+              read_version = v0
+              cause = TransportFailure "old aborted"
+            })
+            t_old_loaded
+        expect (scope_view ts t_old_failed.store).last_error |> to.equal None
+        expect (scope_view ts t_old_failed.store).is_loading |> to.be_true
+
+        let t_fresh_loaded =
+          step
+            (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c_fresh] })
+            t_old_failed
+        expect t_fresh_loaded.effects |> to.equal []
+        expect (snapshot_for ts t_fresh_loaded.store) |> to.equal (Warm [c_fresh])
+        expect (scope_view ts t_fresh_loaded.store).is_loading |> to.equal false
+      )
+    )
+  }
+
   test "maintains order-independent Eq and Show across insertion and update history" {
     with_session "alice" (fun alice ->
       with_scope Anonymous "z-post" (fun s_anon ->
