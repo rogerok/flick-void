@@ -1,15 +1,154 @@
-/// Scaffold smoke test for `examples/conduit/binding` (`S2`).
+/// Tests for `Conduit.Binding` (`S2`): covers `T01`–`T04`, whitespace preservation,
+/// exact `"body"` key matching, and independent RealWorld reference JSON fixtures.
 module Conduit.BindingTest
 
 import Test exposing (expect, to)
-import Conduit.Binding exposing (encode_comment, parse_comment, validated_comment_text)
+import Conduit.Binding exposing (
+  comment_binding,
+  encode_comment,
+  extract_comment,
+  map_error_body,
+  parse_comment,
+  validated_comment_text,
+)
+import Conduit.Comment exposing (CommentOperationError(..), CommentField(..), empty_comment_draft)
+import Conduit.Model exposing (
+  Comment,
+  decode_comment_body_json,
+  decode_error_body_json,
+  encode_new_comment_json,
+)
+import Void.Submit.Contract exposing (AfterSuccess(..), FailureKind(..), field_error)
 
-suite "Conduit.Binding scaffold" {
-  test "wraps valid comment and encodes RealWorld envelope" {
-    match parse_comment { body = "First comment" } with
-    | Ok valid ->
-      expect (validated_comment_text valid) |> to.equal "First comment"
-      expect (encode_comment valid) |> to.equal { comment = { body = Some "First comment" } }
+sample_comment : Comment
+let sample_comment = {
+  id = 42
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  body = "Первый"
+  author = { username = "alice"; bio = None; image = None; following = false }
+}
+
+is_clear_if_unchanged : AfterSuccess Comment { body : String } -> Bool
+let is_clear_if_unchanged policy =
+  match policy with
+  | ClearIfUnchanged -> true
+  | _ -> false
+
+suite "T01: comment draft validation" {
+  test.each ["", "   ", "\t", "\n", " \t\r\n "] "rejects blank draft {0}" (raw) {
+    let draft = { body = raw }
+    expect (parse_comment draft) |> to.equal (Err [field_error Body "can't be blank"])
+    expect draft.body |> to.equal raw
+  }
+
+  test "preserves raw text with surrounding whitespace when non-blank" {
+    let raw = "  First comment\n  "
+    match parse_comment { body = raw } with
+    | Ok valid -> expect (validated_comment_text valid) |> to.equal raw
     | Err _ -> expect false |> to.be_true
+  }
+
+  test "exposes comment_binding wired with empty draft and ClearIfUnchanged" {
+    expect comment_binding.initial |> to.equal empty_comment_draft
+    expect (is_clear_if_unchanged comment_binding.after_success) |> to.be_true
+    expect (comment_binding.validate { body = "   " }) |> to.equal
+      (Err [field_error Body "can't be blank"])
+  }
+}
+
+suite "T02: encoding against independent RealWorld JSON" {
+  test "encodes Cyrillic comment into exact independent JSON fixture" {
+    match comment_binding.validate { body = "Первый" } with
+    | Ok valid ->
+      let envelope = comment_binding.encode valid
+      expect envelope |> to.equal { comment = { body = Some "Первый" } }
+      expect (encode_new_comment_json envelope) |> to.equal
+        (Ok "{\"comment\":{\"body\":\"Первый\"}}")
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "encodes preserved whitespace and special characters verbatim" {
+    match parse_comment { body = "  line 1\n\"quoted\"  " } with
+    | Ok valid ->
+      let json_result = encode_new_comment_json (encode_comment valid)
+      expect json_result |> to.equal (Ok "{\"comment\":{\"body\":\"  line 1\\n\\\"quoted\\\"  \"}}")
+    | Err _ -> expect false |> to.be_true
+  }
+}
+
+suite "T03: extracting server Comment from CommentBody" {
+  test "extracts server comment decoded from independent RealWorld JSON fixture" {
+    let wire =
+      "{\"comment\":{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"Первый\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}}"
+    match decode_comment_body_json wire with
+    | Ok envelope ->
+      expect (extract_comment envelope) |> to.equal sample_comment
+      expect (comment_binding.extract envelope) |> to.equal sample_comment
+    | Err _ -> expect false |> to.be_true
+  }
+}
+
+suite "T04: RealWorld 422 error mapping" {
+  test "maps single body error from independent RealWorld JSON fixture" {
+    let wire = "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+    match decode_error_body_json wire with
+    | Ok error_body ->
+      expect (map_error_body error_body) |> to.equal
+        (ValidationRejected {
+          field_errors = [field_error Body "can't be blank"]
+          operation_error = None
+        })
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "maps mixed body and unknown errors without dropping unknown entries" {
+    let wire = "{\"errors\":{\"article\":[\"not found\"],\"body\":[\"can't be blank\",\"is too short\"],\"Body\":[\"wrong case\"]}}"
+    match decode_error_body_json wire with
+    | Ok error_body ->
+      expect (map_error_body error_body) |> to.equal
+        (ValidationRejected {
+          field_errors = [field_error Body "can't be blank", field_error Body "is too short"]
+          operation_error =
+            Some (UnmappedValidation [("article", ["not found"]), ("Body", ["wrong case"])])
+        })
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "preserves duplicate body entries and whitespace messages in order" {
+    let error_body = {
+      errors = [
+        ("body", ["first"]),
+        (" body ", ["leading space key"]),
+        ("body", ["   ", "last"]),
+      ]
+    }
+    expect (map_error_body error_body) |> to.equal
+      (ValidationRejected {
+        field_errors = [
+          field_error Body "first",
+          field_error Body "   ",
+          field_error Body "last",
+        ]
+        operation_error = Some (UnmappedValidation [(" body ", ["leading space key"])])
+      })
+  }
+
+  test "moves empty body message list to UnmappedValidation" {
+    expect (map_error_body { errors = [("body", [])] }) |> to.equal
+      (OperationRejected (UnmappedValidation [("body", [])]))
+    expect (map_error_body { errors = [("body", []), ("body", ["too short"])] }) |> to.equal
+      (ValidationRejected {
+        field_errors = [field_error Body "too short"]
+        operation_error = Some (UnmappedValidation [("body", [])])
+      })
+  }
+
+  test "returns OperationRejected when no body errors exist" {
+    expect (map_error_body { errors = [("article", ["not found"]), ("body_secret", ["denied"])] })
+      |> to.equal
+      (OperationRejected (UnmappedValidation [("article", ["not found"]), ("body_secret", ["denied"])]))
+    expect (map_error_body { errors = [] }) |> to.equal
+      (OperationRejected (UnmappedValidation []))
   }
 }
