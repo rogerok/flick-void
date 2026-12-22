@@ -48,8 +48,9 @@ foreign module inline """
   function SyncTextarea(props) {
     const {
       value,
-      _voidDraft,
-      _voidApplyWrite,
+      disabled,
+      _voidQueueLimit,
+      _voidNormalize,
       onChange,
       onCompositionStart,
       onCompositionEnd,
@@ -58,22 +59,24 @@ foreign module inline """
     const ref = useRef(null);
     const typedQueueRef = useRef([]);
     const lastPropRef = useRef(value);
-    const specDraftRef = useRef(_voidDraft);
     const composingRef = useRef(false);
+    const pendingExternalSyncRef = useRef(false);
+
+    const queueLimit = typeof _voidQueueLimit === "number" && _voidQueueLimit > 0
+      ? _voidQueueLimit
+      : 64;
 
     const handleChange = (event) => {
       const nextValue = event && event.target ? String(event.target.value ?? "") : "";
-      let accepted = true;
       let expectedValue = nextValue;
-      if (typeof _voidApplyWrite === "function") {
-        const result = _voidApplyWrite(nextValue, specDraftRef.current);
-        specDraftRef.current = result[1];
-        expectedValue = result[0];
+      let accepted = true;
+      if (typeof _voidNormalize === "function") {
+        expectedValue = _voidNormalize(nextValue);
         accepted = expectedValue === nextValue;
       }
       if (accepted) {
         typedQueueRef.current.push(nextValue);
-        if (typedQueueRef.current.length > 64) {
+        if (typedQueueRef.current.length > queueLimit) {
           typedQueueRef.current.shift();
         }
       }
@@ -97,39 +100,63 @@ foreign module inline """
       if (typeof onCompositionEnd === "function") {
         onCompositionEnd(event);
       }
+      if (pendingExternalSyncRef.current && ref.current !== null) {
+        pendingExternalSyncRef.current = false;
+        if (ref.current.value !== lastPropRef.current) {
+          ref.current.value = lastPropRef.current;
+        }
+      }
     };
 
     useLayoutEffect(() => {
+      if (disabled) {
+        composingRef.current = false;
+        pendingExternalSyncRef.current = false;
+        typedQueueRef.current = [];
+        lastPropRef.current = value;
+        if (ref.current !== null && ref.current.value !== value) {
+          ref.current.value = value;
+        }
+        return;
+      }
       const queue = typedQueueRef.current;
       const idx = queue.indexOf(value);
       if (idx !== -1) {
-        const remaining = queue.slice(idx + 1);
-        typedQueueRef.current = remaining;
+        typedQueueRef.current = queue.slice(idx + 1);
         lastPropRef.current = value;
-        if (remaining.length === 0) {
-          specDraftRef.current = _voidDraft;
-        }
+        pendingExternalSyncRef.current = false;
         return;
       }
       if (lastPropRef.current !== value) {
         lastPropRef.current = value;
         typedQueueRef.current = [];
-        specDraftRef.current = _voidDraft;
-        if (!composingRef.current && ref.current !== null && ref.current.value !== value) {
-          ref.current.value = value;
+        if (composingRef.current) {
+          pendingExternalSyncRef.current = true;
+        } else {
+          pendingExternalSyncRef.current = false;
+          if (ref.current !== null && ref.current.value !== value) {
+            ref.current.value = value;
+          }
         }
         return;
       }
       if (typedQueueRef.current.length === 0) {
-        specDraftRef.current = _voidDraft;
-        if (!composingRef.current && ref.current !== null && ref.current.value !== value) {
-          ref.current.value = value;
+        if (composingRef.current) {
+          if (ref.current !== null && ref.current.value !== value) {
+            pendingExternalSyncRef.current = true;
+          }
+        } else {
+          pendingExternalSyncRef.current = false;
+          if (ref.current !== null && ref.current.value !== value) {
+            ref.current.value = value;
+          }
         }
       }
     });
 
     return createElement("textarea", {
       ...rest,
+      disabled,
       ref,
       defaultValue: value,
       onChange: handleChange,
@@ -142,11 +169,12 @@ foreign module inline """
 type alias SyncTextareaMeta = {
   disabled : Bool
   value : String
+  queue_limit : Int
 }
 
-upgrade_textarea : SyncTextareaMeta -> draft -> (String -> draft -> (String, draft)) -> Ui^c -> Ui^c
+upgrade_textarea : SyncTextareaMeta -> (String -> String) -> Ui^c -> Ui^c
 foreign pure upgrade_textarea from inline """
-  (meta, draft, applyWrite, node) => {
+  (meta, normalizeText, node) => {
     if (!node || node.kind !== "element") return node;
     const { defaultValue: _drop, ...rest } = node.attrs || {};
     return Object.freeze({
@@ -156,8 +184,8 @@ foreign pure upgrade_textarea from inline """
         ...rest,
         value: meta.value,
         disabled: meta.disabled,
-        _voidDraft: draft,
-        _voidApplyWrite: applyWrite,
+        _voidQueueLimit: meta.queue_limit,
+        _voidNormalize: normalizeText,
       }),
     });
   }
@@ -243,6 +271,9 @@ let default_comment_labels = {
 
 /// Domain adapter describing how a single-input form reads/writes `draft` and
 /// formats general operation errors without coupling `Void.Submit.Ui` to `Conduit.*`.
+/// `write_text` receives the full input string and should replace the field
+/// deterministically from the input value rather than accumulating deltas across
+/// batched `onChange` events before the next render.
 type alias FormConfig draft field op_err = {
   primary_field : field
   is_primary_field : field -> Bool
@@ -255,7 +286,9 @@ type alias FormConfig draft field op_err = {
   classes : FormClasses
 }
 
-/// Builds a `FormConfig` with `default_comment_labels` and `default_form_classes`.
+/// Builds a `FormConfig` with `field_id = "comment-body"`,
+/// `field_name = "comment"`, `default_comment_labels`, and `default_form_classes`.
+/// Override `field_id` / `field_name` on the returned record for other forms.
 form_config :
   Eq field =>
   field ->
@@ -308,8 +341,12 @@ let run_input_dispatch payload snap =
 run_msg_dispatch : MsgDispatch scope_key draft output field op_err ->{Atom.Write} Unit
 let run_msg_dispatch payload = payload.on_msg payload.msg
 
+input_queue_limit : Int
+let input_queue_limit = 64
+
 input_action : Action.Action (InputDispatch scope_key draft output field op_err, Ui.InputSnapshot)
-let input_action = Action.queue 64 (fun (payload, snap) -> task { run_input_dispatch payload snap })
+let input_action =
+  Action.queue input_queue_limit (fun (payload, snap) -> task { run_input_dispatch payload snap })
 
 form_submit_action : Action.Action (MsgDispatch scope_key draft output field op_err, Unit)
 let form_submit_action = Action.exhaust (fun (payload, ()) -> task { run_msg_dispatch payload })
@@ -447,13 +484,11 @@ let render_textarea_field props error_id has_field_error =
         aria_invalid = Some has_field_error
       }
       base_textarea
-  let apply_write = fun next_text current_draft ->
-    let next_draft = config.write_text next_text current_draft
-    (config.read_text next_draft, next_draft)
+  let normalize_text = fun next_text ->
+    config.read_text (config.write_text next_text props.view.draft)
   upgrade_textarea
-    { disabled = props.view.is_input_locked; value = text_value }
-    props.view.draft
-    apply_write
+    { disabled = props.view.is_input_locked; value = text_value; queue_limit = input_queue_limit }
+    normalize_text
     hosted
 
 /// Renders the accessible form, field/operation error separation, submit
