@@ -1,9 +1,26 @@
 /// Pure validation and slug unit tests for `examples/conduit/server`.
 module Conduit.Server.CoreTest
 
+import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems)
+import Conduit.Server.Articles as Articles
+import Conduit.Server.Comments as Comments
+import Conduit.Server.People exposing (Account)
+import Conduit.Server.Publishing as Publishing exposing (DenyReason(..))
 import Conduit.Server.Slug as Slug
 import Conduit.Server.Validate as Validate
 import Test exposing (expect, to)
+import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
+
+type AdapterOutcome a = GotPermitted a | GotNotFound Problems | GotForbidden Problems
+  deriving Eq, Show
+
+eval_require_access : String -> String -> Access a DenyReason ->{} AdapterOutcome a
+let eval_require_access parent_name resource_name access =
+  try
+    GotPermitted (Policy.permitted (Publishing.require_access parent_name resource_name access))
+  with
+  | NotFound p -> GotNotFound p
+  | Forbidden p -> GotForbidden p
 
 problems :
   { username : Option String; email : Option String; password : Option String } ->
@@ -47,5 +64,108 @@ suite "Conduit.Server core validation and slugs" {
       |> to.equal ["dragons", "training"]
     expect (Slug.base "How to train your Dragon?!") |> to.equal "how-to-train-your-dragon"
     expect (Slug.base "!!!") |> to.equal "article"
+  }
+}
+
+author_account : Account
+let author_account = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = None
+  image = None
+  password_hash = ""
+}
+
+other_account : Account
+let other_account = {
+  id = 20n
+  username = "bob"
+  email = "bob@example.com"
+  bio = None
+  image = None
+  password_hash = ""
+}
+
+sample_article : Articles.Row
+let sample_article = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  body = "Body"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = 10n
+  username = "alice"
+  bio = None
+  image = None
+  favorites = 0n
+  favorited = 0n
+  following = 0n
+}
+
+sample_comment : Comments.Row
+let sample_comment = {
+  id = 200n
+  body = "Nice"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = 10n
+  username = "alice"
+  bio = None
+  image = None
+  following = 0n
+}
+
+suite "Conduit.Server policy adapter" {
+  test "article and comment policies authorize owners and deny non-owners" {
+    match Policy.authorize Publishing.article_owner_policy author_account (Some sample_article) with
+    | Granted permit -> expect (Policy.permitted permit).id |> to.equal 100n
+    | Denied _ -> Test.check (Test.is_true "expected Granted for article owner" false)
+    | Missing _ -> Test.check (Test.is_true "expected Granted for article owner" false)
+
+    expect (Policy.authorize Publishing.article_owner_policy other_account (Some sample_article))
+      |> to.equal (Denied ArticleForbidden)
+
+    expect
+      (Policy.authorize_scoped
+        Publishing.comment_owner_policy
+        other_account
+        (ScopedFound sample_comment))
+      |> to.equal (Denied CommentForbidden)
+  }
+
+  test "require_access maps missing parent/resource to NotFound, denied to Forbidden, and granted to resource" {
+    let parent_missing =
+      Policy.authorize_scoped Publishing.comment_owner_policy other_account ParentMissing
+    expect (eval_require_access "article" "comment" parent_missing)
+      |> to.equal (GotNotFound (Problem.problem "article" "not found"))
+
+    let comment_missing =
+      Policy.authorize_scoped Publishing.comment_owner_policy other_account ResourceMissing
+    expect (eval_require_access "article" "comment" comment_missing)
+      |> to.equal (GotNotFound (Problem.problem "comment" "not found"))
+
+    let denied_article =
+      Policy.authorize Publishing.article_owner_policy other_account (Some sample_article)
+    expect (eval_require_access "article" "article" denied_article)
+      |> to.equal (GotForbidden (Problem.problem "article" "forbidden"))
+
+    let denied_comment =
+      Policy.authorize_scoped
+        Publishing.comment_owner_policy
+        other_account
+        (ScopedFound sample_comment)
+    expect (eval_require_access "article" "comment" denied_comment)
+      |> to.equal (GotForbidden (Problem.problem "comment" "forbidden"))
+
+    let granted_comment =
+      Policy.authorize_scoped
+        Publishing.comment_owner_policy
+        author_account
+        (ScopedFound sample_comment)
+    expect (eval_require_access "article" "comment" granted_comment)
+      |> to.equal (GotPermitted sample_comment)
   }
 }
