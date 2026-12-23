@@ -1,4 +1,4 @@
-/// Conduit comment HTTP transport (`S3`, pinned to `s0-v1`).
+/// Conduit comment HTTP transport (`S3`, pinned to `s0-v2`).
 ///
 /// Separates pure request building and raw HTTP status classification from the
 /// thin `Http.Client` executor (`ADR-0002`). Never mutates draft or collection
@@ -25,10 +25,11 @@
 ///   `RawHttpResponse` provides the deterministic VM/Go/JS test seam for raw
 ///   status classification. Live loopback checks against `Http.Server` belong
 ///   to `S6` (`Http.Server` is unavailable on browser JS targets).
-/// - On Flick `0.4.0` VM, `Conduit.Transport` itself builds (`flick build --target vm`),
-///   but `Conduit.TransportTest` fails VM lowering (`FLICK-P012`) because
-///   `flick:http/HttpClientRequest.flickHeaders` (used by `Http.ClientRequest.headers`
-///   and `Show ClientRequest` assertions) is not yet lowered by the VM backend.
+/// - On Flick `0.4.0` VM, `Conduit.Transport` itself builds and all pure
+///   classification / URL / redaction tests run on VM, while tests inspecting
+///   `Http.ClientRequest.headers` / `Show ClientRequest` run under
+///   `@when "go || js"` (`Conduit.TransportHttpTest`) because VM lowering does
+///   not yet support `flick:http/HttpClientRequest.flickHeaders` (`FLICK-P012`).
 module Conduit.Transport exposing (
   pinned_contract_version,
   has_response_status,
@@ -39,26 +40,38 @@ module Conduit.Transport exposing (
   RawHttpResponse,
   WriteCommand,
   ReloadCommand,
+  FetchCommand,
+  DeleteCommand,
   ReloadResult,
   to_reload_completed,
   comments_url,
+  comment_url,
   build_add_comment_request,
   build_list_comments_request,
+  build_delete_comment_request,
   classify_write_response,
   classify_write_error,
   classify_read_response,
   classify_read_error,
+  classify_delete_response,
+  classify_delete_error,
   execute_write_with,
   execute_reload_with,
+  execute_fetch_with,
+  execute_delete_with,
   execute_write,
   execute_reload,
+  execute_fetch,
+  execute_delete,
 )
 
 import Conduit.Comment exposing (
   ArticleSlug,
   CommentDraft,
   CommentField,
+  CommentId,
   CommentOperationError(..),
+  comment_item_path,
   comments_path,
   resolve_api_url,
 )
@@ -72,7 +85,7 @@ import Conduit.Model exposing (
   decode_error_body_json,
   encode_new_comment_json,
 )
-import Conduit.ThreadContract exposing (ThreadScope)
+import Conduit.ThreadContract exposing (ReadVersion, ThreadEvent(..), ThreadScope)
 import Http.Client exposing (Client)
 import Http.ClientError exposing (ClientErrorReason(..), HttpClientError(..))
 import Http.ClientRequest exposing (ClientRequest)
@@ -140,6 +153,18 @@ type alias ReloadCommand = {
   scope_key : ThreadScope
 }
 
+/// Input payload matching `Conduit.ThreadContract.FetchThread` for standalone thread reads.
+type alias FetchCommand = {
+  thread_scope : ThreadScope
+  read_version : ReadVersion
+}
+
+/// Input payload for deleting a single comment (`DELETE /api/articles/{slug}/comments/{id}`).
+type alias DeleteCommand = {
+  thread_scope : ThreadScope
+  comment_id : CommentId
+}
+
 /// Correlated outcome of `GET /api/articles/{slug}/comments`.
 /// Feeds both `S1` (`to_reload_completed`) and `S5` (`SnapshotLoaded` / `SnapshotLoadFailed`).
 type alias ReloadResult = {
@@ -160,6 +185,10 @@ let to_reload_completed reload =
 /// Resolves the comments endpoint URL without doubling a trailing `/api` prefix.
 comments_url : String -> ArticleSlug -> String
 let comments_url base_url slug = resolve_api_url base_url (comments_path slug)
+
+/// Resolves a single comment endpoint URL without doubling a trailing `/api` prefix.
+comment_url : String -> ArticleSlug -> CommentId -> String
+let comment_url base_url slug id = resolve_api_url base_url (comment_item_path slug id)
 
 session_token : SessionId -> Option (Redacted String) -> Option (Redacted String)
 let session_token session auth_token =
@@ -206,6 +235,17 @@ let build_list_comments_request base_url slug auth_token =
   let url = comments_url base_url slug
   let base_req = Http.ClientRequest.get url |> Http.ClientRequest.accept_json
   apply_auth auth_token base_req
+
+/// Builds the `DELETE /api/articles/{slug}/comments/{id}` request.
+build_delete_comment_request :
+  String -> ArticleSlug -> CommentId -> Option (Redacted String) ->{} ClientRequest
+let build_delete_comment_request base_url slug id auth_token =
+  let url = comment_url base_url slug id
+  let base_req = Http.ClientRequest.delete url |> Http.ClientRequest.accept_json
+  apply_auth auth_token base_req
+
+is_success_status : Int -> Bool
+let is_success_status status = status >= 200 && status < 300
 
 is_server_error : Int -> Bool
 let is_server_error status = status >= 500 && status < 600
@@ -429,6 +469,28 @@ let classify_read_error slug (HttpClientError reason) =
   | EmptyBodyError d ->
     classify_read_body_error slug d.status (detail_or "empty response body" d.description)
 
+/// Classifies a raw HTTP response to `DELETE /api/articles/{slug}/comments/{id}`.
+/// Accepts any `2xx` status (`204`, `200`, etc.) per RFC 9110 and RealWorld specs.
+classify_delete_response : ArticleSlug -> RawHttpResponse -> Result CommentOperationError Unit
+let classify_delete_response slug response =
+  if is_success_status response.status then
+    Ok ()
+  else if response.status == 422 then
+    match decode_error_body_json response.body with
+    | Ok decoded -> Err (UnmappedValidation decoded.errors)
+    | Err _ -> Err (ResponseDecodeFailure "invalid 422 error payload")
+  else
+    let detail =
+      if is_server_error response.status then
+        "server error while deleting comment"
+      else
+        "unexpected status while deleting comment"
+    Err (classify_read_status_without_body slug response.status detail)
+
+/// Classifies an `HttpClientError` from `DELETE /api/articles/{slug}/comments/{id}`.
+classify_delete_error : ArticleSlug -> HttpClientError -> CommentOperationError
+let classify_delete_error slug failure = classify_read_error slug failure
+
 send_with_client :
   Client none {HttpClientError} -> ClientRequest ->{Async; HttpClientError} RawHttpResponse
 let send_with_client client req =
@@ -480,6 +542,55 @@ let execute_reload_with config send auth_token cmd =
     | Err err -> Err (sanitize_op_error effective_token err)
   { attempt = cmd.attempt; scope_key = cmd.scope_key; result = result }
 
+/// Executes one `GET /api/articles/{slug}/comments` command for `ThreadStore`,
+/// returning `SnapshotLoaded` or `SnapshotLoadFailed` correlated to `read_version`.
+/// When `thread_scope.session` is `Anonymous`, `auth_token` is always ignored.
+execute_fetch_with :
+  TransportConfig ->
+  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  Option (Redacted String) ->
+  FetchCommand ->{Async}
+  ThreadEvent
+let execute_fetch_with config send auth_token cmd =
+  let slug = cmd.thread_scope.article
+  let effective_token = session_token cmd.thread_scope.session auth_token
+  let req = build_list_comments_request config.base_url slug effective_token
+  let raw_result =
+    try classify_read_response slug (send req) with
+    | HttpClientError reason -> Err (classify_read_error slug (HttpClientError reason))
+  match raw_result with
+  | Ok comments ->
+    SnapshotLoaded {
+      thread_scope = cmd.thread_scope
+      read_version = cmd.read_version
+      comments = comments
+    }
+  | Err err ->
+    SnapshotLoadFailed {
+      thread_scope = cmd.thread_scope
+      read_version = cmd.read_version
+      cause = sanitize_op_error effective_token err
+    }
+
+/// Executes one `DELETE /api/articles/{slug}/comments/{id}` command via `send`.
+/// When `thread_scope.session` is `Anonymous`, `auth_token` is always ignored.
+execute_delete_with :
+  TransportConfig ->
+  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  Option (Redacted String) ->
+  DeleteCommand ->{Async}
+  Result CommentOperationError Unit
+let execute_delete_with config send auth_token cmd =
+  let slug = cmd.thread_scope.article
+  let effective_token = session_token cmd.thread_scope.session auth_token
+  let req = build_delete_comment_request config.base_url slug cmd.comment_id effective_token
+  let raw_result =
+    try classify_delete_response slug (send req) with
+    | HttpClientError reason -> Err (classify_delete_error slug (HttpClientError reason))
+  match raw_result with
+  | Ok () -> Ok ()
+  | Err err -> Err (sanitize_op_error effective_token err)
+
 /// Executes one `POST /api/articles/{slug}/comments` command over `Http.Client`.
 execute_write :
   TransportConfig ->
@@ -499,3 +610,23 @@ execute_reload :
   ReloadResult
 let execute_reload config client auth_token cmd =
   execute_reload_with config (send_with_client client) auth_token cmd
+
+/// Executes one `FetchThread` command over `Http.Client` for `Conduit.Thread`.
+execute_fetch :
+  TransportConfig ->
+  Client none {HttpClientError} ->
+  Option (Redacted String) ->
+  FetchCommand ->{Async}
+  ThreadEvent
+let execute_fetch config client auth_token cmd =
+  execute_fetch_with config (send_with_client client) auth_token cmd
+
+/// Executes one `DELETE /api/articles/{slug}/comments/{id}` command over `Http.Client`.
+execute_delete :
+  TransportConfig ->
+  Client none {HttpClientError} ->
+  Option (Redacted String) ->
+  DeleteCommand ->{Async}
+  Result CommentOperationError Unit
+let execute_delete config client auth_token cmd =
+  execute_delete_with config (send_with_client client) auth_token cmd

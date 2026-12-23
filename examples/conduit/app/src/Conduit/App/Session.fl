@@ -1,0 +1,154 @@
+/// Browser session boundary for the Conduit SPA (`VOID-04`).
+/// Stores RealWorld's `jwtToken` strictly inside `Atom.stored "jwtToken"`,
+/// exposes `Option (Redacted String)` only at the HTTP transport edge, and keys
+/// reactive queries strictly by non-secret `epoch : Int` and `SessionId` (`ViewerKey`).
+@when "js"
+module Conduit.App.Session exposing (..)
+
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (User)
+import Conduit.Input exposing (Credentials)
+import Conduit.Problem exposing (Problems, Unauthorized(..))
+import HttpApi
+import Redacted
+import Void.Submit.Identity exposing (SessionId(..), parse_viewer_key)
+
+/// High-level browser authentication state.
+type AuthState = AuthLoading | AuthAuthenticated User | AuthUnauthenticated | AuthUnavailable
+  deriving Eq, Show
+
+/// Browser token persisted under RealWorld's `jwtToken` localStorage key.
+token : Atom.Writable (Option String)
+let token = Atom.on_server None (Atom.stored "jwtToken")
+
+/// Non-secret monotonic epoch incremented whenever authentication state changes.
+epoch : Atom.Writable Int
+let epoch = Atom.make 0
+
+/// Reactive authentication state updated by `sync_auth_state` in `Main.shell`.
+auth_state : Atom.Writable AuthState
+let auth_state = Atom.make AuthLoading
+
+read_local_storage_token : Unit ->{} Option String
+foreign pure read_local_storage_token from inline """
+  () => {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return null;
+      const raw = window.localStorage.getItem("jwtToken");
+      if (typeof raw !== "string" || raw.trim().length === 0) return null;
+      return raw;
+    } catch {
+      return null;
+    }
+  }
+"""
+  nullable
+
+/// Reads the current browser auth token wrapped in `Redacted String` for transport adapters.
+read_redacted_token : Unit ->{} Option (Redacted String)
+let read_redacted_token () =
+  match read_local_storage_token () with
+  | Some raw -> Some (Redacted.make raw)
+  | None -> None
+
+/// Updates stored credentials and advances the non-secret session epoch.
+set_token : Option String ->{Atom.Write} Unit
+let set_token next_token =
+  Atom.set token next_token
+  Atom.update epoch (+ 1)
+
+/// Builds the `Authorization` header record from an optional redacted token.
+credentials_of : Option (Redacted String) ->{} Credentials
+let credentials_of secret =
+  let auth =
+    match secret with
+    | Some s -> Some ("Token " ++ Redacted.reveal s)
+    | None -> None
+  { authorization = auth }
+
+/// Builds request credentials from the current browser token at the HTTP edge.
+current_credentials : Unit ->{} Credentials
+let current_credentials () = credentials_of (read_redacted_token ())
+
+/// Request carrying only optional credentials.
+asking : Option (Redacted String) ->{} HttpApi.Request Unit Unit Credentials Unit
+let asking secret = { path = (); query = (); headers = credentials_of secret; payload = () }
+
+/// Request carrying credentials, path parameters, and payload.
+at : Option (Redacted String) -> p -> b ->{} HttpApi.Request p Unit Credentials b
+let at secret path payload = {
+  path = path
+  query = ()
+  headers = credentials_of secret
+  payload = payload
+}
+
+/// Calls a typed Conduit `HttpApi` endpoint on the current origin under `/api`.
+call :
+  HttpApi.Request p q h b ->
+  HttpApi.Endpoint l (HttpApi.Request p q h b ->{r; e} s) ->{Async; HttpApi.ClientError | e}
+  s
+let call = (HttpApi.call "/api" _2 _1)
+
+/// Refreshes `auth_state` from `/api/user` whenever `token` changes.
+/// Clears invalid `401`/`403` tokens and bumps non-secret `epoch`.
+sync_auth_state : Option String ->{Async, Atom.Write} Unit
+let sync_auth_state maybe_jwt =
+  match maybe_jwt with
+  | None ->
+    Atom.set auth_state AuthUnauthenticated
+    Atom.update epoch (+ 1)
+  | Some raw ->
+    let trimmed = String.trim raw
+    if String.length trimmed == 0 then
+      Atom.set token None
+      Atom.set auth_state AuthUnauthenticated
+      Atom.update epoch (+ 1)
+    else
+      Atom.set auth_state AuthLoading
+      let secret = Some (Redacted.make trimmed)
+      let outcome =
+        try Ok (call (asking secret) Api.Users.endpoints.current_user).user with
+        | Unauthorized _ -> Err 401
+        | HttpApi.ClientError e -> Err e.status
+      match outcome with
+      | Ok me ->
+        Atom.set auth_state (AuthAuthenticated me)
+        Atom.update epoch (+ 1)
+      | Err status ->
+        if status == 401 || status == 403 then
+          Atom.set token None
+          Atom.set auth_state AuthUnauthenticated
+          Atom.update epoch (+ 1)
+        else
+          Atom.set auth_state AuthUnavailable
+          Atom.update epoch (+ 1)
+
+/// The signed-in user when authenticated.
+signed_in : Unit ->{Atom.Read} Option User
+let signed_in () =
+  match Atom.value auth_state with
+  | AuthAuthenticated me -> Some me
+  | _ -> None
+
+/// Non-secret `SessionId` derived strictly from `User.username` (`ViewerKey`).
+session_of_user : Option User -> SessionId
+let session_of_user maybe_user =
+  match maybe_user with
+  | None -> Anonymous
+  | Some me ->
+    match parse_viewer_key me.username with
+    | Ok key -> Authenticated key
+    | Err _ -> Anonymous
+
+/// Non-secret `SessionId` for the active reader.
+viewer_session : Unit ->{Atom.Read} SessionId
+let viewer_session () = session_of_user (signed_in ())
+
+/// Formats unexpected HTTP/network errors for non-comment forms with RealWorld wording.
+unreachable : HttpApi.ClientError -> Problems
+let unreachable = fun
+  | HttpApi.ClientError e -> [
+    ("", ["Unable to connect to the server (status \{e.status}): \{e.message}"]),
+  ]

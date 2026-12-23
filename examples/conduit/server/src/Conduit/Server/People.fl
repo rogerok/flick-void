@@ -1,0 +1,108 @@
+/// Users and follow-graph persistence queries.
+module Conduit.Server.People exposing (..)
+
+import Conduit.Server.Db as Db
+import Conduit.Server.Schema exposing (Follows, Users)
+import Database exposing (Database)
+
+type alias Account = Users
+
+type alias NewAccount = { username : String; email : String; password_hash : String }
+
+by_id : BigInt ->{Async, Database} Option Account
+let by_id id =
+  let q = sql {
+    from u in Users
+    where u.id == $id
+    select u
+  }
+  Db.first q
+
+by_email : String ->{Async, Database} Option Account
+let by_email email =
+  let q = sql {
+    from u in Users
+    where u.email == $email
+    select u
+  }
+  Db.first q
+
+by_username : String ->{Async, Database} Option Account
+let by_username username =
+  let q = sql {
+    from u in Users
+    where u.username == $username
+    select u
+  }
+  Db.first q
+
+other : Option BigInt -> Option Account -> Bool
+let other = fun
+  | except, Some account -> Some account.id != except
+  | _, None -> false
+
+taken : Option BigInt -> Option String -> Option String ->{Async, Database} List String
+let taken except username email =
+  let name =
+    match username with
+    | Some n -> by_username n
+    | None -> None
+  let address =
+    match email with
+    | Some e -> by_email e
+    | None -> None
+  (if other except name then ["username"] else [])
+    ++ (if other except address then ["email"] else [])
+
+insert : NewAccount ->{Async, Database} BigInt
+let insert account =
+  let q = sql {
+    insert_into Users
+    values {
+      username = $account.username;
+      email = $account.email;
+      password_hash = $account.password_hash;
+    }
+    returning { id = Users.id }
+  }
+  Db.insert_id q
+
+save : Account ->{Async, Database} Unit
+let save account =
+  let q = sql {
+    update Users
+    set {
+      username = $account.username;
+      email = $account.email;
+      password_hash = $account.password_hash;
+      bio = $account.bio;
+      image = $account.image;
+    }
+    where Users.id == $account.id
+  }
+  Db.run q
+
+follows : Option BigInt -> BigInt ->{Async, Database} Bool
+let follows reader author =
+  let q = sql {
+    from f in Follows
+    where f.follower_id == $reader && f.followed_id == $author
+    select { n = count_all }
+  }
+  Option.map (_.n > 0n) (Db.first q) |> Option.with_default false
+
+follow : BigInt -> BigInt ->{Async, Database} Unit
+let follow reader author =
+  let q = sql {
+    insert_into Follows
+    values { follower_id = $reader; followed_id = $author }
+  }
+  Db.run_once q
+
+unfollow : BigInt -> BigInt ->{Async, Database} Unit
+let unfollow reader author =
+  let q = sql {
+    delete_from Follows
+    where Follows.follower_id == $reader && Follows.followed_id == $author
+  }
+  Db.run q

@@ -1,0 +1,213 @@
+/// Shared Conduit UI chrome, avatars, article previews, tags, pagination, and error list.
+@when "js"
+module Conduit.App.View exposing (..)
+
+import Action
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (ArticleBody, ArticlePreview, User)
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session
+import Conduit.Input exposing (ArticlePath, Credentials)
+import Conduit.Model exposing (Profile)
+import Conduit.Problem exposing (NotFound(..), Problems, Unauthorized(..))
+import Conduit.Route as Paths
+import HttpApi
+
+classed : String -> Ui -> Ui
+let classed classes node = ui { with_host { ...host; class_name = Some classes } node }
+
+anchor : String -> Page -> List Ui -> Ui
+let anchor classes target children = classed classes (Route.to target children)
+
+avatar : String -> Option String -> Ui
+let avatar classes url = ui {
+  let given = Option.bind safe_url (Option.filter (fun u -> String.trim u != "") url)
+  match Option.or_else (safe_url "/default-avatar.svg") given with
+  | Some src -> image { src = src; alt = ""; class_name = classes }
+  | None -> empty
+}
+
+months : List String
+let months = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+]
+
+date : String -> String
+let date iso =
+  match String.split "-" (String.take_left 10 iso) with
+  | [year, month, day] ->
+    let name = Option.bind (fun m -> List.get (m - 1) months) (Int.parse month)
+    let number = Option.map Int.to_string (Int.parse day)
+    match (name, number) with
+    | (Some m, Some d) -> "\{m} \{d}, \{year}"
+    | _ -> iso
+  | _ -> iso
+
+navbar : Option User -> Ui
+let navbar user = ui {
+  let links =
+    match user with
+    | None -> [
+      anchor "nav-link" Route.home (text "Home"),
+      anchor "nav-link" Login (text "Sign in"),
+      anchor "nav-link" Register (text "Sign up"),
+    ]
+    | Some me -> [
+      anchor "nav-link" Route.home (text "Home"),
+      anchor "nav-link" (Editor None) (icon { class_name = "ion-compose" }) (text " New Article"),
+      anchor "nav-link" Settings (icon { class_name = "ion-gear-a" }) (text " Settings"),
+      anchor
+        "nav-link"
+        (Profile me.username None)
+        (avatar "user-pic" me.image)
+        (text " \{me.username}"),
+    ]
+  nav { class_name = "navbar navbar-light" }
+    div { class_name = "container" }
+      anchor "navbar-brand" Route.home (text "conduit")
+      classed "nav navbar-nav pull-xs-right"
+        list (List.map (fun l -> classed "nav-item" (item l)) links)
+}
+
+page_footer : Ui
+let page_footer = ui {
+  footer { class_name = "" }
+    div { class_name = "container" }
+      anchor "logo-font" Route.home (text "conduit")
+      span { class_name = "attribution" }
+        text " An interactive learning project from Thinkster, powered by Void.Submit in Flick."
+}
+
+problems : Problems -> Ui
+let problems found = ui {
+  let lines =
+    List.flat_map
+      (fun (subject, messages) -> List.map (String.trim "\{subject} \{_}") messages)
+      found
+  if lines == [] then
+    empty
+  else
+    classed "error-messages" (list (List.map (fun l -> item (text l)) lines))
+}
+
+form_problems : Atom.Writable Problems
+let form_problems = Atom.make []
+
+component errors () = ui { problems (Atom.value form_problems) }
+
+tag_list : List String -> Ui
+let tag_list tags = ui {
+  classed
+    "tag-list"
+    list (List.map (fun t -> classed "tag-default tag-pill tag-outline" (item (text t))) tags)
+}
+
+meta : Profile -> String -> List Ui -> Ui
+let meta author created more = ui {
+  let profile = Profile author.username None
+  div
+    { class_name = "article-meta" }
+    ([
+      anchor "" profile (avatar "" author.image),
+      div
+        { class_name = "info" }
+        (anchor "author" profile (text author.username))
+        (span { class_name = "date" } (text (date created))),
+    ]
+      ++ more)
+}
+
+toggle :
+  Bool ->
+  HttpApi.Request ArticlePath Unit Credentials Unit ->{Async; HttpApi.ClientError, Unauthorized, NotFound}
+  ArticleBody
+let toggle favorited request =
+  if favorited then
+    Session.call request Api.Articles.endpoints.unfavorite
+  else
+    Session.call request Api.Articles.endpoints.favorite
+
+favorite : Action.Action (ArticlePreview, Ui.ClickSnapshot)
+let favorite =
+  Action.exhaust (fun (article, _) -> task {
+    let jwt = Session.read_redacted_token ()
+    match (jwt, Paths.Slug.parse article.slug) with
+    | (Some _, Ok slug) ->
+      let request = Session.at jwt { slug = slug } ()
+      try ignore (Atom.mutation ["articles"] (toggle article.favorited) request) with
+      | Unauthorized _ -> Atom.set Route.current Login
+      | NotFound _ -> ()
+      | HttpApi.ClientError _ -> ()
+    | _ -> Atom.set Route.current Register
+  })
+
+favorite_button : String -> String -> ArticlePreview -> Ui
+let favorite_button place label article = ui {
+  let style =
+    if article.favorited then "btn btn-sm btn-primary" else "btn btn-sm btn-outline-primary"
+  classed
+    "\{style} \{place}"
+    button { disabled = false; on_click = Action.with favorite article }
+      icon { class_name = "ion-heart" }
+      text " \{label}\{article.favoritesCount}"
+}
+
+component preview (article : ArticlePreview) = ui {
+  div { class_name = "article-preview" }
+    meta article.author article.createdAt (favorite_button "pull-xs-right" "" article)
+    anchor "preview-link" (Article article.slug)
+      heading_at H1 (text article.title)
+      paragraph (text article.description)
+      span { class_name = "" } (text "Read more...")
+      tag_list article.tagList
+}
+
+page_link : Int -> (Int -> Page) -> Int -> Ui
+let page_link current page_of n = ui {
+  let style = if n == current then "page-item active" else "page-item"
+  classed style (item (anchor "page-link" (page_of n) (text (Int.to_string n))))
+}
+
+pagination : Int -> Int -> (Int -> Page) -> Ui
+let pagination count current page_of = ui {
+  let pages = (count + 9) / 10
+  if pages <= 1 then
+    empty
+  else
+    nav { class_name = "" }
+      classed "pagination" (list (List.map (page_link current page_of) (List.range 1 (pages + 1))))
+}
+
+previews : List ArticlePreview -> Ui
+let previews found = ui { fragment (List.map (fun a -> keyed a.slug (render preview a)) found) }
+
+articles : List ArticlePreview -> Ui
+let articles found = ui {
+  if found == [] then
+    div { class_name = "article-preview empty-feed-message" } (text "No articles are here... yet.")
+  else
+    previews found
+}
+
+followed : List ArticlePreview -> Ui
+let followed found = ui {
+  if found == [] then
+    div { class_name = "article-preview empty-feed-message" }
+      text "Your feed is empty. Follow some authors, or see the "
+      Route.to Route.home (text "Global Feed")
+      text "."
+  else
+    previews found
+}

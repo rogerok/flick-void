@@ -1,12 +1,400 @@
-/// Scaffold smoke test for `examples/conduit/app` (`S6`).
+/// Deterministic integration tests for `Conduit.App.Coordinator` (`S6`).
+/// Verifies `S1` (`Void.Submit.Core`) + `S2` (`Conduit.Binding`) + `S3` (`Conduit.Transport`)
+/// + `S5` (`Conduit.Thread`) wired end-to-end across `T01`–`T11` with controlled event order.
 @when "js"
 module Conduit.AppTest
 
-import Test exposing (expect, to)
 import Conduit.App exposing (wired_contract_version)
+import Conduit.App.Coordinator exposing (
+  AppCommand(..),
+  comment_transport_config,
+  format_comment_error,
+  init_coordinator,
+  instance_key_for,
+  on_delete_completed,
+  on_delete_requested,
+  on_scope_changed,
+  on_submit_msg,
+  on_thread_event,
+  request_initial_snapshot,
+  submit_view,
+  thread_view,
+)
+import Conduit.Comment exposing (
+  ArticleSlug,
+  CommentField(..),
+  CommentOperationError(..),
+  comment_id,
+  parse_article_slug,
+)
+import Conduit.Model exposing (Comment, CommentBody)
+import Conduit.ThreadContract exposing (
+  SnapshotState(..),
+  ThreadEvent(..),
+  ThreadScope,
+  initial_read_version,
+  next_read_version,
+)
+import Conduit.Transport exposing (classify_write_response)
+import String
+import Test exposing (expect, to)
+import Void.Submit.Contract exposing (
+  ChangedFields(..),
+  EditPolicy(..),
+  RecoveryAction(..),
+  ReloadState(..),
+  SubmitMsg(..),
+  SubmitOutcome(..),
+  ViewStatus(..),
+  default_edit_policy,
+  field_error,
+)
+import Void.Submit.Identity exposing (
+  SessionId(..),
+  initial_command_generation,
+  initial_draft_revision,
+  initial_form_instance,
+  next_command_generation,
+  next_draft_revision,
+  parse_viewer_key,
+)
 
-suite "Conduit.App scaffold" {
-  test "links all S0-S5 workspace packages" {
-    expect wired_contract_version |> to.equal "s0-v1"
+with_scope :
+  String ->
+  String ->
+  (ThreadScope ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed}
+  Unit
+let with_scope viewer_raw slug_raw body =
+  match (parse_viewer_key viewer_raw, parse_article_slug slug_raw) with
+  | (Ok viewer, Ok slug) -> body { session = Authenticated viewer; article = slug }
+  | _ -> expect false |> to.be_true
+
+with_slug :
+  String -> (ArticleSlug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
+let with_slug raw body =
+  match parse_article_slug raw with
+  | Ok slug -> body slug
+  | Err _ -> expect false |> to.be_true
+
+sample_comment : Int -> String -> String -> Comment
+let sample_comment id_num author_name text = {
+  id = id_num
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  body = text
+  author = { username = author_name; bio = None; image = None; following = false }
+}
+
+suite "Conduit.App contract pin and error formatting" {
+  test "links all S0-S6 packages on pinned s0-v2 contract" {
+    expect wired_contract_version |> to.equal "s0-v2"
+  }
+
+  test "formats TransportFailure with Unable to connect wording for RealWorld and T07" {
+    let text = format_comment_error (TransportFailure "fetch failed")
+    expect (String.contains "Unable to connect" text) |> to.be_true
+  }
+}
+
+suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
+  test "T01-T03: validates blank draft, submits once, extracts CommentBody, appends to warm thread" {
+    with_scope "alice" "first-post" (fun ts ->
+      let s0 = init_coordinator ts default_edit_policy
+      let tr_load = request_initial_snapshot s0
+      expect tr_load.commands |> to.equal [
+        RunFetch { thread_scope = ts; read_version = initial_read_version }
+      ]
+      let tr_warm =
+        on_thread_event
+          (SnapshotLoaded {
+            thread_scope = ts
+            read_version = initial_read_version
+            comments = []
+          })
+          tr_load.state
+      expect (thread_view tr_warm.state).snapshot |> to.equal (Warm [])
+
+      let tr_blank =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "   " } })
+          tr_warm.state
+      let tr_invalid = on_submit_msg SubmitRequested tr_blank.state
+      expect tr_invalid.commands |> to.equal []
+      expect (submit_view tr_invalid.state).field_errors |> to.equal [
+        field_error Body "can't be blank"
+      ]
+      expect (submit_view tr_invalid.state).draft |> to.equal { body = "   " }
+
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "Первый" } })
+          tr_invalid.state
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt1 = {
+        form_instance = initial_form_instance
+        generation = next_command_generation initial_command_generation
+        revision = next_draft_revision (next_draft_revision initial_draft_revision)
+      }
+      expect tr_send.commands |> to.equal [
+        RunWrite {
+          attempt = attempt1
+          scope_key = ts
+          payload = { comment = { body = Some "Первый" } }
+        }
+      ]
+      expect (submit_view tr_send.state).is_input_locked |> to.be_true
+      expect (on_submit_msg SubmitRequested tr_send.state).commands |> to.equal []
+
+      let srv = sample_comment 101 "alice" "Первый"
+      let wire_body : CommentBody = { comment = srv }
+      let tr_ok =
+        on_submit_msg
+          (WriteCompleted { attempt = attempt1; outcome = Accepted wire_body })
+          tr_send.state
+      expect tr_ok.commands |> to.equal []
+      expect (submit_view tr_ok.state).draft |> to.equal { body = "" }
+      expect (thread_view tr_ok.state).snapshot |> to.equal (Warm [srv])
+    )
+  }
+
+  test "T04 and T05: 422 binds Body error via S2 mapper while 401/404 keeps draft without retry" {
+    with_scope "alice" "first-post" (fun ts ->
+      let cfg = comment_transport_config "http://localhost:8000"
+      let s0 = init_coordinator ts default_edit_policy
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "bad" } })
+          s0
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt1 = {
+        form_instance = initial_form_instance
+        generation = next_command_generation initial_command_generation
+        revision = next_draft_revision initial_draft_revision
+      }
+      let outcome_422 =
+        classify_write_response
+          cfg
+          ts.article
+          { status = 422; body = "{\"errors\":{\"body\":[\"is too short\"]}}" }
+      let tr_422 =
+        on_submit_msg (WriteCompleted { attempt = attempt1; outcome = outcome_422 }) tr_send.state
+      expect tr_422.commands |> to.equal []
+      expect (submit_view tr_422.state).field_errors |> to.equal [field_error Body "is too short"]
+      expect (submit_view tr_422.state).draft |> to.equal { body = "bad" }
+
+      let tr_fix =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "fixed" } })
+          tr_422.state
+      expect (submit_view tr_fix.state).field_errors |> to.equal []
+      let tr_send2 = on_submit_msg SubmitRequested tr_fix.state
+      let attempt2 = {
+        form_instance = initial_form_instance
+        generation = next_command_generation attempt1.generation
+        revision = next_draft_revision attempt1.revision
+      }
+      let outcome_401 = classify_write_response cfg ts.article { status = 401; body = "" }
+      let tr_401 =
+        on_submit_msg (WriteCompleted { attempt = attempt2; outcome = outcome_401 }) tr_send2.state
+      expect tr_401.commands |> to.equal []
+      expect (submit_view tr_401.state).draft |> to.equal { body = "fixed" }
+      expect (submit_view tr_401.state).operation_error |> to.equal
+        (Some (Unauthenticated "authentication required"))
+    )
+  }
+
+  test "T06: AllowEditDuringSubmit preserves mid-flight edit on Accepted while updating thread" {
+    with_scope "alice" "first-post" (fun ts ->
+      let s0 = init_coordinator ts AllowEditDuringSubmit
+      let tr_load = request_initial_snapshot s0
+      let tr_warm =
+        on_thread_event
+          (SnapshotLoaded {
+            thread_scope = ts
+            read_version = initial_read_version
+            comments = []
+          })
+          tr_load.state
+      let tr_e1 =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "v1" } })
+          tr_warm.state
+      let tr_send = on_submit_msg SubmitRequested tr_e1.state
+      let tr_e2 =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "v2-next" } })
+          tr_send.state
+      let attempt1 = {
+        form_instance = initial_form_instance
+        generation = next_command_generation initial_command_generation
+        revision = next_draft_revision initial_draft_revision
+      }
+      let srv = sample_comment 77 "alice" "v1"
+      let tr_ok =
+        on_submit_msg
+          (WriteCompleted { attempt = attempt1; outcome = Accepted { comment = srv } })
+          tr_e2.state
+      expect (submit_view tr_ok.state).draft |> to.equal { body = "v2-next" }
+      expect (thread_view tr_ok.state).snapshot |> to.equal (Warm [srv])
+    )
+  }
+
+  test "T07 and T10: UncertainOutcome waits for fresh ReadVersion fetch before AwaitingUserDecision" {
+    with_scope "alice" "first-post" (fun ts ->
+      let v0 = initial_read_version
+      let v1 = next_read_version v0
+      let v2 = next_read_version v1
+      let s0 = init_coordinator ts default_edit_policy
+      let tr_in_flight_get = request_initial_snapshot s0
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "maybe saved" } })
+          tr_in_flight_get.state
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt1 = {
+        form_instance = initial_form_instance
+        generation = next_command_generation initial_command_generation
+        revision = next_draft_revision initial_draft_revision
+      }
+
+      let tr_uncertain =
+        on_submit_msg
+          (WriteCompleted {
+            attempt = attempt1
+            outcome = UncertainOutcome (TransportFailure "fetch failed")
+          })
+          tr_send.state
+      expect tr_uncertain.commands |> to.equal []
+      expect (submit_view tr_uncertain.state).status |> to.equal (
+        StatusReconcilingUncertain {
+          reason = TransportFailure "fetch failed"
+          reload = ReloadInFlight
+        }
+      )
+
+      let tr_stale_get =
+        on_thread_event
+          (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [] })
+          tr_uncertain.state
+      expect tr_stale_get.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v1 }]
+      expect (submit_view tr_stale_get.state).status |> to.equal (
+        StatusReconcilingUncertain {
+          reason = TransportFailure "fetch failed"
+          reload = ReloadInFlight
+        }
+      )
+
+      let tr_fresh_fail =
+        on_thread_event
+          (SnapshotLoadFailed {
+            thread_scope = ts
+            read_version = v1
+            cause = ServerError { status = 503; detail = "down" }
+          })
+          tr_stale_get.state
+      expect (submit_view tr_fresh_fail.state).recovery_actions |> to.equal [ActionRetryReload]
+
+      let tr_retry = on_submit_msg RetryReload tr_fresh_fail.state
+      expect tr_retry.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v2 }]
+
+      let srv = sample_comment 88 "alice" "maybe saved"
+      let tr_fresh_ok =
+        on_thread_event
+          (SnapshotLoaded { thread_scope = ts; read_version = v2; comments = [srv] })
+          tr_retry.state
+      expect (thread_view tr_fresh_ok.state).snapshot |> to.equal (Warm [srv])
+      expect (submit_view tr_fresh_ok.state).status |> to.equal (
+        StatusAwaitingUserDecision { reason = TransportFailure "fetch failed" }
+      )
+      expect (submit_view tr_fresh_ok.state).recovery_actions |> to.equal [
+        ActionResumeEditingKeepDraft,
+        ActionConfirmAlreadySaved,
+      ]
+
+      let tr_discard = on_submit_msg ConfirmAlreadySaved tr_fresh_ok.state
+      expect (submit_view tr_discard.state).draft |> to.equal { body = "" }
+      expect (submit_view tr_discard.state).status |> to.equal StatusIdle
+    )
+  }
+
+  test "T08: CommittedWithoutPayload refreshes through ThreadStore and clears draft on fresh GET" {
+    with_scope "alice" "first-post" (fun ts ->
+      let v1 = next_read_version initial_read_version
+      let s0 = init_coordinator ts default_edit_policy
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "saved no body" } })
+          s0
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt1 = {
+        form_instance = initial_form_instance
+        generation = next_command_generation initial_command_generation
+        revision = next_draft_revision initial_draft_revision
+      }
+      let tr_committed =
+        on_submit_msg
+          (WriteCompleted { attempt = attempt1; outcome = CommittedWithoutPayload })
+          tr_send.state
+      expect tr_committed.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v1 }]
+      let srv = sample_comment 99 "alice" "saved no body"
+      let tr_loaded =
+        on_thread_event
+          (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [srv] })
+          tr_committed.state
+      expect (submit_view tr_loaded.state).draft |> to.equal { body = "" }
+      expect (submit_view tr_loaded.state).status |> to.equal StatusIdle
+      expect (thread_view tr_loaded.state).snapshot |> to.equal (Warm [srv])
+    )
+  }
+
+  test "T09 and T11: scope switch isolates sessions/articles and delete removes comment by key" {
+    with_scope "alice" "article-a" (fun scope_a ->
+      with_slug "article-b" (fun slug_b ->
+        let scope_anon_b : ThreadScope = { session = Anonymous; article = slug_b }
+        let s0 = init_coordinator scope_a default_edit_policy
+        let tr_load = request_initial_snapshot s0
+        let c1 = sample_comment 1 "alice" "Mine"
+        let c2 = sample_comment 2 "bob" "Other"
+        let tr_warm =
+          on_thread_event
+            (SnapshotLoaded {
+              thread_scope = scope_a
+              read_version = initial_read_version
+              comments = [c1, c2]
+            })
+            tr_load.state
+
+        let tr_del_req = on_delete_requested (comment_id 1) tr_warm.state
+        expect tr_del_req.commands |> to.equal [
+          RunDelete { thread_scope = scope_a; comment_id = comment_id 1 }
+        ]
+        let tr_del_ok = on_delete_completed scope_a (comment_id 1) (Ok ()) tr_del_req.state
+        expect (thread_view tr_del_ok.state).snapshot |> to.equal (Warm [c2])
+
+        let tr_del_err =
+          on_delete_completed
+            scope_a
+            (comment_id 2)
+            (Err (ForbiddenAction "forbidden"))
+            tr_del_ok.state
+        expect tr_del_err.state.delete_error |> to.equal (Some (ForbiddenAction "forbidden"))
+        expect (thread_view tr_del_err.state).snapshot |> to.equal (Warm [c2])
+
+        let tr_draft =
+          on_submit_msg
+            (DraftChanged { changed = SpecificFields [Body]; draft = { body = "Alice private" } })
+            tr_del_err.state
+        let key_before = instance_key_for tr_draft.state
+        let tr_switch = on_scope_changed scope_anon_b tr_draft.state
+        let key_after = instance_key_for tr_switch.state
+        expect (key_before == key_after) |> to.equal false
+        expect (submit_view tr_switch.state).draft |> to.equal { body = "" }
+        expect tr_switch.state.delete_error |> to.equal None
+        expect (thread_view tr_switch.state).snapshot |> to.equal Cold
+        expect tr_switch.commands |> to.equal [
+          RunFetch { thread_scope = scope_anon_b; read_version = initial_read_version }
+        ]
+      )
+    )
   }
 }

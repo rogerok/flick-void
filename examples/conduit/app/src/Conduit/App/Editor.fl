@@ -1,0 +1,176 @@
+/// Article editor page for creating and updating Conduit articles.
+@when "js"
+module Conduit.App.Editor exposing (page)
+
+import Action
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (Article)
+import Conduit.App.Auth as Auth
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session
+import Conduit.App.View as View
+import Conduit.Problem exposing (
+  Forbidden(..),
+  NotFound(..),
+  Problems,
+  Unauthorized(..),
+  Unprocessable(..),
+)
+import Conduit.Route as Paths
+import HttpApi
+
+title : Atom.Writable String
+let title = Atom.make ""
+
+description : Atom.Writable String
+let description = Atom.make ""
+
+body : Atom.Writable String
+let body = Atom.make ""
+
+tag : Atom.Writable String
+let tag = Atom.make ""
+
+tags : Atom.Writable (List String)
+let tags = Atom.make []
+
+fill : Option Article ->{Atom.Write} Unit
+let fill article =
+  match article with
+  | Some a ->
+    Atom.set title a.title
+    Atom.set description a.description
+    Atom.set body a.body
+    Atom.set tags a.tagList
+  | None ->
+    Atom.set title ""
+    Atom.set description ""
+    Atom.set body ""
+    Atom.set tags []
+  Atom.set tag ""
+
+load : String ->{Async, Atom.Write} Unit
+let load slug =
+  let jwt = Session.read_redacted_token ()
+  match Paths.Slug.parse slug with
+  | Ok path ->
+    let found =
+      try
+        Some
+          (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
+      with
+      | NotFound _ -> None
+      | Unauthorized _ -> None
+      | HttpApi.ClientError _ -> None
+    fill found
+  | Err _ -> fill None
+
+add_tag : Action.Action Unit
+let add_tag =
+  Action.exhaust (fun _ -> task {
+    let entered = String.trim (Atom.current tag)
+    if entered != "" then
+      Atom.update tags (if List.any (== entered) _1 then _1 else _1 ++ [entered])
+    Atom.set tag ""
+  })
+
+remove_tag : Action.Action (String, Ui.ClickSnapshot)
+let remove_tag = Action.exhaust (fun (gone, _) -> task { Atom.update tags (List.filter (!= gone)) })
+
+written :
+  Unit ->{Atom.Write} { title : Option String; description : Option String; body : Option String }
+let written () = {
+  title = Some (Atom.current title)
+  description = Some (Atom.current description)
+  body = Some (Atom.current body)
+}
+
+send :
+  Option String ->{Async, Atom.Write; Unprocessable, Unauthorized, Forbidden, NotFound, HttpApi.ClientError}
+  Article
+let send slug =
+  let jwt = Session.read_redacted_token ()
+  let fields = written ()
+  match Option.map Paths.Slug.parse slug with
+  | Some (Ok path) ->
+    let change = {
+      article = {
+        title = fields.title
+        description = fields.description
+        body = fields.body
+        tagList = Some (Some (Atom.current tags))
+      }
+    }
+    (Session.call (Session.at jwt { slug = path } change) Api.Articles.endpoints.update_article).article
+  | _ ->
+    let draft = {
+      article = {
+        title = fields.title
+        description = fields.description
+        body = fields.body
+        tagList = Some (Atom.current tags)
+      }
+    }
+    (Session.call (Session.at jwt () draft) Api.Articles.endpoints.create_article).article
+
+publish : Option String ->{Async, Atom.Write} Unit
+let publish slug =
+  let outcome : Result Problems Article =
+    try Ok (send slug) with
+    | Unprocessable found -> Err found
+    | Unauthorized found -> Err found
+    | Forbidden found -> Err found
+    | NotFound found -> Err found
+    | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
+  match outcome with
+  | Ok article ->
+    ignore (Atom.mutation ["articles"] (fun () -> ()) ())
+    Atom.set Route.current (Article article.slug)
+  | Err found -> Atom.set View.form_problems found
+
+submitted : Action.Action (Option String, Unit)
+let submitted = Action.exhaust (fun (slug, _) -> task { publish slug })
+
+clicked : Action.Action (Option String, Ui.ClickSnapshot)
+let clicked = Action.exhaust (fun (slug, _) -> task { publish slug })
+
+component chosen () = ui { View.classed "tag-list" (list (List.map classed_tag (Atom.value tags))) }
+
+classed_tag : String -> Ui
+let classed_tag t = ui {
+  View.classed
+    "tag-default tag-pill"
+    item
+      button { disabled = false; on_click = Action.with remove_tag t }
+        icon { class_name = "ion-close-round" }
+      text " \{t}"
+}
+
+component page (slug : Option String) =
+  let _fill =
+    Ui.on_mount
+      (task {
+        match slug with
+        | Some existing -> load existing
+        | None -> fill None
+      })
+  ui {
+    div { class_name = "editor-page" }
+      div { class_name = "container page" }
+        div { class_name = "row" }
+          div { class_name = "col-md-10 offset-md-1 col-xs-12" }
+            render View.errors ()
+            form { on_submit = Action.with submitted slug }
+              Auth.form_input "title" TextInput "Article Title" title
+              Auth.form_input "description" TextInput "What's this article about?" description
+              Auth.form_area "body" "Write your article (in markdown)" body
+            form { on_submit = add_tag }
+              fieldset { class_name = "form-group" }
+                with_host { ...host; class_name = Some "form-control"; name = Some "tags" }
+                  field { bind = tag; placeholder = "Enter tags"; on_input = None }
+                render chosen ()
+            View.classed "btn btn-lg pull-xs-right btn-primary"
+              button { disabled = false; on_click = Action.with clicked slug }
+                text "Publish Article"
+  }

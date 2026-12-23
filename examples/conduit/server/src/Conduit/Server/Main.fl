@@ -1,0 +1,67 @@
+/// Conduit server entrypoint: applies PostgreSQL migrations, serves `/api`
+/// and serves the built `examples/conduit/app` SPA from `STATIC_DIR`.
+module Conduit.Server.Main exposing (main)
+
+import App
+import Conduit.Server.App as Server
+import Conduit.Server.Schema as Schema
+import Conduit.Server.Session exposing (Signing)
+import Config
+import Crypto
+import Database
+import Database.Migrate
+import Effect
+import FileSystem
+import Host
+import Http.Platform
+import Http.Server
+import Http.ServerError
+import Platform
+import PlatformError
+
+type alias Settings = { port : Float; database : String; secret : String; files : String }
+
+settings : Unit ->{Host.Environment; Config.ConfigError} Settings
+let settings () = {
+  port = Config.get (Config.with_default 8000 (Config.port "PORT"))
+  database = Config.get (Config.string "DATABASE_URL")
+  secret = Config.get (Config.non_empty_string "JWT_SECRET")
+  files =
+    Config.get
+      (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
+}
+
+serve :
+  Settings ->{Host.Console, ...Signing, Http.Platform.HttpPlatform, FileSystem.FileSystem; PlatformError.PlatformError, Http.ServerError.ServeError}
+  Unit
+let serve config =
+  let applied = Effect.or_die (Database.Migrate.run Schema.migrations)
+  Platform.stdout_line "migrations applied: \{show applied}"
+  scope {
+    let options : Http.Server.ServeOptions = {
+      host = "0.0.0.0"
+      port = config.port
+      gracefulShutdownTimeout = None
+    }
+    let server = Http.Server.serve options (Server.router (Some config.files))
+    let url =
+      match Http.Server.address server with
+      | Http.Server.TcpAddress _ port -> "http://0.0.0.0:\{port}"
+      | Http.Server.UnixAddress path -> "unix://\{path}"
+    Platform.stdout_line "Conduit listens on \{url}"
+    Effect.never ()
+  }
+
+main : Unit ->{Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let config =
+    try settings () with
+    | Config.ConfigError message -> App.fail "configuration: \{message}"
+  let keys = Server.keys config.secret
+  let platform = Layer.merge Http.Server.layer_services FileSystem.node
+  let database = Database.pg (Database.config config.database)
+  provide (Layer.merge database (Layer.merge keys (Layer.merge Crypto.system platform))) {
+    try serve config with
+    | Http.ServerError.ServeError e -> App.fail "cannot serve: \{show e}"
+    | PlatformError.PlatformError e -> App.fail "cannot read the client's files: \{show e}"
+  }

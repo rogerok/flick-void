@@ -83,7 +83,7 @@ let first_attempt = {
 suite "Void.Submit.Core contract pin" {
   test "links pinned S0 contract version" {
     expect pinned_contract_version |> to.equal contract_version
-    expect pinned_contract_version |> to.equal "s0-v1"
+    expect pinned_contract_version |> to.equal "s0-v2"
   }
 }
 
@@ -141,7 +141,7 @@ suite "Void.Submit.Core: accepted and AfterSuccess policies (T03, T06)" {
         (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-1" })
         tr_send.model
     expect tr_ok.effects |> to.equal [
-      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = "srv-1" }
+      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = "out:srv-1" }
     ]
     expect tr_ok.model.phase |> to.equal Editing
     expect tr_ok.model.draft |> to.equal ""
@@ -160,7 +160,7 @@ suite "Void.Submit.Core: accepted and AfterSuccess policies (T03, T06)" {
         keep_binding
         (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-2" })
         (update keep_binding SubmitRequested m_keep).model
-    expect tr_keep.model.draft |> to.equal "kept:srv-2"
+    expect tr_keep.model.draft |> to.equal "kept:out:srv-2"
 
     let custom_binding = { ...sample_binding; after_success = Custom (_2 ++ "|" ++ _1) }
     let m_custom : SubmitModel String String SampleField SampleOpError =
@@ -173,7 +173,7 @@ suite "Void.Submit.Core: accepted and AfterSuccess policies (T03, T06)" {
         custom_binding
         (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-3" })
         (update custom_binding SubmitRequested m_custom).model
-    expect tr_custom.model.draft |> to.equal "First|srv-3"
+    expect tr_custom.model.draft |> to.equal "First|out:srv-3"
   }
 
   test "T06: concurrent edit survives Accepted while ApplyCommitted still emits" {
@@ -189,10 +189,38 @@ suite "Void.Submit.Core: accepted and AfterSuccess policies (T03, T06)" {
         (WriteCompleted { attempt = first_attempt; outcome = Accepted "srv-v1" })
         m2
     expect tr_ok.effects |> to.equal [
-      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = "srv-v1" }
+      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = "out:srv-v1" }
     ]
     expect tr_ok.model.phase |> to.equal Editing
     expect tr_ok.model.draft |> to.equal "v2"
+  }
+
+  test "T03: Accepted extracts distinct wire_out into domain output via Binding.extract" {
+    let envelope_binding :
+      Binding String ValidText String { payload : String } Int SampleField = {
+      initial = ""
+      validate = sample_binding.validate
+      encode = sample_binding.encode
+      extract = (String.length _.payload)
+      after_success = ClearIfUnchanged
+    }
+    let m0 : SubmitModel String String SampleField SampleOpError =
+      init "article-1" default_edit_policy envelope_binding
+    let m1 =
+      (update
+        envelope_binding
+        (DraftChanged { changed = SpecificFields [Body]; draft = "Hello" })
+        m0).model
+    let tr_send = update envelope_binding SubmitRequested m1
+    let tr_ok =
+      update
+        envelope_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted { payload = "abcdef" } })
+        tr_send.model
+    expect tr_ok.effects |> to.equal [
+      ApplyCommitted { attempt = first_attempt; scope_key = "article-1"; output = 6 }
+    ]
+    expect tr_ok.model.draft |> to.equal ""
   }
 }
 

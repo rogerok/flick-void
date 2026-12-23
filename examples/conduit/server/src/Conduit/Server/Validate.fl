@@ -1,0 +1,173 @@
+/// Pure server-side request validation matching RealWorld error wording.
+module Conduit.Server.Validate exposing (..)
+
+import Conduit.Input exposing (Login, NewArticle, NewUser, UpdateArticle, UpdateUser)
+import Conduit.Problem exposing (Problems)
+
+type alias Registration = { username : String; email : String; password : String }
+
+type alias Credentials = { email : String; password : String }
+
+type alias Change = {
+  email : Option String
+  username : Option String
+  password : Option String
+  bio : Option (Option String)
+  image : Option (Option String)
+}
+
+type alias Draft = { title : String; description : String; body : String; tags : List String }
+
+type alias Edit = {
+  title : Option String
+  description : Option String
+  body : Option String
+  tags : Option (List String)
+}
+
+blank_message : String
+let blank_message = "can't be blank"
+
+present : Option String -> Option String
+let present text =
+  match Option.map String.trim text with
+  | Some "" -> None
+  | other -> other
+
+required : String -> Option String -> Result Problems String
+let required field text =
+  match present text with
+  | Some value -> Ok value
+  | None -> Err [(field, [blank_message])]
+
+optional : String -> Option String -> Result Problems (Option String)
+let optional field text =
+  match text with
+  | None -> Ok None
+  | Some _ -> Result.map Some (required field text)
+
+updated : String -> Option (Option String) -> Result Problems (Option String)
+let updated = fun
+  | _, None -> Ok None
+  | field, Some text -> Result.map Some (required field text)
+
+shortest : Int
+let shortest = 8
+
+secret : Result Problems String -> Result Problems String
+let secret = fun
+  | Ok text ->
+    if String.length text >= shortest then
+      Ok text
+    else
+      Err [("password", ["is too short (minimum is 8 characters)"])]
+  | Err problems -> Err problems
+
+is_email : String -> Bool
+let is_email text =
+  match String.split "@" text with
+  | [name, host] ->
+    name != ""
+      && not (String.contains " " text)
+      && String.contains "." host
+      && not (String.starts_with "." host)
+      && not (String.ends_with "." host)
+  | _ -> false
+
+email : Result Problems String -> Result Problems String
+let email = fun
+  | Ok text -> if is_email text then Ok text else Err [("email", ["is invalid"])]
+  | Err problems -> Err problems
+
+problems_of : List (Result Problems Unit) -> Problems
+let problems_of results =
+  List.flat_map
+    (fun
+      | Ok _ -> []
+      | Err problems -> problems
+    )
+    results
+
+check : Result Problems a -> Result Problems Unit
+let check result = Result.map (fun _ -> ()) result
+
+registration : NewUser -> Result Problems Registration
+let registration input =
+  let username = required "username" input.username
+  let address = email (required "email" input.email)
+  let password = secret (required "password" input.password)
+  match (username, address, password) with
+  | (Ok u, Ok e, Ok p) -> Ok { username = u; email = e; password = p }
+  | _ -> Err (problems_of [check username, check address, check password])
+
+credentials : Login -> Result Problems Credentials
+let credentials input =
+  let address = email (required "email" input.email)
+  let password = required "password" input.password
+  match (address, password) with
+  | (Ok e, Ok p) -> Ok { email = e; password = p }
+  | _ -> Err (problems_of [check address, check password])
+
+cleared : Option (Option String) -> Option (Option String)
+let cleared field = Option.map present field
+
+change : UpdateUser -> Result Problems Change
+let change input =
+  let username = updated "username" input.username
+  let address =
+    match updated "email" input.email with
+    | Ok (Some text) -> Result.map Some (email (Ok text))
+    | other -> other
+  let password =
+    match updated "password" input.password with
+    | Ok (Some text) -> Result.map Some (secret (Ok text))
+    | other -> other
+  match (username, address, password) with
+  | (Ok u, Ok e, Ok p) ->
+    Ok {
+      email = e
+      username = u
+      password = p
+      bio = cleared input.bio
+      image = cleared input.image
+    }
+  | _ -> Err (problems_of [check username, check address, check password])
+
+tags : List String -> List String
+let tags given =
+  List.fold_left
+    (fun kept tag ->
+      let t = String.trim tag
+      if t == "" || List.contains t kept then kept else kept ++ [t]
+    )
+    []
+    given
+
+draft : NewArticle -> Result Problems Draft
+let draft input =
+  let title = required "title" input.title
+  let description = required "description" input.description
+  let body = required "body" input.body
+  match (title, description, body) with
+  | (Ok t, Ok d, Ok b) ->
+    Ok { title = t; description = d; body = b; tags = tags (Option.with_default [] input.tagList) }
+  | _ -> Err (problems_of [check title, check description, check body])
+
+retag : Option (Option (List String)) -> Result Problems (Option (List String))
+let retag = fun
+  | Some (Some list) -> Ok (Some (tags list))
+  | Some None -> Err [("tagList", ["can't be null"])]
+  | None -> Ok None
+
+edit : UpdateArticle -> Result Problems Edit
+let edit input =
+  let title = optional "title" input.title
+  let description = optional "description" input.description
+  let body = optional "body" input.body
+  let retagged = retag input.tagList
+  match (title, description, body, retagged) with
+  | (Ok t, Ok d, Ok b, Ok g) -> Ok { title = t; description = d; body = b; tags = g }
+  | _ -> Err (problems_of [check title, check description, check body, check retagged])
+
+comment : Option String -> Result Problems String
+let comment body = required "body" body

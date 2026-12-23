@@ -1,0 +1,103 @@
+/// User settings and logout page.
+@when "js"
+module Conduit.App.Settings exposing (page)
+
+import Action
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (User)
+import Conduit.App.Auth as Auth
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session
+import Conduit.App.View as View
+import Conduit.Problem exposing (Conflict(..), Problems, Unauthorized(..), Unprocessable(..))
+import HttpApi
+
+picture : Atom.Writable String
+let picture = Atom.make ""
+
+username : Atom.Writable String
+let username = Atom.make ""
+
+bio : Atom.Writable String
+let bio = Atom.make ""
+
+email : Atom.Writable String
+let email = Atom.make ""
+
+password : Atom.Writable String
+let password = Atom.make ""
+
+cleared : String -> Option (Option String)
+let cleared text = if String.trim text == "" then Some None else Some (Some text)
+
+save : Action.Action Unit
+let save =
+  Action.exhaust (fun _ -> task {
+    let jwt = Session.read_redacted_token ()
+    let change = {
+      user = {
+        image = cleared (Atom.current picture)
+        username = Some (Some (Atom.current username))
+        bio = cleared (Atom.current bio)
+        email = Some (Some (Atom.current email))
+        password = if Atom.current password == "" then None else Some (Some (Atom.current password))
+      }
+    }
+    let outcome : Result Problems User =
+      try Ok (Session.call (Session.at jwt () change) Api.Users.endpoints.update_user).user with
+      | Unauthorized found -> Err found
+      | Conflict found -> Err found
+      | Unprocessable found -> Err found
+      | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
+    match outcome with
+    | Ok user ->
+      Atom.set password ""
+      Atom.set Session.auth_state (Session.AuthAuthenticated user)
+      Session.set_token (Some user.token)
+      ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
+      Atom.set Route.current (Profile user.username None)
+    | Err found -> Atom.set View.form_problems found
+  })
+
+sign_out : Action.Action Ui.ClickSnapshot
+let sign_out =
+  Action.exhaust (fun _ -> task {
+    Atom.set Session.auth_state Session.AuthUnauthenticated
+    Session.set_token None
+    Atom.set Route.current Route.home
+  })
+
+component page (user : User) =
+  let _fill =
+    Ui.on_mount
+      (task {
+        Atom.set picture (Option.with_default "" user.image)
+        Atom.set username user.username
+        Atom.set bio (Option.with_default "" user.bio)
+        Atom.set email user.email
+        Atom.set password ""
+      })
+  ui {
+    div { class_name = "settings-page" }
+      div { class_name = "container page" }
+        div { class_name = "row" }
+          (div
+            { class_name = "col-md-6 offset-md-3 col-xs-12" }
+            (View.classed "text-xs-center" (heading_at H1 (text "Your Settings")))
+            (render View.errors ())
+            (form
+              { on_submit = save }
+              (Auth.form_input "image" TextInput "URL of profile picture" picture)
+              (Auth.form_input "username" TextInput "Your Name" username)
+              (Auth.form_area "bio" "Short bio about you" bio)
+              (Auth.form_input "email" EmailInput "Email" email)
+              (Auth.form_input "password" PasswordInput "New Password" password)
+              (View.classed
+                "btn btn-lg btn-primary pull-xs-right"
+                (submit { disabled = false } (text "Update Settings"))))
+            hr
+            (View.classed
+              "btn btn-outline-danger"
+              (button { disabled = false; on_click = sign_out } (text "Or click here to logout."))))
+  }

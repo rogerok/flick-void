@@ -1,0 +1,57 @@
+/// Wire codec tests for `examples/conduit/api`.
+module Conduit.InputTest
+
+import Codec
+import Conduit.Input as Input
+import Conduit.Problem as Problem exposing (Unprocessable(..))
+import Json
+import Test exposing (expect, to)
+
+decode : PureCodec Json a -> String -> Result String a
+let decode wire text =
+  match Json.parse text with
+  | Ok value ->
+    match Codec.decode_result wire value with
+    | Ok decoded -> Ok decoded
+    | Err e -> Err (show e)
+  | Err e -> Err (show e)
+
+encode : PureCodec Json a -> a -> String
+let encode wire value =
+  match Codec.encode_result wire value with
+  | Ok json -> Json.stringify json
+  | Err e -> show e
+
+bio : String -> Result String (Option (Option String))
+let bio text = Result.map .user.bio (decode Input.update_user_body text)
+
+suite "Conduit.Api inputs and problems" {
+  test "decodes partial registration payloads so server validation emits 422" {
+    expect (Result.map .user (decode Input.new_user_body "{\"user\":{\"username\":\"ada\"}}"))
+      |> to.equal (Ok { username = Some "ada"; email = None; password = None })
+  }
+
+  test "distinguishes omitted bio from explicit null bio in update payloads" {
+    expect (bio "{\"user\":{\"email\":\"a@b.c\"}}") |> to.equal (Ok None)
+    expect (bio "{\"user\":{\"bio\":null}}") |> to.equal (Ok (Some None))
+    expect (bio "{\"user\":{\"bio\":\"hi\"}}") |> to.equal (Ok (Some (Some "hi")))
+  }
+
+  test "decodes numeric list query fields from strings" {
+    expect (decode Input.list_query "{\"tag\":\"dragons\",\"limit\":\"5\"}")
+      |> to.equal
+        (Ok {
+          tag = Some "dragons"
+          author = None
+          favorited = None
+          limit = Some 5
+          offset = None
+        })
+  }
+
+  test "decodes anonymous credentials and RealWorld error envelope" {
+    expect (decode Input.credentials "{}") |> to.equal (Ok { authorization = None })
+    expect (encode Problem.unprocessable (Unprocessable (Problem.problem "email" "can't be blank")))
+      |> to.equal "{\"errors\":{\"email\":[\"can't be blank\"]}}"
+  }
+}

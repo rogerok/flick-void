@@ -1,0 +1,93 @@
+# Void (`flick-void`) reproducible build, test, and acceptance commands.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Run workspace formatting, typecheck, VM/Go/JS unit tests, and T12 compile-fail checks.
+verify:
+    flick run verify
+
+# Build the Go Conduit server binary and the production Void.Submit-powered SPA.
+conduit-build:
+    flick build --package server --warnings-as-errors
+    pnpm --dir examples/conduit/app build
+
+# Build the non-production T06 AllowEditDuringSubmit browser test harness.
+conduit-build-harness:
+    pnpm --dir examples/conduit/app build:harness
+
+# Start local PostgreSQL + Conduit server serving the Void.Submit SPA on http://127.0.0.1:8000.
+conduit-run: conduit-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'kill "${server:-}" 2>/dev/null || true; docker stop void-conduit-run-db >/dev/null 2>&1 || true' EXIT
+    docker rm -f void-conduit-run-db >/dev/null 2>&1 || true
+    docker run --detach --rm --name void-conduit-run-db --env POSTGRES_PASSWORD=conduit --publish 127.0.0.1:54329:5432 postgres:17-alpine >/dev/null
+    until docker exec void-conduit-run-db psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+    DATABASE_URL=postgres://postgres:conduit@127.0.0.1:54329/postgres \
+      JWT_SECRET=void-conduit-dev \
+      PORT=8000 \
+      STATIC_DIR=examples/conduit/app/dist \
+      examples/conduit/server/dist/flick-main &
+    server=$!
+    wait "$server"
+
+# Run the unmodified RealWorld Hurl API suite against a fresh PostgreSQL + Go Conduit server.
+conduit-api: conduit-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'kill "${server:-}" 2>/dev/null || true; docker stop void-conduit-api-db >/dev/null 2>&1 || true' EXIT
+    docker rm -f void-conduit-api-db >/dev/null 2>&1 || true
+    docker run --detach --rm --name void-conduit-api-db --env POSTGRES_PASSWORD=conduit --publish 127.0.0.1:54330:5432 postgres:17-alpine >/dev/null
+    until docker exec void-conduit-api-db psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+    DATABASE_URL=postgres://postgres:conduit@127.0.0.1:54330/postgres \
+      JWT_SECRET=void-conduit-api \
+      PORT=8037 \
+      STATIC_DIR=examples/conduit/app/dist \
+      examples/conduit/server/dist/flick-main &
+    server=$!
+    until curl --silent --fail --output /dev/null http://127.0.0.1:8037/api/tags; do sleep 0.5; done
+    bash scripts/run-hurl.sh --test --jobs 1 --variable host=http://127.0.0.1:8037 --variable uid=void e2e/vendor/realworld/specs/api/hurl/*.hurl
+
+# Run the unmodified RealWorld Playwright E2E suite (fullstack mode) against Void.Submit Conduit.
+conduit-e2e: conduit-build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'kill "${server:-}" 2>/dev/null || true; docker stop void-conduit-e2e-db >/dev/null 2>&1 || true' EXIT
+    docker rm -f void-conduit-e2e-db >/dev/null 2>&1 || true
+    docker run --detach --rm --name void-conduit-e2e-db --env POSTGRES_PASSWORD=conduit --publish 127.0.0.1:54331:5432 postgres:17-alpine >/dev/null
+    until docker exec void-conduit-e2e-db psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+    DATABASE_URL=postgres://postgres:conduit@127.0.0.1:54331/postgres \
+      JWT_SECRET=void-conduit-e2e \
+      PORT=8038 \
+      STATIC_DIR=examples/conduit/app/dist \
+      examples/conduit/server/dist/flick-main &
+    server=$!
+    until curl --silent --fail --output /dev/null http://127.0.0.1:8038/api/tags; do sleep 0.5; done
+    BASE_URL=http://127.0.0.1:8038 TEST_MODE=fullstack pnpm exec playwright test --config e2e/playwright.realworld.config.ts
+
+# Run the Void.Submit T01-T11 browser E2E suite against real PostgreSQL, production SPA, and T06 harness.
+submit-e2e: conduit-build conduit-build-harness
+    #!/usr/bin/env bash
+    set -euo pipefail
+    trap 'kill "${server:-}" "${harness_server:-}" 2>/dev/null || true; docker stop void-submit-e2e-db >/dev/null 2>&1 || true' EXIT
+    docker rm -f void-submit-e2e-db >/dev/null 2>&1 || true
+    docker run --detach --rm --name void-submit-e2e-db --env POSTGRES_PASSWORD=conduit --publish 127.0.0.1:54332:5432 postgres:17-alpine >/dev/null
+    until docker exec void-submit-e2e-db psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+    DATABASE_URL=postgres://postgres:conduit@127.0.0.1:54332/postgres \
+      JWT_SECRET=void-submit-e2e \
+      PORT=8039 \
+      STATIC_DIR=examples/conduit/app/dist \
+      examples/conduit/server/dist/flick-main &
+    server=$!
+    DATABASE_URL=postgres://postgres:conduit@127.0.0.1:54332/postgres \
+      JWT_SECRET=void-submit-e2e \
+      PORT=8040 \
+      STATIC_DIR=examples/conduit/app/dist-harness \
+      examples/conduit/server/dist/flick-main &
+    harness_server=$!
+    until curl --silent --fail --output /dev/null http://127.0.0.1:8039/api/tags; do sleep 0.5; done
+    until curl --silent --fail --output /dev/null http://127.0.0.1:8040/submit-harness.html; do sleep 0.5; done
+    BASE_URL=http://127.0.0.1:8039 HARNESS_URL=http://127.0.0.1:8040 pnpm exec playwright test --config e2e/playwright.submit.config.ts
+
+# Run the full local verification and acceptance matrix.
+ci: verify conduit-api conduit-e2e submit-e2e

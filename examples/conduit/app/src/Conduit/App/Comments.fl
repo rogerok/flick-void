@@ -1,0 +1,301 @@
+/// Browser comment section wired end-to-end with `Void.Submit` (`S1`–`S5`).
+/// Replaces the legacy Conduit `Comments.draft` / `Comments.post` / `Comments.comments`
+/// implementation completely using the non-interrupting `Queue` + `FiberSet` runner
+/// inside `Ui.on_mount` (`ADR-0003`).
+@when "js"
+module Conduit.App.Comments exposing (
+  PanelProps,
+  comment_form_config,
+  panel,
+)
+
+import Action
+import Atom
+import Conduit.ApiModel exposing (User)
+import Conduit.App.Coordinator exposing (
+  AppCommand(..),
+  CoordinatorState,
+  CoordinatorTransition,
+  comment_transport_config,
+  format_comment_error,
+  init_coordinator,
+  instance_key_for,
+  on_delete_completed,
+  on_delete_requested,
+  on_scope_changed,
+  on_submit_msg,
+  on_thread_event,
+  request_initial_snapshot,
+  submit_view,
+  thread_view,
+)
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session
+import Conduit.App.View as View
+import Conduit.Comment exposing (
+  ArticleSlug,
+  CommentDraft,
+  CommentField(..),
+  CommentId,
+  CommentOperationError,
+  comment_id_of,
+)
+import Conduit.Model exposing (Comment, CommentBody)
+import Conduit.ThreadContract exposing (SnapshotState(..), ThreadScope)
+import Conduit.Transport exposing (
+  TransportConfig,
+  execute_delete,
+  execute_fetch,
+  execute_write,
+)
+import Fiber
+import FiberSet
+import Http.Client
+import Http.ClientError exposing (HttpClientError)
+import Http.FetchClient
+import List
+import Queue
+import Ui
+import Void.Submit.Contract exposing (EditPolicy, SubmitMsg)
+import Void.Submit.Ui exposing (FormConfig, form_config, submit_form)
+
+/// Reads the current browser origin so `Http.Client` always receives an absolute URL.
+browser_origin : Unit ->{} String
+foreign pure browser_origin from inline """
+  () => (typeof window !== "undefined" && window.location && window.location.origin
+    ? window.location.origin
+    : "http://localhost:8000")
+"""
+
+/// Props for mounting the `Void.Submit`-powered Conduit comment panel.
+/// Production `/article/:slug` always passes `default_edit_policy` (`LockDuringSubmit`).
+type alias PanelProps = {
+  slug : ArticleSlug
+  reader : Option User
+  edit_policy : EditPolicy
+}
+
+type alias DeleteActionPayload = {
+  state_atom : Atom.Writable CoordinatorState
+  cmd_queue : Queue.Queue none AppCommand
+  comment_id : CommentId
+}
+
+/// Domain `FormConfig` connecting `Void.Submit.Ui` to `CommentDraft` / `CommentField`.
+comment_form_config : FormConfig CommentDraft CommentField CommentOperationError
+let comment_form_config =
+  form_config Body .body (fun text _ -> { body = text }) format_comment_error
+
+scope_for : Option User -> ArticleSlug -> ThreadScope
+let scope_for reader slug = { session = Session.session_of_user reader; article = slug }
+
+enqueue_commands : Queue.Queue none AppCommand -> List AppCommand ->{Async} Unit
+let enqueue_commands cmd_queue commands =
+  List.each_effect (fun cmd -> ignore (Queue.offer cmd cmd_queue)) commands
+
+apply_transition :
+  Atom.Writable CoordinatorState ->
+  Queue.Queue none AppCommand ->
+  (CoordinatorState -> CoordinatorTransition) ->{Async, Atom.Write}
+  Unit
+let apply_transition state_atom cmd_queue step =
+  let commands =
+    Atom.modify state_atom (fun current ->
+      let tr = step current
+      (tr.commands, tr.state)
+    )
+  enqueue_commands cmd_queue commands
+
+type alias RunnerEnv s = {
+  config : TransportConfig
+  client : Http.Client.Client none {HttpClientError}
+  fibers : FiberSet.FiberSet s none Unit
+  cmd_queue : Queue.Queue none AppCommand
+  state_atom : Atom.Writable CoordinatorState
+}
+
+run_one_command : RunnerEnv s -> AppCommand ->{Async, Atom.Write} Unit
+let run_one_command env cmd =
+  let auth_token = Session.read_redacted_token ()
+  match cmd with
+  | RunWrite write_cmd ->
+    let msg = execute_write env.config env.client auth_token write_cmd
+    apply_transition env.state_atom env.cmd_queue (on_submit_msg msg)
+  | RunFetch fetch_cmd ->
+    let event = execute_fetch env.config env.client auth_token fetch_cmd
+    apply_transition env.state_atom env.cmd_queue (on_thread_event event)
+  | RunDelete del_cmd ->
+    let res = execute_delete env.config env.client auth_token del_cmd
+    apply_transition
+      env.state_atom
+      env.cmd_queue
+      (on_delete_completed del_cmd.thread_scope del_cmd.comment_id res)
+
+run_command_loop : Fiber.Provided {Atom.Write} s => RunnerEnv s ->{Async, Atom.Write} Unit
+let rec run_command_loop env =
+  match Queue.take env.cmd_queue with
+  | None -> ()
+  | Some cmd ->
+    let run_opts = { propagateInterruption = false; startImmediately = true }
+    ignore (FiberSet.run run_opts (task { run_one_command env cmd }) env.fibers)
+    run_command_loop env
+
+delete_comment_action : Action.Action (DeleteActionPayload, Ui.ClickSnapshot)
+let delete_comment_action =
+  Action.exhaust (fun (payload, _) -> task {
+    apply_transition payload.state_atom payload.cmd_queue (on_delete_requested payload.comment_id)
+  })
+
+component comment_card (props : {
+  reader : Option User
+  comment : Comment
+  state_atom : Atom.Writable CoordinatorState
+  cmd_queue : Queue.Queue none AppCommand
+}) = ui {
+  let comment = props.comment
+  let mine =
+    Option.exists (fun (me : User) -> me.username == comment.author.username) props.reader
+  let author = Profile comment.author.username None
+  let delete_btn =
+    if mine then
+      let payload = {
+        state_atom = props.state_atom
+        cmd_queue = props.cmd_queue
+        comment_id = comment_id_of comment
+      }
+      span { class_name = "mod-options" }
+        button { disabled = false; on_click = Action.with delete_comment_action payload }
+          icon { class_name = "ion-trash-a" }
+    else
+      empty
+  div { class_name = "card" }
+    div { class_name = "card-block" } (View.classed "card-text" (paragraph (text comment.body)))
+    div { class_name = "card-footer" }
+      View.anchor "comment-author" author (View.avatar "comment-author-img" comment.author.image)
+      text " "
+      View.anchor "comment-author" author (text comment.author.username)
+      span { class_name = "date-posted" } (text (View.date comment.createdAt))
+      delete_btn
+}
+
+render_delete_error : Option CommentOperationError -> Ui
+let render_delete_error maybe_err =
+  match maybe_err with
+  | None -> Ui.empty
+  | Some err ->
+    Ui.with_host
+      { ...Ui.host; role = Some "alert"; data = [("void-role", "delete-error")] }
+      (Ui.div { class_name = "error-messages void-submit-delete-error" } [
+        Ui.list [Ui.item [Ui.text (format_comment_error err)]],
+      ])
+
+render_form_or_prompt :
+  PanelProps ->
+  CoordinatorState ->
+  (SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError ->{Async, Atom.Write}
+    Unit) ->
+  Ui
+let render_form_or_prompt props state dispatch_msg =
+  match props.reader with
+  | None -> ui {
+    paragraph
+      Route.to Register (text "Sign up")
+      text " or sign in to add comments on this article."
+  }
+  | Some me ->
+    submit_form {
+      instance_key = instance_key_for state
+      view = submit_view state
+      config = comment_form_config
+      footer_leading = View.avatar "comment-author-img" me.image
+      on_msg = dispatch_msg
+    }
+
+render_comments_list :
+  Option User ->
+  CoordinatorState ->
+  Atom.Writable CoordinatorState ->
+  Queue.Queue none AppCommand ->
+  List Ui
+let render_comments_list reader state state_atom cmd_queue =
+  let tv = thread_view state
+  match tv.snapshot with
+  | Warm comments ->
+    List.map
+      (fun item ->
+        Ui.keyed
+          (Int.to_string item.id)
+          (Ui.render comment_card {
+            reader = reader
+            comment = item
+            state_atom = state_atom
+            cmd_queue = cmd_queue
+          })
+      )
+      comments
+  | Cold ->
+    match tv.last_error with
+    | Some err -> [
+      Ui.with_host
+        { ...Ui.host; role = Some "alert" }
+        (Ui.div { class_name = "error-messages" } [Ui.text (format_comment_error err)]),
+    ]
+    | None -> [Ui.div { class_name = "void-comments-loading" } [Ui.text "Loading comments..."]]
+
+/// Complete comment form + comment thread powered by `Void.Submit` (`S1`–`S5`).
+component panel (props : PanelProps) =
+  let initial_scope = scope_for props.reader props.slug
+  let state_atom = Atom.fresh (init_coordinator initial_scope props.edit_policy)
+  let cmd_queue : Queue.Queue none AppCommand = Queue.unbounded ()
+  let scope_atom = Atom.fresh initial_scope
+  let _runner =
+    Ui.on_mount
+      (task {
+        provide Http.FetchClient.layer {
+          let client = Http.Client.current ()
+          let config = comment_transport_config (browser_origin ())
+          scope {
+            let fibers = FiberSet.make ()
+            apply_transition state_atom cmd_queue request_initial_snapshot
+            run_command_loop {
+              config = config
+              client = client
+              fibers = fibers
+              cmd_queue = cmd_queue
+              state_atom = state_atom
+            }
+          }
+        }
+      })
+  let _watch_scope =
+    Ui.watch
+      (fun () -> Atom.value scope_atom)
+      (fun next_scope -> task { apply_transition state_atom cmd_queue (on_scope_changed next_scope) })
+  ui {
+    let desired_scope = scope_for props.reader props.slug
+    let state = Atom.value state_atom
+    let dispatch_msg = fun msg -> apply_transition state_atom cmd_queue (on_submit_msg msg)
+    let cards = render_comments_list props.reader state state_atom cmd_queue
+    let sync_scope_notice =
+      if state.submit.scope_key == desired_scope then
+        Ui.empty
+      else
+        Ui.keyed
+          (instance_key_for { ...state; submit = { ...state.submit; scope_key = desired_scope } })
+          (Ui.render scope_sync_trigger { scope_atom = scope_atom; target = desired_scope })
+    Ui.fragment (
+      [
+        sync_scope_notice,
+        render_delete_error state.delete_error,
+        render_form_or_prompt props state dispatch_msg,
+      ]
+        ++ cards
+    )
+  }
+
+component scope_sync_trigger (props : {
+  scope_atom : Atom.Writable ThreadScope
+  target : ThreadScope
+}) =
+  let _sync = Ui.on_mount (task { Atom.set props.scope_atom props.target })
+  ui { empty }

@@ -1,0 +1,124 @@
+/// Profile page partitioned by non-secret session epoch and username (`VOID-04`).
+@when "js"
+module Conduit.App.Profile exposing (page)
+
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (ArticlesBody, ProfileBody, User)
+import Conduit.App.Article as Article
+import Conduit.App.Route as Route exposing (Page(..), Tab(..))
+import Conduit.App.Session as Session
+import Conduit.App.View as View
+import Conduit.Model exposing (Profile)
+import Conduit.Problem exposing (NotFound(..), Unauthorized(..))
+import Conduit.Route as Paths
+import HttpApi
+
+type Key = Key Int String
+  deriving Eq, Hash, Show
+
+type Listed = Listed Int String Bool
+  deriving Eq, Hash, Show
+
+profiles :
+  Atom.Family Key (Atom.Atom (Atom.Async ProfileBody {HttpApi.ClientError, NotFound, Unauthorized}))
+let profiles =
+  Atom.family (fun
+    | Key _epoch_id name ->
+      Atom.query
+        ["profiles"]
+        (task {
+          match Paths.Username.parse name with
+          | Ok username ->
+            let jwt = Session.read_redacted_token ()
+            Session.call (Session.at jwt { username = username } ()) Api.Users.endpoints.get_profile
+          | Err _ -> Fail.fail (NotFound [("profile", ["not found"])])
+        })
+  )
+
+listed :
+  Atom.Family Listed (Atom.Atom (Atom.Async ArticlesBody {HttpApi.ClientError, Unauthorized}))
+let listed =
+  Atom.family (fun
+    | Listed _epoch_id name favorites ->
+      Atom.query
+        ["articles"]
+        (task {
+          let query = {
+            tag = None
+            author = if favorites then None else Some name
+            favorited = if favorites then Some name else None
+            limit = Some 10
+            offset = None
+          }
+          Session.call
+            { path = (); query = query; headers = Session.current_credentials (); payload = () }
+            Api.Articles.endpoints.list_articles
+        })
+  )
+
+profile_tab : Bool -> Page -> String -> Ui
+let profile_tab active target label = ui {
+  View.classed
+    "nav-item"
+    item (View.anchor (if active then "nav-link active" else "nav-link") target (text label))
+}
+
+article_tabs : String -> Bool -> Ui
+let article_tabs name favorites = ui {
+  div { class_name = "articles-toggle" }
+    View.classed
+      "nav nav-pills outline-active"
+      list
+        profile_tab (not favorites) (Profile name None) "My Articles"
+        profile_tab favorites (Profile name (Some Favorites)) "Favorited Articles"
+}
+
+component articles (key : Listed) = ui {
+  match Atom.get (Atom.at listed key) with
+  | Atom.Loaded body -> View.articles body.articles
+  | Atom.Loading -> div { class_name = "article-preview" } (text "Loading articles...")
+  | Atom.Failed _ -> div { class_name = "article-preview" } (text "The articles cannot be loaded.")
+}
+
+action : Profile -> Option User -> Ui
+let action profile reader = ui {
+  match reader with
+  | Some me when me.username == profile.username ->
+    View.anchor "btn btn-sm btn-outline-secondary action-btn" Settings
+      icon { class_name = "ion-gear-a" }
+      text " Edit Profile Settings"
+  | _ -> Article.follow_button profile
+}
+
+component user_info (props : { profile : Profile; reader : Option User }) = ui {
+  let profile = props.profile
+  div { class_name = "user-info" }
+    div { class_name = "container" }
+      div { class_name = "row" }
+        div { class_name = "col-xs-12 col-md-10 offset-md-1" }
+          View.avatar "user-img" profile.image
+          heading_at H4 (text profile.username)
+          paragraph (text (Option.with_default "" profile.bio))
+          action profile props.reader
+}
+
+component page (props : { name : String; favorites : Bool }) = ui {
+  let epoch_id = Atom.value Session.epoch
+  match Atom.get (Atom.at profiles (Key epoch_id props.name)) with
+  | Atom.Loaded body ->
+    let profile = body.profile
+    div { class_name = "profile-page" }
+      render user_info { profile = profile; reader = Session.signed_in () }
+      div { class_name = "container" }
+        div { class_name = "row" }
+          div { class_name = "col-xs-12 col-md-10 offset-md-1" }
+            article_tabs profile.username props.favorites
+            render articles (Listed epoch_id profile.username props.favorites)
+  | Atom.Loading ->
+    div { class_name = "profile-page" }
+      div { class_name = "container" } (text "Loading profile...")
+  | Atom.Failed _ ->
+    div { class_name = "profile-page" }
+      div { class_name = "container" } (text "The profile cannot be found.")
+}

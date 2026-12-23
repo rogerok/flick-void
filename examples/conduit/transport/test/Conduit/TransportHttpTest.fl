@@ -1,0 +1,466 @@
+/// Go/JS transport request-building, executor, redaction, and `Http.Client` tests (`S3`).
+/// Separated under `@when "go || js"` because Flick `0.4.0` VM lowering does not
+/// yet support `flick:http/HttpClientRequest.*` foreign bindings (`FLICK-P012`).
+@when "go || js"
+module Conduit.TransportHttpTest
+
+import Conduit.Comment exposing (
+  ArticleSlug,
+  CommentDraft,
+  CommentField(..),
+  CommentOperationError(..),
+  comment_id,
+  parse_article_slug,
+)
+import Conduit.Model exposing (Comment, CommentBody, NewCommentBody)
+import Conduit.ThreadContract exposing (
+  ThreadEvent(..),
+  ThreadScope,
+  initial_read_version,
+  next_read_version,
+)
+import Conduit.Transport exposing (
+  DeleteCommand,
+  FetchCommand,
+  RawHttpResponse,
+  ReloadCommand,
+  TransportConfig,
+  WriteCommand,
+  build_add_comment_request,
+  build_delete_comment_request,
+  build_list_comments_request,
+  execute_delete,
+  execute_delete_with,
+  execute_fetch,
+  execute_fetch_with,
+  execute_reload,
+  execute_reload_with,
+  execute_write,
+  execute_write_with,
+  to_reload_completed,
+  transport_config,
+)
+import Fail
+import Http.Body
+import Http.Client
+import Http.ClientError exposing (ClientErrorReason(..), HttpClientError(..))
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Redacted
+import Ref
+import Test exposing (expect, to)
+import Void.Submit.Contract exposing (
+  FailureKind(..),
+  ReloadOutcome(..),
+  SubmitMsg(..),
+  SubmitOutcome(..),
+  field_error,
+)
+import Void.Submit.Identity exposing (
+  AttemptRef,
+  SessionId(..),
+  initial_command_generation,
+  initial_draft_revision,
+  initial_form_instance,
+  next_command_generation,
+  next_draft_revision,
+  next_form_instance,
+  parse_viewer_key,
+)
+
+type alias TestMsg =
+  SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
+
+with_slug :
+  String -> (ArticleSlug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
+let with_slug raw body =
+  match parse_article_slug raw with
+  | Ok slug -> body slug
+  | Err _ -> expect false |> to.be_true
+
+with_auth_scope :
+  String ->
+  String ->
+  (ThreadScope ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed}
+  Unit
+let with_auth_scope viewer_raw slug_raw body =
+  match (parse_viewer_key viewer_raw, parse_article_slug slug_raw) with
+  | (Ok viewer, Ok slug) -> body { session = Authenticated viewer; article = slug }
+  | _ -> expect false |> to.be_true
+
+sample_attempt : AttemptRef
+let sample_attempt = {
+  form_instance = initial_form_instance
+  generation = next_command_generation initial_command_generation
+  revision = next_draft_revision initial_draft_revision
+}
+
+later_attempt : AttemptRef
+let later_attempt = {
+  form_instance = next_form_instance initial_form_instance
+  generation = next_command_generation (next_command_generation initial_command_generation)
+  revision = next_draft_revision (next_draft_revision initial_draft_revision)
+}
+
+sample_payload : NewCommentBody
+let sample_payload = { comment = { body = Some "First comment" } }
+
+sample_comment : Comment
+let sample_comment = {
+  id = 42
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  body = "First comment"
+  author = { username = "alice"; bio = None; image = None; following = false }
+}
+
+sample_comments_json : String
+let sample_comments_json =
+  "{\"comments\":[{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}]}"
+
+base_config : TransportConfig
+let base_config = transport_config "http://localhost:8037/api/"
+
+injected_config : TransportConfig
+let injected_config = {
+  base_url = "http://localhost:8037/api"
+  map_validation = fun problems ->
+    match problems with
+    | [("body", msgs)] ->
+      ValidationRejected {
+        field_errors = List.map (field_error Body) msgs
+        operation_error = None
+      }
+    | other -> OperationRejected (UnmappedValidation other)
+}
+
+req_details : Http.Method.Method -> String -> Option String -> Http.ClientError.RequestDetails
+let req_details method url description = {
+  method = method
+  url = url
+  description = description
+}
+
+resp_details : Http.Method.Method -> Int -> Option String -> Http.ClientError.ResponseDetails
+let resp_details method status description = {
+  method = method
+  url = "http://localhost:8037/api/articles/hello-world/comments"
+  status = status
+  description = description
+}
+
+anon_not_found_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let anon_not_found_send _req = { status = 404; body = "" }
+
+reload_ok_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let reload_ok_send _req = { status = 200; body = sample_comments_json }
+
+reload_fail_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let reload_fail_send _req = { status = 503; body = "" }
+
+delete_200_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let delete_200_send _req = { status = 200; body = "{}" }
+
+suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
+  test "builds POST request with exact JSON body, Token auth, no idempotency header, and masked Show" {
+    with_slug "hello-world" (fun slug ->
+      let secret = "super-secret-jwt-token"
+      match
+        build_add_comment_request
+          "http://localhost:8037/api/"
+          slug
+          (Some (Redacted.make secret))
+          sample_payload
+      with
+      | Err _ -> expect false |> to.be_true
+      | Ok req ->
+        let headers = Http.ClientRequest.headers req
+        expect (Http.ClientRequest.method req) |> to.equal Http.Method.POST
+        expect (Http.ClientRequest.url req) |> to.equal
+          "http://localhost:8037/api/articles/hello-world/comments"
+        expect (Http.Body.to_text (Http.ClientRequest.body req)) |> to.equal
+          (Some "{\"comment\":{\"body\":\"First comment\"}}")
+        expect (Http.Body.content_type (Http.ClientRequest.body req)) |> to.equal
+          (Some "application/json")
+        expect (Http.Headers.get "accept" headers) |> to.equal (Some "application/json")
+        expect (Http.Headers.get "authorization" headers) |> to.equal (Some ("Token " ++ secret))
+        expect (Http.Headers.has "idempotency-key" headers) |> to.equal false
+        expect (String.contains secret (show req)) |> to.equal false
+    )
+  }
+
+  test "omits Authorization header when token is missing or whitespace, and sets DELETE headers" {
+    with_slug "hello-world" (fun slug ->
+      let req_none = build_list_comments_request "http://localhost:8037/api" slug None
+      let req_blank =
+        build_list_comments_request
+          "http://localhost:8037/api"
+          slug
+          (Some (Redacted.make "   "))
+      let req_del =
+        build_delete_comment_request
+          "http://localhost:8037/api"
+          slug
+          (comment_id 7)
+          (Some (Redacted.make "del-token"))
+      expect (Http.ClientRequest.method req_none) |> to.equal Http.Method.GET
+      expect (Http.ClientRequest.url req_none) |> to.equal
+        "http://localhost:8037/api/articles/hello-world/comments"
+      expect (Http.Headers.has "authorization" (Http.ClientRequest.headers req_none)) |> to.equal
+        false
+      expect (Http.Headers.has "authorization" (Http.ClientRequest.headers req_blank)) |> to.equal
+        false
+      expect (Http.ClientRequest.method req_del) |> to.equal Http.Method.DELETE
+      expect (Http.ClientRequest.url req_del) |> to.equal
+        "http://localhost:8037/api/articles/hello-world/comments/7"
+      expect (Http.Headers.get "authorization" (Http.ClientRequest.headers req_del)) |> to.equal
+        (Some "Token del-token")
+    )
+  }
+
+  test "dispatches POST once on timeout/lost response, correlates attempt, and redacts leaked secret" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      let calls = Ref.make 0
+      let captured_url = Ref.make ""
+      let secret = "jwt-never-log-me"
+      let cmd : WriteCommand = {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        payload = sample_payload
+      }
+      let send req =
+        let url = Http.ClientRequest.url req
+        let _ = Ref.modify calls (_1, _1 + 1)
+        let _ = Ref.set captured_url url
+        Fail.fail
+          (HttpClientError (
+            TransportError (req_details Http.Method.POST url (Some ("echo " ++ secret)))
+          ))
+      let msg : TestMsg = execute_write_with base_config send (Some (Redacted.make secret)) cmd
+      expect (Ref.get calls) |> to.equal 1
+      expect (Ref.get captured_url) |> to.equal
+        "http://localhost:8037/api/articles/hello-world/comments"
+      expect msg |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = UncertainOutcome (TransportFailure "transport failure")
+        })
+      expect (String.contains secret (show msg)) |> to.equal false
+    )
+  }
+
+  test "strips Authorization header when scope session is Anonymous" {
+    with_slug "second-article" (fun other_slug ->
+      let seen_auth = Ref.make true
+      let seen_url = Ref.make ""
+      let send req =
+        let _ =
+          Ref.set seen_auth (Http.Headers.has "authorization" (Http.ClientRequest.headers req))
+        let _ = Ref.set seen_url (Http.ClientRequest.url req)
+        anon_not_found_send req
+      let cmd : WriteCommand = {
+        attempt = later_attempt
+        scope_key = { session = Anonymous; article = other_slug }
+        payload = sample_payload
+      }
+      let msg : TestMsg =
+        execute_write_with base_config send (Some (Redacted.make "stale-user-token")) cmd
+      expect (Ref.get seen_auth) |> to.equal false
+      expect (Ref.get seen_url) |> to.equal
+        "http://localhost:8037/api/articles/second-article/comments"
+      expect msg |> to.equal
+        (WriteCompleted {
+          attempt = later_attempt
+          outcome = ConfirmedFailure (OperationRejected (ArticleNotFound other_slug))
+        })
+    )
+  }
+
+  test "executes GET reload, standalone FetchThread, and DeleteCommand with correlation" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      let seen_method = Ref.make Http.Method.POST
+      let capture_get req =
+        let _ = Ref.set seen_method (Http.ClientRequest.method req)
+        reload_ok_send req
+      let cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
+      let ok_res = execute_reload_with base_config capture_get (Some (Redacted.make "tok")) cmd
+      let fail_res =
+        execute_reload_with base_config reload_fail_send (Some (Redacted.make "tok")) cmd
+      expect (Ref.get seen_method) |> to.equal Http.Method.GET
+      expect ok_res |> to.equal
+        { attempt = sample_attempt; scope_key = thread_scope; result = Ok [sample_comment] }
+      let ok_msg : TestMsg = to_reload_completed ok_res
+      let fail_msg : TestMsg = to_reload_completed fail_res
+      expect ok_msg |> to.equal
+        (ReloadCompleted { attempt = sample_attempt; outcome = ReloadSucceeded })
+      expect fail_msg |> to.equal
+        (ReloadCompleted {
+          attempt = sample_attempt
+          outcome = ReloadFailed (
+            ServerError { status = 503; detail = "server error while loading comments" }
+          )
+        })
+
+      let read_v = next_read_version initial_read_version
+      let fetch_cmd : FetchCommand = { thread_scope = thread_scope; read_version = read_v }
+      let ok_evt = execute_fetch_with base_config reload_ok_send (Some (Redacted.make "tok")) fetch_cmd
+      let fail_evt =
+        execute_fetch_with base_config reload_fail_send (Some (Redacted.make "tok")) fetch_cmd
+      expect ok_evt |> to.equal
+        (SnapshotLoaded {
+          thread_scope = thread_scope
+          read_version = read_v
+          comments = [sample_comment]
+        })
+      expect fail_evt |> to.equal
+        (SnapshotLoadFailed {
+          thread_scope = thread_scope
+          read_version = read_v
+          cause = ServerError { status = 503; detail = "server error while loading comments" }
+        })
+
+      let seen_url = Ref.make ""
+      let capture_del req =
+        let _ = Ref.set seen_url (Http.ClientRequest.url req)
+        delete_200_send req
+      let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 42 }
+      let del_res = execute_delete_with base_config capture_del (Some (Redacted.make "tok")) del_cmd
+      expect del_res |> to.equal (Ok ())
+      expect (Ref.get seen_url) |> to.equal
+        "http://localhost:8037/api/articles/hello-world/comments/42"
+    )
+  }
+
+  test "redacts echoed auth token on GET, POST, and DELETE error variants" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      let secret = "jwt-redact-everywhere"
+      let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
+      let write_cmd : WriteCommand = {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        payload = sample_payload
+      }
+      let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 42 }
+      let leak_get req =
+        Fail.fail
+          (HttpClientError (
+            TransportError (
+              req_details
+                Http.Method.GET
+                (Http.ClientRequest.url req)
+                (Some ("leaked " ++ secret))
+            )
+          ))
+      let leak_500 _req =
+        Fail.fail
+          (HttpClientError (
+            StatusCodeError (
+              resp_details Http.Method.POST 500 (Some ("leaked " ++ secret))
+            )
+          ))
+      let leak_decode _req =
+        Fail.fail
+          (HttpClientError (
+            DecodeError (
+              resp_details Http.Method.POST 422 (Some ("leaked " ++ secret))
+            )
+          ))
+      let leak_422_body _req = {
+        status = 422
+        body = "{\"errors\":{\"body\":[\"bad " ++ secret ++ "\"]}}"
+      }
+      let read_res =
+        execute_reload_with base_config leak_get (Some (Redacted.make secret)) read_cmd
+      let err_500 : TestMsg =
+        execute_write_with base_config leak_500 (Some (Redacted.make secret)) write_cmd
+      let err_decode : TestMsg =
+        execute_write_with base_config leak_decode (Some (Redacted.make secret)) write_cmd
+      let err_422 : TestMsg =
+        execute_write_with injected_config leak_422_body (Some (Redacted.make secret)) write_cmd
+      let err_del = execute_delete_with base_config leak_get (Some (Redacted.make secret)) del_cmd
+      expect read_res |> to.equal {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        result = Err (TransportFailure "transport failure")
+      }
+      expect err_500 |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = UncertainOutcome (ServerError { status = 500; detail = "server error" })
+        })
+      expect err_decode |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = ConfirmedFailure (
+            OperationRejected (ResponseDecodeFailure "response decode failure")
+          )
+        })
+      expect err_422 |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = ConfirmedFailure (
+            ValidationRejected {
+              field_errors = [field_error Body "validation error"]
+              operation_error = None
+            }
+          )
+        })
+      expect err_del |> to.equal (Err (TransportFailure "transport failure"))
+      expect (String.contains secret (show read_res)) |> to.equal false
+      expect (String.contains secret (show err_422)) |> to.equal false
+      expect (String.contains secret (show err_del)) |> to.equal false
+    )
+  }
+
+  test "Http.Client rejects relative /api URL before send with InvalidUrlError" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      let relative_cfg = transport_config ""
+      let client =
+        Http.Client.make (fun req _url ->
+          Fail.fail
+            (HttpClientError (
+              TransportError (
+                req_details
+                  Http.Method.POST
+                  (Http.ClientRequest.url req)
+                  (Some "client-was-called")
+              )
+            ))
+        )
+      let write_cmd : WriteCommand = {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        payload = sample_payload
+      }
+      let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
+      let fetch_cmd : FetchCommand = {
+        thread_scope = thread_scope
+        read_version = initial_read_version
+      }
+      let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 9 }
+      let write_msg : TestMsg =
+        execute_write relative_cfg client (Some (Redacted.make "tok")) write_cmd
+      let read_res = execute_reload relative_cfg client (Some (Redacted.make "tok")) read_cmd
+      let fetch_evt = execute_fetch relative_cfg client (Some (Redacted.make "tok")) fetch_cmd
+      let del_res = execute_delete relative_cfg client (Some (Redacted.make "tok")) del_cmd
+      expect write_msg |> to.equal
+        (WriteCompleted {
+          attempt = sample_attempt
+          outcome = ConfirmedFailure (OperationRejected (TransportFailure "invalid request url"))
+        })
+      expect read_res |> to.equal {
+        attempt = sample_attempt
+        scope_key = thread_scope
+        result = Err (TransportFailure "invalid request url")
+      }
+      expect fetch_evt |> to.equal
+        (SnapshotLoadFailed {
+          thread_scope = thread_scope
+          read_version = initial_read_version
+          cause = TransportFailure "invalid request url"
+        })
+      expect del_res |> to.equal (Err (TransportFailure "invalid request url"))
+    )
+  }
+}
