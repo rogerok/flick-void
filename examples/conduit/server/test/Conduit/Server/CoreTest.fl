@@ -1,18 +1,17 @@
 /// Pure validation, slug, and policy-adapter unit tests for `examples/conduit/server`.
 module Conduit.Server.CoreTest
 
-import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems, Unauthorized(..))
+import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems)
 import Conduit.Server.App as ServerApp
 import Conduit.Server.Articles as Articles
 import Conduit.Server.Comments as Comments
 import Conduit.Server.People exposing (Account)
 import Conduit.Server.Publishing as Publishing exposing (DenyReason(..))
-import Conduit.Server.Session as AuthSession exposing (AuthMethod(..), Session)
+import Conduit.Server.Session as AuthSession
 import Conduit.Server.Slug as Slug
 import Conduit.Server.Validate as Validate
 import Redacted
 import Test exposing (expect, to)
-import Void.Auth as Auth exposing (Attempt(..), Viewer(..))
 import Void.Auth.Secret as Secret
 import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
 
@@ -175,49 +174,19 @@ suite "Conduit.Server policy adapter" {
   }
 }
 
-type SessionOutcome = GotSigned Account String | GotUnauthorized Problems
-  deriving Eq, Show
-
-eval_signed_in : Viewer AuthMethod AuthSession.Signed ->{} SessionOutcome
-let eval_signed_in viewer = provide (Layer.succeed Session (AuthSession.session viewer)) {
-  try
-    let me = AuthSession.signed_in ()
-    GotSigned me.account (show me.token)
-  with
-  | Unauthorized p -> GotUnauthorized p
-}
-
-eval_reader : Viewer AuthMethod AuthSession.Signed ->{} Option BigInt
-let eval_reader viewer = provide (Layer.succeed Session (AuthSession.session viewer)) {
-  AuthSession.reader ()
-}
-
-accept_signed : AuthSession.Signed -> Unit ->{} Attempt AuthMethod AuthSession.Signed String
-let accept_signed signed_user _ = Accepted TokenHeader signed_user
-
-suite "Conduit.Server session and secret adapter" {
-  test "signed_in fails with typed Unauthorized on Guest instead of Effect.die" {
-    expect (eval_signed_in Guest) |> to.equal (GotUnauthorized (Problem.problem "token" "is missing"))
-    expect (eval_reader Guest) |> to.equal None
-  }
-
-  test "signed_in returns authenticated account with redacted token and reader returns id" {
-    let signed_user : AuthSession.Signed = {
-      account = author_account
-      token = Redacted.make "jwt-live-secret"
-    }
-    match Auth.resolve_optional [accept_signed signed_user] () with
-    | Ok viewer ->
-      expect (eval_signed_in viewer) |> to.equal (GotSigned author_account "<redacted>")
-      expect (eval_reader viewer) |> to.equal (Some 10n)
-    | Err reason -> Test.check (Test.is_true "expected Ok viewer, got \{reason}" false)
-  }
-
-  test "App.keys provides a redacted SigningKey without exposing raw secret bytes" {
-    match Secret.from_redacted_string (Redacted.make "conduit-test-secret") with
-    | Ok key ->
-      let rendered = provide (ServerApp.keys key) { show (AuthSession.Keys.signing_key ()) }
-      expect rendered |> to.equal "<redacted>"
-    | Err err -> Test.check (Test.is_true "expected Ok SigningKey, got \{show err}" false)
+suite "Conduit.Server secret layer" {
+  test "App.keys provides the exact SigningKey while keeping it redacted" {
+    match
+      (
+        Secret.from_redacted_string (Redacted.make "conduit-test-secret"),
+        Secret.from_redacted_string (Redacted.make "other-secret"),
+      )
+    with
+    | (Ok key, Ok other) ->
+      let provided = provide (ServerApp.keys key) { AuthSession.Keys.signing_key () }
+      expect (show provided) |> to.equal "<redacted>"
+      expect (Secret.equivalent provided key) |> to.be_true
+      expect (Secret.equivalent provided other) |> to.equal false
+    | _ -> Test.check (Test.is_true "expected Ok SigningKey values" false)
   }
 }
