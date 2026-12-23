@@ -1,0 +1,113 @@
+/// HS256 JWT `TokenCodec` adapter for `Void.Auth.Session` built over Flick's `std`
+/// `Jwt` module and opaque `SigningKey` (№25, №39).
+///
+/// Kept in its own `std`-only package (`packages/void-auth-jwt`) so `packages/void-auth`
+/// remains completely JWT-free (`VOID-01`) while staying portable across VM, Go, and JS.
+module Void.Auth.Jwt exposing (
+  hs256,
+  sign_hs256,
+  verify_hs256,
+)
+
+import Codec
+import Crypto
+import Float
+import Host
+import Jwt
+import Redacted
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Auth.Session as Session exposing (
+  IssueError(..),
+  SessionError(..),
+  TokenClaims(..),
+  TokenCodec,
+)
+
+type alias StatelessWire = { sub : String; exp : Float }
+  deriving Schema
+
+type alias VersionedWire = { sub : String; exp : Float; ver : Int }
+  deriving Schema
+
+stateless_wire : PureCodec Json StatelessWire
+let stateless_wire = Codec.json StatelessWire.schema
+
+versioned_wire : PureCodec Json VersionedWire
+let versioned_wire = Codec.json VersionedWire.schema
+
+map_jwt_problem : Jwt.Problem -> SessionError
+let map_jwt_problem = fun
+  | Jwt.Malformed -> Malformed
+  | Jwt.BadSignature -> Tampered
+  | Jwt.Expired -> Expired
+
+sign_with_secret :
+  List Int -> TokenClaims ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
+let sign_with_secret secret claims =
+  match claims with
+  | StatelessClaims body ->
+    if not (Float.is_finite body.exp) then
+      Err NonFiniteTimestamp
+    else
+      try
+        Ok (Redacted.make (Jwt.sign stateless_wire secret { sub = body.sub; exp = body.exp }))
+      with
+      | Crypto.CryptoError _ -> Err CryptoFailure
+      | SchemaError _ -> Err NonFiniteTimestamp
+  | VersionedClaims body ->
+    if not (Float.is_finite body.exp) then
+      Err NonFiniteTimestamp
+    else
+      let payload = {
+        sub = body.sub
+        exp = body.exp
+        ver = Session.token_version_value body.ver
+      }
+      try Ok (Redacted.make (Jwt.sign versioned_wire secret payload)) with
+      | Crypto.CryptoError _ -> Err CryptoFailure
+      | SchemaError _ -> Err NonFiniteTimestamp
+
+verify_versioned_wire :
+  List Int -> String ->{Async, Crypto.Crypto, Host.Clock | r} Result SessionError TokenClaims
+let verify_versioned_wire secret raw =
+  try
+    let wire = Jwt.verify versioned_wire secret raw
+    match Session.parse_token_version wire.ver with
+    | Ok version -> Ok (VersionedClaims { sub = wire.sub; exp = wire.exp; ver = version })
+    | Err _ -> Err Malformed
+  with
+  | Jwt.JwtError problem -> Err (map_jwt_problem problem)
+  | Crypto.CryptoError _ -> Err Tampered
+
+verify_with_secret :
+  List Int -> String ->{Async, Crypto.Crypto, Host.Clock | r} Result SessionError TokenClaims
+let verify_with_secret secret raw =
+  let stateless_attempt =
+    try
+      let wire = Jwt.verify stateless_wire secret raw
+      Ok (StatelessClaims { sub = wire.sub; exp = wire.exp })
+    with
+    | Jwt.JwtError problem -> Err (map_jwt_problem problem)
+    | Crypto.CryptoError _ -> Err Tampered
+  match stateless_attempt with
+  | Err Malformed -> verify_versioned_wire secret raw
+  | outcome -> outcome
+
+/// Signs `TokenClaims` into a redacted HS256 JWT using an opaque `SigningKey`.
+sign_hs256 :
+  SigningKey -> TokenClaims ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
+let sign_hs256 key claims = Secret.with_bytes key (sign_with_secret _ claims)
+
+/// Verifies an HS256 JWT into typed `TokenClaims` (`StatelessClaims` or `VersionedClaims`),
+/// mapping `Jwt.Malformed`/`BadSignature`/`Expired` to `Malformed`/`Tampered`/`Expired`.
+verify_hs256 :
+  SigningKey ->
+  Redacted String ->{Async, Crypto.Crypto, Host.Clock | r}
+  Result SessionError TokenClaims
+let verify_hs256 key token =
+  let raw = Redacted.reveal token
+  Secret.with_bytes key (verify_with_secret _ raw)
+
+/// Builds a `Void.Auth.Session.TokenCodec` backed by HS256 JWTs and `SigningKey`.
+hs256 : SigningKey -> TokenCodec {Async, Crypto.Crypto, Host.Clock | r}
+let hs256 key = { sign = sign_hs256 key; verify = verify_hs256 key }

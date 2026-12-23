@@ -1,0 +1,174 @@
+/// Typed `Authorization` header scheme selection and parsing for `Void.Auth` (№120).
+///
+/// Strictly `std`-only (no `http` dependency yet; cookie delivery is tracked separately
+/// in `#37` after `#29` CSRF protection) and portable across Flick VM, Go, and JS.
+module Void.Auth.Http exposing (
+  AuthScheme(..),
+  HeaderConfigError(..),
+  AcceptedSchemes,
+  HeaderCredential,
+  HeaderExtraction(..),
+  HeaderMethodSpec,
+  SessionHeaderSpec,
+  accepted_schemes,
+  schemes_list,
+  token_only,
+  bearer_only,
+  token_or_bearer,
+  credential_scheme,
+  credential_token,
+  extract_authorization,
+  with_authorization,
+  with_session_header,
+)
+
+import Bytes
+import Redacted
+import Void.Auth exposing (Attempt(..))
+import Void.Auth.Session exposing (SessionError(..))
+
+/// Supported HTTP `Authorization` schemes (№120).
+type AuthScheme = Token | Bearer
+  deriving Eq, Show
+
+/// Failure when building an `AcceptedSchemes` allow-list.
+type HeaderConfigError = EmptySchemes
+  deriving Eq, Show
+
+/// Opaque non-empty allow-list of accepted `Authorization` schemes.
+opaque type AcceptedSchemes = AcceptedSchemes (List AuthScheme)
+  deriving Eq, Show
+
+/// Opaque parsed `Authorization` credential pairing the matched scheme with a
+/// redacted token value (`VOID-04`).
+opaque type HeaderCredential =
+  | HeaderCredential {
+    scheme : AuthScheme
+    token : Redacted String
+  }
+
+instance Show HeaderCredential =
+  let show (HeaderCredential inner) =
+    "HeaderCredential { scheme = \{show inner.scheme}; token = <redacted> }"
+
+/// Three-state outcome of parsing an optional `Authorization` header:
+/// absent allows fallback; malformed fails fast; accepted carries a redacted credential.
+type HeaderExtraction = HeaderAbsent | HeaderMalformed | HeaderAccepted HeaderCredential
+  deriving Show
+
+/// Method specification for fail-fast `Authorization` header authentication with a custom error.
+type alias HeaderMethodSpec method input reason = {
+  schemes : AcceptedSchemes
+  tag : method
+  header : input -> Option String
+  on_malformed : reason
+}
+
+/// Method specification for fail-fast `Authorization` header authentication using `SessionError`.
+type alias SessionHeaderSpec method input = {
+  schemes : AcceptedSchemes
+  tag : method
+  header : input -> Option String
+}
+
+/// Validates a non-empty list of accepted `Authorization` schemes, removing duplicates.
+accepted_schemes : List AuthScheme -> Result HeaderConfigError AcceptedSchemes
+let accepted_schemes schemes =
+  if List.is_empty schemes then Err EmptySchemes else Ok (AcceptedSchemes (List.dedupe schemes))
+
+/// Extracts the deduplicated list of accepted schemes.
+schemes_list : AcceptedSchemes -> List AuthScheme
+let schemes_list (AcceptedSchemes schemes) = schemes
+
+/// Pre-validated allow-list accepting only `Authorization: Token <credential>`.
+token_only : AcceptedSchemes
+let token_only = AcceptedSchemes [Token]
+
+/// Pre-validated allow-list accepting only `Authorization: Bearer <credential>`.
+bearer_only : AcceptedSchemes
+let bearer_only = AcceptedSchemes [Bearer]
+
+/// Pre-validated allow-list accepting both `Token` and `Bearer` schemes.
+token_or_bearer : AcceptedSchemes
+let token_or_bearer = AcceptedSchemes [Token, Bearer]
+
+/// Extracts the matched `AuthScheme` from a parsed `HeaderCredential`.
+credential_scheme : HeaderCredential -> AuthScheme
+let credential_scheme (HeaderCredential inner) = inner.scheme
+
+/// Extracts the `Redacted String` credential value from a parsed `HeaderCredential`.
+credential_token : HeaderCredential -> Redacted String
+let credential_token (HeaderCredential inner) = inner.token
+
+parse_scheme : String -> Option AuthScheme
+let parse_scheme raw =
+  match String.to_lower raw with
+  | "token" -> Some Token
+  | "bearer" -> Some Bearer
+  | _ -> None
+
+is_visible_ascii_byte : Int -> Bool
+let is_visible_ascii_byte byte = byte >= 33 && byte <= 126
+
+is_valid_token : String -> Bool
+let is_valid_token raw =
+  let bytes = Bytes.from_string raw
+  not (List.is_empty bytes) && List.all is_visible_ascii_byte bytes
+
+parse_present_header : List AuthScheme -> String ->{} HeaderExtraction
+let parse_present_header allowed raw =
+  match String.index_of " " raw with
+  | None -> HeaderMalformed
+  | Some sep ->
+    let raw_scheme = String.slice 0 sep raw
+    let raw_token = String.slice (sep + 1) (String.length raw) raw
+    match parse_scheme raw_scheme with
+    | None -> HeaderMalformed
+    | Some scheme ->
+      if List.any (== scheme) allowed && is_valid_token raw_token then
+        HeaderAccepted (HeaderCredential { scheme = scheme; token = Redacted.make raw_token })
+      else
+        HeaderMalformed
+
+/// Parses an optional `Authorization` header against `AcceptedSchemes`.
+///
+/// Scheme matching is case-insensitive (RFC 9110 §11.1). A missing header returns
+/// `HeaderAbsent`; any unselected/foreign scheme, empty token, or whitespace/control
+/// character returns `HeaderMalformed`.
+extract_authorization : AcceptedSchemes -> Option String ->{} HeaderExtraction
+let extract_authorization (AcceptedSchemes allowed) header =
+  match header with
+  | None -> HeaderAbsent
+  | Some raw -> parse_present_header allowed raw
+
+/// Builds a fail-fast `Void.Auth` authentication method from an `Authorization` header.
+with_authorization :
+  HeaderMethodSpec method input reason ->
+  (Redacted String ->{r} Result reason subject) ->
+  input ->{r}
+  Attempt method subject reason
+let with_authorization spec verify input =
+  match extract_authorization spec.schemes (spec.header input) with
+  | HeaderAbsent -> Absent
+  | HeaderMalformed -> Rejected spec.on_malformed
+  | HeaderAccepted cred ->
+    match verify (credential_token cred) with
+    | Ok found -> Accepted spec.tag found
+    | Err reason -> Rejected reason
+
+/// Builds a fail-fast `Void.Auth` method mapping malformed headers directly to `SessionError.Malformed`.
+with_session_header :
+  SessionHeaderSpec method input ->
+  (Redacted String ->{r} Result SessionError subject) ->
+  input ->{r}
+  Attempt method subject SessionError
+let with_session_header spec verify input =
+  with_authorization
+    {
+      schemes = spec.schemes
+      tag = spec.tag
+      header = spec.header
+      on_malformed = Malformed
+    }
+    verify
+    input
