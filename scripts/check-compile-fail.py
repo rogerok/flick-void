@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify T12 negative compile-fail fixtures against Flick 0.4.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05) against Flick 0.4.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;
@@ -40,6 +40,20 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-unvalidated-comment/src/T12UnvalidatedComment.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `ValidatedComment`, found `CommentDraft`",
+    ),
+    CompileFailCase(
+        name="p05-unpermitted-write",
+        project_dir="tests/compile-fail/p05-unpermitted-write",
+        expected_path="tests/compile-fail/p05-unpermitted-write/src/P05UnpermittedWrite.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit CommentRecord`, found `CommentRecord`",
+    ),
+    CompileFailCase(
+        name="p05-bare-id-write",
+        project_dir="tests/compile-fail/p05-bare-id-write",
+        expected_path="tests/compile-fail/p05-bare-id-write/src/P05BareIdWrite.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit CommentRecord`, found `BigInt`",
     ),
 )
 
@@ -145,7 +159,7 @@ def main() -> int:
     if all_errors:
         return 1
 
-    print(f"All {len(CASES)} T12 compile-fail checks passed.")
+    print(f"All {len(CASES)} compile-fail checks passed.")
     return 0
 
 

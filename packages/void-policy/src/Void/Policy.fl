@@ -1,0 +1,86 @@
+/// Pure, typed access policies, parent-scoped authorization (№33, №36), and
+/// opaque `Permit` capabilities portable across Flick VM, Go, and JS.
+module Void.Policy exposing (
+  Decision(..),
+  MissingTarget(..),
+  ScopedLookup(..),
+  Access(..),
+  Policy,
+  Permit,
+  policy,
+  owner,
+  decide,
+  authorize,
+  authorize_scoped,
+  permitted,
+)
+
+/// Outcome of evaluating a `Policy` for a subject and target resource.
+type Decision reason = Allow | Deny reason
+  deriving Eq, Show
+
+/// Distinguishes a missing parent scope from a missing target resource (№36).
+type MissingTarget = MissingParent | MissingResource
+  deriving Eq, Show
+
+/// Result of locating a resource inside a required parent scope (№36).
+type ScopedLookup resource = ParentMissing | ResourceMissing | ScopedFound resource
+  deriving Eq, Show
+
+/// Opaque capability token proving that `resource` passed a `Policy`.
+/// Constructible only inside `Void.Policy`.
+opaque unboxed type Permit resource = Permit resource
+  deriving Eq, Show
+
+/// Authoritative result of authorizing a resource lookup against a `Policy`.
+type Access resource reason = Missing MissingTarget | Denied reason | Granted (Permit resource)
+  deriving Eq, Show
+
+/// Opaque authorization policy evaluating `(subject, resource)` into a `Decision`.
+opaque type Policy subject resource reason =
+  | Policy {
+    check : subject -> resource -> Decision reason
+  }
+
+/// Constructs a `Policy` from an explicit evaluation function.
+policy : (subject -> resource -> Decision reason) -> Policy subject resource reason
+let policy check = Policy { check = check }
+
+/// Short form for ownership policies comparing subject and resource owner IDs (№33).
+owner : Eq id => (subject -> id) -> (resource -> id) -> reason -> Policy subject resource reason
+let owner subject_id resource_owner denied =
+  Policy {
+    check = fun subject resource ->
+      if subject_id subject == resource_owner resource then Allow else Deny denied
+  }
+
+/// Evaluates a `Policy` directly into an access `Decision`.
+decide : Policy subject resource reason -> subject -> resource -> Decision reason
+let decide (Policy inner) subject resource = inner.check subject resource
+
+grant_or_deny : Policy subject resource reason -> subject -> resource -> Access resource reason
+let grant_or_deny active_policy subject resource =
+  match decide active_policy subject resource with
+  | Allow -> Granted (Permit resource)
+  | Deny reason -> Denied reason
+
+/// Authorizes an unscoped lookup, mapping `None` to `Missing MissingResource`.
+authorize : Policy subject resource reason -> subject -> Option resource -> Access resource reason
+let authorize active_policy subject lookup =
+  match lookup with
+  | None -> Missing MissingResource
+  | Some resource -> grant_or_deny active_policy subject resource
+
+/// Authorizes a parent-scoped lookup so missing parent or resource always yields
+/// `Missing` before any policy decision can produce `Denied` (№36).
+authorize_scoped :
+  Policy subject resource reason -> subject -> ScopedLookup resource -> Access resource reason
+let authorize_scoped active_policy subject lookup =
+  match lookup with
+  | ParentMissing -> Missing MissingParent
+  | ResourceMissing -> Missing MissingResource
+  | ScopedFound resource -> grant_or_deny active_policy subject resource
+
+/// Extracts the authorized resource carried by a `Permit`.
+permitted : Permit resource -> resource
+let permitted (Permit resource) = resource
