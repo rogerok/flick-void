@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -192,6 +193,22 @@ let q () = unsafe_query [unsafe_text "select 1"] decoder
         v_wild = checker.analyze_flick_source("examples/app/src/Bad3.fl", wildcard)
         self.assertEqual([v.rule for v in v_wild], ["SQL-04", "SQL-04"])
 
+        # Field labels, type annotations, and local shadowing definitions must not false-positive.
+        benign_record_and_local = """
+module App.OkRawNames exposing (..)
+import Sql exposing (..)
+
+type alias Note = { unsafe_text : String; unsafe_query : String }
+
+let make_note s = { unsafe_text = s; unsafe_query = s }
+let unsafe_text s = s
+let use_local s = unsafe_text s
+"""
+        v_benign = checker.analyze_flick_source(
+            "examples/app/src/OkRawNames.fl", benign_record_and_local
+        )
+        self.assertEqual(v_benign, [])
+
         allowed = """
 module Void.Query.Pg exposing (..)
 import Sql
@@ -254,6 +271,38 @@ let q reader article = sql {
         v_ok = checker.analyze_flick_source("examples/app/src/Comments.fl", single_left_join)
         self.assertEqual(v_ok, [])
 
+        # Record label named `count` in `select { count = a.id }` is NOT a `count` aggregate.
+        label_named_count = """
+module App.Labels exposing (..)
+import Sql exposing (Pg)
+
+let q reader = sql {
+  from a in Articles
+  left_join fav in Favorites on fav.article_id == a.id
+  left_join fol in Follows on fol.followed_id == a.author_id && fol.follower_id == $reader
+  group_by a.id, a.slug
+  select { id = a.id; count = a.slug }
+}
+"""
+        v_label = checker.analyze_flick_source("examples/app/src/Labels.fl", label_named_count)
+        self.assertEqual(v_label, [])
+
+        # Record label named `count` WITH a real `count` aggregate on RHS still triggers SQL-05.
+        label_and_agg = """
+module App.LabelAndAgg exposing (..)
+import Sql exposing (Pg)
+
+let q reader = sql {
+  from a in Articles
+  left_join fav in Favorites on fav.article_id == a.id
+  left_join fol in Follows on fol.followed_id == a.author_id && fol.follower_id == $reader
+  group_by a.id
+  select { id = a.id; count = count fav.user_id }
+}
+"""
+        v_both = checker.analyze_flick_source("examples/app/src/LabelAndAgg.fl", label_and_agg)
+        self.assertEqual([v.rule for v in v_both], ["SQL-05"])
+
 
 class SqlHygieneGeneratedTests(unittest.TestCase):
     def test_catches_generated_catch_all_sql_and_allows_column_null_check(self) -> None:
@@ -273,6 +322,33 @@ var ok3 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" 
 '''
         violations_ok = checker.analyze_generated_output("examples/app/src/B.fl", generated_ok)
         self.assertEqual(violations_ok, [])
+
+    def test_decode_quoted_literals_preserves_utf8(self) -> None:
+        code = r'var s = "Привет, \"мир\" — проверка UTF-8"'
+        decoded = checker._decode_quoted_literals(code)
+        self.assertEqual(decoded, ['Привет, "мир" — проверка UTF-8'])
+
+    def test_discover_sql_modules_skips_excluded_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "flick.toml").write_text(
+                '[workspace]\nmembers = ["pkg"]\n', encoding="utf-8"
+            )
+            (root / "pkg").mkdir()
+            (root / "pkg" / "flick.toml").write_text(
+                '[project]\nsource-dir = "."\n[build]\ntarget = "go"\n',
+                encoding="utf-8",
+            )
+            good_src = "module Pkg.Good exposing (..)\nimport Sql\n"
+            bad_src = "module Pkg.Generated exposing (..)\nimport Sql\n"
+            (root / "pkg" / "Good.fl").write_text(good_src, encoding="utf-8")
+            for excluded in (".flick", "dist", "vendor"):
+                d = root / "pkg" / excluded
+                d.mkdir()
+                (d / "Generated.fl").write_text(bad_src, encoding="utf-8")
+
+            mods = checker.discover_sql_modules(root)
+            self.assertEqual(mods, [("pkg", "go", "Pkg.Good", "pkg/Good.fl")])
 
 
 class SqlHygieneRatchetTests(unittest.TestCase):

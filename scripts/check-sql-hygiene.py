@@ -16,6 +16,11 @@ Checks two independent layers:
   - SQL-06: Emitted SQL string literals containing dynamic-placeholder `IS NULL` /
             `IS NOT NULL` or `WHERE ... COALESCE($n, ...)` catch-all predicates.
 
+Scope boundary: this script automates the mechanical `SQL-01`–`SQL-06` checks;
+semantic `VOID-07` rules (such as separating flat `Option`-field `Filter` bags into
+distinct `find`/`list`/`feed` operations) are enforced via Sych review (`.sych/rules.yaml`)
+and structural query tests tracked under Issue #32.
+
 Legacy violations in `Conduit.Server.Articles` and `Conduit.Server.Comments` are frozen
 in `LEGACY_BASELINE` (tracked exclusively by Issue #32) under a strict ratchet:
 - Any new violation anywhere fails immediately.
@@ -26,6 +31,7 @@ in `LEGACY_BASELINE` (tracked exclusively by Issue #32) under a strict ratchet:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -347,12 +353,12 @@ def _is_sql_query_start(tokens: list[Token], idx: int) -> tuple[str | None, int]
 
 
 def _extract_from_table(tokens: list[Token]) -> str | None:
-    """Return `<Table>` from `from <alias> in <Table>` at paren depth 0."""
+    """Return `<Table>` from `from <alias> in <Table>` at bracket depth 0."""
     depth = 0
     for i, tok in enumerate(tokens):
-        if tok.text == "(":
+        if tok.text in {"(", "{"}:
             depth += 1
-        elif tok.text == ")":
+        elif tok.text in {")", "}"}:
             depth = max(0, depth - 1)
         elif depth == 0 and tok.kind == "ident" and tok.text == "from":
             if i > 0 and tokens[i - 1].text == ".":
@@ -561,16 +567,16 @@ def _is_dynamic_sql_value(expr: list[Token], binder: str | None) -> bool:
 
 
 def _split_clauses(tokens: list[Token]) -> list[tuple[str, list[Token]]]:
-    """Split a `SqlBlock`'s own tokens into `(clause_name, body_tokens)` at paren depth 0."""
+    """Split a `SqlBlock`'s own tokens into `(clause_name, body_tokens)` at bracket depth 0."""
     clauses: list[tuple[str, list[Token]]] = []
     depth = 0
     current_name: str | None = None
     current_body: list[Token] = []
 
     for i, tok in enumerate(tokens):
-        if tok.text == "(":
+        if tok.text in {"(", "{"}:
             depth += 1
-        elif tok.text == ")":
+        elif tok.text in {")", "}"}:
             depth = max(0, depth - 1)
         elif (
             depth == 0
@@ -727,16 +733,10 @@ def _check_sql_block(
                             )
                         )
 
-    # SQL-05: 2+ `left_join` clauses combined with `group_by` and `count`/`count_all`.
+    # SQL-05: 2+ `left_join` clauses combined with `group_by` and `count`/`count_all` aggregates.
     left_join_count = sum(1 for name, _ in clauses if name == "left_join")
     has_group_by = any(name == "group_by" for name, _ in clauses)
-    has_count = any(
-        tok.kind == "ident"
-        and tok.text in {"count", "count_all"}
-        and not (idx > 0 and tokens[idx - 1].text == ".")
-        for idx, tok in enumerate(tokens)
-    )
-    if left_join_count >= 2 and has_group_by and has_count:
+    if left_join_count >= 2 and has_group_by and _has_count_aggregate(clauses):
         violations.append(
             Violation(
                 path=rel_path,
@@ -753,6 +753,26 @@ def _check_sql_block(
         _check_sql_block(rel_path, child, helper_tables, violations)
 
 
+def _has_count_aggregate(clauses: list[tuple[str, list[Token]]]) -> bool:
+    """Return True if `select`, `having`, or `order_by` invokes `count`/`count_all`."""
+    for clause_name, body in clauses:
+        if clause_name not in {"select", "having", "order_by"}:
+            continue
+        n = len(body)
+        for idx, tok in enumerate(body):
+            if tok.kind != "ident" or tok.text not in {"count", "count_all"}:
+                continue
+            if idx > 0 and body[idx - 1].text == ".":
+                continue
+            if idx + 1 < n and body[idx + 1].text in {"=", ":"}:
+                continue
+            if tok.text == "count_all":
+                return True
+            if _consume_atom(body, idx + 1) is not None:
+                return True
+    return False
+
+
 def _check_raw_sql_usage(
     rel_path: str, tokens: list[Token], violations: list[Violation]
 ) -> None:
@@ -762,6 +782,7 @@ def _check_raw_sql_usage(
 
     sql_aliases: set[str] = {"Sql"}
     unqualified_raw: set[str] = set()
+    wildcard_exposed = False
 
     i = 0
     n = len(tokens)
@@ -783,6 +804,7 @@ def _check_raw_sql_usage(
                     exposed = tokens[j + 2 : end]
                     if any(t.text == ".." for t in exposed):
                         unqualified_raw.update({"unsafe_query", "unsafe_text"})
+                        wildcard_exposed = True
                     else:
                         for t in exposed:
                             if t.text in {"unsafe_query", "unsafe_text"}:
@@ -790,6 +812,21 @@ def _check_raw_sql_usage(
                     i = end + 1
                     continue
         i += 1
+
+    # Top-level `let unsafe_query`/`let unsafe_text` shadows `import Sql exposing (..)`.
+    shadowed_raw: set[str] = set()
+    if wildcard_exposed:
+        for idx, tok in enumerate(tokens):
+            if (
+                tok.col == 1
+                and tok.kind == "ident"
+                and tok.text == "let"
+                and idx + 1 < n
+                and tokens[idx + 1].kind == "ident"
+                and tokens[idx + 1].text in {"unsafe_query", "unsafe_text"}
+            ):
+                shadowed_raw.add(tokens[idx + 1].text)
+        unqualified_raw -= shadowed_raw
 
     for idx, tok in enumerate(tokens):
         if (
@@ -815,7 +852,9 @@ def _check_raw_sql_usage(
             tok.kind == "ident"
             and tok.text in unqualified_raw
             and not (idx > 0 and tokens[idx - 1].text == ".")
-            # Ignore the `import Sql exposing (unsafe_query)` declaration itself.
+            and not (idx > 0 and tokens[idx - 1].kind == "ident" and tokens[idx - 1].text == "let")
+            and not (idx + 1 < n and tokens[idx + 1].text in {"=", ":"})
+            # Ignore `import ... exposing (...)` and `module ... exposing (...)` headers.
             and not _is_inside_import_exposing(tokens, idx)
         ):
             violations.append(
@@ -881,14 +920,14 @@ def _file_contains_sql(source: str) -> bool:
 
 
 def _decode_quoted_literals(generated_code: str) -> list[str]:
-    """Decode double-quoted Go/JS string literals from `flick inspect --emit output`."""
+    """Decode double-quoted Go/JS string literals without corrupting non-ASCII UTF-8."""
     decoded: list[str] = []
     for match in re.finditer(r'"((?:\\.|[^"\\])*)"', generated_code):
         raw = match.group(1)
         try:
-            text = bytes(raw, "utf-8").decode("unicode_escape")
-        except UnicodeDecodeError:
-            text = raw
+            text = json.loads(f'"{raw}"')
+        except json.JSONDecodeError:
+            text = raw.replace(r'\"', '"').replace(r"\\", "\\")
         decoded.append(text)
     return decoded
 
@@ -948,6 +987,9 @@ def discover_sql_modules(repo_root: Path) -> list[tuple[str, str, str, str]]:
         if not src_root.is_dir():
             continue
         for fl_file in sorted(src_root.rglob("*.fl")):
+            rel_parts = fl_file.relative_to(repo_root).parts
+            if any(part in EXCLUDED_DIRS for part in rel_parts):
+                continue
             source = fl_file.read_text(encoding="utf-8")
             if not _file_contains_sql(source):
                 continue
