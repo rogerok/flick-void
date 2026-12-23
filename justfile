@@ -2,6 +2,22 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Fetch pinned Flick packages and backends into the local store from the committed flick.lock files.
+# Members with their own package.json (examples/conduit/api, examples/conduit/app) are skipped:
+# `flick install` would run pnpm there, while JS dependencies come from the root pnpm workspace
+# (`pnpm install --frozen-lockfile`). Their Flick packages are a subset of the other members' pins.
+install-locked:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for manifest in packages/*/flick.toml examples/conduit/*/flick.toml; do
+      dir="$(dirname "$manifest")"
+      if [ -f "$dir/package.json" ]; then
+        echo "skip $dir (JS dependencies come from the root pnpm workspace)"
+        continue
+      fi
+      flick install --locked --quiet --project "$dir"
+    done
+
 # Run workspace formatting, typecheck, VM/Go/JS unit tests, and T12 compile-fail checks.
 verify:
     flick run verify
@@ -90,4 +106,4 @@ submit-e2e: conduit-build conduit-build-harness
     BASE_URL=http://127.0.0.1:8039 HARNESS_URL=http://127.0.0.1:8040 pnpm exec playwright test --config e2e/playwright.submit.config.ts
 
 # Run the full local verification and acceptance matrix.
-ci: verify conduit-api conduit-e2e submit-e2e
+ci: install-locked verify conduit-api conduit-e2e submit-e2e
