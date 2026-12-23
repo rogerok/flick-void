@@ -1,0 +1,162 @@
+/// Deterministic unit tests for `Void.Auth` (A01–A04) across VM, Go, and JS.
+module Void.AuthTest
+
+import Ref
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (
+  Attempt(..),
+  AuthError(..),
+  MissingAuth(..),
+  Viewer(..),
+)
+
+type Method = TokenHeader | ApiKeyHeader | SessionCookie
+  deriving Eq, Show
+
+type Reason = BadToken | ExpiredToken | BadApiKey
+  deriving Eq, Show
+
+type alias Account = { id : Int; name : String }
+
+type alias FakeRequest = {
+  token : Option String
+  api_key : Option String
+  cookie : Option String
+}
+
+alice : Account
+let alice = { id = 1; name = "alice" }
+
+bob : Account
+let bob = { id = 2; name = "bob" }
+
+verify_token : String ->{} Result Reason Account
+let verify_token raw =
+  if raw == "good-token" then
+    Ok alice
+  else if raw == "expired-token" then
+    Err ExpiredToken
+  else
+    Err BadToken
+
+verify_api_key : String ->{} Result Reason Account
+let verify_api_key raw = if raw == "good-key" then Ok bob else Err BadApiKey
+
+token_method : FakeRequest ->{} Attempt Method Account Reason
+let token_method = Auth.with_method TokenHeader .token verify_token
+
+api_key_method : FakeRequest ->{} Attempt Method Account Reason
+let api_key_method = Auth.with_method ApiKeyHeader .api_key verify_api_key
+
+alice_api_key_method : FakeRequest ->{} Attempt Method Account Reason
+let alice_api_key_method =
+  Auth.with_method ApiKeyHeader .api_key (if _ == "alice-key" then Ok alice else Err BadApiKey)
+
+cookie_method : FakeRequest ->{} Attempt Method Account Reason
+let cookie_method =
+  Auth.with_method SessionCookie .cookie (if _ == "good-cookie" then Ok bob else Err BadToken)
+
+counted_api_key : Ref Int -> FakeRequest ->{} Attempt Method Account Reason
+let counted_api_key calls req =
+  Ref.update calls (+ 1)
+  api_key_method req
+
+no_methods : List (FakeRequest ->{} Attempt Method Account Reason)
+let no_methods = []
+
+suite "Void.Auth A01-A04 multi-method resolution and Viewer" {
+  test "A01: falls through on Absent and authenticates via second method carrying its tag" {
+    let req : FakeRequest = { token = None; api_key = Some "good-key"; cookie = None }
+    match Auth.resolve_required [token_method, api_key_method] req with
+    | Ok identity ->
+      expect (Auth.method identity) |> to.equal ApiKeyHeader
+      expect (Auth.subject identity) |> to.equal bob
+    | Err err -> Test.check (Test.is_true "expected Ok identity, got Err \{show err}" false)
+
+    match Auth.resolve_optional [token_method, api_key_method] req with
+    | Ok (Authenticated identity) ->
+      expect (Auth.method identity) |> to.equal ApiKeyHeader
+      expect (Auth.subject identity) |> to.equal bob
+    | Ok Guest -> Test.check (Test.is_true "expected Authenticated viewer, got Guest" false)
+    | Err err -> Test.check (Test.is_true "expected Ok Authenticated, got Err \{show err}" false)
+  }
+
+  test "A01: stops at first Accepted method and never evaluates later methods" {
+    let calls = Ref.make 0
+    let req : FakeRequest = { token = Some "good-token"; api_key = Some "good-key"; cookie = None }
+    match Auth.resolve_required [token_method, counted_api_key calls] req with
+    | Ok identity ->
+      expect (Auth.method identity) |> to.equal TokenHeader
+      expect (Auth.subject identity) |> to.equal alice
+      expect (Ref.get calls) |> to.equal 0
+    | Err err -> Test.check (Test.is_true "expected Ok identity, got Err \{show err}" false)
+  }
+
+  test "A02: fails fast on Rejected and never falls back to a later valid method or Guest" {
+    let calls = Ref.make 0
+    let req : FakeRequest = {
+      token = Some "expired-token"
+      api_key = Some "good-key"
+      cookie = Some "good-cookie"
+    }
+    expect (Auth.resolve_required [token_method, counted_api_key calls, cookie_method] req)
+      |> to.equal (Err (RejectedCredentials ExpiredToken))
+    expect (Auth.resolve_optional [token_method, counted_api_key calls, cookie_method] req)
+      |> to.equal (Err ExpiredToken)
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "A03: all methods Absent yields Guest for optional and MissingCredentials for required" {
+    let req : FakeRequest = { token = None; api_key = None; cookie = None }
+    expect (Auth.resolve_optional [token_method, api_key_method] req) |> to.equal (Ok Guest)
+    expect (Auth.resolve_required [token_method, api_key_method] req)
+      |> to.equal (Err MissingCredentials)
+    expect (Auth.resolve_optional no_methods req) |> to.equal (Ok Guest)
+    expect (Auth.resolve_required no_methods req) |> to.equal (Err MissingCredentials)
+  }
+
+  test "A04: Viewer helpers and require extract identity or return Unauthenticated" {
+    let guest : Viewer Method Account = Guest
+    expect (Auth.viewer_subject guest) |> to.equal None
+    expect (Auth.viewer_method guest) |> to.equal None
+    expect (Auth.require guest) |> to.equal (Err Unauthenticated)
+
+    let req : FakeRequest = { token = Some "good-token"; api_key = None; cookie = None }
+    match Auth.resolve_optional [token_method] req with
+    | Ok viewer ->
+      expect (Auth.viewer_subject viewer) |> to.equal (Some alice)
+      expect (Auth.viewer_method viewer) |> to.equal (Some TokenHeader)
+      match Auth.require viewer with
+      | Ok identity ->
+        expect (Auth.subject identity) |> to.equal alice
+        expect (Auth.method identity) |> to.equal TokenHeader
+      | Err err -> Test.check (Test.is_true "expected Ok identity, got Err \{show err}" false)
+    | Err err -> Test.check (Test.is_true "expected Ok viewer, got Err \{show err}" false)
+  }
+
+  test "Identity equality distinguishes both subject and authentication method" {
+    let as_token = Auth.resolve_required [token_method] {
+      token = Some "good-token"
+      api_key = None
+      cookie = None
+    }
+    let same_token = Auth.resolve_required [token_method] {
+      token = Some "good-token"
+      api_key = None
+      cookie = None
+    }
+    let as_key_alice = Auth.resolve_required [alice_api_key_method] {
+      token = None
+      api_key = Some "alice-key"
+      cookie = None
+    }
+    let as_key_bob = Auth.resolve_required [api_key_method] {
+      token = None
+      api_key = Some "good-key"
+      cookie = None
+    }
+    expect as_token |> to.equal same_token
+    expect (as_token != as_key_alice) |> to.be_true
+    expect (as_key_alice != as_key_bob) |> to.be_true
+  }
+}

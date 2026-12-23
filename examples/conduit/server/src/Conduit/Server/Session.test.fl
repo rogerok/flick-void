@@ -1,0 +1,52 @@
+/// Companion unit tests for private `Conduit.Server.Session` internals (`Signed`, `session`).
+module Conduit.Server.Session
+
+import Conduit.Problem as Problem exposing (Problems, Unauthorized(..))
+import Conduit.Server.People exposing (Account)
+import Redacted
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Attempt(..), Viewer(..))
+
+type SessionOutcome = GotSigned Account String | GotUnauthorized Problems
+  deriving Eq, Show
+
+sample_account : Account
+let sample_account = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = None
+  image = None
+  password_hash = ""
+}
+
+eval_signed_in : Viewer AuthMethod Signed ->{} SessionOutcome
+let eval_signed_in viewer = provide (Layer.succeed Session (session viewer)) {
+  try
+    let me = signed_in ()
+    GotSigned (signed_account me) (show (signed_token me))
+  with
+  | Unauthorized p -> GotUnauthorized p
+}
+
+eval_reader : Viewer AuthMethod Signed ->{} Option BigInt
+let eval_reader viewer = provide (Layer.succeed Session (session viewer)) { reader () }
+
+accept_signed : Signed -> Unit ->{} Attempt AuthMethod Signed String
+let accept_signed signed_user _ = Accepted TokenHeader signed_user
+
+suite "Conduit.Server.Session internals" {
+  test "signed_in fails with typed Unauthorized on Guest instead of Effect.die" {
+    expect (eval_signed_in Guest) |> to.equal (GotUnauthorized (Problem.problem "token" "is missing"))
+    expect (eval_reader Guest) |> to.equal None
+  }
+
+  test "signed_in returns authenticated account with redacted token and reader returns id" {
+    let signed_user = Signed { account = sample_account; token = Redacted.make "jwt-live-secret" }
+    match Auth.resolve_optional [accept_signed signed_user] () with
+    | Ok viewer ->
+      expect (eval_signed_in viewer) |> to.equal (GotSigned sample_account "<redacted>")
+      expect (eval_reader viewer) |> to.equal (Some 10n)
+    | Err reason -> Test.check (Test.is_true "expected Ok viewer, got \{reason}" false)
+  }
+}

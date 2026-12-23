@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify negative compile-fail fixtures (T12, P05) against Flick 0.4.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05, A09) against Flick 0.4.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;
@@ -54,6 +54,27 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/p05-bare-id-write/src/P05BareIdWrite.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Permit CommentRecord`, found `BigInt`",
+    ),
+    CompileFailCase(
+        name="a09-raw-string-signing-key",
+        project_dir="tests/compile-fail/a09-raw-string-signing-key",
+        expected_path="tests/compile-fail/a09-raw-string-signing-key/src/A09RawStringSigningKey.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `SigningKey`, found `String`",
+    ),
+    CompileFailCase(
+        name="a09-raw-bytes-signing-key",
+        project_dir="tests/compile-fail/a09-raw-bytes-signing-key",
+        expected_path="tests/compile-fail/a09-raw-bytes-signing-key/src/A09RawBytesSigningKey.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `SigningKey`, found `List Int`",
+    ),
+    CompileFailCase(
+        name="a09-unverified-subject-identity",
+        project_dir="tests/compile-fail/a09-unverified-subject-identity",
+        expected_path="tests/compile-fail/a09-unverified-subject-identity/src/A09UnverifiedSubjectIdentity.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Identity AuthMethod Account`, found `Account`",
     ),
 )
 

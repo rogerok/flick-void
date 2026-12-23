@@ -18,14 +18,21 @@ import Http.Server
 import Http.ServerError
 import Platform
 import PlatformError
+import Redacted
+import Void.Auth.Secret as Secret exposing (SecretError(..))
 
-type alias Settings = { port : Float; database : String; secret : String; files : String }
+type alias Settings = {
+  port : Float
+  database : String
+  secret : Redacted String
+  files : String
+}
 
 settings : Unit ->{Host.Environment; Config.ConfigError} Settings
 let settings () = {
   port = Config.get (Config.with_default 8000 (Config.port "PORT"))
   database = Config.get (Config.string "DATABASE_URL")
-  secret = Config.get (Config.non_empty_string "JWT_SECRET")
+  secret = Redacted.make (Config.get (Config.non_empty_string "JWT_SECRET"))
   files =
     Config.get
       (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
@@ -57,7 +64,11 @@ let main () =
   let config =
     try settings () with
     | Config.ConfigError message -> App.fail "configuration: \{message}"
-  let keys = Server.keys config.secret
+  let signing_key =
+    match Secret.from_redacted_string config.secret with
+    | Ok key -> key
+    | Err EmptySecret -> App.fail "configuration: JWT_SECRET cannot be blank"
+  let keys = Server.keys signing_key
   let platform = Layer.merge Http.Server.layer_services FileSystem.node
   let database = Database.pg (Database.config config.database)
   provide (Layer.merge database (Layer.merge keys (Layer.merge Crypto.system platform))) {
