@@ -80,6 +80,24 @@ _Avoid_: Auth token, JWT, user secret
 A transparent type alias (such as `Credential String`) that documents secret intent in signatures without providing runtime redaction or isolation.
 _Avoid_: Encrypted token, protected secret
 
+**Signing Key**:
+An opaque non-empty cryptographic key backed by a redacted secret boundary so raw configuration strings or byte lists cannot reach signing operations or leak into diagnostics.
+_Avoid_: Secret string, raw key bytes, env token
+
+## Authentication
+
+**Auth Attempt**:
+The three-state outcome of evaluating one authentication method: credentials absent (allowing fallback to the next method), rejected (stopping resolution immediately), or accepted with a subject and method tag.
+_Avoid_: Optional user, nullable token, soft failure
+
+**Identity**:
+An opaque verified caller value pairing an authenticated subject with the authentication method that proved it, constructible only by the authentication pipeline.
+_Avoid_: Raw user, session payload, unchecked account
+
+**Viewer**:
+The typed request caller context distinguishing an anonymous guest from an authenticated identity across optional and required operations.
+_Avoid_: Nullable session, current user flag, anonymous struct
+
 ## Authorization
 
 **Policy**:

@@ -1,0 +1,117 @@
+/// Pure, mechanism-agnostic multi-method authentication core and typed `Viewer`
+/// context portable across Flick VM, Go, and JS (№16, №20, №120).
+module Void.Auth exposing (
+  Attempt(..),
+  AuthError(..),
+  MissingAuth(..),
+  Identity,
+  Viewer(..),
+  subject,
+  method,
+  viewer_subject,
+  viewer_method,
+  with_method,
+  resolve_optional,
+  resolve_required,
+  require,
+)
+
+/// Result of evaluating a single authentication method against an input.
+/// `Absent` allows falling through to the next method; `Rejected` stops
+/// resolution immediately (fail-fast) so invalid credentials never downgrade.
+type Attempt method subject reason = Absent | Rejected reason | Accepted method subject
+  deriving Eq, Show
+
+/// Typed failure when an operation requires an authenticated caller.
+type AuthError reason = MissingCredentials | RejectedCredentials reason
+  deriving Eq, Show
+
+/// Failure when a `Guest` viewer reaches an operation requiring authentication.
+type MissingAuth = Unauthenticated
+  deriving Eq, Show
+
+/// Opaque verified identity pairing a subject with the method that proved it.
+/// Constructible only through `Void.Auth` resolution.
+opaque type Identity method subject = Identity { method : method; subject : subject }
+  deriving Eq, Show
+
+/// Typed reader/subject context distinguishing guests from authenticated callers (№16).
+type Viewer method subject = Guest | Authenticated (Identity method subject)
+  deriving Eq, Show
+
+/// Extracts the authenticated subject from an `Identity`.
+subject : Identity method subject -> subject
+let subject (Identity inner) = inner.subject
+
+/// Extracts the authentication method tag from an `Identity`.
+method : Identity method subject -> method
+let method (Identity inner) = inner.method
+
+/// Extracts the subject when authenticated, or `None` for a `Guest`.
+viewer_subject : Viewer method subject -> Option subject
+let viewer_subject = fun
+  | Guest -> None
+  | Authenticated identity -> Some (subject identity)
+
+/// Extracts the authentication method when authenticated, or `None` for a `Guest`.
+viewer_method : Viewer method subject -> Option method
+let viewer_method = fun
+  | Guest -> None
+  | Authenticated identity -> Some (method identity)
+
+/// Builds a single authentication method from a credential extractor and verifier.
+with_method :
+  method ->
+  (input -> Option raw) ->
+  (raw ->{r} Result reason subject) ->
+  input ->{r}
+  Attempt method subject reason
+let with_method tag extract verify input =
+  match extract input with
+  | None -> Absent
+  | Some raw ->
+    match verify raw with
+    | Ok found -> Accepted tag found
+    | Err reason -> Rejected reason
+
+step_chain :
+  input ->
+  Attempt method subject reason ->
+  (input ->{r} Attempt method subject reason) ->{r}
+  Attempt method subject reason
+let step_chain input current next_method =
+  match current with
+  | Absent -> next_method input
+  | resolved -> resolved
+
+resolve_chain :
+  List (input ->{r} Attempt method subject reason) -> input ->{r} Attempt method subject reason
+let resolve_chain methods input = List.fold_effect (step_chain input) Absent methods
+
+/// Resolves optional authentication across ordered methods (fail-fast on `Rejected`).
+resolve_optional :
+  List (input ->{r} Attempt method subject reason) ->
+  input ->{r}
+  Result reason (Viewer method subject)
+let resolve_optional methods input =
+  match resolve_chain methods input with
+  | Absent -> Ok Guest
+  | Rejected reason -> Err reason
+  | Accepted tag found -> Ok (Authenticated (Identity { method = tag; subject = found }))
+
+/// Resolves required authentication across ordered methods (fail-fast on `Rejected`).
+resolve_required :
+  List (input ->{r} Attempt method subject reason) ->
+  input ->{r}
+  Result (AuthError reason) (Identity method subject)
+let resolve_required methods input =
+  match resolve_chain methods input with
+  | Absent -> Err MissingCredentials
+  | Rejected reason -> Err (RejectedCredentials reason)
+  | Accepted tag found -> Ok (Identity { method = tag; subject = found })
+
+/// Requires an authenticated `Identity` from a `Viewer` without panicking.
+require : Viewer method subject -> Result MissingAuth (Identity method subject)
+let require = fun
+  | Guest -> Err Unauthenticated
+  | Authenticated identity -> Ok identity
