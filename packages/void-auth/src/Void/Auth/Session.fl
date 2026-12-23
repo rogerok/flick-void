@@ -1,0 +1,389 @@
+/// Pure, mechanism-agnostic session strategies (`Stateless`, `Versioned`, `Stored`)
+/// and revocation boundaries portable across Flick VM, Go, and JS (№25, №39).
+///
+/// Keeps `packages/void-auth` strictly `std`-only (zero JWT, HTTP, DB, or `foreign`
+/// dependencies): signed token serialization goes through an injected `TokenCodec`
+/// port, stored sessions go through an injected `SessionStore` port holding only
+/// SHA-256 `SessionKey` digests, and wall-clock time is passed explicitly as `now`.
+module Void.Auth.Session exposing (
+  SessionError(..),
+  TtlError(..),
+  TokenVersionError(..),
+  IssueError(..),
+  Ttl,
+  TokenVersion,
+  SessionHandle,
+  SessionKey,
+  TokenClaims(..),
+  SubjectCodec,
+  TokenCodec,
+  StatelessConfig,
+  StatelessStrategy,
+  VersionedConfig,
+  VersionedStrategy,
+  StoredSession,
+  SessionStore,
+  StoredConfig,
+  StoredStrategy,
+  ttl_seconds,
+  ttl_value,
+  initial_version,
+  next_version,
+  parse_token_version,
+  token_version_value,
+  parse_session_handle,
+  session_handle_redacted,
+  session_handle_equivalent,
+  session_key_text,
+  derive_session_key,
+  system_random_bytes,
+  stateless,
+  versioned,
+  stored,
+)
+
+import Bytes
+import Crypto
+import Float
+import Redacted
+
+/// Closed failure ADT across stateless, versioned, and stored session verification (№25).
+type SessionError = Malformed | Tampered | Expired | Revoked | Superseded
+  deriving Eq, Show
+
+/// Failure when constructing a positive finite session TTL.
+type TtlError = NonPositiveTtl
+  deriving Eq, Show
+
+/// Failure when parsing a `TokenVersion` from a non-positive integer.
+type TokenVersionError = InvalidTokenVersion
+  deriving Eq, Show
+
+/// Failure when issuing a session token or stored session handle.
+type IssueError = NonFiniteTimestamp | InvalidEntropy | CryptoFailure
+  deriving Eq, Show
+
+/// Opaque strictly positive finite duration in seconds for session lifetimes.
+opaque unboxed type Ttl = Ttl Float
+  deriving Eq, Ord, Show
+
+/// Opaque monotonic subject token version enabling mass revocation (№25).
+opaque unboxed type TokenVersion = TokenVersion Int
+  deriving Eq, Ord, Show
+
+/// Opaque 32-byte base64url bearer handle for a server-stored session,
+/// backed by `Redacted String` and always masked as `"<redacted>"` by `Show` (`VOID-04`).
+opaque type SessionHandle = SessionHandle (Redacted String)
+
+instance Show SessionHandle =
+  let show _handle = "<redacted>"
+
+/// Opaque SHA-256 lookup key derived from a `SessionHandle` so `SessionStore`
+/// never stores raw replayable session handles.
+opaque unboxed type SessionKey = SessionKey String
+  deriving Eq, Show
+
+/// Wire-level claims exchanged with a `TokenCodec`.
+/// Separating `StatelessClaims` and `VersionedClaims` prevents versioned tokens
+/// from bypassing revocation under a stateless verifier (`SESS01`, `SESS02`).
+type TokenClaims =
+  | StatelessClaims { sub : String; exp : Float }
+  | VersionedClaims { sub : String; exp : Float; ver : TokenVersion }
+  deriving Eq, Show
+
+/// Bijective subject string encoding used inside signed token `sub` claims.
+type alias SubjectCodec subject = {
+  encode : subject -> String
+  decode : String -> Option subject
+}
+
+/// Port implemented by a token signing/verification adapter (e.g. `Void.Auth.Jwt`).
+type alias TokenCodec r = {
+  sign : TokenClaims ->{r} Result IssueError (Redacted String)
+  verify : Redacted String ->{r} Result SessionError TokenClaims
+}
+
+/// Configuration for the stateless bounded-TTL token strategy (№25).
+type alias StatelessConfig subject r = {
+  codec : TokenCodec r
+  ttl : Ttl
+  subject : SubjectCodec subject
+}
+
+/// Issue/verify pair for the stateless bounded-TTL token strategy.
+type alias StatelessStrategy subject r = {
+  issue : Float -> subject ->{r} Result IssueError (Redacted String)
+  verify : Float -> Redacted String ->{r} Result SessionError subject
+}
+
+/// Configuration for the versioned mass-revocation token strategy (№25).
+type alias VersionedConfig subject r = {
+  codec : TokenCodec r
+  ttl : Ttl
+  subject : SubjectCodec subject
+  current_version : subject ->{r} Option TokenVersion
+}
+
+/// Issue/verify pair for the versioned mass-revocation token strategy.
+type alias VersionedStrategy subject r = {
+  issue : Float -> subject -> TokenVersion ->{r} Result IssueError (Redacted String)
+  verify : Float -> Redacted String ->{r} Result SessionError subject
+}
+
+/// Non-secret session record persisted in a `SessionStore` under a `SessionKey`.
+type alias StoredSession subject = {
+  subject : subject
+  expires_at : Float
+}
+
+/// Persistence port for server-stored selectively revocable sessions (№25).
+type alias SessionStore subject r = {
+  insert : SessionKey -> StoredSession subject ->{r} Unit
+  find : SessionKey ->{r} Option (StoredSession subject)
+  revoke : SessionKey ->{r} Unit
+}
+
+/// Configuration for the server-stored selective-revocation strategy (№25).
+type alias StoredConfig subject r = {
+  store : SessionStore subject r
+  ttl : Ttl
+  random_bytes : Int ->{r} Result IssueError (List Int)
+}
+
+/// Issue/verify/revoke operations for server-stored sessions.
+type alias StoredStrategy subject r = {
+  issue : Float -> subject ->{Async, Crypto.Crypto | r} Result IssueError SessionHandle
+  verify : Float -> Redacted String ->{Async, Crypto.Crypto | r} Result SessionError subject
+  verify_handle : Float -> SessionHandle ->{Async, Crypto.Crypto | r} Result SessionError subject
+  revoke : SessionHandle ->{Async, Crypto.Crypto | r} Result IssueError Unit
+}
+
+handle_byte_length : Int
+let handle_byte_length = 32
+
+/// Parses a strictly positive finite session TTL in seconds.
+ttl_seconds : Float -> Result TtlError Ttl
+let ttl_seconds seconds =
+  if Float.is_finite seconds && seconds > 0.0 then Ok (Ttl seconds) else Err NonPositiveTtl
+
+/// Extracts the positive duration in seconds from a `Ttl`.
+ttl_value : Ttl -> Float
+let ttl_value (Ttl seconds) = seconds
+
+/// Initial monotonic `TokenVersion` (`1`) assigned to a newly created subject.
+initial_version : TokenVersion
+let initial_version = TokenVersion 1
+
+/// Advances a `TokenVersion` by 1 to supersede all previously issued tokens.
+next_version : TokenVersion -> TokenVersion
+let next_version (TokenVersion n) = TokenVersion (n + 1)
+
+/// Parses a positive integer into a `TokenVersion`.
+parse_token_version : Int -> Result TokenVersionError TokenVersion
+let parse_token_version n = if n >= 1 then Ok (TokenVersion n) else Err InvalidTokenVersion
+
+/// Extracts the positive integer representation of a `TokenVersion`.
+token_version_value : TokenVersion -> Int
+let token_version_value (TokenVersion n) = n
+
+/// Validates and wraps a canonical unpadded 32-byte base64url handle from a redacted credential.
+parse_session_handle : Redacted String ->{} Result SessionError SessionHandle
+let parse_session_handle raw_redacted =
+  let raw = Redacted.reveal raw_redacted
+  match Bytes.from_base64url raw with
+  | None -> Err Malformed
+  | Some decoded ->
+    if List.length decoded == handle_byte_length && Bytes.to_base64url decoded == raw then
+      Ok (SessionHandle (Redacted.make raw))
+    else
+      Err Malformed
+
+/// Exposes the underlying `Redacted String` of a `SessionHandle` for delivery at an edge boundary.
+session_handle_redacted : SessionHandle -> Redacted String
+let session_handle_redacted (SessionHandle secret) = secret
+
+/// Compares two `SessionHandle` values without revealing them (constant-time for equal lengths).
+session_handle_equivalent : SessionHandle -> SessionHandle ->{} Bool
+let session_handle_equivalent (SessionHandle left) (SessionHandle right) =
+  Redacted.equivalent
+    (fun a b -> Bytes.equal (Bytes.from_string a) (Bytes.from_string b))
+    left
+    right
+
+/// Extracts the non-secret SHA-256 lookup text from a `SessionKey` for persistence.
+session_key_text : SessionKey -> String
+let session_key_text (SessionKey text) = text
+
+/// Derives the non-secret SHA-256 `SessionKey` corresponding to a `SessionHandle`.
+derive_session_key : SessionHandle ->{Async, Crypto.Crypto | r} Result IssueError SessionKey
+let derive_session_key (SessionHandle secret) =
+  let raw_bytes = Bytes.from_string (Redacted.reveal secret)
+  try
+    let digest = Crypto.digest Crypto.Sha256 raw_bytes
+    Ok (SessionKey (Bytes.to_base64url digest))
+  with
+  | Crypto.CryptoError _ -> Err CryptoFailure
+
+/// Production entropy adapter over `Crypto.random_bytes` returning typed `IssueError`.
+system_random_bytes : Int ->{Crypto.Crypto | r} Result IssueError (List Int)
+let system_random_bytes count =
+  try Ok (Crypto.random_bytes count) with
+  | Crypto.CryptoError _ -> Err CryptoFailure
+
+compute_expiry : Float -> Ttl ->{} Result IssueError Float
+let compute_expiry now ttl =
+  if not (Float.is_finite now) then
+    Err NonFiniteTimestamp
+  else
+    let exp = now + ttl_value ttl
+    if Float.is_finite exp then Ok exp else Err NonFiniteTimestamp
+
+check_expiry : Float -> Float ->{} Result SessionError Unit
+let check_expiry now exp =
+  if not (Float.is_finite now) || not (Float.is_finite exp) then
+    Err Malformed
+  else if now >= exp then
+    Err Expired
+  else
+    Ok ()
+
+decode_subject : SubjectCodec subject -> String ->{} Result SessionError subject
+let decode_subject codec raw_sub =
+  match codec.decode raw_sub with
+  | Some found -> Ok found
+  | None -> Err Malformed
+
+verify_stateless_claims :
+  StatelessConfig subject r -> Float -> TokenClaims ->{} Result SessionError subject
+let verify_stateless_claims config now claims =
+  match claims with
+  | VersionedClaims _ -> Err Malformed
+  | StatelessClaims body ->
+    match check_expiry now body.exp with
+    | Err err -> Err err
+    | Ok () -> decode_subject config.subject body.sub
+
+/// Builds a stateless bounded-TTL session strategy over an injected `TokenCodec`.
+stateless : StatelessConfig subject r -> StatelessStrategy subject r
+let stateless config =
+  let issue now subj =
+    match compute_expiry now config.ttl with
+    | Err err -> Err err
+    | Ok exp -> config.codec.sign (StatelessClaims { sub = config.subject.encode subj; exp = exp })
+  let verify now raw_token =
+    if not (Float.is_finite now) then
+      Err Malformed
+    else
+      match config.codec.verify raw_token with
+      | Err err -> Err err
+      | Ok claims -> verify_stateless_claims config now claims
+  { issue = issue; verify = verify }
+
+check_subject_version :
+  VersionedConfig subject r -> subject -> TokenVersion ->{r} Result SessionError subject
+let check_subject_version config subj claimed_ver =
+  match config.current_version subj with
+  | None -> Err Revoked
+  | Some active_ver -> if active_ver == claimed_ver then Ok subj else Err Superseded
+
+verify_versioned_claims :
+  VersionedConfig subject r -> Float -> TokenClaims ->{r} Result SessionError subject
+let verify_versioned_claims config now claims =
+  match claims with
+  | StatelessClaims _ -> Err Malformed
+  | VersionedClaims body ->
+    match check_expiry now body.exp with
+    | Err err -> Err err
+    | Ok () ->
+      match decode_subject config.subject body.sub with
+      | Err err -> Err err
+      | Ok subj -> check_subject_version config subj body.ver
+
+/// Builds a versioned session strategy supporting mass revocation via `TokenVersion`.
+versioned : VersionedConfig subject r -> VersionedStrategy subject r
+let versioned config =
+  let issue now subj ver =
+    match compute_expiry now config.ttl with
+    | Err err -> Err err
+    | Ok exp ->
+      config.codec.sign (VersionedClaims { sub = config.subject.encode subj; exp = exp; ver = ver })
+  let verify now raw_token =
+    if not (Float.is_finite now) then
+      Err Malformed
+    else
+      match config.codec.verify raw_token with
+      | Err err -> Err err
+      | Ok claims -> verify_versioned_claims config now claims
+  { issue = issue; verify = verify }
+
+generate_handle : (Int ->{r} Result IssueError (List Int)) ->{r} Result IssueError SessionHandle
+let generate_handle random_bytes =
+  match random_bytes handle_byte_length with
+  | Err err -> Err err
+  | Ok raw_bytes ->
+    if List.length raw_bytes != handle_byte_length then
+      Err InvalidEntropy
+    else
+      match Bytes.from_list raw_bytes with
+      | Err _ -> Err InvalidEntropy
+      | Ok validated -> Ok (SessionHandle (Redacted.make (Bytes.encode_base64url validated)))
+
+issue_stored :
+  StoredConfig subject r ->
+  Float ->
+  subject ->{Async, Crypto.Crypto | r}
+  Result IssueError SessionHandle
+let issue_stored config now subj =
+  match compute_expiry now config.ttl with
+  | Err err -> Err err
+  | Ok exp ->
+    match generate_handle config.random_bytes with
+    | Err err -> Err err
+    | Ok handle ->
+      match derive_session_key handle with
+      | Err err -> Err err
+      | Ok key ->
+        config.store.insert key { subject = subj; expires_at = exp }
+        Ok handle
+
+verify_stored_handle :
+  StoredConfig subject r ->
+  Float ->
+  SessionHandle ->{Async, Crypto.Crypto | r}
+  Result SessionError subject
+let verify_stored_handle config now handle =
+  if not (Float.is_finite now) then
+    Err Malformed
+  else
+    match derive_session_key handle with
+    | Err _ -> Err Revoked
+    | Ok key ->
+      match config.store.find key with
+      | None -> Err Revoked
+      | Some record ->
+        match check_expiry now record.expires_at with
+        | Err err -> Err err
+        | Ok () -> Ok record.subject
+
+revoke_stored_handle :
+  StoredConfig subject r -> SessionHandle ->{Async, Crypto.Crypto | r} Result IssueError Unit
+let revoke_stored_handle config handle =
+  match derive_session_key handle with
+  | Err err -> Err err
+  | Ok key ->
+    config.store.revoke key
+    Ok ()
+
+/// Builds a server-stored session strategy supporting selective revocation over a `SessionStore`.
+stored : StoredConfig subject r -> StoredStrategy subject r
+let stored config =
+  let verify now raw_token =
+    match parse_session_handle raw_token with
+    | Err err -> Err err
+    | Ok handle -> verify_stored_handle config now handle
+  {
+    issue = issue_stored config
+    verify = verify
+    verify_handle = verify_stored_handle config
+    revoke = revoke_stored_handle config
+  }
