@@ -45,7 +45,7 @@ Do not reinvent wheels from scratch — freely borrow proven APIs, implementatio
 | **[Phoenix (Elixir)](https://hexdocs.pm/phoenix/)** | Domain contexts, router & plug/middleware pipelines, realtime channels & presence |
 | **Ecto / Laravel / [Void (Janet)](https://bondiano.github.io/void-old/)** | Typed changesets & repositories (Ecto), CLI/dev tooling (Laravel), package modularity & extension points (old Void) |
 
-When adopting a pattern from a reference framework, preserve Void's rules (`.sych/rules.yaml`, `GLOSSARY.md`, `ADR-0001`): keep pure cores portable across JS/Go/VM, enforce invariants with `opaque` types rather than runtime conventions, and keep effects explicit.
+When adopting a pattern from a reference framework, preserve Void's rules (`.sych/rules.yaml`, `GLOSSARY.md`, `ADR-0001`): keep pure cores portable across JS/Go/VM, follow **Parse, don't validate** with `opaque` types, model lifecycles as explicit ADT state machines rather than `Option`/`Bool` flag bags (`VOID-06`), and keep effects explicit.
 
 ## Bilingual GitHub Issues (Mandatory)
 

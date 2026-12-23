@@ -39,21 +39,17 @@ let signed account = { user = Present.user account (Auth.issue account) }
 
 register : Request Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable} UserBody
 let register request =
-  let given = valid (Validate.registration request.payload.user)
+  let parsed = valid (Validate.registration request.payload.user)
+  let given = Validate.registration_fields parsed
   unique (People.taken None (Some given.username) (Some given.email))
-  let id =
-    People.insert {
-      username = given.username
-      email = given.email
-      password_hash = hash given.password
-    }
+  let id = People.insert parsed (hash given.password)
   match People.by_id id with
   | Some account -> signed account
   | None -> Effect.die "a new user is not there"
 
 login : Request Unit Unit LoginBody ->{...Signing | r; Unauthorized, Unprocessable} UserBody
 let login request =
-  let given = valid (Validate.credentials request.payload.user)
+  let given = Validate.credentials_fields (valid (Validate.credentials request.payload.user))
   let refused = Unauthorized (Problem.problem "credentials" "invalid")
   match People.by_email given.email with
   | Some account ->
@@ -69,26 +65,29 @@ let current_user _ =
   { user = Present.user me.account me.token }
 
 changed : Account -> Validate.Change ->{Async, Crypto.Crypto} Account
-let changed account change = {
-  id = account.id
-  username = Option.with_default account.username change.username
-  email = Option.with_default account.email change.email
-  password_hash =
-    match change.password with
-    | Some password -> hash password
-    | None -> account.password_hash
-  bio = Option.with_default account.bio change.bio
-  image = Option.with_default account.image change.image
-}
+let changed account parsed_change =
+  let fields = Validate.change_fields parsed_change
+  {
+    id = account.id
+    username = Option.with_default account.username fields.username
+    email = Option.with_default account.email fields.email
+    password_hash =
+      match fields.password with
+      | Some password -> hash password
+      | None -> account.password_hash
+    bio = Option.with_default account.bio fields.bio
+    image = Option.with_default account.image fields.image
+  }
 
 update_user :
   Request Unit Unit UpdateUserBody ->{...Authorized, Crypto.Crypto | r; Conflict, Unprocessable}
   UserBody
 let update_user request =
   let me = Auth.signed_in ()
-  let change = valid (Validate.change request.payload.user)
-  unique (People.taken (Some me.account.id) change.username change.email)
-  let account = changed me.account change
+  let parsed_change = valid (Validate.change request.payload.user)
+  let fields = Validate.change_fields parsed_change
+  unique (People.taken (Some me.account.id) fields.username fields.email)
+  let account = changed me.account parsed_change
   People.save account
   { user = Present.user account me.token }
 

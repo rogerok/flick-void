@@ -41,6 +41,7 @@ import Conduit.Comment exposing (
 import Conduit.Model exposing (Comment, CommentBody, NewCommentBody)
 import Conduit.Thread as Thread exposing (ThreadStore, ThreadView)
 import Conduit.ThreadContract exposing (
+  ReadSettlement(..),
   ReadVersion,
   SnapshotState(..),
   ThreadEffect(..),
@@ -216,34 +217,22 @@ let resolve_pending_reloads thread_scope completed_ver outcome base =
   let seeded = { ...base; state = { ...base.state; pending_reloads = remaining } }
   List.fold_left (settle_pending_attempt outcome) seeded ready
 
-reconcile_outcome_of :
-  ThreadEvent -> Option (ThreadScope, ReadVersion, ReloadOutcome CommentOperationError)
-let reconcile_outcome_of event =
-  match event with
-  | SnapshotLoaded info -> Some (info.thread_scope, info.read_version, ReloadSucceeded)
-  | SnapshotLoadFailed info -> Some (info.thread_scope, info.read_version, ReloadFailed info.cause)
-  | _ -> None
-
 /// Processes one `ThreadEvent` (such as `SnapshotLoaded` / `SnapshotLoadFailed`)
-/// and settles any `ReloadScope` reconciliation whose `target_read_version` is met.
+/// and settles any `ReloadScope` reconciliation on an explicit `ReadSettlement`
+/// ADT outcome rather than diffing boolean loading flags (`VOID-06`).
 on_thread_event : ThreadEvent -> CoordinatorState -> CoordinatorTransition
 let on_thread_event event state =
-  match reconcile_outcome_of event with
-  | None ->
-    let tr = Thread.update event state.thread
-    { state = { ...state; thread = tr.store }; commands = fetch_commands_of tr.effects }
-  | Some (scope_key, completed_ver, outcome) ->
-    let before = Thread.scope_view scope_key state.thread
-    let tr = Thread.update event state.thread
-    let after = Thread.scope_view scope_key tr.store
-    let base = {
-      state = { ...state; thread = tr.store }
-      commands = fetch_commands_of tr.effects
-    }
-    if before.is_loading && not after.is_loading then
-      resolve_pending_reloads scope_key completed_ver outcome base
-    else
-      base
+  let tr = Thread.update event state.thread
+  let base = {
+    state = { ...state; thread = tr.store }
+    commands = fetch_commands_of tr.effects
+  }
+  match tr.settlement with
+  | NoReadSettled -> base
+  | FreshReadSucceeded info ->
+    resolve_pending_reloads info.thread_scope info.read_version ReloadSucceeded base
+  | FreshReadFailed info ->
+    resolve_pending_reloads info.thread_scope info.read_version (ReloadFailed info.cause) base
 
 /// Handles article navigation, logout, or session switch:
 /// evicts the old session's thread cache, resets `FormInstanceId`, drops old pending

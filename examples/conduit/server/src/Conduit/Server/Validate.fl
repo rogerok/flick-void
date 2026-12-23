@@ -1,14 +1,60 @@
-/// Pure server-side request validation matching RealWorld error wording.
-module Conduit.Server.Validate exposing (..)
+/// Pure server-side request parsers matching RealWorld error wording (`VOID-06`).
+/// Every validated payload is an `opaque` type whose constructor stays private
+/// to this module, so handlers and persistence cannot bypass parsing.
+module Conduit.Server.Validate exposing (
+  Registration,
+  RegistrationFields,
+  registration_fields,
+  Credentials,
+  CredentialsFields,
+  credentials_fields,
+  Change,
+  ChangeFields,
+  change_fields,
+  Draft,
+  DraftFields,
+  draft_fields,
+  Edit,
+  EditFields,
+  edit_fields,
+  ArticleFields,
+  ArticleFieldsData,
+  draft_article_fields,
+  apply_article_edit,
+  article_fields_data,
+  ValidatedCommentText,
+  validated_comment_text,
+  registration,
+  credentials,
+  change,
+  draft,
+  edit,
+  comment,
+  tags,
+)
 
 import Conduit.Input exposing (Login, NewArticle, NewUser, UpdateArticle, UpdateUser)
 import Conduit.Problem exposing (Problems)
 
-type alias Registration = { username : String; email : String; password : String }
+type alias RegistrationFields = { username : String; email : String; password : String }
 
-type alias Credentials = { email : String; password : String }
+/// Opaque validated registration payload constructed only via `registration`.
+opaque type Registration = Registration RegistrationFields
+  deriving Eq, Show
 
-type alias Change = {
+registration_fields : Registration -> RegistrationFields
+let registration_fields (Registration fields) = fields
+
+type alias CredentialsFields = { email : String; password : String }
+
+/// Opaque validated login credentials constructed only via `credentials`.
+opaque type Credentials = Credentials CredentialsFields
+  deriving Eq, Show
+
+credentials_fields : Credentials -> CredentialsFields
+let credentials_fields (Credentials fields) = fields
+
+type alias ChangeFields = {
   email : Option String
   username : Option String
   password : Option String
@@ -16,14 +62,64 @@ type alias Change = {
   image : Option (Option String)
 }
 
-type alias Draft = { title : String; description : String; body : String; tags : List String }
+/// Opaque validated user settings update constructed only via `change`.
+opaque type Change = Change ChangeFields
+  deriving Eq, Show
 
-type alias Edit = {
+change_fields : Change -> ChangeFields
+let change_fields (Change fields) = fields
+
+type alias DraftFields = { title : String; description : String; body : String; tags : List String }
+
+/// Opaque validated new article payload constructed only via `draft`.
+opaque type Draft = Draft DraftFields
+  deriving Eq, Show
+
+draft_fields : Draft -> DraftFields
+let draft_fields (Draft fields) = fields
+
+type alias EditFields = {
   title : Option String
   description : Option String
   body : Option String
   tags : Option (List String)
 }
+
+/// Opaque validated article update payload constructed only via `edit`.
+opaque type Edit = Edit EditFields
+  deriving Eq, Show
+
+edit_fields : Edit -> EditFields
+let edit_fields (Edit fields) = fields
+
+type alias ArticleFieldsData = { title : String; description : String; body : String }
+
+/// Opaque validated article content (`title`, `description`, `body`) constructed
+/// only from a parsed `Draft` or by applying a parsed `Edit` to persisted fields (`VOID-03`).
+opaque type ArticleFields = ArticleFields ArticleFieldsData
+  deriving Eq, Show
+
+draft_article_fields : Draft -> ArticleFields
+let draft_article_fields (Draft fields) =
+  ArticleFields { title = fields.title; description = fields.description; body = fields.body }
+
+apply_article_edit : ArticleFieldsData -> Edit -> ArticleFields
+let apply_article_edit current (Edit edit_data) =
+  ArticleFields {
+    title = Option.with_default current.title edit_data.title
+    description = Option.with_default current.description edit_data.description
+    body = Option.with_default current.body edit_data.body
+  }
+
+article_fields_data : ArticleFields -> ArticleFieldsData
+let article_fields_data (ArticleFields data) = data
+
+/// Opaque validated non-blank comment text constructed only via `comment`.
+opaque unboxed type ValidatedCommentText = ValidatedCommentText String
+  deriving Eq, Show
+
+validated_comment_text : ValidatedCommentText -> String
+let validated_comment_text (ValidatedCommentText text) = text
 
 blank_message : String
 let blank_message = "can't be blank"
@@ -89,7 +185,7 @@ let problems_of results =
     results
 
 check : Result Problems a -> Result Problems Unit
-let check result = Result.map (fun _ -> ()) result
+let check = Result.map (fun _ -> ()) _
 
 registration : NewUser -> Result Problems Registration
 let registration input =
@@ -97,7 +193,7 @@ let registration input =
   let address = email (required "email" input.email)
   let password = secret (required "password" input.password)
   match (username, address, password) with
-  | (Ok u, Ok e, Ok p) -> Ok { username = u; email = e; password = p }
+  | (Ok u, Ok e, Ok p) -> Ok (Registration { username = u; email = e; password = p })
   | _ -> Err (problems_of [check username, check address, check password])
 
 credentials : Login -> Result Problems Credentials
@@ -105,11 +201,11 @@ let credentials input =
   let address = email (required "email" input.email)
   let password = required "password" input.password
   match (address, password) with
-  | (Ok e, Ok p) -> Ok { email = e; password = p }
+  | (Ok e, Ok p) -> Ok (Credentials { email = e; password = p })
   | _ -> Err (problems_of [check address, check password])
 
 cleared : Option (Option String) -> Option (Option String)
-let cleared field = Option.map present field
+let cleared = Option.map present _
 
 change : UpdateUser -> Result Problems Change
 let change input =
@@ -124,13 +220,14 @@ let change input =
     | other -> other
   match (username, address, password) with
   | (Ok u, Ok e, Ok p) ->
-    Ok {
-      email = e
-      username = u
-      password = p
-      bio = cleared input.bio
-      image = cleared input.image
-    }
+    Ok
+      (Change {
+        email = e
+        username = u
+        password = p
+        bio = cleared input.bio
+        image = cleared input.image
+      })
   | _ -> Err (problems_of [check username, check address, check password])
 
 tags : List String -> List String
@@ -150,7 +247,13 @@ let draft input =
   let body = required "body" input.body
   match (title, description, body) with
   | (Ok t, Ok d, Ok b) ->
-    Ok { title = t; description = d; body = b; tags = tags (Option.with_default [] input.tagList) }
+    Ok
+      (Draft {
+        title = t
+        description = d
+        body = b
+        tags = tags (Option.with_default [] input.tagList)
+      })
   | _ -> Err (problems_of [check title, check description, check body])
 
 retag : Option (Option (List String)) -> Result Problems (Option (List String))
@@ -166,8 +269,8 @@ let edit input =
   let body = optional "body" input.body
   let retagged = retag input.tagList
   match (title, description, body, retagged) with
-  | (Ok t, Ok d, Ok b, Ok g) -> Ok { title = t; description = d; body = b; tags = g }
+  | (Ok t, Ok d, Ok b, Ok g) -> Ok (Edit { title = t; description = d; body = b; tags = g })
   | _ -> Err (problems_of [check title, check description, check body, check retagged])
 
-comment : Option String -> Result Problems String
-let comment body = required "body" body
+comment : Option String -> Result Problems ValidatedCommentText
+let comment body = Result.map ValidatedCommentText (required "body" body)

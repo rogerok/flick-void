@@ -1,5 +1,6 @@
 /// Deterministic tests for `Conduit.Thread` (`S5`, `T03`, `T07`–`T11`).
 /// Verifies multi-scope isolation (`(session, article)`), cold vs. warm cache,
+/// explicit `ReadState` / `ReadSettlement` ADT transitions (`VOID-06`),
 /// keyed collection mutations, single-flight coalescing, and write/read races
 /// via controlled event delivery order with zero timers or `foreign` bindings.
 module Conduit.ThreadTest
@@ -23,6 +24,8 @@ import Conduit.Thread exposing (
   update,
 )
 import Conduit.ThreadContract exposing (
+  ReadSettlement(..),
+  ReadState(..),
   ReadVersion,
   SnapshotState(..),
   ThreadEffect(..),
@@ -75,9 +78,13 @@ let run_events events initial_store =
   List.fold_left
     (fun acc event ->
       let next = update event acc.store
-      { store = next.store; effects = List.concat [acc.effects, next.effects] }
+      {
+        store = next.store
+        effects = List.concat [acc.effects, next.effects]
+        settlement = next.settlement
+      }
     )
-    { store = initial_store; effects = [] }
+    { store = initial_store; effects = []; settlement = NoReadSettled }
     events
 
 v0 : ReadVersion
@@ -108,9 +115,7 @@ suite "Conduit.Thread contract and initial state" {
       expect cold_view.thread_scope |> to.equal ts
       expect cold_view.snapshot |> to.equal Cold
       expect cold_view.read_version |> to.equal v0
-      expect cold_view.is_loading |> to.equal false
-      expect cold_view.has_pending_reload |> to.equal false
-      expect cold_view.last_error |> to.equal None
+      expect cold_view.read_state |> to.equal ReadIdle
 
       let tr =
         run_events
@@ -121,9 +126,11 @@ suite "Conduit.Thread contract and initial state" {
           empty_store
       let warm_view = scope_view ts tr.store
       expect tr.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+      expect tr.settlement
+        |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v0 })
       expect warm_view.snapshot |> to.equal (Warm [])
       expect (warm_view.snapshot == Cold) |> to.equal false
-      expect warm_view.is_loading |> to.equal false
+      expect warm_view.read_state |> to.equal ReadIdle
     )
   }
 }
@@ -193,6 +200,7 @@ suite "Conduit.Thread: scope isolation and session switching (T09)" {
               let after_logout = evict_session alice tr.store
               expect (snapshot_for alice_scope after_logout) |> to.equal Cold
               expect (scope_view alice_scope after_logout).read_version |> to.equal v0
+              expect (scope_view alice_scope after_logout).read_state |> to.equal ReadIdle
               expect (snapshot_for bob_scope after_logout) |> to.equal (Warm [c_bob])
               expect (snapshot_for anon_scope after_logout) |> to.equal Cold
             )
@@ -241,10 +249,11 @@ suite "Conduit.Thread: scope isolation and session switching (T09)" {
 
         let t_req1 = update (SnapshotRequested ts) empty_store
         expect t_req1.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+        expect (scope_view ts t_req1.store).read_state |> to.equal (ReadLoading v0)
 
         let evicted = evict_session alice (evict_session alice t_req1.store)
         expect (snapshot_for ts evicted) |> to.equal Cold
-        expect (scope_view ts evicted).is_loading |> to.equal false
+        expect (scope_view ts evicted).read_state |> to.equal ReadIdle
         expect (scope_view ts evicted).read_version |> to.equal v1
 
         let t_req2 = update (SnapshotRequested ts) evicted
@@ -255,8 +264,9 @@ suite "Conduit.Thread: scope isolation and session switching (T09)" {
             (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c_stale] })
             t_req2
         expect t_old_loaded.effects |> to.equal []
+        expect t_old_loaded.settlement |> to.equal NoReadSettled
         expect (snapshot_for ts t_old_loaded.store) |> to.equal Cold
-        expect (scope_view ts t_old_loaded.store).is_loading |> to.be_true
+        expect (scope_view ts t_old_loaded.store).read_state |> to.equal (ReadLoading v1)
 
         let t_old_failed =
           step
@@ -266,16 +276,18 @@ suite "Conduit.Thread: scope isolation and session switching (T09)" {
               cause = TransportFailure "old aborted"
             })
             t_old_loaded
-        expect (scope_view ts t_old_failed.store).last_error |> to.equal None
-        expect (scope_view ts t_old_failed.store).is_loading |> to.be_true
+        expect t_old_failed.settlement |> to.equal NoReadSettled
+        expect (scope_view ts t_old_failed.store).read_state |> to.equal (ReadLoading v1)
 
         let t_fresh_loaded =
           step
             (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c_fresh] })
             t_old_failed
         expect t_fresh_loaded.effects |> to.equal []
+        expect t_fresh_loaded.settlement
+          |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v1 })
         expect (snapshot_for ts t_fresh_loaded.store) |> to.equal (Warm [c_fresh])
-        expect (scope_view ts t_fresh_loaded.store).is_loading |> to.equal false
+        expect (scope_view ts t_fresh_loaded.store).read_state |> to.equal ReadIdle
       )
     )
   }
@@ -406,15 +418,19 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
       with_scope alice "cold-post" (fun ts ->
         let c1 = make_comment 101 "alice" "Первый"
 
-        let tr1 = update (CommittedMutation { thread_scope = ts; mutation = AppendComment c1 }) empty_store
+        let tr1 =
+          update (CommittedMutation { thread_scope = ts; mutation = AppendComment c1 }) empty_store
         expect (snapshot_for ts tr1.store) |> to.equal Cold
         expect tr1.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
-        expect (scope_view ts tr1.store).is_loading |> to.be_true
+        expect tr1.settlement |> to.equal NoReadSettled
+        expect (scope_view ts tr1.store).read_state |> to.equal (ReadLoading v1)
 
         let tr2 = step (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c1] }) tr1
         expect tr2.effects |> to.equal []
+        expect tr2.settlement
+          |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v1 })
         expect (snapshot_for ts tr2.store) |> to.equal (Warm [c1])
-        expect (scope_view ts tr2.store).is_loading |> to.equal false
+        expect (scope_view ts tr2.store).read_state |> to.equal ReadIdle
       )
     )
   }
@@ -445,11 +461,11 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
 
       let tr2 = step (SnapshotRequested ts) tr1
       expect tr2.effects |> to.equal []
-      expect (scope_view ts tr2.store).is_loading |> to.be_true
+      expect (scope_view ts tr2.store).read_state |> to.equal (ReadLoading v0)
     )
   }
 
-  test "SnapshotRequested during pending_reload coalesces without clearing pending_reload" {
+  test "SnapshotRequested during ReadLoadingCoalesced preserves coalesced reload" {
     with_session "alice" (fun alice ->
       with_scope alice "pending-coalesce" (fun ts ->
         let c1 = make_comment 1 "alice" "Write while GET active"
@@ -462,11 +478,13 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
             ]
             empty_store
         expect tr.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
-        expect (scope_view ts tr.store).has_pending_reload |> to.be_true
+        expect (scope_view ts tr.store).read_state |> to.equal (ReadLoadingCoalesced v0)
 
         let after_stale =
           step (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [] }) tr
         expect after_stale.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
+        expect after_stale.settlement |> to.equal NoReadSettled
+        expect (scope_view ts after_stale.store).read_state |> to.equal (ReadLoading v1)
       )
     )
   }
@@ -493,15 +511,17 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
           step (CommittedMutation { thread_scope = ts; mutation = AppendComment c_mine }) req_tr
         expect write_tr.effects |> to.equal []
         expect (snapshot_for ts write_tr.store) |> to.equal (Warm [c1, c_mine])
-        expect (scope_view ts write_tr.store).has_pending_reload |> to.be_true
+        expect (scope_view ts write_tr.store).read_state |> to.equal (ReadLoadingCoalesced v0)
 
         let stale_delivery =
           step
             (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c1, c_other] })
             write_tr
         expect (snapshot_for ts stale_delivery.store) |> to.equal (Warm [c1, c_mine])
-        expect stale_delivery.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
-        expect (scope_view ts stale_delivery.store).has_pending_reload |> to.equal false
+        expect stale_delivery.effects
+          |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
+        expect stale_delivery.settlement |> to.equal NoReadSettled
+        expect (scope_view ts stale_delivery.store).read_state |> to.equal (ReadLoading v1)
 
         let fresh_delivery =
           step
@@ -512,8 +532,10 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
             })
             stale_delivery
         expect fresh_delivery.effects |> to.equal []
+        expect fresh_delivery.settlement
+          |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v1 })
         expect (snapshot_for ts fresh_delivery.store) |> to.equal (Warm [c1, c_other, c_mine])
-        expect (scope_view ts fresh_delivery.store).is_loading |> to.equal false
+        expect (scope_view ts fresh_delivery.store).read_state |> to.equal ReadIdle
       )
     )
   }
@@ -538,19 +560,20 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
         expect t_w3.effects |> to.equal []
         expect (snapshot_for ts t_w3.store) |> to.equal Cold
         expect (scope_view ts t_w3.store).read_version |> to.equal v3
-        expect (scope_view ts t_w3.store).has_pending_reload |> to.be_true
+        expect (scope_view ts t_w3.store).read_state |> to.equal (ReadLoadingCoalesced v0)
 
         let t_stale =
           step (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [] }) t_w3
         expect (snapshot_for ts t_stale.store) |> to.equal Cold
         expect t_stale.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v3 }]
-        expect (scope_view ts t_stale.store).has_pending_reload |> to.equal false
+        expect t_stale.settlement |> to.equal NoReadSettled
+        expect (scope_view ts t_stale.store).read_state |> to.equal (ReadLoading v3)
 
         let t_w4 =
           step (CommittedMutation { thread_scope = ts; mutation = RemoveComment (comment_id 2) }) t_stale
         expect t_w4.effects |> to.equal []
         expect (scope_view ts t_w4.store).read_version |> to.equal v4
-        expect (scope_view ts t_w4.store).has_pending_reload |> to.be_true
+        expect (scope_view ts t_w4.store).read_state |> to.equal (ReadLoadingCoalesced v3)
 
         let t_stale_2 =
           step
@@ -558,14 +581,17 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
             t_w4
         expect (snapshot_for ts t_stale_2.store) |> to.equal Cold
         expect t_stale_2.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v4 }]
+        expect t_stale_2.settlement |> to.equal NoReadSettled
 
         let t_done =
           step
             (SnapshotLoaded { thread_scope = ts; read_version = v4; comments = [c1_v2, c_third] })
             t_stale_2
         expect t_done.effects |> to.equal []
+        expect t_done.settlement
+          |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v4 })
         expect (snapshot_for ts t_done.store) |> to.equal (Warm [c1_v2, c_third])
-        expect (scope_view ts t_done.store).is_loading |> to.equal false
+        expect (scope_view ts t_done.store).read_state |> to.equal ReadIdle
       )
     )
   }
@@ -578,13 +604,15 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
         update (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c1] }) empty_store
       expect t_unseen.store |> to.equal empty_store
       expect t_unseen.effects |> to.equal []
+      expect t_unseen.settlement |> to.equal NoReadSettled
 
       let t_req = update (SnapshotRequested ts) empty_store
       let t_wrong_ver =
         step (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c1] }) t_req
       expect t_wrong_ver.effects |> to.equal []
+      expect t_wrong_ver.settlement |> to.equal NoReadSettled
       expect (snapshot_for ts t_wrong_ver.store) |> to.equal Cold
-      expect (scope_view ts t_wrong_ver.store).is_loading |> to.be_true
+      expect (scope_view ts t_wrong_ver.store).read_state |> to.equal (ReadLoading v0)
     )
   }
 }
@@ -603,13 +631,14 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
           ]
           empty_store
       expect t_fail_cold.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+      expect t_fail_cold.settlement
+        |> to.equal (FreshReadFailed { thread_scope = ts; read_version = v0; cause = err_net })
       expect (snapshot_for ts t_fail_cold.store) |> to.equal Cold
-      expect (scope_view ts t_fail_cold.store).last_error |> to.equal (Some err_net)
-      expect (scope_view ts t_fail_cold.store).is_loading |> to.equal false
+      expect (scope_view ts t_fail_cold.store).read_state |> to.equal (ReadFailed err_net)
 
       let t_retry = step (SnapshotRequested ts) t_fail_cold
       expect t_retry.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
-      expect (scope_view ts t_retry.store).last_error |> to.equal None
+      expect (scope_view ts t_retry.store).read_state |> to.equal (ReadLoading v0)
 
       let t_warm_fail =
         run_events
@@ -620,12 +649,14 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
           ]
           t_retry.store
       expect t_warm_fail.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+      expect t_warm_fail.settlement
+        |> to.equal (FreshReadFailed { thread_scope = ts; read_version = v0; cause = err_net })
       expect (snapshot_for ts t_warm_fail.store) |> to.equal (Warm [c1])
-      expect (scope_view ts t_warm_fail.store).last_error |> to.equal (Some err_net)
+      expect (scope_view ts t_warm_fail.store).read_state |> to.equal (ReadFailed err_net)
     )
   }
 
-  test "stale SnapshotLoadFailed with pending_reload drops old error and dispatches coalesced GET" {
+  test "stale SnapshotLoadFailed during ReadLoadingCoalesced drops old error and dispatches coalesced GET" {
     with_session "alice" (fun alice ->
       with_scope alice "stale-err" (fun ts ->
         let c1 = make_comment 1 "alice" "Committed"
@@ -643,8 +674,8 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
         let t_stale_fail =
           step (SnapshotLoadFailed { thread_scope = ts; read_version = v0; cause = err_old }) t_pre
         expect t_stale_fail.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
-        expect (scope_view ts t_stale_fail.store).last_error |> to.equal None
-        expect (scope_view ts t_stale_fail.store).is_loading |> to.be_true
+        expect t_stale_fail.settlement |> to.equal NoReadSettled
+        expect (scope_view ts t_stale_fail.store).read_state |> to.equal (ReadLoading v1)
       )
     )
   }
@@ -670,13 +701,15 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
         expect t_reconcile.effects |> to.equal []
         expect (snapshot_for ts t_reconcile.store) |> to.equal (Warm [c_before])
         expect (scope_view ts t_reconcile.store).read_version |> to.equal v2
-        expect (scope_view ts t_reconcile.store).has_pending_reload |> to.be_true
+        expect (scope_view ts t_reconcile.store).read_state |> to.equal (ReadLoadingCoalesced v1)
 
         let t_old_arrives =
           step
             (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c_before] })
             t_reconcile
-        expect t_old_arrives.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v2 }]
+        expect t_old_arrives.effects
+          |> to.equal [FetchThread { thread_scope = ts; read_version = v2 }]
+        expect t_old_arrives.settlement |> to.equal NoReadSettled
 
         let t_post_get =
           step
@@ -687,6 +720,8 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
             })
             t_old_arrives
         expect t_post_get.effects |> to.equal []
+        expect t_post_get.settlement
+          |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v2 })
         expect (snapshot_for ts t_post_get.store) |> to.equal (Warm [c_before, c_landed])
 
         let t_re_get = step (SnapshotRequested ts) t_post_get
@@ -700,7 +735,8 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
             })
             t_reconcile_2
         expect t_old_failed.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v3 }]
-        expect (scope_view ts t_old_failed.store).last_error |> to.equal None
+        expect t_old_failed.settlement |> to.equal NoReadSettled
+        expect (scope_view ts t_old_failed.store).read_state |> to.equal (ReadLoading v3)
       )
     )
   }

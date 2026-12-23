@@ -11,7 +11,6 @@ module Conduit.App.Comments exposing (
 
 import Action
 import Atom
-import Conduit.ApiModel exposing (User)
 import Conduit.App.Coordinator exposing (
   AppCommand(..),
   CoordinatorState,
@@ -30,7 +29,7 @@ import Conduit.App.Coordinator exposing (
   thread_view,
 )
 import Conduit.App.Route as Route exposing (Page(..))
-import Conduit.App.Session as Session
+import Conduit.App.Session as Session exposing (SessionUser)
 import Conduit.App.View as View
 import Conduit.Comment exposing (
   ArticleSlug,
@@ -41,7 +40,7 @@ import Conduit.Comment exposing (
   comment_id_of,
 )
 import Conduit.Model exposing (Comment, CommentBody)
-import Conduit.ThreadContract exposing (SnapshotState(..), ThreadScope)
+import Conduit.ThreadContract exposing (ReadState(..), SnapshotState(..), ThreadScope)
 import Conduit.Transport exposing (
   TransportConfig,
   execute_delete,
@@ -71,7 +70,7 @@ foreign pure browser_origin from inline """
 /// Production `/article/:slug` always passes `default_edit_policy` (`LockDuringSubmit`).
 type alias PanelProps = {
   slug : ArticleSlug
-  reader : Option User
+  reader : Option SessionUser
   edit_policy : EditPolicy
 }
 
@@ -86,7 +85,7 @@ comment_form_config : FormConfig CommentDraft CommentField CommentOperationError
 let comment_form_config =
   form_config Body .body (fun text _ -> { body = text }) format_comment_error
 
-scope_for : Option User -> ArticleSlug -> ThreadScope
+scope_for : Option SessionUser -> ArticleSlug -> ThreadScope
 let scope_for reader slug = { session = Session.session_of_user reader; article = slug }
 
 enqueue_commands : Queue.Queue none AppCommand -> List AppCommand ->{Async} Unit
@@ -147,14 +146,14 @@ let delete_comment_action =
   })
 
 component comment_card (props : {
-  reader : Option User
+  reader : Option SessionUser
   comment : Comment
   state_atom : Atom.Writable CoordinatorState
   cmd_queue : Queue.Queue none AppCommand
 }) = ui {
   let comment = props.comment
   let mine =
-    Option.exists (fun (me : User) -> me.username == comment.author.username) props.reader
+    Option.exists (fun (me : SessionUser) -> me.username == comment.author.username) props.reader
   let author = Profile comment.author.username None
   let delete_btn =
     if mine then
@@ -212,7 +211,7 @@ let render_form_or_prompt props state dispatch_msg =
     }
 
 render_comments_list :
-  Option User ->
+  Option SessionUser ->
   CoordinatorState ->
   Atom.Writable CoordinatorState ->
   Queue.Queue none AppCommand ->
@@ -234,13 +233,15 @@ let render_comments_list reader state state_atom cmd_queue =
       )
       comments
   | Cold ->
-    match tv.last_error with
-    | Some err -> [
+    match tv.read_state with
+    | ReadFailed err -> [
       Ui.with_host
         { ...Ui.host; role = Some "alert" }
         (Ui.div { class_name = "error-messages" } [Ui.text (format_comment_error err)]),
     ]
-    | None -> [Ui.div { class_name = "void-comments-loading" } [Ui.text "Loading comments..."]]
+    | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ -> [
+      Ui.div { class_name = "void-comments-loading" } [Ui.text "Loading comments..."],
+    ]
 
 /// Complete comment form + comment thread powered by `Void.Submit` (`S1`–`S5`).
 component panel (props : PanelProps) =
