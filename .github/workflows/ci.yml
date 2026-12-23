@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FLICK_VERSION: "0.4.0"
+  FLICK_SHA256: "bf62a0669cd9956ebf79b3e58458fdb7e80ef22107d2aee30d566e5c537037a6"
+  JUST_VERSION: "1.60.0"
+  JUST_SHA256: "c8f0c3c43a4ad4061857a491dce23427f2828f24cff2ebb6dd8d8024ba79a131"
+
+jobs:
+  # `just verify`: fmt, typecheck, VM/Go/JS unit tests, and T12 compile-fail checks.
+  verify:
+    name: Verify (fmt, check, VM/Go/JS tests, T12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.16.1"
+
+      - name: Install pinned Flick and just
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          flick_archive="flick-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "https://github.com/bondiano/flick-lang/releases/download/v${FLICK_VERSION}/${flick_archive}" -o "$tmp/$flick_archive"
+          echo "${FLICK_SHA256}  ${tmp}/${flick_archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/flick"
+          tar -xzf "$tmp/$flick_archive" -C "${RUNNER_TEMP}/flick"
+
+          just_archive="just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/casey/just/releases/download/${JUST_VERSION}/${just_archive}" -o "$tmp/$just_archive"
+          echo "${JUST_SHA256}  ${tmp}/${just_archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/just"
+          tar -xzf "$tmp/$just_archive" -C "${RUNNER_TEMP}/just" just
+
+          echo "${RUNNER_TEMP}/flick" >> "$GITHUB_PATH"
+          echo "${RUNNER_TEMP}/just" >> "$GITHUB_PATH"
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Populates the Flick store from committed flick.lock files; without it a cold
+      # `flick check` cannot see the JS backend's packages and loses `effect-adapter`.
+      - name: Install pinned Flick packages
+        run: just install-locked
+
+      - name: Print tool versions
+        run: |
+          flick --version
+          just --version
+          go version
+          node --version
+          pnpm --version
+
+      - name: just verify
+        run: just verify
+
+  # Independent acceptance: unmodified RealWorld Hurl + Playwright suites and Void.Submit T01-T11
+  # against a real PostgreSQL 17 + Go Conduit server (Docker is preinstalled on the runner).
+  acceptance:
+    name: Acceptance (Hurl, RealWorld e2e, Submit e2e)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "12.16.1"
+
+      - name: Install pinned Flick and just
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          flick_archive="flick-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "https://github.com/bondiano/flick-lang/releases/download/v${FLICK_VERSION}/${flick_archive}" -o "$tmp/$flick_archive"
+          echo "${FLICK_SHA256}  ${tmp}/${flick_archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/flick"
+          tar -xzf "$tmp/$flick_archive" -C "${RUNNER_TEMP}/flick"
+
+          just_archive="just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/casey/just/releases/download/${JUST_VERSION}/${just_archive}" -o "$tmp/$just_archive"
+          echo "${JUST_SHA256}  ${tmp}/${just_archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/just"
+          tar -xzf "$tmp/$just_archive" -C "${RUNNER_TEMP}/just" just
+
+          echo "${RUNNER_TEMP}/flick" >> "$GITHUB_PATH"
+          echo "${RUNNER_TEMP}/just" >> "$GITHUB_PATH"
+
+      - name: Install JS dependencies and Playwright Chromium
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Install pinned Flick packages
+        run: just install-locked
+
+      - name: Pull PostgreSQL image
+        run: docker pull postgres:17-alpine
+
+      - name: RealWorld API (Hurl)
+        run: just conduit-api
+
+      - name: RealWorld browser e2e (Playwright, fullstack)
+        env:
+          CI: "true"
+        run: just conduit-e2e
+
+      - name: Void.Submit browser e2e (T01-T11)
+        env:
+          CI: "true"
+        run: just submit-e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-test-results
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
