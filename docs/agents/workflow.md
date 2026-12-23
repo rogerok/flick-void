@@ -41,6 +41,7 @@ If any of the three is missing, keep the decision in the issue or PR description
 - Put the logic in the layer that owns the rule; never special-case a test fixture or add a compatibility shim around a mismatched contract.
 - Follow [docs/agents/flick-testing.md](flick-testing.md) and the Sych invariants in [.sych/rules.yaml](../../.sych/rules.yaml):
   - `opaque type` + `parse -> Result` for form/domain boundaries requiring custom errors or multi-field invariants, with `refined type` reserved for single-base primitives where `SchemaError` suffices ([ADR-0001](../adr/0001-opaque-types-over-refined-types.md));
+  - **Parse, don't validate & explicit ADT state machines (`VOID-06`):** parse untrusted inputs once into `opaque` domain types (not transparent `type alias` or bare `String`) and model multi-phase lifecycle/async/reconciliation state as sum types (`type ... = ... | ...`) instead of correlated `Option`/`Bool` flags or before/after boolean diffing;
   - no `let assert` and no weakened `[lint]` thresholds in `flick.toml`;
   - keep functions within default Flick 0.4.0 lint limits (`<= 60` lines, nesting `<= 4`, complexity `<= 10`, `<= 4` params);
   - no `foreign` declarations or UI/DB/JWT imports in pure core packages;

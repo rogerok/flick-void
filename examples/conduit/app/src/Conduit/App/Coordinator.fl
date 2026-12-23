@@ -1,0 +1,337 @@
+/// Pure `S6` coordinator connecting `Void.Submit.Core` (`S1`), `Conduit.Binding` (`S2`),
+/// `Conduit.Transport` (`S3`), and `Conduit.Thread` (`S5`) with zero DOM, HTTP, or `foreign`
+/// dependencies (`ADR-0003`).
+///
+/// Enforces:
+/// - `WriteCompleted` (`CommentBody`) passes directly into `Core.update comment_binding`
+///   without a compatibility shim (`s0-v2`);
+/// - `ApplyCommitted` updates `ThreadStore` via `AppendComment`;
+/// - `ReloadScope` (`UncertainOutcome` / `CommittedWithoutPayload`) routes through
+///   `Thread.request_fresh_snapshot` and resolves `ReloadCompleted` only when a fresh
+///   `FetchThread` at `read_version >= target_read_version` completes;
+/// - Scope switches and logouts reset `FormInstanceId` and evict the old session's thread cache;
+/// - Comment deletion updates `ThreadStore` via `RemoveComment`.
+module Conduit.App.Coordinator exposing (
+  PendingReload,
+  AppCommand(..),
+  CoordinatorState,
+  CoordinatorTransition,
+  init_coordinator,
+  request_initial_snapshot,
+  on_submit_msg,
+  on_thread_event,
+  on_scope_changed,
+  on_delete_requested,
+  on_delete_completed,
+  submit_view,
+  thread_view,
+  instance_key_for,
+  format_comment_error,
+  comment_transport_config,
+)
+
+import Conduit.Binding exposing (comment_binding, map_error_body)
+import Conduit.Comment exposing (
+  CommentDraft,
+  CommentField,
+  CommentId,
+  CommentOperationError(..),
+  article_slug_text,
+)
+import Conduit.Model exposing (Comment, CommentBody, NewCommentBody)
+import Conduit.Thread as Thread exposing (ThreadStore, ThreadView)
+import Conduit.ThreadContract exposing (
+  ReadSettlement(..),
+  ReadVersion,
+  SnapshotState(..),
+  ThreadEffect(..),
+  ThreadEvent(..),
+  ThreadMutation(..),
+  ThreadScope,
+)
+import Conduit.Transport exposing (
+  DeleteCommand,
+  FetchCommand,
+  TransportConfig,
+  WriteCommand,
+)
+import List
+import Void.Submit.Contract exposing (
+  EditPolicy,
+  ReloadOutcome(..),
+  SubmitEffect(..),
+  SubmitModel,
+  SubmitMsg(..),
+  SubmitView,
+)
+import Void.Submit.Core as Core
+import Void.Submit.Identity exposing (
+  AttemptRef,
+  SessionId(..),
+  form_instance_value,
+  viewer_key_text,
+)
+
+/// Tracks a `Void.Submit` reconciliation waiting for `ThreadStore` to complete
+/// a fresh fetch at `target_read_version` or newer (`ADR-0003`).
+type alias PendingReload = {
+  scope_key : ThreadScope
+  attempt : AttemptRef
+  target_read_version : ReadVersion
+}
+
+/// Async transport commands emitted by pure coordinator transitions.
+type AppCommand = RunWrite WriteCommand | RunFetch FetchCommand | RunDelete DeleteCommand
+  deriving Eq, Show
+
+/// Combined pure state for one mounted article comment section.
+type alias CoordinatorState = {
+  submit : SubmitModel ThreadScope CommentDraft CommentField CommentOperationError
+  thread : ThreadStore
+  pending_reloads : List PendingReload
+  delete_error : Option CommentOperationError
+}
+
+/// Output of one pure coordinator step: next state and commands to enqueue.
+type alias CoordinatorTransition = {
+  state : CoordinatorState
+  commands : List AppCommand
+}
+
+/// Builds `TransportConfig` wired directly with `Conduit.Binding.map_error_body` (`S2`).
+comment_transport_config : String -> TransportConfig
+let comment_transport_config base_url = {
+  base_url = base_url
+  map_validation = (map_error_body { errors = _ })
+}
+
+/// Initializes a fresh coordinator bound to `scope_key` and `edit_policy`.
+init_coordinator : ThreadScope -> EditPolicy -> CoordinatorState
+let init_coordinator scope_key edit_policy = {
+  submit = Core.init scope_key edit_policy comment_binding
+  thread = Thread.empty_store
+  pending_reloads = []
+  delete_error = None
+}
+
+fetch_commands_of : List ThreadEffect -> List AppCommand
+let fetch_commands_of =
+  List.map (fun (FetchThread info) ->
+    RunFetch { thread_scope = info.thread_scope; read_version = info.read_version }
+  )
+
+/// Requests the initial comment list for the current scope if still `Cold`.
+request_initial_snapshot : CoordinatorState -> CoordinatorTransition
+let request_initial_snapshot state =
+  let scope_key = state.submit.scope_key
+  match Thread.snapshot_for scope_key state.thread with
+  | Warm _ -> { state = state; commands = [] }
+  | Cold ->
+    let tr = Thread.update (SnapshotRequested scope_key) state.thread
+    { state = { ...state; thread = tr.store }; commands = fetch_commands_of tr.effects }
+
+record_pending_reload : PendingReload -> List PendingReload -> List PendingReload
+let record_pending_reload entry existing =
+  let rest = List.filter (_.attempt != entry.attempt) existing
+  List.concat [rest, [entry]]
+
+apply_submit_effect :
+  CoordinatorTransition -> SubmitEffect ThreadScope NewCommentBody Comment -> CoordinatorTransition
+let apply_submit_effect acc effect =
+  match effect with
+  | SendWrite info ->
+    let cmd =
+      RunWrite {
+        attempt = info.attempt
+        scope_key = info.scope_key
+        payload = info.payload
+      }
+    { ...acc; commands = List.concat [acc.commands, [cmd]] }
+  | ApplyCommitted info ->
+    let tr =
+      Thread.update
+        (CommittedMutation {
+          thread_scope = info.scope_key
+          mutation = AppendComment info.output
+        })
+        acc.state.thread
+    {
+      state = { ...acc.state; thread = tr.store; delete_error = None }
+      commands = List.concat [acc.commands, fetch_commands_of tr.effects]
+    }
+  | ReloadScope info ->
+    let tr = Thread.request_fresh_snapshot info.scope_key acc.state.thread
+    let target_ver = (Thread.scope_view info.scope_key tr.store).read_version
+    let pending = {
+      scope_key = info.scope_key
+      attempt = info.attempt
+      target_read_version = target_ver
+    }
+    let next_state = {
+      ...acc.state
+      thread = tr.store
+      pending_reloads = record_pending_reload pending acc.state.pending_reloads
+    }
+    { state = next_state; commands = List.concat [acc.commands, fetch_commands_of tr.effects] }
+
+apply_submit_effects :
+  CoordinatorState ->
+  List (SubmitEffect ThreadScope NewCommentBody Comment) ->
+  CoordinatorTransition
+let apply_submit_effects state effects =
+  List.fold_left apply_submit_effect { state = state; commands = [] } effects
+
+/// Processes one `Void.Submit` message (including `WriteCompleted` with `CommentBody`).
+on_submit_msg :
+  SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError ->
+  CoordinatorState ->
+  CoordinatorTransition
+let on_submit_msg msg state =
+  let tr = Core.update comment_binding msg state.submit
+  apply_submit_effects { ...state; submit = tr.model } tr.effects
+
+settle_pending_attempt :
+  ReloadOutcome CommentOperationError ->
+  CoordinatorTransition ->
+  PendingReload ->
+  CoordinatorTransition
+let settle_pending_attempt outcome acc pending =
+  let tr =
+    Core.update
+      comment_binding
+      (ReloadCompleted { attempt = pending.attempt; outcome = outcome })
+      acc.state.submit
+  let next_tr = apply_submit_effects { ...acc.state; submit = tr.model } tr.effects
+  { state = next_tr.state; commands = List.concat [acc.commands, next_tr.commands] }
+
+resolve_pending_reloads :
+  ThreadScope ->
+  ReadVersion ->
+  ReloadOutcome CommentOperationError ->
+  CoordinatorTransition ->
+  CoordinatorTransition
+let resolve_pending_reloads thread_scope completed_ver outcome base =
+  let is_satisfied = (_1.scope_key == thread_scope && completed_ver >= _1.target_read_version)
+  let ready = List.filter is_satisfied base.state.pending_reloads
+  let remaining = List.filter (fun item -> not (is_satisfied item)) base.state.pending_reloads
+  let seeded = { ...base; state = { ...base.state; pending_reloads = remaining } }
+  List.fold_left (settle_pending_attempt outcome) seeded ready
+
+/// Processes one `ThreadEvent` (such as `SnapshotLoaded` / `SnapshotLoadFailed`)
+/// and settles any `ReloadScope` reconciliation on an explicit `ReadSettlement`
+/// ADT outcome rather than diffing boolean loading flags (`VOID-06`).
+on_thread_event : ThreadEvent -> CoordinatorState -> CoordinatorTransition
+let on_thread_event event state =
+  let tr = Thread.update event state.thread
+  let base = {
+    state = { ...state; thread = tr.store }
+    commands = fetch_commands_of tr.effects
+  }
+  match tr.settlement with
+  | NoReadSettled -> base
+  | FreshReadSucceeded info ->
+    resolve_pending_reloads info.thread_scope info.read_version ReloadSucceeded base
+  | FreshReadFailed info ->
+    resolve_pending_reloads info.thread_scope info.read_version (ReloadFailed info.cause) base
+
+/// Handles article navigation, logout, or session switch:
+/// evicts the old session's thread cache, resets `FormInstanceId`, drops old pending
+/// reconciliations, and loads the new scope if `Cold`.
+on_scope_changed : ThreadScope -> CoordinatorState -> CoordinatorTransition
+let on_scope_changed next_scope state =
+  let old_scope = state.submit.scope_key
+  if old_scope == next_scope then
+    ({ state = state; commands = [] })
+  else
+    let thread_after_evict =
+      if old_scope.session != next_scope.session then
+        Thread.evict_session old_scope.session state.thread
+      else
+        state.thread
+    let submit_tr =
+      Core.update comment_binding (ContextReset { scope_key = next_scope }) state.submit
+    let reset_state = {
+      submit = submit_tr.model
+      thread = thread_after_evict
+      pending_reloads = []
+      delete_error = None
+    }
+    request_initial_snapshot reset_state
+
+/// Initiates deletion of `comment_id` in the active `ThreadScope`.
+on_delete_requested : CommentId -> CoordinatorState -> CoordinatorTransition
+let on_delete_requested comment_id state =
+  let cmd = RunDelete { thread_scope = state.submit.scope_key; comment_id = comment_id }
+  { state = { ...state; delete_error = None }; commands = [cmd] }
+
+/// Applies the result of `DELETE /api/articles/{slug}/comments/{id}` when still in scope.
+on_delete_completed :
+  ThreadScope ->
+  CommentId ->
+  Result CommentOperationError Unit ->
+  CoordinatorState ->
+  CoordinatorTransition
+let on_delete_completed scope_key comment_id result state =
+  if scope_key != state.submit.scope_key then
+    ({ state = state; commands = [] })
+  else
+    match result with
+    | Ok () ->
+      let tr =
+        Thread.update
+          (CommittedMutation {
+            thread_scope = scope_key
+            mutation = RemoveComment comment_id
+          })
+          state.thread
+      {
+        state = { ...state; thread = tr.store; delete_error = None }
+        commands = fetch_commands_of tr.effects
+      }
+    | Err cause -> { state = { ...state; delete_error = Some cause }; commands = [] }
+
+/// Projects the read-only `SubmitView` from `CoordinatorState`.
+submit_view : CoordinatorState -> SubmitView CommentDraft CommentField CommentOperationError
+let submit_view state = Core.to_view state.submit
+
+/// Projects the read-only `ThreadView` for the active `ThreadScope`.
+thread_view : CoordinatorState -> ThreadView
+let thread_view state = Thread.scope_view state.submit.scope_key state.thread
+
+session_label : SessionId -> String
+let session_label session =
+  match session with
+  | Anonymous -> "anon"
+  | Authenticated key -> "user:" ++ viewer_key_text key
+
+/// Builds a non-secret React `instance_key` isolating DOM subtrees across
+/// `FormInstanceId`, `SessionId` (`ViewerKey`), and `ArticleSlug`.
+instance_key_for : CoordinatorState -> String
+let instance_key_for state =
+  let inst = show (form_instance_value state.submit.form_instance)
+  let sess = session_label state.submit.scope_key.session
+  let slug = article_slug_text state.submit.scope_key.article
+  "void-inst-" ++ inst ++ ":" ++ sess ++ ":" ++ slug
+
+format_problem_entry : (String, List String) -> List String
+let format_problem_entry (key, messages) =
+  List.map (fun msg -> String.trim (key ++ " " ++ msg)) messages
+
+/// Formats general operation errors for the UI without leaking auth credentials.
+/// `TransportFailure` uses `"Unable to connect..."` to match both `T07` and RealWorld specs.
+format_comment_error : CommentOperationError -> String
+let format_comment_error err =
+  match err with
+  | Unauthenticated _ -> "You must be signed in to post or delete comments."
+  | ForbiddenAction _ -> "You do not have permission to perform this action."
+  | ArticleNotFound _ -> "Article not found."
+  | UnmappedValidation problems ->
+    let lines = List.flat_map format_problem_entry problems
+    if List.is_empty lines then "Request validation failed." else String.join "; " lines
+  | ServerError info ->
+    "Server error (" ++ show info.status ++ "): write outcome could not be confirmed."
+  | TransportFailure _ ->
+    "Unable to connect to the server. Your draft was preserved; verify whether the comment was saved."
+  | UnexpectedStatus info ->
+    "Unexpected response (" ++ show info.status ++ "): write outcome could not be confirmed."
+  | ResponseDecodeFailure detail -> "Could not read server response: " ++ detail

@@ -1,8 +1,9 @@
 /// Pure comment thread reducer, read-version guards, and keyed collection mutations (`S5`).
 /// Keeps comment snapshots isolated by `(SessionId, ArticleSlug)`, distinguishes
-/// `Cold` vs. `Warm []`, deduplicates in-flight reads, coalesces stale reloads
-/// after confirmed writes (`T03`, `T09`–`T11`), and contains zero network, DOM,
-/// timer, or `foreign` dependencies.
+/// `Cold` vs. `Warm []`, models read lifecycles via the explicit `ReadState` ADT
+/// (`VOID-06`), deduplicates in-flight reads, coalesces stale reloads after
+/// confirmed writes (`T03`, `T09`–`T11`), and contains zero network, DOM, timer,
+/// or `foreign` dependencies.
 module Conduit.Thread exposing (
   pinned_contract_version,
   empty_snapshot,
@@ -25,6 +26,8 @@ import Conduit.Comment exposing (
 )
 import Conduit.Model exposing (Comment)
 import Conduit.ThreadContract exposing (
+  ReadSettlement(..),
+  ReadState(..),
   ReadVersion,
   SnapshotState(..),
   ThreadEffect(..),
@@ -46,14 +49,18 @@ let pinned_contract_version = contract_version
 empty_snapshot : SnapshotState
 let empty_snapshot = Cold
 
+/// Retention policy for a `ThreadScope` across session evictions: once a
+/// session evicts with a read in flight, the monotonic `ReadVersion` tombstone
+/// is retained so super-late pre-logout replies are still rejected after re-login.
+type EvictionRetention = DropWhenIdle | KeepVersionTombstone
+  deriving Eq, Show
+
 type alias ScopeEntry = {
   thread_scope : ThreadScope
   snapshot : SnapshotState
   read_version : ReadVersion
-  in_flight : Option ReadVersion
-  pending_reload : Bool
-  last_error : Option CommentOperationError
-  has_revoked_in_flight : Bool
+  read_state : ReadState
+  retention : EvictionRetention
 }
 
 /// Isolated multi-scope store keyed by `ThreadScope = (SessionId, ArticleSlug)`.
@@ -67,15 +74,15 @@ type alias ThreadView = {
   thread_scope : ThreadScope
   snapshot : SnapshotState
   read_version : ReadVersion
-  is_loading : Bool
-  has_pending_reload : Bool
-  last_error : Option CommentOperationError
+  read_state : ReadState
 }
 
-/// Output of a pure `Conduit.Thread` transition: next store and read effects.
+/// Output of a pure `Conduit.Thread` transition: next store, read effects, and
+/// explicit read-settlement outcome (`VOID-06`).
 type alias ThreadTransition = {
   store : ThreadStore
   effects : List ThreadEffect
+  settlement : ReadSettlement
 }
 
 /// Empty store containing no loaded or active `ThreadScope` entries.
@@ -87,10 +94,8 @@ let initial_entry thread_scope = {
   thread_scope = thread_scope
   snapshot = Cold
   read_version = initial_read_version
-  in_flight = None
-  pending_reload = false
-  last_error = None
-  has_revoked_in_flight = false
+  read_state = ReadIdle
+  retention = DropWhenIdle
 }
 
 lookup_entry : ThreadScope -> ThreadStore -> Option ScopeEntry
@@ -131,33 +136,20 @@ let save_entry next_entry (ThreadStore entries) =
   ThreadStore (insert_sorted_entry next_entry rest)
 
 no_change : ThreadStore -> ThreadTransition
-let no_change store = { store = store; effects = [] }
+let no_change store = { store = store; effects = []; settlement = NoReadSettled }
 
-commit_entry : ThreadStore -> (ScopeEntry, List ThreadEffect) -> ThreadTransition
-let commit_entry store (next_entry, effects) = {
+commit_entry : ThreadStore -> (ScopeEntry, List ThreadEffect, ReadSettlement) -> ThreadTransition
+let commit_entry store (next_entry, effects, settlement) = {
   store = save_entry next_entry store
   effects = effects
+  settlement = settlement
 }
 
-start_fetch : ScopeEntry -> (ScopeEntry, List ThreadEffect)
+start_fetch : ScopeEntry -> (ScopeEntry, List ThreadEffect, ReadSettlement)
 let start_fetch entry =
-  let next_entry = {
-    ...entry
-    in_flight = Some entry.read_version
-    pending_reload = false
-    last_error = None
-  }
-  (
-    next_entry,
-    [FetchThread { thread_scope = entry.thread_scope; read_version = entry.read_version }],
-  )
-
-finish_stale_read : ScopeEntry -> (ScopeEntry, List ThreadEffect)
-let finish_stale_read entry =
-  if entry.pending_reload then
-    start_fetch entry
-  else
-    ({ ...entry; in_flight = None; last_error = None }, [])
+  let next_entry = { ...entry; read_state = ReadLoading entry.read_version }
+  let effect = FetchThread { thread_scope = entry.thread_scope; read_version = entry.read_version }
+  (next_entry, [effect], NoReadSettled)
 
 has_comment_id : CommentId -> List Comment -> Bool
 let has_comment_id target comments = List.any (fun item -> comment_id_of item == target) comments
@@ -195,9 +187,9 @@ let dedupe_comments = List.dedupe_with (fun a b -> comment_id_of a == comment_id
 handle_snapshot_requested : ThreadScope -> ThreadStore -> ThreadTransition
 let handle_snapshot_requested thread_scope store =
   let entry = find_or_init thread_scope store
-  match entry.in_flight with
-  | Some _ -> no_change store
-  | None -> commit_entry store (start_fetch entry)
+  match entry.read_state with
+  | ReadLoading _ | ReadLoadingCoalesced _ -> no_change store
+  | ReadIdle | ReadFailed _ -> commit_entry store (start_fetch entry)
 
 handle_committed_mutation : ThreadScope -> ThreadMutation -> ThreadStore -> ThreadTransition
 let handle_committed_mutation thread_scope mutation store =
@@ -207,27 +199,33 @@ let handle_committed_mutation thread_scope mutation store =
     read_version = next_read_version entry.read_version
     snapshot = apply_mutation mutation entry.snapshot
   }
-  match (bumped.in_flight, bumped.snapshot) with
-  | (Some _, _) -> commit_entry store ({ ...bumped; pending_reload = true }, [])
-  | (None, Cold) -> commit_entry store (start_fetch bumped)
-  | (None, Warm _) -> commit_entry store (bumped, [])
+  match (bumped.read_state, bumped.snapshot) with
+  | (ReadLoading active_ver, _) ->
+    commit_entry store (
+      { ...bumped; read_state = ReadLoadingCoalesced active_ver },
+      [],
+      NoReadSettled,
+    )
+  | (ReadLoadingCoalesced _, _) -> commit_entry store (bumped, [], NoReadSettled)
+  | (ReadIdle, Cold) | (ReadFailed _, Cold) -> commit_entry store (start_fetch bumped)
+  | (ReadIdle, Warm _) | (ReadFailed _, Warm _) -> commit_entry store (bumped, [], NoReadSettled)
 
 resolve_in_flight :
   ThreadScope ->
   ReadVersion ->
-  (ScopeEntry -> (ScopeEntry, List ThreadEffect)) ->
+  (ScopeEntry -> (ScopeEntry, List ThreadEffect, ReadSettlement)) ->
   ThreadStore ->
   ThreadTransition
 let resolve_in_flight thread_scope read_ver on_fresh store =
   match lookup_entry thread_scope store with
   | None -> no_change store
   | Some entry ->
-    if entry.in_flight != Some read_ver then
-      no_change store
-    else if read_ver == entry.read_version then
-      commit_entry store (on_fresh entry)
-    else
-      commit_entry store (finish_stale_read entry)
+    match entry.read_state with
+    | ReadIdle | ReadFailed _ -> no_change store
+    | ReadLoading active_ver ->
+      if active_ver == read_ver then commit_entry store (on_fresh entry) else no_change store
+    | ReadLoadingCoalesced active_ver ->
+      if active_ver == read_ver then commit_entry store (start_fetch entry) else no_change store
 
 handle_snapshot_loaded :
   ThreadScope -> ReadVersion -> List Comment -> ThreadStore -> ThreadTransition
@@ -239,11 +237,10 @@ let handle_snapshot_loaded thread_scope read_ver comments store =
       let next_entry = {
         ...entry
         snapshot = Warm (dedupe_comments comments)
-        in_flight = None
-        pending_reload = false
-        last_error = None
+        read_state = ReadIdle
       }
-      (next_entry, [])
+      let settled = FreshReadSucceeded { thread_scope = thread_scope; read_version = read_ver }
+      (next_entry, [], settled)
     )
     store
 
@@ -254,18 +251,15 @@ let handle_snapshot_load_failed thread_scope read_ver cause store =
     thread_scope
     read_ver
     (fun entry ->
-      let next_entry = {
-        ...entry
-        in_flight = None
-        pending_reload = false
-        last_error = Some cause
-      }
-      (next_entry, [])
+      let next_entry = { ...entry; read_state = ReadFailed cause }
+      let settled =
+        FreshReadFailed { thread_scope = thread_scope; read_version = read_ver; cause = cause }
+      (next_entry, [], settled)
     )
     store
 
 /// Applies one `ThreadEvent` deterministically, returning the next
-/// `ThreadStore` and any coalesced `FetchThread` effects.
+/// `ThreadStore`, any coalesced `FetchThread` effects, and `ReadSettlement`.
 update : ThreadEvent -> ThreadStore -> ThreadTransition
 let update event store =
   match event with
@@ -283,36 +277,34 @@ let update event store =
 request_fresh_snapshot : ThreadScope -> ThreadStore -> ThreadTransition
 let request_fresh_snapshot thread_scope store =
   let entry = find_or_init thread_scope store
-  let bumped = {
-    ...entry
-    read_version = next_read_version entry.read_version
-    last_error = None
-  }
-  match bumped.in_flight with
-  | Some _ -> commit_entry store ({ ...bumped; pending_reload = true }, [])
-  | None -> commit_entry store (start_fetch bumped)
+  let bumped = { ...entry; read_version = next_read_version entry.read_version }
+  match bumped.read_state with
+  | ReadLoading active_ver ->
+    commit_entry store (
+      { ...bumped; read_state = ReadLoadingCoalesced active_ver },
+      [],
+      NoReadSettled,
+    )
+  | ReadLoadingCoalesced _ -> commit_entry store (bumped, [], NoReadSettled)
+  | ReadIdle | ReadFailed _ -> commit_entry store (start_fetch bumped)
 
 evict_entry : SessionId -> ScopeEntry -> Option ScopeEntry
 let evict_entry session entry =
   if entry.thread_scope.session != session then
     Some entry
   else
-    match entry.in_flight with
-    | Some _ ->
+    match (entry.read_state, entry.retention) with
+    | (ReadLoading _, _) | (ReadLoadingCoalesced _, _) ->
       Some {
         thread_scope = entry.thread_scope
         snapshot = Cold
         read_version = next_read_version entry.read_version
-        in_flight = None
-        pending_reload = false
-        last_error = None
-        has_revoked_in_flight = true
+        read_state = ReadIdle
+        retention = KeepVersionTombstone
       }
-    | None ->
-      if entry.has_revoked_in_flight then
-        Some { ...entry; snapshot = Cold; pending_reload = false; last_error = None }
-      else
-        None
+    | (ReadIdle, KeepVersionTombstone) | (ReadFailed _, KeepVersionTombstone) ->
+      Some { ...entry; snapshot = Cold; read_state = ReadIdle }
+    | (ReadIdle, DropWhenIdle) | (ReadFailed _, DropWhenIdle) -> None
 
 /// Drops cached `ThreadScope` state belonging to `session` (e.g., on logout)
 /// while preserving other sessions and advancing `ReadVersion` if a fetch was
@@ -325,17 +317,11 @@ let evict_session session (ThreadStore entries) =
 scope_view : ThreadScope -> ThreadStore -> ThreadView
 let scope_view thread_scope store =
   let entry = find_or_init thread_scope store
-  let loading =
-    match entry.in_flight with
-    | Some _ -> true
-    | None -> false
   {
     thread_scope = entry.thread_scope
     snapshot = entry.snapshot
     read_version = entry.read_version
-    is_loading = loading
-    has_pending_reload = entry.pending_reload
-    last_error = entry.last_error
+    read_state = entry.read_state
   }
 
 /// Returns the current `SnapshotState` (`Cold` or `Warm`) for `thread_scope`.

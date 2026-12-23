@@ -1,0 +1,170 @@
+/// Article detail page wiring `Conduit.App.Comments.panel` (`Void.Submit`) with
+/// `default_edit_policy` (`LockDuringSubmit`) and zero legacy comment submit code.
+@when "js"
+module Conduit.App.Article exposing (page, articles, follow_button)
+
+import Action
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel as ApiModel exposing (Article, ArticleBody, ProfileBody)
+import Conduit.App.Comments as Comments
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session exposing (SessionUser)
+import Conduit.App.View as View
+import Conduit.Comment exposing (parse_article_slug)
+import Conduit.Input exposing (Credentials, ProfilePath)
+import Conduit.Model exposing (Profile)
+import Conduit.Problem exposing (Forbidden(..), NotFound(..), Unauthorized(..))
+import Conduit.Route as Paths
+import HttpApi
+import Markdown
+import Void.Submit.Contract exposing (default_edit_policy)
+
+/// Non-secret article query key partitioned by session epoch and slug (`VOID-04`).
+type Key = Key Int String
+  deriving Eq, Hash, Show
+
+slug_of : String ->{; NotFound} Paths.Slug
+let slug_of text =
+  match Paths.Slug.parse text with
+  | Ok slug -> slug
+  | Err _ -> Fail.fail (NotFound [("article", ["not found"])])
+
+articles :
+  Atom.Family Key (Atom.Atom (Atom.Async ArticleBody {HttpApi.ClientError, NotFound, Unauthorized}))
+let articles =
+  Atom.family (fun
+    | Key _epoch_id slug ->
+      Atom.query
+        ["articles"]
+        (task {
+          let jwt = Session.read_redacted_token ()
+          Session.call
+            (Session.at jwt { slug = slug_of slug } ())
+            Api.Articles.endpoints.get_article
+        })
+  )
+
+toggle_follow :
+  Bool ->
+  HttpApi.Request ProfilePath Unit Credentials Unit ->{Async; HttpApi.ClientError, Unauthorized, NotFound}
+  ProfileBody
+let toggle_follow following request =
+  if following then
+    Session.call request Api.Users.endpoints.unfollow
+  else
+    Session.call request Api.Users.endpoints.follow
+
+follow : Action.Action (Profile, Ui.ClickSnapshot)
+let follow =
+  Action.exhaust (fun (author, _) -> task {
+    let jwt = Session.read_redacted_token ()
+    match (jwt, Paths.Username.parse author.username) with
+    | (Some _, Ok name) ->
+      let request = Session.at jwt { username = name } ()
+      try
+        ignore (Atom.mutation ["articles", "profiles"] (toggle_follow author.following) request)
+      with
+      | Unauthorized _ -> Atom.set Route.current Login
+      | NotFound _ -> ()
+      | HttpApi.ClientError _ -> ()
+    | _ -> Atom.set Route.current Register
+  })
+
+follow_button : Profile -> Ui
+let follow_button author = ui {
+  let (style, label) =
+    if author.following then
+      ("btn btn-sm btn-secondary", "Unfollow ")
+    else
+      ("btn btn-sm btn-outline-secondary", "Follow ")
+  View.classed
+    style
+    button { disabled = false; on_click = Action.with follow author }
+      icon { class_name = "ion-plus-round" }
+      text " \{label}\{author.username}"
+}
+
+remove : Action.Action (String, Ui.ClickSnapshot)
+let remove =
+  Action.exhaust (fun (slug, _) -> task {
+    let jwt = Session.read_redacted_token ()
+    try
+      Atom.mutation
+        ["articles"]
+        (Session.call _ Api.Articles.endpoints.delete_article)
+        (Session.at jwt { slug = slug_of slug } ())
+      Atom.set Route.current Route.home
+    with
+    | Unauthorized _ -> Atom.set Route.current Login
+    | Forbidden _ -> ()
+    | NotFound _ -> ()
+    | HttpApi.ClientError _ -> ()
+  })
+
+actions : Article -> Option SessionUser -> List Ui
+let actions article reader = ui {
+  match reader with
+  | Some me when me.username == article.author.username -> [
+    View.anchor
+      "btn btn-sm btn-outline-secondary"
+      (Editor (Some article.slug))
+      (icon { class_name = "ion-edit" })
+      (text " Edit Article"),
+    text " ",
+    View.classed
+      "btn btn-sm btn-outline-danger"
+      (button
+        { disabled = false; on_click = Action.with remove article.slug }
+        (icon { class_name = "ion-trash-a" })
+        (text " Delete Article")),
+  ]
+  | _ -> [
+    follow_button article.author,
+    text " ",
+    View.favorite_button
+      ""
+      (if article.favorited then "Unfavorite Article " else "Favorite Article ")
+      (ApiModel.preview article),
+  ]
+}
+
+component shown (props : { article : Article; reader : Option SessionUser }) = ui {
+  let article = props.article
+  let meta = View.meta article.author article.createdAt (actions article props.reader)
+  let comment_section =
+    match parse_article_slug article.slug with
+    | Ok slug ->
+      render Comments.panel {
+        slug = slug
+        reader = props.reader
+        edit_policy = default_edit_policy
+      }
+    | Err _ -> div { class_name = "error-messages" } (text "Invalid article slug.")
+  div { class_name = "article-page" }
+    div { class_name = "banner" }
+      div { class_name = "container" } (heading_at H1 (text article.title)) meta
+
+    div { class_name = "container page" }
+      div { class_name = "row article-content" }
+        div { class_name = "col-md-12" }
+          html (trusted_html (Markdown.to_html article.body))
+          View.tag_list article.tagList
+      hr
+      div { class_name = "article-actions" } meta
+      div { class_name = "row" }
+        div { class_name = "col-xs-12 col-md-8 offset-md-2" } comment_section
+}
+
+component page (slug : String) = ui {
+  let key = Key (Atom.value Session.epoch) slug
+  let state = Atom.get (Atom.at articles key)
+  match state with
+  | Atom.Loaded body -> render shown { article = body.article; reader = Session.signed_in () }
+  | Atom.Loading ->
+    div { class_name = "article-page" }
+      div { class_name = "container page" } (text "Loading article...")
+  | Atom.Failed _ ->
+    div { class_name = "article-page" }
+      div { class_name = "container page" } (text "The article cannot be found.")
+}

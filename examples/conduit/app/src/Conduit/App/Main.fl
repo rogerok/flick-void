@@ -1,0 +1,89 @@
+/// Browser entrypoint for the autonomous Conduit SPA powered by `Void.Submit`.
+@when "js"
+module Conduit.App.Main exposing (main)
+
+import App
+import Atom
+import Conduit.App.Article as Article
+import Conduit.App.Auth as Auth
+import Conduit.App.Editor as Editor
+import Conduit.App.Home as Home exposing (Listing(..))
+import Conduit.App.Profile as Profile
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session exposing (SessionUser)
+import Conduit.App.Settings as Settings
+import Conduit.App.View as View
+import Host
+import Ui.Dom
+
+component redirect (target : Page) =
+  let _go = Ui.on_mount (task { Atom.set Route.current target })
+  ui { empty }
+
+signed : Option SessionUser -> (SessionUser -> Ui) -> Ui
+let signed user page = ui {
+  match user with
+  | Some me -> page me
+  | None -> render redirect Login
+}
+
+home : Route.Listing -> Option SessionUser -> Ui
+let home listing user = ui {
+  let shown = if listing.feed == Some "following" then Following else Global
+  match (shown, user) with
+  | (Following, None) -> render redirect Login
+  | _ -> render Home.page { listing = shown; number = Option.with_default 1 listing.page }
+}
+
+body : Page -> Option SessionUser -> Ui
+let body page user = ui {
+  match page with
+  | Home listing -> home listing user
+  | Tag tag query ->
+    render Home.page { listing = Tagged tag; number = Option.with_default 1 query.page }
+  | Login -> Auth.sign_in_page
+  | Register -> Auth.sign_up_page
+  | Editor slug -> signed user (fun _ -> render Editor.page slug)
+  | Settings -> signed user (render Settings.page)
+  | Profile name tab -> render Profile.page { name = name; favorites = Option.is_some tab }
+  | Article slug -> render Article.page slug
+}
+
+waiting : Page -> Bool
+let waiting = fun
+  | Editor _ -> true
+  | Settings -> true
+  | Home listing -> listing.feed == Some "following"
+  | _ -> false
+
+component shell () =
+  let _clear_problems =
+    Ui.watch (fun () -> Atom.value Route.current) (fun _ -> task { Atom.set View.form_problems [] })
+  let _sync_auth =
+    Ui.watch (fun () -> Atom.value Session.token) (fun jwt -> task { Session.sync_auth_state jwt })
+  ui {
+    let page = Atom.value Route.current
+    let auth = Atom.value Session.auth_state
+    let loading =
+      match auth with
+      | Session.AuthLoading -> true
+      | _ -> false
+    let user =
+      match auth with
+      | Session.AuthAuthenticated me -> Some me
+      | _ -> None
+    View.navbar user
+    if loading && waiting page then
+      div { class_name = "container page" } (text "Loading...")
+    else
+      body page user
+    View.page_footer
+  }
+
+main : Unit ->{Host.Clock, Host.Console, Host.Random, Async; AppError} Unit
+let main () =
+  match Ui.Dom.container "app" with
+  | None -> App.fail "the page has no #app"
+  | Some root ->
+    let _ = provide Atom.layer { Ui.Dom.mount root (fun _ -> ()) (Ui.render shell ()) }
+    ()

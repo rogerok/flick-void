@@ -1,0 +1,232 @@
+/// Articles, tags, and favorites persistence queries.
+module Conduit.Server.Articles exposing (..)
+
+import BigInt
+import Conduit.Server.Db as Db
+import Conduit.Server.Schema exposing (ArticleTags, Articles, Favorites, Follows, Tags, Users)
+import Conduit.Server.Validate as Validate exposing (ArticleFields)
+import Database exposing (Database)
+import Sql exposing (Pg)
+
+type alias Filter = {
+  slug : Option String
+  tag : Option String
+  author : Option String
+  favorited : Option String
+  feed : Option BigInt
+}
+
+type alias Row = {
+  id : BigInt
+  slug : String
+  title : String
+  description : String
+  body : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  favorites : BigInt
+  favorited : BigInt
+  following : BigInt
+}
+
+everything : Filter
+let everything = { slug = None; tag = None; author = None; favorited = None; feed = None }
+
+matching : Filter -> Sql.Template Pg {} { id : BigInt }
+let matching f = sql {
+  from a in Articles
+  join u in Users on u.id == a.author_id
+  where (is_null $(f.slug) || a.slug == $(f.slug))
+    && (is_null $(f.author) || u.username == $(f.author))
+    && (is_null $(f.tag)
+      || is_in
+        a.id
+        (sql {
+          from at in ArticleTags
+          join t in Tags on t.id == at.tag_id
+          where t.name == $(f.tag)
+          select at.article_id
+        }))
+    && (is_null $(f.favorited)
+      || is_in
+        a.id
+        (sql {
+          from fv in Favorites
+          join fu in Users on fu.id == fv.user_id
+          where fu.username == $(f.favorited)
+          select fv.article_id
+        }))
+    && (is_null $(f.feed)
+      || is_in
+        a.author_id
+        (sql {
+          from fo in Follows
+          where fo.follower_id == $(f.feed)
+          select fo.followed_id
+        }))
+  select a.id
+}
+
+rows : Option BigInt -> Filter -> Int -> Int -> Sql.Template Pg {} Row
+let rows reader f limit offset = sql {
+  from a in Articles
+  join u in Users on u.id == a.author_id
+  left_join fav in Favorites on fav.article_id == a.id
+  left_join mine in Favorites on mine.article_id == a.id && mine.user_id == $reader
+  left_join fol in Follows on fol.followed_id == u.id && fol.follower_id == $reader
+  where is_in a.id $(matching f)
+  group_by a.id, a.slug, a.title, a.description, a.body, a.created_at, a.updated_at, a.author_id, u.username, u.bio, u.image
+  order_by desc a.created_at, desc a.id
+  limit $limit
+  offset $offset
+  select {
+    id = a.id;
+    slug = a.slug;
+    title = a.title;
+    description = a.description;
+    body = a.body;
+    created_at = a.created_at;
+    updated_at = a.updated_at;
+    author_id = a.author_id;
+    username = u.username;
+    bio = u.bio;
+    image = u.image;
+    favorites = count fav.user_id;
+    favorited = count mine.user_id;
+    following = count fol.follower_id;
+  }
+}
+
+total : Filter -> Sql.Template Pg {} { n : BigInt }
+let total f = sql {
+  from a in Articles
+  where is_in a.id $(matching f)
+  select { n = count_all }
+}
+
+page : Option BigInt -> Filter -> { limit : Int; offset : Int } ->{Async, Database} (List Row, Int)
+let page reader f at =
+  let found = Db.rows (rows reader f at.limit at.offset)
+  let n = Option.map .n (Db.first (total f)) |> Option.with_default 0n
+  (found, Int.truncate (BigInt.to_number n))
+
+find : Option BigInt -> String ->{Async, Database} Option Row
+let find reader slug = Db.first (rows reader { ...everything; slug = Some slug } 1 0)
+
+tags_of : BigInt ->{Async, Database} List String
+let tags_of id =
+  let q = sql {
+    from at in ArticleTags
+    join t in Tags on t.id == at.tag_id
+    where at.article_id == $id
+    order_by at.position
+    select t.name
+  }
+  List.map .name (Db.rows q)
+
+all_tags : Unit ->{Async, Database} List String
+let all_tags () =
+  let q = sql {
+    from t in Tags
+    join at in ArticleTags on at.tag_id == t.id
+    group_by t.id, t.name
+    order_by desc (count_all), t.name
+    select t.name
+  }
+  List.map .name (Db.rows q)
+
+tag_id : String ->{Async, Database} BigInt
+let tag_id name =
+  let lookup = sql {
+    from t in Tags
+    where t.name == $name
+    select t.id
+  }
+  match Db.first lookup with
+  | Some row -> row.id
+  | None ->
+    let create = sql {
+      insert_into Tags
+      values { name = $name }
+      returning { id = Tags.id }
+    }
+    Db.insert_id create
+
+set_tags : BigInt -> List String ->{Async, Database} Unit
+let set_tags article names =
+  let clear = sql {
+    delete_from ArticleTags
+    where ArticleTags.article_id == $article
+  }
+  Db.run clear
+  List.each_effect
+    (fun (position, name) ->
+      let tag = tag_id name
+      let link = sql {
+        insert_into ArticleTags
+        values { article_id = $article; tag_id = $tag; position = $position }
+      }
+      Db.run link
+    )
+    (List.map_indexed (fun i name -> (i, name)) names)
+
+insert : BigInt -> String -> ArticleFields -> String ->{Async, Database} BigInt
+let insert author slug validated_fields now =
+  let fields = Validate.article_fields_data validated_fields
+  let q = sql {
+    insert_into Articles
+    values {
+      slug = $slug;
+      title = $fields.title;
+      description = $fields.description;
+      body = $fields.body;
+      author_id = $author;
+      created_at = $now;
+      updated_at = $now;
+    }
+    returning { id = Articles.id }
+  }
+  Db.insert_id q
+
+save : BigInt -> ArticleFields -> String ->{Async, Database} Unit
+let save id validated_fields now =
+  let fields = Validate.article_fields_data validated_fields
+  let q = sql {
+    update Articles
+    set {
+      title = $fields.title;
+      description = $fields.description;
+      body = $fields.body;
+      updated_at = $now;
+    }
+    where Articles.id == $id
+  }
+  Db.run q
+
+delete : BigInt ->{Async, Database} Unit
+let delete id =
+  let q = sql {
+    delete_from Articles
+    where Articles.id == $id
+  }
+  Db.run q
+
+favorite : BigInt -> BigInt ->{Async, Database} Unit
+let favorite user article =
+  let q = sql {
+    insert_into Favorites
+    values { user_id = $user; article_id = $article }
+  }
+  Db.run_once q
+
+unfavorite : BigInt -> BigInt ->{Async, Database} Unit
+let unfavorite user article =
+  let q = sql {
+    delete_from Favorites
+    where Favorites.user_id == $user && Favorites.article_id == $article
+  }
+  Db.run q

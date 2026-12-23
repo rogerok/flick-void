@@ -24,3 +24,9 @@ This contract summarizes the non-negotiable invariants enforced by Sych across `
 
 ## 5. Ubiquitous Language (`VOID-05`)
 - Public module, type, event, error, and function names align with `GLOSSARY.md` and avoid its listed `_Avoid_` synonyms.
+
+## 6. Parse, Don't Validate & Explicit State-Machine ADTs (`VOID-06`)
+- Untrusted inputs are parsed once at module boundaries into `opaque` domain types via `Result`-returning parsers rather than passed downstream as raw `String`/`Option` values or transparent `type alias` records.
+- Authoritative multi-phase lifecycle, async request, and reconciliation state (such as `SubmitPhase`, `ReloadState`, `ReadState`, `SnapshotState`) must be modeled as explicit sum types (ADTs) that make impossible flag combinations unrepresentable, never as correlated `Option` + `Bool` fields in a flat record.
+- State transitions communicate lifecycle outcomes via explicit ADTs (such as `ReadSettlement` or `SubmitEffect`) rather than requiring callers to infer events by comparing before/after boolean flags.
+- Pure boolean predicates (e.g. `is_email`), external wire DTO booleans (e.g. `favorited`, `following`), and derived read-only view projections from an authoritative ADT (e.g. `SubmitView.is_input_locked`) are exempt.

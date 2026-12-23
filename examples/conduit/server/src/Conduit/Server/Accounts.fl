@@ -1,0 +1,115 @@
+/// Account, login, profile, and follow handlers.
+module Conduit.Server.Accounts exposing (..)
+
+import Conduit.Api exposing (Request)
+import Conduit.ApiModel exposing (ProfileBody, UserBody)
+import Conduit.Input exposing (LoginBody, NewUserBody, ProfilePath, UpdateUserBody)
+import Conduit.Problem as Problem exposing (
+  Conflict(..),
+  NotFound(..),
+  Problems,
+  Unauthorized(..),
+  Unprocessable(..),
+)
+import Conduit.Route exposing (Username)
+import Conduit.Server.People as People exposing (Account)
+import Conduit.Server.Present as Present
+import Conduit.Server.Session as Auth exposing (Authorized, Keys, Session, Signing)
+import Conduit.Server.Validate as Validate
+import Crypto
+import Database exposing (Database)
+import Effect
+import Host
+
+valid : Result Problems a ->{; Unprocessable} a
+let valid = fun
+  | Ok value -> value
+  | Err problems -> Fail.fail (Unprocessable problems)
+
+unique : List String ->{; Conflict} Unit
+let unique taken =
+  if not (List.is_empty taken) then
+    Fail.fail (Conflict (List.map (_, ["has already been taken"]) taken))
+
+hash : String ->{Async, Crypto.Crypto} String
+let hash password = Effect.or_die (Crypto.hash_password password)
+
+signed : Account ->{Async, Keys, Crypto.Crypto, Host.Clock} UserBody
+let signed account = { user = Present.user account (Auth.issue account) }
+
+register : Request Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable} UserBody
+let register request =
+  let parsed = valid (Validate.registration request.payload.user)
+  let given = Validate.registration_fields parsed
+  unique (People.taken None (Some given.username) (Some given.email))
+  let id = People.insert parsed (hash given.password)
+  match People.by_id id with
+  | Some account -> signed account
+  | None -> Effect.die "a new user is not there"
+
+login : Request Unit Unit LoginBody ->{...Signing | r; Unauthorized, Unprocessable} UserBody
+let login request =
+  let given = Validate.credentials_fields (valid (Validate.credentials request.payload.user))
+  let refused = Unauthorized (Problem.problem "credentials" "invalid")
+  match People.by_email given.email with
+  | Some account ->
+    if Effect.or_die (Crypto.verify_password given.password account.password_hash) then
+      signed account
+    else
+      Fail.fail refused
+  | None -> Fail.fail refused
+
+current_user : Request Unit Unit Unit ->{Session | r; Unauthorized} UserBody
+let current_user _ =
+  let me = Auth.signed_in ()
+  { user = Present.user me.account me.token }
+
+changed : Account -> Validate.Change ->{Async, Crypto.Crypto} Account
+let changed account parsed_change =
+  let fields = Validate.change_fields parsed_change
+  {
+    id = account.id
+    username = Option.with_default account.username fields.username
+    email = Option.with_default account.email fields.email
+    password_hash =
+      match fields.password with
+      | Some password -> hash password
+      | None -> account.password_hash
+    bio = Option.with_default account.bio fields.bio
+    image = Option.with_default account.image fields.image
+  }
+
+update_user :
+  Request Unit Unit UpdateUserBody ->{...Authorized, Crypto.Crypto | r; Conflict, Unprocessable}
+  UserBody
+let update_user request =
+  let me = Auth.signed_in ()
+  let parsed_change = valid (Validate.change request.payload.user)
+  let fields = Validate.change_fields parsed_change
+  unique (People.taken (Some me.account.id) fields.username fields.email)
+  let account = changed me.account parsed_change
+  People.save account
+  { user = Present.user account me.token }
+
+named : String ->{Async, Database; NotFound} Account
+let named username =
+  match People.by_username username with
+  | Some account -> account
+  | None -> Fail.fail (NotFound (Problem.problem "profile" "not found"))
+
+get_profile : Request ProfilePath Unit Unit ->{...Authorized | r; NotFound} ProfileBody
+let get_profile request =
+  let account = named (Username.value request.path.username)
+  { profile = Present.profile account (People.follows (Auth.reader ()) account.id) }
+
+follow : Request ProfilePath Unit Unit ->{...Authorized | r; NotFound} ProfileBody
+let follow request =
+  let account = named (Username.value request.path.username)
+  People.follow (Auth.signed_in ()).account.id account.id
+  { profile = Present.profile account true }
+
+unfollow : Request ProfilePath Unit Unit ->{...Authorized | r; NotFound} ProfileBody
+let unfollow request =
+  let account = named (Username.value request.path.username)
+  People.unfollow (Auth.signed_in ()).account.id account.id
+  { profile = Present.profile account false }

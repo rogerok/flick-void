@@ -1,0 +1,128 @@
+/// Home feed page partitioned by non-secret session epoch, listing, and page (`VOID-04`).
+@when "js"
+module Conduit.App.Home exposing (Listing(..), Feed, page, tags, feeds)
+
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (ArticlesBody)
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session
+import Conduit.App.View as View
+import Conduit.Problem exposing (Unauthorized(..))
+import HttpApi
+
+type Listing = Global | Following | Tagged String
+  deriving Eq, Hash, Show
+
+/// Non-secret feed key (`epoch`, `listing`, `page`).
+type Feed = Feed Int Listing Int
+  deriving Eq, Hash, Show
+
+listing_of : Option String -> Option Float ->{Async; HttpApi.ClientError, Unauthorized} ArticlesBody
+let listing_of tag offset =
+  let query = { tag = tag; author = None; favorited = None; limit = Some 10; offset = offset }
+  Session.call
+    { path = (); query = query; headers = Session.current_credentials (); payload = () }
+    Api.Articles.endpoints.list_articles
+
+load : Feed -> Eff {Async} {HttpApi.ClientError, Unauthorized} ArticlesBody
+let load feed = task {
+  match feed with
+  | Feed _epoch_id listing number ->
+    let offset = Some (Int.to_float ((number - 1) * 10))
+    match listing with
+    | Following ->
+      let query = { limit = Some 10; offset = offset }
+      Session.call
+        { path = (); query = query; headers = Session.current_credentials (); payload = () }
+        Api.Articles.endpoints.feed
+    | Global -> listing_of None offset
+    | Tagged t -> listing_of (Some t) offset
+}
+
+feeds : Atom.Family Feed (Atom.Atom (Atom.Async ArticlesBody {HttpApi.ClientError, Unauthorized}))
+let feeds = Atom.family (fun feed -> Atom.query ["articles"] (load feed))
+
+tags : Atom.Atom (Atom.Async (List String) {HttpApi.ClientError})
+let tags =
+  Atom.query
+    ["articles"]
+    (task { (Session.call (Session.asking None) Api.Public.endpoints.tags).tags })
+
+page_of : Listing -> Int -> Page
+let page_of listing n =
+  let number = if n == 1 then None else Some n
+  match listing with
+  | Global -> Home { feed = None; page = number }
+  | Following -> Home { feed = Some "following"; page = number }
+  | Tagged t -> Tag t { page = number }
+
+feed_tab : Bool -> Page -> String -> Ui
+let feed_tab active target label = ui {
+  View.classed
+    "nav-item"
+    item (View.anchor (if active then "nav-link active" else "nav-link") target (text label))
+}
+
+toggle : Bool -> Listing -> Ui
+let toggle signed listing = ui {
+  let mine =
+    if signed then [feed_tab (listing == Following) (page_of Following 1) "Your Feed"] else []
+  let tagged =
+    match listing with
+    | Tagged t -> [feed_tab true (page_of listing 1) "# \{t}"]
+    | Global -> []
+    | Following -> []
+  div { class_name = "feed-toggle" }
+    View.classed
+      "nav nav-pills outline-active"
+      list (mine ++ [feed_tab (listing == Global) Route.home "Global Feed"] ++ tagged)
+}
+
+component sidebar () = ui {
+  let links =
+    match Atom.get tags with
+    | Atom.Loaded found ->
+      List.map (fun t -> View.anchor "tag-pill tag-default" (Tag t { page = None }) (text t)) found
+    | Atom.Loading -> [text "Loading tags..."]
+    | Atom.Failed _ -> [text "The tags cannot be loaded."]
+  div { class_name = "sidebar" }
+    paragraph (text "Popular Tags")
+    div { class_name = "tag-list" } links
+    div { class_name = "sidebar-note" }
+      paragraph
+        text "conduit powered by Void.Submit in Flick: "
+        text "pure MVU core, typed contracts, and explicit write outcomes."
+}
+
+component listed (props : { listing : Listing; number : Int }) = ui {
+  let feed = Atom.at feeds (Feed (Atom.value Session.epoch) props.listing props.number)
+  match Atom.get feed with
+  | Atom.Loaded body ->
+    let shown =
+      if props.listing == Following then
+        View.followed body.articles
+      else
+        View.articles body.articles
+    fragment shown (View.pagination body.articlesCount props.number (page_of props.listing))
+  | Atom.Loading -> div { class_name = "article-preview" } (text "Loading articles...")
+  | Atom.Failed _ -> div { class_name = "article-preview" } (text "The articles cannot be loaded.")
+}
+
+banner : Ui
+let banner = ui {
+  div { class_name = "banner" }
+    div { class_name = "container" }
+      View.classed "logo-font" (heading_at H1 (text "conduit"))
+      paragraph (text "A place to share your knowledge.")
+}
+
+component page (props : { listing : Listing; number : Int }) = ui {
+  let signed = Option.is_some (Session.signed_in ())
+  div { class_name = "home-page" }
+    if signed then empty else banner
+    div { class_name = "container page" }
+      div { class_name = "row" }
+        div { class_name = "col-md-9" } (toggle signed props.listing) (render listed props)
+        div { class_name = "col-md-3" } (render sidebar ())
+}

@@ -1,0 +1,161 @@
+/// Article, favorite, comment, and tag HTTP handlers.
+module Conduit.Server.Publishing exposing (..)
+
+import BigInt
+import Conduit.Api exposing (Request)
+import Conduit.ApiModel as ApiModel exposing (
+  Article,
+  ArticleBody,
+  ArticlesBody,
+  TagsBody,
+)
+import Conduit.Input exposing (
+  ArticlePath,
+  CommentPath,
+  ListQuery,
+  NewArticleBody,
+  Page,
+  UpdateArticleBody,
+)
+import Conduit.Model exposing (CommentBody, CommentsBody, NewCommentBody)
+import Conduit.Problem as Problem exposing (
+  Forbidden(..),
+  NotFound(..),
+  Unprocessable(..),
+)
+import Conduit.Route as Route
+import Conduit.Server.Accounts as Accounts
+import Conduit.Server.Articles as Articles
+import Conduit.Server.Comments as Comments
+import Conduit.Server.Present as Present
+import Conduit.Server.Session as Auth exposing (Authorized, InSession, Session)
+import Conduit.Server.Slug as Slug
+import Conduit.Server.Validate as Validate
+import Crypto
+import Database exposing (Database)
+import DateTime
+import Effect
+import Host
+
+type alias Reading = {...Authorized; NotFound}
+
+now : Unit ->{Host.Clock} String
+let now () = DateTime.format_iso (DateTime.now ())
+
+shown : Articles.Row ->{Async, Database} Article
+let shown row = Present.article row (Articles.tags_of row.id)
+
+found : String ->{...InSession; NotFound} Articles.Row
+let found slug =
+  match Articles.find (Auth.reader ()) slug with
+  | Some row -> row
+  | None -> Fail.fail (NotFound (Problem.problem "article" "not found"))
+
+own : String -> BigInt ->{Session; Forbidden} Unit
+let own what author =
+  if (Auth.signed_in ()).account.id != author then
+    Fail.fail (Forbidden (Problem.problem what "forbidden"))
+
+listed : Articles.Filter -> Option Float -> Option Float ->InSession ArticlesBody
+let listed filter limit offset =
+  let (rows, total) = Articles.page (Auth.reader ()) filter (Slug.page limit offset)
+  { articles = List.map ApiModel.preview (List.map_effect shown rows); articlesCount = total }
+
+list_articles : Request Unit ListQuery Unit ->{...Authorized | r} ArticlesBody
+let list_articles request =
+  let q = request.query
+  listed
+    { ...Articles.everything; tag = q.tag; author = q.author; favorited = q.favorited }
+    q.limit
+    q.offset
+
+feed : Request Unit Page Unit ->{...Authorized | r} ArticlesBody
+let feed request =
+  let me = (Auth.signed_in ()).account.id
+  listed { ...Articles.everything; feed = Some me } request.query.limit request.query.offset
+
+get_article : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
+let get_article request = { article = shown (found (Route.Slug.value request.path.slug)) }
+
+create_article :
+  Request Unit Unit NewArticleBody ->{Host.Clock, ...Authorized, Crypto.Crypto | r; Unprocessable}
+  ArticleBody
+let create_article request =
+  let parsed_draft = Accounts.valid (Validate.draft request.payload.article)
+  let draft = Validate.draft_fields parsed_draft
+  let suffix = String.slice 0 8 (Effect.or_die (Crypto.random_uuid_v4 ()))
+  let slug = Slug.slug draft.title suffix
+  let fields = Validate.draft_article_fields parsed_draft
+  let id = Articles.insert (Auth.signed_in ()).account.id slug fields (now ())
+  Articles.set_tags id draft.tags
+  match Articles.find (Auth.reader ()) slug with
+  | Some row -> { article = shown row }
+  | None -> Effect.die "a new article is not there"
+
+update_article :
+  Request ArticlePath Unit UpdateArticleBody ->{Host.Clock, ...Reading | r; Forbidden, Unprocessable}
+  ArticleBody
+let update_article request =
+  let row = found (Route.Slug.value request.path.slug)
+  own "article" row.author_id
+  let parsed_edit = Accounts.valid (Validate.edit request.payload.article)
+  let edit = Validate.edit_fields parsed_edit
+  let fields =
+    Validate.apply_article_edit
+      { title = row.title; description = row.description; body = row.body }
+      parsed_edit
+  Articles.save row.id fields (now ())
+  match edit.tags with
+  | Some tags -> Articles.set_tags row.id tags
+  | None -> ()
+  { article = shown (found row.slug) }
+
+delete_article : Request ArticlePath Unit Unit ->{...Reading | r; Forbidden} Unit
+let delete_article request =
+  let row = found (Route.Slug.value request.path.slug)
+  own "article" row.author_id
+  Articles.delete row.id
+
+favorite : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
+let favorite request =
+  let row = found (Route.Slug.value request.path.slug)
+  Articles.favorite (Auth.signed_in ()).account.id row.id
+  { article = shown (found row.slug) }
+
+unfavorite : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
+let unfavorite request =
+  let row = found (Route.Slug.value request.path.slug)
+  Articles.unfavorite (Auth.signed_in ()).account.id row.id
+  { article = shown (found row.slug) }
+
+list_comments : Request ArticlePath Unit Unit ->{...Reading | r} CommentsBody
+let list_comments request =
+  let row = found (Route.Slug.value request.path.slug)
+  { comments = List.map Present.comment (Comments.of_article (Auth.reader ()) row.id) }
+
+add_comment :
+  Request ArticlePath Unit NewCommentBody ->{Host.Clock, ...Reading | r; Unprocessable} CommentBody
+let add_comment request =
+  let row = found (Route.Slug.value request.path.slug)
+  let body = Accounts.valid (Validate.comment request.payload.comment.body)
+  let id = Comments.insert row.id (Auth.signed_in ()).account.id body (now ())
+  match Comments.find (Auth.reader ()) row.id id with
+  | Some comment -> { comment = Present.comment comment }
+  | None -> Effect.die "a new comment is not there"
+
+delete_comment : Request CommentPath Unit Unit ->{...Reading | r; Forbidden} Unit
+let delete_comment request =
+  let row = found (Route.Slug.value request.path.slug)
+  let missing = NotFound (Problem.problem "comment" "not found")
+  let comment =
+    match BigInt.from_string (Route.CommentId.value request.path.comment_id) with
+    | Some id -> Comments.find (Auth.reader ()) row.id id
+    | None -> None
+  match comment with
+  | Some c ->
+    own "comment" c.author_id
+    Comments.delete c.id
+  | None -> Fail.fail missing
+
+tags : Request Unit Unit Unit ->{Async, Database | r} TagsBody
+let tags _ = { tags = Articles.all_tags () }

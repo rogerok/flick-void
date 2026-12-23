@@ -1,0 +1,112 @@
+/// Server-side HS256 JWT authentication and session middleware for Conduit.
+module Conduit.Server.Session exposing (
+  Authorized,
+  InSession,
+  Keys,
+  Session,
+  Signed,
+  Signing,
+  check,
+  maybe,
+  issue,
+  reader,
+  signed_in,
+)
+
+import BigInt
+import Codec
+import Conduit.Input exposing (Credentials)
+import Conduit.Problem as Problem exposing (Unauthorized(..))
+import Conduit.Server.People as People exposing (Account)
+import Crypto
+import Database exposing (Database)
+import Effect
+import Host
+import HttpApi
+import Jwt
+
+type alias Signed = { account : Account; token : String }
+
+service Session =
+  current : Unit ->{} Option Signed
+
+type alias InSession = {Async, Session, Database}
+
+type alias Authorized = {...InSession; Unauthorized}
+
+type alias Signing = {Async, Database, Keys, Crypto.Crypto, Host.Clock}
+
+service Keys =
+  secret : Unit ->{} List Int
+
+type alias Claims = { sub : String; exp : Float }
+  deriving Schema
+
+claims : PureCodec Json Claims
+let claims = Codec.json Claims.schema
+
+lifetime : Float
+let lifetime = 30 * 24 * 60 * 60
+
+issue : Account ->{Async, Keys, Crypto.Crypto, Host.Clock} String
+let issue account =
+  Effect.or_die
+    (task {
+      Jwt.sign claims (Keys.secret ()) {
+        sub = BigInt.to_string account.id
+        exp = Jwt.expires_in lifetime
+      }
+    })
+
+refuse : String ->{; Unauthorized} a
+let refuse reason = Fail.fail (Unauthorized (Problem.problem "token" reason))
+
+token_of : String -> Option String
+let token_of header =
+  if String.starts_with "Token " header then
+    Some (String.slice 6 (String.length header) header)
+  else
+    None
+
+signed_id : String ->{Async, Keys, Crypto.Crypto, Host.Clock} Option BigInt
+let signed_id token =
+  Effect.or_die
+    (task {
+      try BigInt.from_string (Jwt.verify claims (Keys.secret ()) token).sub with
+      | Jwt.JwtError _ -> None
+    })
+
+known : String ->{...Signing; Unauthorized} Signed
+let known header =
+  let token = Option.with_default "" (token_of header)
+  let account =
+    match signed_id token with
+    | Some id -> People.by_id id
+    | None -> None
+  match account with
+  | Some found -> { account = found; token = token }
+  | None -> refuse "is invalid"
+
+session : Option Signed -> Session.Impl
+let session signed = { current = fun () -> signed }
+
+check : HttpApi.Request p q Credentials b ->{...Signing; Unauthorized} Session.Impl
+let check request =
+  match request.headers.authorization with
+  | Some header -> session (Some (known header))
+  | None -> refuse "is missing"
+
+maybe : HttpApi.Request p q Credentials b ->{...Signing; Unauthorized} Session.Impl
+let maybe request =
+  match request.headers.authorization with
+  | Some header -> session (Some (known header))
+  | None -> session None
+
+signed_in : Unit ->{Session} Signed
+let signed_in () =
+  match Session.current () with
+  | Some signed -> signed
+  | None -> Effect.die "an endpoint that needs a user ran without one"
+
+reader : Unit ->{Session} Option BigInt
+let reader () = Option.map .account.id (Session.current ())
