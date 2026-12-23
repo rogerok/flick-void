@@ -1,0 +1,126 @@
+/// Deterministic unit tests for `Void.Policy` (P01–P04) portable across VM, Go, and JS.
+module Void.PolicyTest
+
+import Test exposing (expect, to)
+import Void.Policy as Policy exposing (
+  Access(..),
+  Decision(..),
+  MissingTarget(..),
+  Policy,
+  ScopedLookup(..),
+)
+
+type alias Actor = { id : Int; is_moderator : Bool }
+type alias ArticleRecord = { id : Int; author_id : Int; locked : Bool }
+type alias CommentRecord = { id : Int; article_id : Int; author_id : Int }
+
+type DenyReason = NotArticleOwner | NotCommentOwner | ArticleLocked
+  deriving Eq, Show
+
+alice : Actor
+let alice = { id = 1; is_moderator = false }
+
+bob : Actor
+let bob = { id = 2; is_moderator = false }
+
+mod_user : Actor
+let mod_user = { id = 3; is_moderator = true }
+
+article_by_alice : ArticleRecord
+let article_by_alice = { id = 10; author_id = 1; locked = false }
+
+locked_article_by_alice : ArticleRecord
+let locked_article_by_alice = { id = 11; author_id = 1; locked = true }
+
+comment_by_alice : CommentRecord
+let comment_by_alice = { id = 100; article_id = 10; author_id = 1 }
+
+article_owner : Policy Actor ArticleRecord DenyReason
+let article_owner = Policy.owner .id .author_id NotArticleOwner
+
+comment_owner : Policy Actor CommentRecord DenyReason
+let comment_owner = Policy.owner .id .author_id NotCommentOwner
+
+editable_article : Policy Actor ArticleRecord DenyReason
+let editable_article =
+  Policy.policy (fun actor article ->
+    if article.locked && not actor.is_moderator then
+      Deny ArticleLocked
+    else if actor.id == article.author_id || actor.is_moderator then
+      Allow
+    else
+      Deny NotArticleOwner
+  )
+
+always_deny_comment : Policy Actor CommentRecord DenyReason
+let always_deny_comment = Policy.policy (fun _ _ -> Deny NotCommentOwner)
+
+always_allow_comment : Policy Actor CommentRecord DenyReason
+let always_allow_comment = Policy.policy (fun _ _ -> Allow)
+
+suite "Void.Policy P01-P04 core guarantees" {
+  test "P01: owner with found resource receives Granted carrying a Permit for that resource" {
+    match Policy.authorize article_owner alice (Some article_by_alice) with
+    | Granted permit -> expect (Policy.permitted permit) |> to.equal article_by_alice
+    | Denied _ -> Test.check (Test.is_true "expected Granted for article owner, got Denied" false)
+    | Missing _ -> Test.check (Test.is_true "expected Granted for article owner, got Missing" false)
+
+    match Policy.authorize_scoped comment_owner alice (ScopedFound comment_by_alice) with
+    | Granted permit -> expect (Policy.permitted permit) |> to.equal comment_by_alice
+    | Denied _ -> Test.check (Test.is_true "expected Granted for comment owner, got Denied" false)
+    | Missing _ -> Test.check (Test.is_true "expected Granted for comment owner, got Missing" false)
+  }
+
+  test "P02: non-owner with found resource receives Denied with the policy reason" {
+    expect (Policy.authorize article_owner bob (Some article_by_alice))
+      |> to.equal (Denied NotArticleOwner)
+    expect (Policy.authorize_scoped comment_owner bob (ScopedFound comment_by_alice))
+      |> to.equal (Denied NotCommentOwner)
+  }
+
+  test "P03: missing parent always yields Missing MissingParent regardless of policy decision" {
+    expect (Policy.authorize_scoped always_deny_comment bob ParentMissing)
+      |> to.equal (Missing MissingParent)
+    expect (Policy.authorize_scoped always_allow_comment alice ParentMissing)
+      |> to.equal (Missing MissingParent)
+    expect (Policy.authorize_scoped comment_owner bob ParentMissing)
+      |> to.equal (Missing MissingParent)
+  }
+
+  test "P04: missing resource inside existing parent always yields Missing MissingResource" {
+    expect (Policy.authorize_scoped always_deny_comment bob ResourceMissing)
+      |> to.equal (Missing MissingResource)
+    expect (Policy.authorize_scoped always_allow_comment alice ResourceMissing)
+      |> to.equal (Missing MissingResource)
+    expect (Policy.authorize article_owner bob None)
+      |> to.equal (Missing MissingResource)
+  }
+
+  test "custom policy function and decide work without HTTP or session effects" {
+    expect (Policy.decide editable_article alice article_by_alice) |> to.equal Allow
+    expect (Policy.decide editable_article alice locked_article_by_alice)
+      |> to.equal (Deny ArticleLocked)
+    expect (Policy.decide editable_article mod_user locked_article_by_alice) |> to.equal Allow
+    expect (Policy.decide editable_article bob article_by_alice) |> to.equal (Deny NotArticleOwner)
+
+    match Policy.authorize editable_article mod_user (Some locked_article_by_alice) with
+    | Granted permit -> expect (Policy.permitted permit) |> to.equal locked_article_by_alice
+    | Denied _ -> Test.check (Test.is_true "expected Granted for moderator" false)
+    | Missing _ -> Test.check (Test.is_true "expected Granted for moderator" false)
+
+    expect (Policy.authorize editable_article alice (Some locked_article_by_alice))
+      |> to.equal (Denied ArticleLocked)
+  }
+
+  test "owner shortcut supports BigInt identities and Permit preserves equality" {
+    let by_bigint : Policy { id : BigInt } { id : BigInt; author_id : BigInt } DenyReason =
+      Policy.owner .id .author_id NotArticleOwner
+    let resource = { id = 42n; author_id = 7n }
+    expect (Policy.decide by_bigint { id = 7n } resource) |> to.equal Allow
+    expect (Policy.decide by_bigint { id = 8n } resource) |> to.equal (Deny NotArticleOwner)
+
+    let first = Policy.authorize by_bigint { id = 7n } (Some resource)
+    let second = Policy.authorize by_bigint { id = 7n } (Some resource)
+    expect first |> to.equal second
+  }
+}

@@ -79,3 +79,17 @@ _Avoid_: Auth token, JWT, user secret
 **Credential Marker**:
 A transparent type alias (such as `Credential String`) that documents secret intent in signatures without providing runtime redaction or isolation.
 _Avoid_: Encrypted token, protected secret
+
+## Authorization
+
+**Policy**:
+A pure rule evaluating an authenticated subject and a target resource into an access decision, independent of HTTP or transport layers.
+_Avoid_: Guard, middleware check, permission flag
+
+**Access Decision**:
+The binary outcome — allow, or deny with a typed reason — produced by evaluating a policy for a subject and a target resource.
+_Avoid_: Boolean check, HTTP 403, auth result
+
+**Permit**:
+An opaque capability token issued exclusively after a policy grants access, required by protected write operations so unauthorized resources cannot reach them at compile time.
+_Avoid_: Authorized flag, checked ID, bypass token
