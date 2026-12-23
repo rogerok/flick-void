@@ -25,7 +25,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
 | Agent workflow, Flick testing & validation guides | `docs/agents/` |
 | Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
-| PR review & compile-fail check automation | `scripts/`, `.github/workflows/` |
+| PR review, compile-fail & SQL hygiene check automation | `scripts/`, `.github/workflows/` |
 
 ## Issues, Proposals, ADRs, and Glossary
 
@@ -62,6 +62,7 @@ Every GitHub issue and epic in `rogerok/flick-void` carries **two versions**:
 - **Reproduce first, assert expected behavior:** reproduce a bug and add a regression test before fixing it. Assert the independently justified expected behavior, not merely agreement between JS, Go, and Flick VM — backend agreement alone can preserve the same bug twice.
 - **Keep pure Flick portable:** keep core logic in pure Flick without unnecessary foreign JS/Go bindings, and never couple pure cores to UI, JWT, DB, or specific app models.
 - **No shortcuts to pass checks:** do not weaken tests, leave `test.only`/`test.skip` in commits, loosen lint thresholds, add compatibility shims around mismatched contracts, or modify third-party RealWorld specs merely to get a green run. Propose contract changes explicitly (through the `S0` integrator for `Void.Submit`).
+- **No catch-all SQL or unreviewed upstream copy-paste (`VOID-07`):** never write `(is_null $x || col == $x)`, `coalesce`-based optional `WHERE` predicates, flat `Option`-field filter bags mixing `find`/`list`/`feed`, self-table `is_in` subqueries, multiplying `LEFT JOIN` + `GROUP BY` + `count`, or `Sql.unsafe_query`/`Sql.unsafe_text` outside `packages/void-query/src/`. Never copy patterns from `flick-lang/examples` or Flick `sql.md` into Void without auditing them against `.sych/rules.yaml`, and never add entries to or increase counts in `LEGACY_BASELINE` in `scripts/check-sql-hygiene.py` (frozen exclusively for `#32`).
 - **Respect exclusive write scopes:** for parallel tasks (`S1`–`S5`), edit only your assigned write scope against one pinned `S0` contract version. Only the `S0`/`S6` integrator edits shared contracts, manifests, lockfiles, and app wiring.
 - **Inspect generated diffs & proposals:** review snapshot or generated-file changes before accepting them; never replace expected outputs with observed output without a contract reason. Never renumber existing architectural proposals in `docs/decisions/`; assign the next free number when clarifying or superseding one.
 - **Git safety:** do not commit, push, publish, or merge unless explicitly requested.
