@@ -1,5 +1,7 @@
 /// Server-side HS256 JWT authentication and session middleware for Conduit
-/// built over `Void.Auth` (`Viewer`, fail-fast multi-method chain, `SigningKey`).
+/// built over `Void.Auth` (`Viewer`, fail-fast chain, `SigningKey`),
+/// `Void.Auth.Session` (`Stateless` 30-day TTL for RealWorld compatibility),
+/// `Void.Auth.Jwt` (HS256 `TokenCodec`), and `Void.Auth.Http` (`Authorization: Token`).
 module Conduit.Server.Session exposing (
   AuthMethod(..),
   Authorized,
@@ -18,7 +20,6 @@ module Conduit.Server.Session exposing (
 )
 
 import BigInt
-import Codec
 import Conduit.Input exposing (Credentials)
 import Conduit.Problem as Problem exposing (Unauthorized(..))
 import Conduit.Server.People as People exposing (Account)
@@ -30,14 +31,22 @@ import HttpApi
 import Jwt
 import Redacted
 import Void.Auth as Auth exposing (Attempt(..), AuthError(..), MissingAuth(..), Viewer(..))
-import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Auth.Http as AuthHttp
+import Void.Auth.Jwt as AuthJwt
+import Void.Auth.Secret exposing (SigningKey)
+import Void.Auth.Session as AuthSession exposing (
+  SessionError(..),
+  StatelessStrategy,
+  Ttl,
+  TtlError(..),
+)
 
 /// Authentication methods accepted by the Conduit HTTP server.
 type AuthMethod = TokenHeader
   deriving Eq, Show
 
 /// Authenticated account paired with a redacted copy of the request token (`VOID-04`).
-/// Opaque so callers cannot forge an authenticated session outside `verify_token` (`VOID-03`).
+/// Opaque so callers cannot forge an authenticated session outside `verify_credential` (`VOID-03`).
 opaque type Signed = Signed { account : Account; token : Redacted String }
 
 signed_account : Signed -> Account
@@ -61,65 +70,63 @@ type alias Signing = {Async, Database, Keys, Crypto.Crypto, Host.Clock}
 service Keys =
   signing_key : Unit ->{} SigningKey
 
-type alias Claims = { sub : String; exp : Float }
-  deriving Schema
-
-claims : PureCodec Json Claims
-let claims = Codec.json Claims.schema
-
 lifetime : Float
-let lifetime = 30 * 24 * 60 * 60
+let lifetime = 30.0 * 24.0 * 60.0 * 60.0
+
+session_ttl : Unit ->{} Ttl
+let session_ttl () =
+  match AuthSession.ttl_seconds lifetime with
+  | Ok valid -> valid
+  | Err NonPositiveTtl -> Effect.die "invalid Conduit session TTL"
+
+subject_codec : AuthSession.SubjectCodec BigInt
+let subject_codec = { encode = BigInt.to_string; decode = BigInt.from_string }
+
+stateless_strategy : Unit ->{Keys} StatelessStrategy BigInt {Async, Crypto.Crypto, Host.Clock | r}
+let stateless_strategy () =
+  AuthSession.stateless {
+    codec = AuthJwt.hs256 (Keys.signing_key ())
+    ttl = session_ttl ()
+    subject = subject_codec
+  }
 
 issue : Account ->{Async, Keys, Crypto.Crypto, Host.Clock} String
 let issue account =
-  Effect.or_die
-    (task {
-      Secret.with_bytes (Keys.signing_key ()) (fun secret ->
-        Jwt.sign claims secret {
-          sub = BigInt.to_string account.id
-          exp = Jwt.expires_in lifetime
-        }
-      )
-    })
+  let strat = stateless_strategy ()
+  match strat.issue (Jwt.now ()) account.id with
+  | Ok token -> Redacted.reveal token
+  | Err err -> Effect.die "cannot sign session token: \{show err}"
 
 refuse : String ->{; Unauthorized} a
 let refuse reason = Fail.fail (Unauthorized (Problem.problem "token" reason))
 
-token_of : String -> Option String
-let token_of header =
-  if String.starts_with "Token " header then
-    Some (String.slice 6 (String.length header) header)
-  else
-    None
+/// Collapses every `SessionError` into a single opaque 401 response (`SESS08`, no oracle).
+refuse_session_error : SessionError ->{; Unauthorized} a
+let refuse_session_error _ = refuse "is invalid"
 
-signed_id : String ->{Async, Keys, Crypto.Crypto, Host.Clock} Option BigInt
-let signed_id token =
-  Effect.or_die
-    (task {
-      Secret.with_bytes (Keys.signing_key ()) (fun secret ->
-        try BigInt.from_string (Jwt.verify claims secret token).sub with
-        | Jwt.JwtError _ -> None
-      )
-    })
+verify_token_id :
+  Redacted String ->{Async, Keys, Crypto.Crypto, Host.Clock} Result SessionError BigInt
+let verify_token_id = (stateless_strategy ()).verify (Jwt.now ()) _
 
-verify_token : String ->Signing Attempt AuthMethod Signed String
-let verify_token token =
-  match signed_id token with
-  | None -> Rejected "is invalid"
-  | Some id ->
+verify_credential : Redacted String ->Signing Result SessionError Signed
+let verify_credential token =
+  match verify_token_id token with
+  | Err err -> Err err
+  | Ok id ->
     match People.by_id id with
-    | Some account ->
-      Accepted TokenHeader (Signed { account = account; token = Redacted.make token })
-    | None -> Rejected "is invalid"
+    | Some account -> Ok (Signed { account = account; token = token })
+    | None -> Err Revoked
 
-token_header_method : HttpApi.Request p q Credentials b ->Signing Attempt AuthMethod Signed String
-let token_header_method request =
-  match request.headers.authorization with
-  | None -> Absent
-  | Some header ->
-    match token_of header with
-    | None -> Rejected "is invalid"
-    | Some token -> verify_token token
+token_header_method :
+  HttpApi.Request p q Credentials b ->Signing Attempt AuthMethod Signed SessionError
+let token_header_method =
+  AuthHttp.with_session_header
+    {
+      schemes = AuthHttp.token_only
+      tag = TokenHeader
+      header = .headers.authorization
+    }
+    verify_credential
 
 session : Viewer AuthMethod Signed -> Session.Impl
 let session viewer = { current = fun () -> viewer }
@@ -129,13 +136,13 @@ let check request =
   match Auth.resolve_required [token_header_method] request with
   | Ok identity -> session (Authenticated identity)
   | Err MissingCredentials -> refuse "is missing"
-  | Err (RejectedCredentials reason) -> refuse reason
+  | Err (RejectedCredentials err) -> refuse_session_error err
 
 maybe : HttpApi.Request p q Credentials b ->{...Signing; Unauthorized} Session.Impl
 let maybe request =
   match Auth.resolve_optional [token_header_method] request with
   | Ok viewer -> session viewer
-  | Err reason -> refuse reason
+  | Err err -> refuse_session_error err
 
 signed_in : Unit ->{Session; Unauthorized} Signed
 let signed_in () =
