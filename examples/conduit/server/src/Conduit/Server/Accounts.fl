@@ -20,6 +20,8 @@ import Crypto
 import Database exposing (Database)
 import Effect
 import Host
+import Redacted
+import Void.Auth.Password as Password exposing (PasswordError(..))
 
 valid : Result Problems a ->{; Unprocessable} a
 let valid = fun
@@ -51,18 +53,15 @@ login : Request Unit Unit LoginBody ->{...Signing | r; Unauthorized, Unprocessab
 let login request =
   let given = Validate.credentials_fields (valid (Validate.credentials request.payload.user))
   let refused = Unauthorized (Problem.problem "credentials" "invalid")
-  match People.by_email given.email with
-  | Some account ->
-    if Effect.or_die (Crypto.verify_password given.password account.password_hash) then
-      signed account
-    else
-      Fail.fail refused
-  | None -> Fail.fail refused
+  let candidate = Option.map (_1, _1.password_hash) (People.by_email given.email)
+  match Effect.or_die (Password.verify_password_login given.password candidate) with
+  | Ok account -> signed account
+  | Err InvalidCredentials -> Fail.fail refused
 
 current_user : Request Unit Unit Unit ->{Session | r; Unauthorized} UserBody
 let current_user _ =
   let me = Auth.signed_in ()
-  { user = Present.user me.account me.token }
+  { user = Present.user me.account (Redacted.reveal me.token) }
 
 changed : Account -> Validate.Change ->{Async, Crypto.Crypto} Account
 let changed account parsed_change =
@@ -89,7 +88,7 @@ let update_user request =
   unique (People.taken (Some me.account.id) fields.username fields.email)
   let account = changed me.account parsed_change
   People.save account
-  { user = Present.user account me.token }
+  { user = Present.user account (Redacted.reveal me.token) }
 
 named : String ->{Async, Database; NotFound} Account
 let named username =
