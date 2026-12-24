@@ -131,3 +131,29 @@ _Avoid_: Boolean check, HTTP 403, auth result
 **Permit**:
 An opaque capability token issued exclusively after a policy grants access, required by protected write operations so unauthorized resources cannot reach them at compile time.
 _Avoid_: Authorized flag, checked ID, bypass token
+
+## Browser Write Protection
+
+**Security Decision**:
+The binary outcome — allowed, or rejected with a typed reason — produced by evaluating a browser write-protection check on a request.
+_Avoid_: Boolean guard, HTTP 403, middleware flag
+
+**Trusted Origin**:
+An opaque, normalized web origin (`scheme://host[:port]` without path, query, or fragment) explicitly authorized to submit cross-origin write requests.
+_Avoid_: Origin string, host substring, allowed domain
+
+**Origin Policy**:
+An opaque rule governing whether an unsafe request's Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` headers represent an allowed same-origin or explicitly trusted caller.
+_Avoid_: CORS config, referrer check, raw origin list
+
+**CSRF Token**:
+An opaque, redacted anti-forgery token compared in constant time across a trusted source and a request submission so cross-site requests cannot forge state-changing writes.
+_Avoid_: Raw token string, nonce alias, session ID
+
+**Protection Scope**:
+An explicit caller-defined rule choosing which incoming requests require browser write protection (such as all unsafe requests, cookie-bearing requests, or a custom predicate), keeping browser security decoupled from authentication.
+_Avoid_: Global auth check, implicit cookie guess, hardcoded route list
+
+**Security Headers Policy**:
+An opaque, configurable baseline of defensive HTTP response headers attached to server responses without disrupting CORS or application-specific overrides.
+_Avoid_: Raw header map, hardcoded headers, CORS policy

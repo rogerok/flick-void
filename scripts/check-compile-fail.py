@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07) against Flick 0.4.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07) against Flick 0.4.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;
@@ -117,6 +117,20 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-record-token-claims/src/Sess07RawRecordTokenClaims.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `TokenClaims`, found `RawClaims`",
+    ),
+    CompileFailCase(
+        name="sec07-raw-string-csrf-token",
+        project_dir="tests/compile-fail/sec07-raw-string-csrf-token",
+        expected_path="tests/compile-fail/sec07-raw-string-csrf-token/src/Sec07RawStringCsrfToken.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `CsrfToken`, found `String`",
+    ),
+    CompileFailCase(
+        name="sec07-raw-string-trusted-origin",
+        project_dir="tests/compile-fail/sec07-raw-string-trusted-origin",
+        expected_path="tests/compile-fail/sec07-raw-string-trusted-origin/src/Sec07RawStringTrustedOrigin.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `TrustedOrigin`, found `String`",
     ),
 )
 
