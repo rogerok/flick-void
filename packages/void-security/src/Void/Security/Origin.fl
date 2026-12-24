@@ -105,13 +105,86 @@ let normalize_port scheme port =
 is_ascii_digit : Int -> Bool
 let is_ascii_digit byte = byte >= 48 && byte <= 57
 
-is_ipv6_inner_byte : Int -> Bool
-let is_ipv6_inner_byte byte =
-  (byte >= 48 && byte <= 57)
-    || (byte >= 65 && byte <= 70)
-    || (byte >= 97 && byte <= 102)
-    || byte == 58
-    || byte == 46
+is_hex_byte : Int -> Bool
+let is_hex_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+
+is_hex_group : String -> Bool
+let is_hex_group group =
+  let bytes = Bytes.from_string group
+  let n = List.length bytes
+  n >= 1 && n <= 4 && List.all is_hex_byte bytes
+
+parse_octet_digits : List Int -> Int -> Option Int
+let rec parse_octet_digits digits acc =
+  match digits with
+  | [] -> if acc <= 255 then Some acc else None
+  | [byte, ...rest] ->
+    let next = acc * 10 + (byte - 48)
+    if next > 255 then None else parse_octet_digits rest next
+
+is_valid_ipv4_octet : String -> Bool
+let is_valid_ipv4_octet raw =
+  let bytes = Bytes.from_string raw
+  let leading_zero = String.length raw > 1 && String.starts_with "0" raw
+  if List.is_empty bytes || leading_zero || not (List.all is_ascii_digit bytes) then
+    false
+  else
+    Option.is_some (parse_octet_digits bytes 0)
+
+is_valid_ipv4 : String -> Bool
+let is_valid_ipv4 raw =
+  let parts = String.split "." raw
+  List.length parts == 4 && List.all is_valid_ipv4_octet parts
+
+count_ipv6_groups : List String -> Int -> Option Int
+let rec count_ipv6_groups groups acc =
+  match groups with
+  | [] -> Some acc
+  | [last] ->
+    if is_hex_group last then
+      Some (acc + 1)
+    else if is_valid_ipv4 last then
+      Some (acc + 2)
+    else
+      None
+  | [group, ...rest] -> if is_hex_group group then count_ipv6_groups rest (acc + 1) else None
+
+has_edge_colon : String -> Bool
+let has_edge_colon text = String.starts_with ":" text || String.ends_with ":" text
+
+count_ipv6_left : String -> Option Int
+let count_ipv6_left left =
+  if left == "" then
+    Some 0
+  else if has_edge_colon left then
+    None
+  else
+    let groups = String.split ":" left
+    if List.all is_hex_group groups then Some (List.length groups) else None
+
+count_ipv6_right : String -> Option Int
+let count_ipv6_right right =
+  if right == "" then
+    Some 0
+  else if has_edge_colon right then
+    None
+  else
+    count_ipv6_groups (String.split ":" right) 0
+
+is_valid_ipv6 : String -> Bool
+let is_valid_ipv6 inner =
+  if not (String.contains ":" inner) || String.contains ":::" inner then
+    false
+  else
+    match String.split "::" inner with
+    | [single] ->
+      not (has_edge_colon single) && count_ipv6_groups (String.split ":" single) 0 == Some 8
+    | [left, right] ->
+      match (count_ipv6_left left, count_ipv6_right right) with
+      | (Some l, Some r) -> l + r <= 7
+      | _ -> false
+    | _ -> false
 
 is_host_byte : Int -> Bool
 let is_host_byte byte =
@@ -153,14 +226,13 @@ let parse_ipv6_authority raw =
   | None -> None
   | Some close_idx ->
     let inner = String.slice 1 close_idx raw
-    let inner_bytes = Bytes.from_string inner
     let rest = String.slice (close_idx + 1) (String.length raw) raw
-    if List.is_empty inner_bytes || not (List.all is_ipv6_inner_byte inner_bytes) then
-      None
-    else
+    if is_valid_ipv6 inner then
       Option.map
         ({ host = String.to_lower (String.slice 0 (close_idx + 1) raw); port = _ })
         (parse_optional_port rest)
+    else
+      None
 
 is_valid_hostname : String -> Bool
 let is_valid_hostname host =
