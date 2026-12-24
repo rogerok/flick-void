@@ -30,3 +30,10 @@ This contract summarizes the non-negotiable invariants enforced by Sych across `
 - Authoritative multi-phase lifecycle, async request, and reconciliation state (such as `SubmitPhase`, `ReloadState`, `ReadState`, `SnapshotState`) must be modeled as explicit sum types (ADTs) that make impossible flag combinations unrepresentable, never as correlated `Option` + `Bool` fields in a flat record.
 - State transitions communicate lifecycle outcomes via explicit ADTs (such as `ReadSettlement` or `SubmitEffect`) rather than requiring callers to infer events by comparing before/after boolean flags.
 - Pure boolean predicates (e.g. `is_email`), external wire DTO booleans (e.g. `favorited`, `following`), and derived read-only view projections from an authoritative ADT (e.g. `SubmitView.is_input_locked`) are exempt.
+
+## 7. SQL Hygiene & Query Composition (`VOID-07`)
+- Never write catch-all / kitchen-sink SQL predicates such as `(is_null $x || col == $x)`, `not (is_not_null $x)`, or `col == coalesce $x col` inside `sql { ... }` `where` clauses (or raw SQL). Branch on `Option` in Flick or compose only active predicates/joins dynamically.
+- Keep point `find` lookups (0..1 by unique key), feeds, and filtered `list` queries as separate typed operations rather than packing unrelated optional filters into one flat `Option`-field `Filter` record (№12, №156).
+- Never wrap a table in a self-table `is_in` subquery (`WHERE id IN (SELECT ... FROM same_table)`) or stack 2+ `left_join` clauses under a single `group_by` + `count`/`count_all` (Cartesian row multiplication corrupts counts).
+- `Sql.unsafe_query` and `Sql.unsafe_text` are strictly encapsulated inside `packages/void-query/src/` and forbidden everywhere else.
+- `scripts/check-sql-hygiene.py` enforces `SQL-01`–`SQL-06` in `verify`; its frozen `LEGACY_BASELINE` tracks only pre-existing Conduit server debt under Issue `#32` and must never gain new entries or higher counts.

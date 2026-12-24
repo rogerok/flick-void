@@ -133,3 +133,29 @@ rules:
         - "Validated inputs crossing from parsers into handlers, encoders, or persistence use `opaque` types (not transparent `type alias` or bare `String`) so unparsed data cannot bypass parsing."
         - "Multi-state lifecycle, async request, or reconciliation state is represented by an explicit sum type (`type ... = ... | ...`) rather than combinations of `Option` and `Bool` flags in a flat record (pure predicates, wire DTO booleans, and read-only UI view flags projected from an authoritative ADT are permitted)."
         - "Downstream transitions match on explicit transition/settlement ADTs rather than inferring lifecycle events by comparing boolean flags before and after a call."
+
+  - id: VOID-07
+    version: 1
+    owner: "maintainers"
+    title: "No catch-all optional SQL, raw SQL leaks, or multiplying LEFT JOIN aggregates"
+    kind: invariant
+    required: true
+    severity_on_violation: high
+    applies_to:
+      paths:
+        - "packages/**/*.fl"
+        - "examples/conduit/**/*.fl"
+        - "scripts/check-sql-hygiene.py"
+    statement: "Never write catch-all optional SQL predicates (`is_null $x || col == $x`, `col == coalesce $x col`, or optional filter branches joined by `OR` in `WHERE`), never merge point `find` lookups with `list`/`feed` queries into a flat `Option`-field filter record, never wrap a table in a self-table `is_in` subquery or stack multiplying `LEFT JOIN`s under a single `GROUP BY` + `count`, never call `Sql.unsafe_query` or `Sql.unsafe_text` outside `packages/void-query/src/`, and never add entries to or increase counts in `LEGACY_BASELINE` in `scripts/check-sql-hygiene.py`."
+    rationale: "Catch-all `IS NULL OR` predicates duplicate parameters and defeat PostgreSQL generic-plan index selection (`pgx` prepared statements), flat `Option` filter bags allow illegal operation combinations (№12, №156, VOID-06), multiplying `LEFT JOIN`s silently corrupt `COUNT` aggregates, and unencapsulated raw SQL invites injection and unreviewed queries."
+    contract_refs:
+      - ".sych/contracts/void-invariants.md"
+    acceptance:
+      evidence_kinds:
+        - source
+      criteria:
+        - "No `sql { ... }` block applies `is_null` or `is_not_null` to a `$capture` or query parameter, or applies `coalesce` to a `$capture` or query parameter inside a `where` clause."
+        - "Point `find` lookups (0..1 by unique key), feeds, and dynamically filtered `list` queries are separate operations rather than a single flat `Option`-field `Filter` record (№12, №156)."
+        - "No query wraps a table in a self-table `is_in` subquery (`WHERE id IN (SELECT ... FROM same_table)`) or stacks 2+ `left_join` clauses with `group_by` and `count`/`count_all` in the same block."
+        - "`Sql.unsafe_query` and `Sql.unsafe_text` do not appear outside `packages/void-query/src/`."
+        - "`LEGACY_BASELINE` in `scripts/check-sql-hygiene.py` never gains new entries or higher counts (only shrinking/removal as Issue #32 eliminates grandfathered Conduit server debt)."
