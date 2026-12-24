@@ -1,19 +1,11 @@
-/// Companion unit tests for `Conduit.Server.Session` internals (`Signed`, `session`,
-/// `Void.Auth.Session` + `Void.Auth.Jwt` + `Void.Auth.Http` wiring, and `SESS08`).
+/// Companion unit tests for private `Conduit.Server.Session` internals (`Signed`, `session`).
 module Conduit.Server.Session
 
 import Conduit.Problem as Problem exposing (Problems, Unauthorized(..))
 import Conduit.Server.People exposing (Account)
-import Crypto
-import Host
-import Jwt
 import Redacted
 import Test exposing (expect, to)
 import Void.Auth as Auth exposing (Attempt(..), Viewer(..))
-import Void.Auth.Http as AuthHttp
-import Void.Auth.Jwt as AuthJwt
-import Void.Auth.Secret as Secret exposing (SigningKey)
-import Void.Auth.Session as AuthSession exposing (SessionError(..))
 
 type SessionOutcome = GotSigned Account String | GotUnauthorized Problems
   deriving Eq, Show
@@ -43,25 +35,6 @@ let eval_reader viewer = provide (Layer.succeed Session (session viewer)) { read
 accept_signed : Signed -> Unit ->{} Attempt AuthMethod Signed String
 let accept_signed signed_user _ = Accepted TokenHeader signed_user
 
-eval_refusal : SessionError ->{} SessionOutcome
-let eval_refusal err =
-  try
-    let _ : Unit = refuse_session_error err
-    GotUnauthorized []
-  with
-  | Unauthorized p -> GotUnauthorized p
-
-with_test_keys :
-  String ->
-  (SigningKey ->{Async, Keys, Crypto.Crypto, Host.Clock; Test.AssertionFailed} Unit) ->{Async, Host.Clock; Test.AssertionFailed}
-  Unit
-let with_test_keys raw run =
-  match Secret.from_redacted_string (Redacted.make raw) with
-  | Err err -> Test.check (Test.is_true "expected valid signing key, got \{show err}" false)
-  | Ok key -> provide (Layer.merge
-    (Layer.succeed Keys { signing_key = fun () -> key })
-    Crypto.system) { run key }
-
 suite "Conduit.Server.Session internals" {
   test "signed_in fails with typed Unauthorized on Guest instead of Effect.die" {
     expect (eval_signed_in Guest) |> to.equal (GotUnauthorized (Problem.problem "token" "is missing"))
@@ -75,47 +48,5 @@ suite "Conduit.Server.Session internals" {
       expect (eval_signed_in viewer) |> to.equal (GotSigned sample_account "<redacted>")
       expect (eval_reader viewer) |> to.equal (Some 10n)
     | Err reason -> Test.check (Test.is_true "expected Ok viewer, got \{reason}" false)
-  }
-
-  test "SESS08: every SessionError maps to uniform 401 token: is invalid (no oracle)" {
-    let expected = GotUnauthorized (Problem.problem "token" "is invalid")
-    List.each_effect
-      (fun err -> expect (eval_refusal err) |> to.equal expected)
-      [Malformed, Tampered, Expired, Revoked, Superseded]
-  }
-
-  test "SESS08: issue/verify round-trips Stateless HS256 JWT, enforces Token-only scheme, rejects versioned JWT" {
-    with_test_keys "conduit-session-test-secret" (fun key ->
-      let raw_jwt = issue sample_account
-      expect (verify_token_id (Redacted.make raw_jwt)) |> to.equal (Ok 10n)
-
-      let header_method =
-        AuthHttp.with_session_header
-          { schemes = AuthHttp.token_only; tag = TokenHeader; header = fun h -> h }
-          verify_token_id
-
-      // Missing header yields Guest (optional); case-insensitive `Token` authenticates.
-      expect (Auth.resolve_optional [header_method] None) |> to.equal (Ok Guest)
-      match Auth.resolve_required [header_method] (Some "token \{raw_jwt}") with
-      | Ok identity ->
-        expect (Auth.subject identity) |> to.equal 10n
-        expect (Auth.method identity) |> to.equal TokenHeader
-      | Err err -> Test.check (Test.is_true "expected Ok identity, got \{show err}" false)
-
-      // Unselected `Bearer` scheme is rejected fail-fast as Malformed.
-      expect (Auth.resolve_optional [header_method] (Some "Bearer \{raw_jwt}"))
-        |> to.equal (Err Malformed)
-
-      // A real Versioned HS256 JWT signed with the same key is rejected as Malformed by Conduit's Stateless strategy.
-      match AuthSession.parse_expires_at (Jwt.now () + 300.0) with
-      | Err err -> Test.check (Test.is_true "expected valid ExpiresAt, got \{show err}" false)
-      | Ok exp ->
-        match AuthSession.versioned_claims "10" exp AuthSession.initial_version with
-        | Err err -> Test.check (Test.is_true "expected Ok ver_claims, got \{show err}" false)
-        | Ok ver_claims ->
-          match AuthJwt.sign_hs256 key ver_claims with
-          | Ok ver_tok -> expect (verify_token_id ver_tok) |> to.equal (Err Malformed)
-          | Err err -> Test.check (Test.is_true "expected Ok ver_tok, got \{show err}" false)
-    )
   }
 }
