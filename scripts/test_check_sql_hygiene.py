@@ -113,6 +113,12 @@ let bad_param = sql p {
   select a.id
 }
 
+let bad_after_keyword_capture from slug = sql {
+  from a in Articles
+  where a.created_at >= $from && a.slug == coalesce $slug a.slug
+  select a.id
+}
+
 let good_select fallback = sql {
   from u in Users
   select { bio = coalesce u.bio $fallback }
@@ -120,7 +126,7 @@ let good_select fallback = sql {
 """
         violations = checker.analyze_flick_source("examples/app/src/Bypass.fl", source)
         sql02 = [v for v in violations if v.rule == "SQL-02"]
-        self.assertEqual(len(sql02), 2)
+        self.assertEqual(len(sql02), 3)
 
     def test_catches_self_table_in_subquery_inline_and_spliced(self) -> None:
         source = """
@@ -158,6 +164,12 @@ let cross_table_is_ok tag = sql {
     where at.tag == $tag
     select at.article_id
   })
+  select a.id
+}
+
+let dotted_capture_is_not_helper matching = sql {
+  from a in Articles
+  where is_in a.id $matching.tag_articles
   select a.id
 }
 """
@@ -318,7 +330,8 @@ var s4 = "SELECT id FROM articles WHERE slug = COALESCE("
         generated_ok = r'''
 var ok1 = "SELECT \"u\".\"id\" FROM \"users\" AS \"u\" WHERE (\"u\".\"deleted_at\" IS NULL)"
 var ok2 = "SELECT COALESCE(\"u\".\"bio\", $1) AS \"bio\" FROM \"users\" AS \"u\""
-var ok3 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" = $1)"
+var ok3 = "SELECT COALESCE($1, 'anon') AS \"label\" FROM \"users\" AS \"u\""
+var ok4 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" = $1)"
 '''
         violations_ok = checker.analyze_generated_output("examples/app/src/B.fl", generated_ok)
         self.assertEqual(violations_ok, [])
@@ -390,6 +403,14 @@ class SqlHygieneRatchetTests(unittest.TestCase):
             two, baseline, strict=True, include_generated=True
         )
         self.assertEqual(len(fails_strict), 2)
+
+        # include_generated=False ignores SQL-06 in both baseline and counts.
+        with_gen = two + [checker.Violation("a.fl", 0, "SQL-06", "gen")]
+        gen_baseline = {("a.fl", "SQL-01"): 2, ("a.fl", "SQL-06"): 1}
+        fails_no_gen, _ = checker.evaluate_baseline(
+            with_gen, gen_baseline, strict=False, include_generated=False
+        )
+        self.assertEqual(fails_no_gen, [])
 
 
 if __name__ == "__main__":

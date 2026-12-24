@@ -102,13 +102,16 @@ GENERATED_SQL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        "COALESCE over SQL placeholder",
+        "WHERE equality/comparison against COALESCE over SQL placeholder",
         re.compile(
-            r"\bCOALESCE\s*\(\s*(?:CAST\s*\()?\s*\$\d+",
+            r"(?:\bWHERE\b.*|(?:=|IS\s+NOT\s+DISTINCT\s+FROM)\s*\(?)\bCOALESCE\s*\(\s*(?:CAST\s*\()?\s*\$\d+",
             re.IGNORECASE,
         ),
     ),
     (
+        # Intentional end-of-literal `$` anchor: Flick splits compiled Go/JS SQL strings
+        # right before runtime `cast_open + "$N" + cast_close` concatenation, so
+        # `where col == coalesce $x col` emits a literal ending literally in `= COALESCE(`.
         "equality comparison against COALESCE over dynamic placeholder",
         re.compile(
             r"(?:=|IS\s+NOT\s+DISTINCT\s+FROM)\s*\(?\s*COALESCE\s*\($",
@@ -361,7 +364,7 @@ def _extract_from_table(tokens: list[Token]) -> str | None:
         elif tok.text in {")", "}"}:
             depth = max(0, depth - 1)
         elif depth == 0 and tok.kind == "ident" and tok.text == "from":
-            if i > 0 and tokens[i - 1].text == ".":
+            if i > 0 and tokens[i - 1].text in {".", "$"}:
                 continue
             # `from <alias> in <Table>` (Table may be module-qualified `Schema.Articles`).
             if (
@@ -582,7 +585,7 @@ def _split_clauses(tokens: list[Token]) -> list[tuple[str, list[Token]]]:
             depth == 0
             and tok.kind == "ident"
             and tok.text in SQL_CLAUSES
-            and not (i > 0 and tokens[i - 1].text == ".")
+            and not (i > 0 and tokens[i - 1].text in {".", "$"})
         ):
             if current_name is not None:
                 clauses.append((current_name, current_body))
@@ -605,11 +608,11 @@ def _split_clauses(tokens: list[Token]) -> list[tuple[str, list[Token]]]:
 
 
 def _extract_spliced_helper_name(expr: list[Token]) -> str | None:
-    """Extract `<helper>` from `$helper` or `$(helper arg1 ...)`."""
+    """Extract `<helper>` from `$helper` or `$(helper arg1 ...)` (not `$record.field`)."""
     inner = _unwrap_parens(expr)
     if len(inner) < 2 or inner[0].text != "$":
         return None
-    if inner[1].kind == "ident":
+    if len(inner) == 2 and inner[1].kind == "ident":
         return inner[1].text
     if inner[1].text == "(":
         body = _unwrap_parens(inner[1:])
@@ -1025,6 +1028,7 @@ def inspect_compiled_sql(
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         if proc.returncode != 0:
@@ -1050,12 +1054,15 @@ def evaluate_baseline(
 
     Returns `(failures, info_lines)`.
     """
-    counts: Counter[tuple[str, str]] = Counter((v.path, v.rule) for v in violations)
+    filtered = [
+        v for v in violations if include_generated or v.rule != "SQL-06"
+    ]
+    counts: Counter[tuple[str, str]] = Counter((v.path, v.rule) for v in filtered)
     failures: list[str] = []
     info: list[str] = []
 
     if strict:
-        for v in violations:
+        for v in filtered:
             loc = f"{v.path}:{v.line}" if v.line > 0 else v.path
             failures.append(f"{v.rule} {loc}: {v.message}")
         return failures, info
@@ -1071,7 +1078,7 @@ def evaluate_baseline(
         path, rule = key
         allowed = active_baseline.get(key, 0)
         if actual > allowed:
-            matching = [v for v in violations if (v.path, v.rule) == key]
+            matching = [v for v in filtered if (v.path, v.rule) == key]
             if allowed == 0:
                 failures.append(
                     f"NEW {rule} violation(s) in {path} (found {actual}, allowed 0):"
