@@ -1,0 +1,353 @@
+/// HTTP middleware tests for `Void.Security.Middleware` (SEC01-SEC06).
+/// Gated to `@when "go"` because Flick `0.4.0` VM lacks `flick:http/*` bindings (`FLICK-P012`)
+/// and HTTP server middleware verification targets Go (`SEC06`).
+@when "go"
+module Void.Security.MiddlewareTest
+
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.Router
+import Http.ServerError
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Redacted
+import Ref
+import Test exposing (expect, to)
+import Void.Security exposing (SecurityRejection(..))
+import Void.Security.Csrf as Csrf
+import Void.Security.Headers as Headers
+import Void.Security.Middleware as SecurityMiddleware exposing (
+  CsrfVerification(..),
+  ProtectionScope(..),
+)
+import Void.Security.Origin as Origin
+
+ok_handler : Ref Int -> Handler none {Http.ServerError.HttpServerError}
+let ok_handler calls _req =
+  let _ = Ref.modify calls (_1, _1 + 1)
+  Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+make_request : Http.Method.Method -> List (String, String) -> ServerRequest
+let make_request method headers =
+  Http.ClientRequest.make method "http://app.example/api/items" Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+run_handled :
+  Handler none {Http.ServerError.HttpServerError} -> ServerRequest ->{Async} Option ServerResponse
+let run_handled handler req =
+  let captured = Ref.make None
+  let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+  let _ =
+    try handled req with
+    | _ -> ()
+  Ref.get captured
+
+suite "Void.Security.Middleware SEC01-SEC03 Origin and Sec-Fetch-Site protection" {
+  test "SEC01: safe methods GET/HEAD/OPTIONS reach handler without Origin/CSRF rejection" {
+    let calls = Ref.make 0
+    let protected =
+      ok_handler calls
+      |> SecurityMiddleware.protect_writes
+        (SecurityMiddleware.double_submit_protection
+          AllRequests
+          Origin.strict_policy
+          Csrf.default_config)
+    let get_resp =
+      protected
+        (make_request
+          Http.Method.GET
+          [("host", "app.example"), ("sec-fetch-site", "cross-site"), ("origin", "https://evil.example")])
+    let head_resp =
+      protected
+        (make_request Http.Method.HEAD [("host", "app.example"), ("sec-fetch-site", "cross-site")])
+    let opt_resp =
+      protected
+        (make_request Http.Method.OPTIONS [("host", "app.example"), ("sec-fetch-site", "cross-site")])
+    expect (Http.ServerResponse.status get_resp) |> to.equal 200
+    expect (Http.ServerResponse.status head_resp) |> to.equal 200
+    expect (Http.ServerResponse.status opt_resp) |> to.equal 200
+    expect (Ref.get calls) |> to.equal 3
+  }
+
+  test "SEC02: blocks cross-site and untrusted-origin unsafe requests with 403 without invoking handler" {
+    let calls = Ref.make 0
+    let protected =
+      ok_handler calls |> SecurityMiddleware.protect_origin AllRequests Origin.default_policy
+    let cross_site =
+      protected
+        (make_request
+          Http.Method.POST
+          [("host", "app.example"), ("sec-fetch-site", "cross-site"), ("origin", "https://evil.example")])
+    let untrusted =
+      protected
+        (make_request Http.Method.DELETE [("host", "app.example"), ("origin", "https://evil.example")])
+    expect (Http.ServerResponse.status cross_site) |> to.equal 403
+    expect (Http.ServerResponse.status untrusted) |> to.equal 403
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "SEC02 & SEC03: allows same-origin, matching Origin/Host, and explicitly trusted origins" {
+    match Origin.parse_trusted_origins ["https://trusted.example"] with
+    | Err err -> Test.check (Test.is_true "expected trusted origin, got \{show err}" false)
+    | Ok trusted ->
+      let calls = Ref.make 0
+      let policy = Origin.strict_policy |> Origin.with_trusted_origins trusted
+      let protected = ok_handler calls |> SecurityMiddleware.protect_origin AllRequests policy
+      let same_origin =
+        protected
+          (make_request Http.Method.POST [("host", "app.example"), ("sec-fetch-site", "same-origin")])
+      let host_match =
+        protected
+          (make_request Http.Method.PUT [("host", "app.example"), ("origin", "https://app.example")])
+      let trusted_cross =
+        protected
+          (make_request
+            Http.Method.PATCH
+            [("host", "app.example"), ("sec-fetch-site", "cross-site"), ("origin", "https://trusted.example")])
+      expect (Http.ServerResponse.status same_origin) |> to.equal 200
+      expect (Http.ServerResponse.status host_match) |> to.equal 200
+      expect (Http.ServerResponse.status trusted_cross) |> to.equal 200
+      expect (Ref.get calls) |> to.equal 3
+  }
+}
+
+suite "Void.Security.Middleware SEC04 & SEC06 CSRF protection and explicit scopes" {
+  test "SEC04: double-submit cookie CSRF allows matching token and returns 403 on missing, mismatch, or duplicate cookie" {
+    let calls = Ref.make 0
+    let token_raw = "csrf-double-submit-secret-token"
+    let protected =
+      ok_handler calls
+      |> SecurityMiddleware.protect_writes
+        (SecurityMiddleware.double_submit_protection
+          CookieBearingRequests
+          Origin.default_policy
+          Csrf.default_config)
+    let valid_req =
+      make_request
+        Http.Method.POST
+        [
+          ("host", "app.example"),
+          ("sec-fetch-site", "same-origin"),
+          ("cookie", "csrf_token=" ++ token_raw),
+          ("x-csrf-token", token_raw),
+        ]
+    let missing_header =
+      make_request
+        Http.Method.POST
+        [
+          ("host", "app.example"),
+          ("sec-fetch-site", "same-origin"),
+          ("cookie", "csrf_token=" ++ token_raw),
+        ]
+    let wrong_header =
+      make_request
+        Http.Method.POST
+        [
+          ("host", "app.example"),
+          ("sec-fetch-site", "same-origin"),
+          ("cookie", "csrf_token=" ++ token_raw),
+          ("x-csrf-token", "csrf-wrong-token"),
+        ]
+    let duplicate_cookie =
+      make_request
+        Http.Method.POST
+        [
+          ("host", "app.example"),
+          ("sec-fetch-site", "same-origin"),
+          ("cookie", "csrf_token=" ++ token_raw ++ "; csrf_token=attacker-tossed"),
+          ("x-csrf-token", token_raw),
+        ]
+    let valid_resp = protected valid_req
+    let missing_resp = protected missing_header
+    let wrong_resp = protected wrong_header
+    let dup_resp = protected duplicate_cookie
+    expect (Http.ServerResponse.status valid_resp) |> to.equal 200
+    expect (Http.ServerResponse.status missing_resp) |> to.equal 403
+    expect (Http.ServerResponse.status wrong_resp) |> to.equal 403
+    expect (Http.ServerResponse.status dup_resp) |> to.equal 403
+    expect (Ref.get calls) |> to.equal 1
+    match Http.Body.to_text (Http.ServerResponse.body wrong_resp) with
+    | Some text -> expect (String.contains token_raw text) |> to.equal false
+    | None -> expect true |> to.be_true
+  }
+
+  test "SEC06: CookieBearingRequests skips cookie-free Authorization writes and CustomScope supports custom predicates" {
+    let calls = Ref.make 0
+    let cookie_protected =
+      ok_handler calls
+      |> SecurityMiddleware.protect_writes
+        (SecurityMiddleware.double_submit_protection
+          CookieBearingRequests
+          Origin.strict_policy
+          Csrf.default_config)
+    let api_token_req =
+      make_request Http.Method.POST [("host", "app.example"), ("authorization", "Token jwt-123")]
+    let cookie_write_without_csrf =
+      make_request
+        Http.Method.POST
+        [("host", "app.example"), ("cookie", "session=abc"), ("sec-fetch-site", "same-origin")]
+    expect (Http.ServerResponse.status (cookie_protected api_token_req)) |> to.equal 200
+    expect (Http.ServerResponse.status (cookie_protected cookie_write_without_csrf)) |> to.equal 403
+    expect (Ref.get calls) |> to.equal 1
+
+    let path_scoped =
+      ok_handler calls
+      |> SecurityMiddleware.protect_origin
+        (CustomScope (fun req -> not (String.starts_with "/webhooks/" (Http.ServerRequest.url req))))
+        Origin.strict_policy
+    let webhook_req =
+      Http.ClientRequest.post "http://app.example/webhooks/stripe"
+      |> Http.ClientRequest.set_header "host" "app.example"
+      |> Http.ServerRequest.from_client_request
+    expect (Http.ServerResponse.status (path_scoped webhook_req)) |> to.equal 200
+    expect (Ref.get calls) |> to.equal 2
+  }
+
+  test "custom CSRF extractors allow injected expected/submitted token verification and custom rejection renderer" {
+    match Csrf.parse_token_string "session-bound-csrf-token" with
+    | Err err -> Test.check (Test.is_true "expected valid token, got \{show err}" false)
+    | Ok expected ->
+      let calls = Ref.make 0
+      let protection =
+        SecurityMiddleware.custom_csrf_protection
+          AllRequests
+          Origin.default_policy
+          {
+            expected = fun _req -> Some expected
+            submitted = fun req ->
+              match Http.Headers.get "x-custom-csrf" (Http.ServerRequest.headers req) with
+              | Some raw -> Some (Redacted.make raw)
+              | None -> None
+          }
+        |> SecurityMiddleware.with_on_rejected (fun reason ->
+          let msg =
+            match reason with
+            | CrossOrigin -> "cross-origin"
+            | InvalidCsrfToken -> "bad-csrf"
+          Http.ServerResponse.text msg { ...Http.ServerResponse.defaults; status = Some 403 }
+        )
+      let protected = ok_handler calls |> SecurityMiddleware.protect_writes protection
+      let bad_resp =
+        protected
+          (make_request
+            Http.Method.POST
+            [("host", "app.example"), ("sec-fetch-site", "same-origin"), ("x-custom-csrf", "nope")])
+      let ok_resp =
+        protected
+          (make_request
+            Http.Method.POST
+            [
+              ("host", "app.example"),
+              ("sec-fetch-site", "same-origin"),
+              ("x-custom-csrf", "session-bound-csrf-token"),
+            ])
+      expect (Http.ServerResponse.status bad_resp) |> to.equal 403
+      expect (Http.Body.to_text (Http.ServerResponse.body bad_resp)) |> to.equal (Some "bad-csrf")
+      expect (Http.ServerResponse.status ok_resp) |> to.equal 200
+      expect (Ref.get calls) |> to.equal 1
+
+      let standalone_csrf =
+        ok_handler calls
+        |> SecurityMiddleware.protect_csrf AllRequests (DoubleSubmitCookie Csrf.default_config)
+      let missing_cookie_resp =
+        standalone_csrf
+          (make_request
+            Http.Method.POST
+            [("host", "app.example"), ("x-csrf-token", "session-bound-csrf-token")])
+      expect (Http.ServerResponse.status missing_cookie_resp) |> to.equal 403
+      expect (Ref.get calls) |> to.equal 1
+  }
+}
+
+suite "Void.Security.Middleware SEC05 security response headers and CORS compatibility" {
+  test "SEC05: attaches baseline security headers alongside CORS on GET and OPTIONS without clobbering route overrides" {
+    let calls = Ref.make 0
+    custom_route : Handler none {Http.ServerError.HttpServerError}
+    let custom_route req =
+      if Http.ServerRequest.url req == "/embed" then
+        Http.ServerResponse.text "embed" { ...Http.ServerResponse.defaults; status = Some 200 }
+        |> Http.ServerResponse.set_header "X-Frame-Options" "SAMEORIGIN"
+      else
+        ok_handler calls req
+    let app =
+      custom_route
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> SecurityMiddleware.security_headers Headers.default_policy
+
+    match run_handled app (make_request Http.Method.GET [("host", "app.example")]) with
+    | None -> Test.check (Test.is_true "expected GET response" false)
+    | Some get_resp ->
+      let h = Http.ServerResponse.headers get_resp
+      expect (Http.ServerResponse.status get_resp) |> to.equal 200
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
+      expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "DENY")
+      expect (Http.Headers.get "referrer-policy" h)
+        |> to.equal (Some "strict-origin-when-cross-origin")
+
+    let preflight_req =
+      make_request
+        Http.Method.OPTIONS
+        [
+          ("host", "app.example"),
+          ("origin", "http://localhost:3000"),
+          ("access-control-request-headers", "authorization, content-type"),
+        ]
+    match run_handled app preflight_req with
+    | None -> Test.check (Test.is_true "expected OPTIONS response" false)
+    | Some opt_resp ->
+      let h = Http.ServerResponse.headers opt_resp
+      expect (Http.ServerResponse.status opt_resp) |> to.equal 204
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect (Http.Headers.get "access-control-allow-headers" h)
+        |> to.equal (Some "authorization, content-type")
+      expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
+      expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "DENY")
+      expect (Http.Headers.get "referrer-policy" h)
+        |> to.equal (Some "strict-origin-when-cross-origin")
+
+    let embed_req =
+      Http.ClientRequest.get "http://app.example/embed"
+      |> Http.ClientRequest.set_header "host" "app.example"
+      |> Http.ServerRequest.from_client_request
+    match run_handled app embed_req with
+    | None -> Test.check (Test.is_true "expected /embed response" false)
+    | Some embed_resp ->
+      let h = Http.ServerResponse.headers embed_resp
+      expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "SAMEORIGIN")
+      expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
+
+    let empty_router =
+      Http.Router.router Http.Router.config []
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> SecurityMiddleware.security_headers Headers.default_policy
+    match run_handled empty_router (make_request Http.Method.GET [("host", "app.example")]) with
+    | None -> Test.check (Test.is_true "expected 404 response from router" false)
+    | Some missing_resp ->
+      let h = Http.ServerResponse.headers missing_resp
+      expect (Http.ServerResponse.status missing_resp) |> to.equal 404
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
+      expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "DENY")
+      expect (Http.Headers.get "referrer-policy" h)
+        |> to.equal (Some "strict-origin-when-cross-origin")
+
+    let guarded =
+      ok_handler calls
+      |> SecurityMiddleware.protect_origin AllRequests Origin.default_policy
+      |> SecurityMiddleware.security_headers Headers.default_policy
+    let rejected_resp =
+      guarded
+        (make_request
+          Http.Method.POST
+          [("host", "app.example"), ("sec-fetch-site", "cross-site")])
+    let rej_headers = Http.ServerResponse.headers rejected_resp
+    expect (Http.ServerResponse.status rejected_resp) |> to.equal 403
+    expect (Http.Headers.get "x-content-type-options" rej_headers) |> to.equal (Some "nosniff")
+    expect (Http.Headers.get "x-frame-options" rej_headers) |> to.equal (Some "DENY")
+  }
+}

@@ -1,0 +1,206 @@
+/// Pure unit tests for `Void.Security` and `Void.Security.Origin` (SEC01, SEC02, SEC03)
+/// running on Flick VM, Go, and JS.
+module Void.Security.OriginTest
+
+import Test exposing (expect, to)
+import Void.Security as Security exposing (
+  MethodSafety(..),
+  RequestMethod(..),
+  SecurityDecision(..),
+  SecurityRejection(..),
+)
+import Void.Security.Origin as Origin exposing (
+  FetchSite(..),
+  MissingOriginPolicy(..),
+  OriginCheckInput,
+  OriginError(..),
+  OriginScheme(..),
+)
+
+origin_input : RequestMethod -> Option String -> Option String -> Option String -> OriginCheckInput
+let origin_input method sec_fetch_site origin host = {
+  method = method
+  sec_fetch_site = sec_fetch_site
+  origin = origin
+  host = host
+}
+
+suite "Void.Security method classification and decision combinator" {
+  test "SEC01: classifies GET, HEAD, OPTIONS as safe and write/unknown methods as unsafe" {
+    expect (Security.classify_method Get) |> to.equal SafeMethod
+    expect (Security.classify_method Head) |> to.equal SafeMethod
+    expect (Security.classify_method Options) |> to.equal SafeMethod
+    expect (Security.classify_method Post) |> to.equal UnsafeMethod
+    expect (Security.classify_method Put) |> to.equal UnsafeMethod
+    expect (Security.classify_method Patch) |> to.equal UnsafeMethod
+    expect (Security.classify_method Delete) |> to.equal UnsafeMethod
+    expect (Security.classify_method (OtherMethod "TRACE")) |> to.equal UnsafeMethod
+    expect (Security.classify_method (OtherMethod "QUERY")) |> to.equal UnsafeMethod
+    expect (Security.classify_method (OtherMethod "MKCOL")) |> to.equal UnsafeMethod
+    expect (Security.is_safe_method Get) |> to.be_true
+    expect (Security.is_safe_method Post) |> to.equal false
+  }
+
+  test "parse_method normalizes case and whitespace and classifies raw names fail-closed" {
+    expect (Security.parse_method " get ") |> to.equal Get
+    expect (Security.parse_method "head") |> to.equal Head
+    expect (Security.parse_method "OPTIONS") |> to.equal Options
+    expect (Security.parse_method "post") |> to.equal Post
+    expect (Security.parse_method "PUT") |> to.equal Put
+    expect (Security.parse_method "patch") |> to.equal Patch
+    expect (Security.parse_method "delete") |> to.equal Delete
+    expect (Security.classify_method_name "get") |> to.equal SafeMethod
+    expect (Security.classify_method_name "POST") |> to.equal UnsafeMethod
+    expect (Security.classify_method_name "") |> to.equal UnsafeMethod
+    expect (Security.classify_method_name "CUSTOM") |> to.equal UnsafeMethod
+  }
+
+  test "combine_decisions short-circuits on the first rejection" {
+    expect (Security.combine_decisions Allowed Allowed) |> to.equal Allowed
+    expect (Security.combine_decisions Allowed (Rejected InvalidCsrfToken))
+      |> to.equal (Rejected InvalidCsrfToken)
+    expect (Security.combine_decisions (Rejected CrossOrigin) Allowed)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Security.combine_decisions (Rejected CrossOrigin) (Rejected InvalidCsrfToken))
+      |> to.equal (Rejected CrossOrigin)
+  }
+}
+
+suite "Void.Security.Origin parsing and canonicalization" {
+  test "parses http/https origins, lowercases host, normalizes default ports, supports IPv6" {
+    match
+      (
+        Origin.parse_origin "HTTPS://App.Example.COM:443",
+        Origin.parse_origin "http://LOCALHOST:80",
+        Origin.parse_origin "http://localhost:8037",
+        Origin.parse_origin "https://[::1]:8443",
+      )
+    with
+    | (Ok https_def, Ok http_def, Ok custom_port, Ok ipv6) ->
+      expect (Origin.origin_text https_def) |> to.equal "https://app.example.com"
+      expect (Origin.origin_scheme https_def) |> to.equal Https
+      expect (Origin.origin_host https_def) |> to.equal "app.example.com"
+      expect (Origin.origin_port https_def) |> to.equal None
+      expect (Origin.origin_text http_def) |> to.equal "http://localhost"
+      expect (Origin.origin_scheme http_def) |> to.equal Http
+      expect (Origin.origin_port http_def) |> to.equal None
+      expect (Origin.origin_text custom_port) |> to.equal "http://localhost:8037"
+      expect (Origin.origin_port custom_port) |> to.equal (Some 8037)
+      expect (Origin.origin_text ipv6) |> to.equal "https://[::1]:8443"
+      expect (Origin.origin_host ipv6) |> to.equal "[::1]"
+      expect (Origin.origin_port ipv6) |> to.equal (Some 8443)
+    | _ -> Test.check (Test.is_true "expected valid origins to parse" false)
+  }
+
+  test "rejects empty, null, non-http(s), trailing slash, path, userinfo, and invalid ports" {
+    expect (Origin.parse_origin "") |> to.equal (Err EmptyOrigin)
+    expect (Origin.parse_origin "   ") |> to.equal (Err EmptyOrigin)
+    expect (Origin.parse_origin "null") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "ftp://example.com") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com/") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com/path") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://user@example.com") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com?a=1") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com#frag") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com:") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com:0") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com:65536") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://example.com:abc") |> to.equal (Err InvalidOrigin)
+    expect (Origin.parse_origin "https://bad host.com") |> to.equal (Err InvalidOrigin)
+  }
+
+  test "parse_fetch_site classifies known Fetch Metadata values case-insensitively" {
+    expect (Origin.parse_fetch_site "same-origin") |> to.equal SameOrigin
+    expect (Origin.parse_fetch_site " SAME-ORIGIN ") |> to.equal SameOrigin
+    expect (Origin.parse_fetch_site "none") |> to.equal UserInitiated
+    expect (Origin.parse_fetch_site "same-site") |> to.equal SameSite
+    expect (Origin.parse_fetch_site "cross-site") |> to.equal CrossSite
+    expect (Origin.parse_fetch_site "unexpected") |> to.equal (UnknownFetchSite "unexpected")
+  }
+}
+
+suite "Void.Security.Origin SEC01-SEC03 evaluation" {
+  test.each [Get, Head, Options] "SEC01: safe method {0} passes even with cross-site headers" (method) {
+    let input =
+      origin_input method (Some "cross-site") (Some "https://evil.example") (Some "app.example")
+    expect (Origin.evaluate_origin Origin.strict_policy input) |> to.equal Allowed
+  }
+
+  test.each [Post, Put, Patch, Delete] "SEC02: unsafe method {0} with Sec-Fetch-Site: cross-site is rejected" (method) {
+    let input =
+      origin_input method (Some "cross-site") (Some "https://evil.example") (Some "app.example")
+    expect (Origin.evaluate_origin Origin.default_policy input) |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "SEC02: rejects same-site subdomain, untrusted Origin, Origin: null, and port mismatch" {
+    let same_site =
+      origin_input Post (Some "same-site") (Some "https://sub.app.example") (Some "app.example")
+    let untrusted = origin_input Put None (Some "https://evil.example") (Some "app.example")
+    let null_origin = origin_input Delete None (Some "null") (Some "app.example")
+    let port_mismatch =
+      origin_input Patch None (Some "http://localhost:9999") (Some "localhost:8037")
+    let suffix_spoof =
+      origin_input Post None (Some "https://app.example.evil.com") (Some "app.example")
+    expect (Origin.evaluate_origin Origin.default_policy same_site)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin Origin.default_policy untrusted)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin Origin.default_policy null_origin)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin Origin.default_policy port_mismatch)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin Origin.default_policy suffix_spoof)
+      |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "SEC02: explicitly trusted cross-origin passes even when Sec-Fetch-Site is cross-site" {
+    match Origin.parse_trusted_origins ["https://partner.example", "http://localhost:3000"] with
+    | Err err -> Test.check (Test.is_true "expected trusted origins, got \{show err}" false)
+    | Ok trusted ->
+      let policy = Origin.default_policy |> Origin.with_trusted_origins trusted
+      let cross_trusted =
+        origin_input Post (Some "cross-site") (Some "https://partner.example") (Some "api.example")
+      let no_fetch_trusted =
+        origin_input Delete None (Some "http://localhost:3000") (Some "api.example")
+      let cross_untrusted =
+        origin_input Post (Some "cross-site") (Some "https://evil.example") (Some "api.example")
+      expect (Origin.evaluate_origin policy cross_trusted) |> to.equal Allowed
+      expect (Origin.evaluate_origin policy no_fetch_trusted) |> to.equal Allowed
+      expect (Origin.evaluate_origin policy cross_untrusted) |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "SEC03: Sec-Fetch-Site same-origin or none passes unsafe requests" {
+    let same_origin = origin_input Post (Some "same-origin") None None
+    let user_nav = origin_input Delete (Some "none") None None
+    expect (Origin.evaluate_origin Origin.strict_policy same_origin) |> to.equal Allowed
+    expect (Origin.evaluate_origin Origin.strict_policy user_nav) |> to.equal Allowed
+  }
+
+  test "SEC03: matching Origin and Host passes with case and default-port normalization" {
+    let exact = origin_input Post None (Some "https://app.example") (Some "app.example")
+    let port_match = origin_input Put None (Some "http://localhost:8037") (Some "LOCALHOST:8037")
+    let default_port =
+      origin_input Patch None (Some "https://app.example") (Some "app.example:443")
+    expect (Origin.evaluate_origin Origin.strict_policy exact) |> to.equal Allowed
+    expect (Origin.evaluate_origin Origin.strict_policy port_match) |> to.equal Allowed
+    expect (Origin.evaluate_origin Origin.strict_policy default_port) |> to.equal Allowed
+  }
+
+  test "expected_scheme rejects HTTP downgrade against Host and missing-origin policy controls headerless writes" {
+    let https_only = Origin.default_policy |> Origin.with_expected_scheme (Some Https)
+    let http_downgrade = origin_input Post None (Some "http://app.example") (Some "app.example")
+    let https_ok = origin_input Post None (Some "https://app.example") (Some "app.example")
+    let no_headers = origin_input Post None None (Some "app.example")
+    let explicit_reject =
+      Origin.default_policy |> Origin.with_missing_origin_policy RejectWhenHeadersAbsent
+    let explicit_allow =
+      Origin.strict_policy |> Origin.with_missing_origin_policy AllowWhenHeadersAbsent
+    expect (Origin.evaluate_origin https_only http_downgrade) |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin https_only https_ok) |> to.equal Allowed
+    expect (Origin.evaluate_origin Origin.default_policy no_headers) |> to.equal Allowed
+    expect (Origin.evaluate_origin Origin.strict_policy no_headers)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin explicit_reject no_headers) |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_origin explicit_allow no_headers) |> to.equal Allowed
+  }
+}

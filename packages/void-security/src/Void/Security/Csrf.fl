@@ -1,0 +1,193 @@
+/// Opaque redacted CSRF token boundary and pure verification logic,
+/// strictly `std`-only and portable across VM, Go, and JS.
+module Void.Security.Csrf exposing (
+  CsrfTokenError(..),
+  CsrfGenerateError(..),
+  CsrfConfigError(..),
+  CsrfToken,
+  CsrfConfig,
+  parse_token,
+  parse_token_string,
+  to_redacted,
+  with_token,
+  equivalent,
+  generate_token_with,
+  generate_token,
+  verify_token,
+  verify_submitted_raw,
+  evaluate_csrf,
+  default_config,
+  csrf_config,
+  config_header_name,
+  config_cookie_name,
+)
+
+import Bytes
+import Crypto
+import Redacted
+import Void.Security exposing (
+  MethodSafety(..),
+  RequestMethod,
+  SecurityDecision(..),
+  SecurityRejection(..),
+  classify_method,
+)
+
+/// Failure when parsing a `CsrfToken` from blank or malformed input.
+type CsrfTokenError = EmptyCsrfToken | InvalidCsrfTokenFormat
+  deriving Eq, Show
+
+/// Failure when generating a fresh random `CsrfToken`.
+type CsrfGenerateError = InvalidEntropy | CryptoFailure
+  deriving Eq, Show
+
+/// Failure when configuring CSRF header or cookie names.
+type CsrfConfigError = InvalidHeaderName | InvalidCookieName
+  deriving Eq, Show
+
+/// Opaque CSRF token backed by `Redacted String`, masking its raw value as
+/// `"<redacted>"` in `Show` and comparing via constant-time equality (`VOID-03`, `VOID-04`).
+opaque type CsrfToken = CsrfToken (Redacted String)
+
+instance Show CsrfToken =
+  let show _token = "<redacted>"
+
+/// Opaque validated CSRF header/cookie transport configuration.
+opaque type CsrfConfig =
+  | CsrfConfig {
+    header_name : String
+    cookie_name : String
+  }
+  deriving Eq, Show
+
+token_byte_length : Int
+let token_byte_length = 32
+
+max_token_bytes : Int
+let max_token_bytes = 4096
+
+is_valid_csrf_byte : Int -> Bool
+let is_valid_csrf_byte byte =
+  byte >= 33 && byte <= 126 && byte != 34 && byte != 44 && byte != 59 && byte != 92
+
+http_token_symbol_bytes : List Int
+let http_token_symbol_bytes = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+is_ascii_alnum_byte : Int -> Bool
+let is_ascii_alnum_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+is_http_token_byte : Int -> Bool
+let is_http_token_byte byte = is_ascii_alnum_byte byte || List.any (== byte) http_token_symbol_bytes
+
+is_valid_http_token : String -> Bool
+let is_valid_http_token name =
+  let bytes = Bytes.from_string name
+  not (List.is_empty bytes) && List.all is_http_token_byte bytes
+
+/// Parses and validates a `CsrfToken` from a `Redacted String`.
+parse_token : Redacted String ->{} Result CsrfTokenError CsrfToken
+let parse_token raw_redacted =
+  let raw = Redacted.reveal raw_redacted
+  if String.trim raw == "" then
+    Err EmptyCsrfToken
+  else
+    let bytes = Bytes.from_string raw
+    if List.length bytes <= max_token_bytes && List.all is_valid_csrf_byte bytes then
+      Ok (CsrfToken (Redacted.make raw))
+    else
+      Err InvalidCsrfTokenFormat
+
+/// Parses and validates a `CsrfToken` from a raw `String` at an input boundary.
+parse_token_string : String ->{} Result CsrfTokenError CsrfToken
+let parse_token_string raw = parse_token (Redacted.make raw)
+
+/// Exposes the underlying `Redacted String` for delivery in cookies or headers.
+to_redacted : CsrfToken -> Redacted String
+let to_redacted (CsrfToken secret) = secret
+
+/// Scoped explicit reveal of the CSRF token value at an edge boundary.
+with_token : CsrfToken -> (String ->{r; e} a) ->{r; e} a
+let with_token (CsrfToken secret) use_token = use_token (Redacted.reveal secret)
+
+/// Compares two `CsrfToken` values in constant time without revealing raw text.
+equivalent : CsrfToken -> CsrfToken ->{} Bool
+let equivalent (CsrfToken left) (CsrfToken right) =
+  Redacted.equivalent
+    (fun a b -> Bytes.equal (Bytes.from_string a) (Bytes.from_string b))
+    left
+    right
+
+/// Generates a 32-byte URL-safe base64 `CsrfToken` using an injected entropy source.
+generate_token_with :
+  (Int ->{r} Result CsrfGenerateError (List Int)) ->{r} Result CsrfGenerateError CsrfToken
+let generate_token_with random_bytes =
+  match random_bytes token_byte_length with
+  | Err err -> Err err
+  | Ok raw_bytes ->
+    if List.length raw_bytes != token_byte_length then
+      Err InvalidEntropy
+    else
+      match Bytes.from_list raw_bytes with
+      | Err _ -> Err InvalidEntropy
+      | Ok packed -> Ok (CsrfToken (Redacted.make (Bytes.encode_base64url packed)))
+
+system_random_bytes : Int ->{Crypto.Crypto | r} Result CsrfGenerateError (List Int)
+let system_random_bytes count =
+  try Ok (Crypto.random_bytes count) with
+  | Crypto.CryptoError _ -> Err CryptoFailure
+
+/// Generates a 32-byte URL-safe base64 `CsrfToken` using `Crypto.random_bytes`.
+generate_token : Unit ->{Crypto.Crypto | r} Result CsrfGenerateError CsrfToken
+let generate_token () = generate_token_with system_random_bytes
+
+/// Verifies an optional parsed submitted `CsrfToken` against the expected token.
+verify_token : CsrfToken -> Option CsrfToken ->{} SecurityDecision
+let verify_token expected submitted =
+  match submitted with
+  | None -> Rejected InvalidCsrfToken
+  | Some candidate -> if equivalent expected candidate then Allowed else Rejected InvalidCsrfToken
+
+/// Parses and verifies an optional raw redacted submitted CSRF token against the expected token.
+verify_submitted_raw : CsrfToken -> Option (Redacted String) ->{} SecurityDecision
+let verify_submitted_raw expected submitted =
+  match submitted with
+  | None -> Rejected InvalidCsrfToken
+  | Some raw ->
+    match parse_token raw with
+    | Err _ -> Rejected InvalidCsrfToken
+    | Ok candidate -> verify_token expected (Some candidate)
+
+/// Evaluates CSRF protection for a request method, expected token, and submitted token.
+evaluate_csrf : RequestMethod -> Option CsrfToken -> Option CsrfToken ->{} SecurityDecision
+let evaluate_csrf method expected submitted =
+  match classify_method method with
+  | SafeMethod -> Allowed
+  | UnsafeMethod ->
+    match expected with
+    | None -> Rejected InvalidCsrfToken
+    | Some expected_token -> verify_token expected_token submitted
+
+/// Default double-submit CSRF transport names (`x-csrf-token` header, `csrf_token` cookie).
+default_config : CsrfConfig
+let default_config = CsrfConfig { header_name = "x-csrf-token"; cookie_name = "csrf_token" }
+
+/// Validates custom CSRF header and cookie names into a `CsrfConfig`.
+csrf_config : String -> String -> Result CsrfConfigError CsrfConfig
+let csrf_config raw_header raw_cookie =
+  let header = String.trim raw_header
+  let cookie = String.trim raw_cookie
+  if not (is_valid_http_token header) then
+    Err InvalidHeaderName
+  else if is_valid_http_token cookie then
+    Ok (CsrfConfig { header_name = String.to_lower header; cookie_name = cookie })
+  else
+    Err InvalidCookieName
+
+/// Extracts the normalized lowercase HTTP header name from a `CsrfConfig`.
+config_header_name : CsrfConfig -> String
+let config_header_name (CsrfConfig inner) = inner.header_name
+
+/// Extracts the cookie name from a `CsrfConfig`.
+config_cookie_name : CsrfConfig -> String
+let config_cookie_name (CsrfConfig inner) = inner.cookie_name
