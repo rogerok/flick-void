@@ -11,11 +11,14 @@ import Ref
 import Test exposing (expect, to)
 import Void.Auth as Auth exposing (AuthError(..), Viewer(..))
 import Void.Auth.Session as Session exposing (
+  ClaimsError(..),
+  ExpiresAt,
+  ExpiryError(..),
   IssueError(..),
   SessionError(..),
   SessionKey,
   StoredSession,
-  TokenClaims(..),
+  TokenClaims,
   TokenCodec,
   TokenVersion,
   TokenVersionError(..),
@@ -29,11 +32,21 @@ type AuthMethod = BearerSession
 int_subject : Session.SubjectCodec Int
 let int_subject = { encode = Int.to_string; decode = Int.parse }
 
+blank_subject : Session.SubjectCodec Int
+let blank_subject = { encode = fun _ -> "   "; decode = Int.parse }
+
 with_ttl : Float -> (Ttl ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
 let with_ttl seconds run =
   match Session.ttl_seconds seconds with
   | Ok valid -> run valid
   | Err err -> Test.check (Test.is_true "expected valid test TTL, got \{show err}" false)
+
+with_expiry :
+  Float -> (ExpiresAt ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_expiry seconds run =
+  match Session.parse_expires_at seconds with
+  | Ok valid -> run valid
+  | Err err -> Test.check (Test.is_true "expected valid ExpiresAt, got \{show err}" false)
 
 /// Pure in-memory `TokenCodec` recording signed claims by sequential fake tokens,
 /// with deterministic tampering and malformed token simulation (zero JWT dependency).
@@ -128,29 +141,24 @@ let check_stored_lifecycle ttl =
 
     let raw_a = Redacted.reveal (Session.session_handle_redacted handle_a)
     let raw_b = Redacted.reveal (Session.session_handle_redacted handle_b)
-    // 32 deterministic bytes (all 0x01) -> 43-char canonical base64url.
     expect raw_a |> to.equal (Bytes.to_base64url (repeat_byte 1 32))
     expect (String.length raw_a) |> to.equal 43
 
-    // Store holds ONLY SHA-256 digests, never raw handles.
     let keys = mem.stored_keys ()
     expect (List.length keys) |> to.equal 2
     expect (List.any (== raw_a) keys) |> to.equal false
     expect (List.any (== raw_b) keys) |> to.equal false
     expect_sha256_present raw_a keys
 
-    // Both handles verify before expiry via `verify` (Redacted String) and `verify_handle`.
     expect (strat.verify 1100.0 (Session.session_handle_redacted handle_a)) |> to.equal (Ok 55)
     expect (strat.verify_handle 1100.0 handle_b) |> to.equal (Ok 55)
 
-    // Selective revocation rejects handle_a with Revoked while handle_b stays valid.
     expect (strat.revoke handle_a) |> to.equal (Ok ())
     expect (strat.verify_handle 1100.0 handle_a) |> to.equal (Err Revoked)
     expect (strat.verify 1100.0 (Session.session_handle_redacted handle_a))
     |> to.equal (Err Revoked)
     expect (strat.verify_handle 1100.0 handle_b) |> to.equal (Ok 55)
 
-    // Expiry rejects handle_b at and after expires_at.
     expect (strat.verify_handle 1300.0 handle_b) |> to.equal (Err Expired)
     expect (strat.verify 1301.0 (Session.session_handle_redacted handle_b))
     |> to.equal (Err Expired)
@@ -167,6 +175,44 @@ suite "Void.Auth.Session SESS06 config & value parsers" {
     match Session.ttl_seconds 3600.0 with
     | Ok ttl -> expect (Session.ttl_value ttl) |> to.equal 3600.0
     | Err err -> Test.check (Test.is_true "expected Ok Ttl, got \{show err}" false)
+  }
+
+  test "ExpiresAt rejects NaN and Infinity and preserves finite Unix seconds" {
+    expect (Session.parse_expires_at Float.nan) |> to.equal (Err NonFiniteExpiry)
+    expect (Session.parse_expires_at Float.infinity) |> to.equal (Err NonFiniteExpiry)
+    expect (Session.parse_expires_at (0.0 - Float.infinity)) |> to.equal (Err NonFiniteExpiry)
+
+    match Session.parse_expires_at 2000.0 with
+    | Ok exp -> expect (Session.expires_at_seconds exp) |> to.equal 2000.0
+    | Err err -> Test.check (Test.is_true "expected Ok ExpiresAt, got \{show err}" false)
+  }
+
+  test "TokenClaims constructors reject blank subject and fold_claims projects both variants" {
+    with_expiry 2000.0 (fun exp ->
+      expect (Session.stateless_claims "" exp) |> to.equal (Err BlankSubject)
+      expect (Session.stateless_claims "   \t" exp) |> to.equal (Err BlankSubject)
+      expect (Session.versioned_claims "" exp Session.initial_version) |> to.equal (Err BlankSubject)
+
+      match Session.stateless_claims "42" exp with
+      | Ok claims ->
+        let tag =
+          Session.fold_claims
+            (fun sub e -> "s:\{sub}:\{show (Session.expires_at_seconds e)}")
+            (fun _ _ _ -> "v")
+            claims
+        expect tag |> to.equal "s:42:2000"
+      | Err err -> Test.check (Test.is_true "expected Ok stateless claims, got \{show err}" false)
+
+      match Session.versioned_claims "42" exp Session.initial_version with
+      | Ok claims ->
+        let tag =
+          Session.fold_claims
+            (fun _ _ -> "s")
+            (fun sub _ v -> "v:\{sub}:\{show (Session.token_version_value v)}")
+            claims
+        expect tag |> to.equal "v:42:1"
+      | Err err -> Test.check (Test.is_true "expected Ok versioned claims, got \{show err}" false)
+    )
   }
 
   test "TokenVersion starts at 1, advances monotonically, and rejects non-positive ints" {
@@ -196,29 +242,38 @@ suite "Void.Auth.Session SESS01 stateless strategy" {
     )
   }
 
-  test "SESS01: rejects tampered, malformed, undecodable sub, NaN timestamp, and versioned claims" {
+  test "SESS01: rejects tampered, malformed, undecodable sub, NaN timestamp, blank sub, and versioned claims" {
     with_ttl 60.0 (fun ttl ->
-      let fake = make_fake_codec ()
-      let strat = Session.stateless { codec = fake.codec; ttl = ttl; subject = int_subject }
+      with_expiry 2000.0 (fun exp ->
+        let fake = make_fake_codec ()
+        let strat = Session.stateless { codec = fake.codec; ttl = ttl; subject = int_subject }
+        let blank_strat = Session.stateless { codec = fake.codec; ttl = ttl; subject = blank_subject }
 
-      expect (strat.verify 1000.0 (Redacted.make "tampered:abc")) |> to.equal (Err Tampered)
-      expect (strat.verify 1000.0 (Redacted.make "unknown-garbage")) |> to.equal (Err Malformed)
+        expect (strat.verify 1000.0 (Redacted.make "tampered:abc")) |> to.equal (Err Tampered)
+        expect (strat.verify 1000.0 (Redacted.make "unknown-garbage")) |> to.equal (Err Malformed)
 
-      fake.inject_claims "bad-sub" (StatelessClaims { sub = "not-an-int"; exp = 2000.0 })
-      expect (strat.verify 1000.0 (Redacted.make "bad-sub")) |> to.equal (Err Malformed)
+        match Session.stateless_claims "not-an-int" exp with
+        | Ok bad_sub ->
+          fake.inject_claims "bad-sub" bad_sub
+          expect (strat.verify 1000.0 (Redacted.make "bad-sub")) |> to.equal (Err Malformed)
+        | Err err -> Test.check (Test.is_true "expected Ok bad_sub claims, got \{show err}" false)
 
-      fake.inject_claims "nan-exp" (StatelessClaims { sub = "42"; exp = Float.nan })
-      expect (strat.verify 1000.0 (Redacted.make "nan-exp")) |> to.equal (Err Malformed)
+        match Session.versioned_claims "42" exp Session.initial_version with
+        | Ok ver_claims ->
+          fake.inject_claims "versioned-tok" ver_claims
+          expect (strat.verify 1000.0 (Redacted.make "versioned-tok")) |> to.equal (Err Malformed)
+        | Err err -> Test.check (Test.is_true "expected Ok ver_claims, got \{show err}" false)
 
-      fake.inject_claims "versioned-tok" (
-        VersionedClaims { sub = "42"; exp = 2000.0; ver = Session.initial_version }
+        match strat.issue Float.nan 42 with
+        | Err NonFiniteTimestamp -> expect true |> to.be_true
+        | _ -> Test.check (Test.is_true "expected NonFiniteTimestamp for NaN timestamp" false)
+
+        match blank_strat.issue 1000.0 42 with
+        | Err InvalidSubject -> expect true |> to.be_true
+        | _ -> Test.check (Test.is_true "expected InvalidSubject for blank encoded sub" false)
+
+        expect (strat.verify Float.nan (Redacted.make "tok-1")) |> to.equal (Err Malformed)
       )
-      expect (strat.verify 1000.0 (Redacted.make "versioned-tok")) |> to.equal (Err Malformed)
-
-      match strat.issue Float.nan 42 with
-      | Err NonFiniteTimestamp -> expect true |> to.be_true
-      | _ -> Test.check (Test.is_true "expected NonFiniteTimestamp for NaN timestamp" false)
-      expect (strat.verify Float.nan (Redacted.make "tok-1")) |> to.equal (Err Malformed)
     )
   }
 
@@ -278,27 +333,32 @@ suite "Void.Auth.Session SESS02 versioned strategy (mass revocation)" {
 
   test "SESS02: rejects stateless token (missing ver) with Malformed and checks expiry before version lookup" {
     with_ttl 60.0 (fun ttl ->
-      let fake = make_fake_codec ()
-      let lookups = Ref.make 0
-      let strat =
-        Session.versioned {
-          codec = fake.codec
-          ttl = ttl
-          subject = int_subject
-          current_version = fun _ ->
-            Ref.update lookups (+ 1)
-            Some Session.initial_version
-        }
+      with_expiry 2000.0 (fun exp ->
+        let fake = make_fake_codec ()
+        let lookups = Ref.make 0
+        let strat =
+          Session.versioned {
+            codec = fake.codec
+            ttl = ttl
+            subject = int_subject
+            current_version = fun _ ->
+              Ref.update lookups (+ 1)
+              Some Session.initial_version
+          }
 
-      fake.inject_claims "stateless-only" (StatelessClaims { sub = "9"; exp = 2000.0 })
-      expect (strat.verify 1000.0 (Redacted.make "stateless-only")) |> to.equal (Err Malformed)
-      expect (Ref.get lookups) |> to.equal 0
+        match Session.stateless_claims "9" exp with
+        | Ok st_claims ->
+          fake.inject_claims "stateless-only" st_claims
+          expect (strat.verify 1000.0 (Redacted.make "stateless-only")) |> to.equal (Err Malformed)
+          expect (Ref.get lookups) |> to.equal 0
+        | Err err -> Test.check (Test.is_true "expected Ok st_claims, got \{show err}" false)
 
-      match strat.issue 1000.0 9 Session.initial_version with
-      | Ok tok ->
-        expect (strat.verify 1060.0 tok) |> to.equal (Err Expired)
-        expect (Ref.get lookups) |> to.equal 0
-      | Err err -> Test.check (Test.is_true "expected Ok tok, got \{show err}" false)
+        match strat.issue 1000.0 9 Session.initial_version with
+        | Ok tok ->
+          expect (strat.verify 1060.0 tok) |> to.equal (Err Expired)
+          expect (Ref.get lookups) |> to.equal 0
+        | Err err -> Test.check (Test.is_true "expected Ok tok, got \{show err}" false)
+      )
     )
   }
 }

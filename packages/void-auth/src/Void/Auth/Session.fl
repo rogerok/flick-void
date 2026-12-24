@@ -3,18 +3,22 @@
 ///
 /// Keeps `packages/void-auth` strictly `std`-only (zero JWT, HTTP, DB, or `foreign`
 /// dependencies): signed token serialization goes through an injected `TokenCodec`
-/// port, stored sessions go through an injected `SessionStore` port holding only
-/// SHA-256 `SessionKey` digests, and wall-clock time is passed explicitly as `now`.
+/// port over opaque `TokenClaims`, stored sessions go through an injected `SessionStore`
+/// port holding SHA-256 `SessionKey` digests and opaque `ExpiresAt` timestamps, and
+/// wall-clock time is passed explicitly as `now`.
 module Void.Auth.Session exposing (
   SessionError(..),
   TtlError(..),
+  ExpiryError(..),
+  ClaimsError(..),
   TokenVersionError(..),
   IssueError(..),
   Ttl,
+  ExpiresAt,
   TokenVersion,
   SessionHandle,
   SessionKey,
-  TokenClaims(..),
+  TokenClaims,
   SubjectCodec,
   TokenCodec,
   StatelessConfig,
@@ -27,10 +31,15 @@ module Void.Auth.Session exposing (
   StoredStrategy,
   ttl_seconds,
   ttl_value,
+  parse_expires_at,
+  expires_at_seconds,
   initial_version,
   next_version,
   parse_token_version,
   token_version_value,
+  stateless_claims,
+  versioned_claims,
+  fold_claims,
   parse_session_handle,
   session_handle_redacted,
   session_handle_equivalent,
@@ -55,16 +64,28 @@ type SessionError = Malformed | Tampered | Expired | Revoked | Superseded
 type TtlError = NonPositiveTtl
   deriving Eq, Show
 
+/// Failure when parsing an expiration timestamp from a non-finite float.
+type ExpiryError = NonFiniteExpiry
+  deriving Eq, Show
+
+/// Failure when constructing validated `TokenClaims`.
+type ClaimsError = BlankSubject
+  deriving Eq, Show
+
 /// Failure when parsing a `TokenVersion` from a non-positive integer.
 type TokenVersionError = InvalidTokenVersion
   deriving Eq, Show
 
 /// Failure when issuing a session token or stored session handle.
-type IssueError = NonFiniteTimestamp | InvalidEntropy | CryptoFailure
+type IssueError = NonFiniteTimestamp | InvalidSubject | InvalidEntropy | CryptoFailure
   deriving Eq, Show
 
 /// Opaque strictly positive finite duration in seconds for session lifetimes.
 opaque unboxed type Ttl = Ttl Float
+  deriving Eq, Ord, Show
+
+/// Opaque finite Unix-seconds timestamp representing a validated session expiration time (`VOID-06`).
+opaque unboxed type ExpiresAt = ExpiresAt Float
   deriving Eq, Ord, Show
 
 /// Opaque monotonic subject token version enabling mass revocation (№25).
@@ -83,12 +104,13 @@ instance Show SessionHandle =
 opaque unboxed type SessionKey = SessionKey String
   deriving Eq, Show
 
-/// Wire-level claims exchanged with a `TokenCodec`.
-/// Separating `StatelessClaims` and `VersionedClaims` prevents versioned tokens
-/// from bypassing revocation under a stateless verifier (`SESS01`, `SESS02`).
-type TokenClaims =
-  | StatelessClaims { sub : String; exp : Float }
-  | VersionedClaims { sub : String; exp : Float; ver : TokenVersion }
+/// Opaque validated wire-level claims exchanged with a `TokenCodec` (`VOID-03`).
+/// Constructible only through `stateless_claims` / `versioned_claims`, ensuring
+/// non-blank `sub`, finite `ExpiresAt`, and explicit separation between stateless
+/// and versioned claim formats (`SESS01`, `SESS02`).
+opaque type TokenClaims =
+  | StatelessClaims { sub : String; exp : ExpiresAt }
+  | VersionedClaims { sub : String; exp : ExpiresAt; ver : TokenVersion }
   deriving Eq, Show
 
 /// Bijective subject string encoding used inside signed token `sub` claims.
@@ -133,7 +155,7 @@ type alias VersionedStrategy subject r = {
 /// Non-secret session record persisted in a `SessionStore` under a `SessionKey`.
 type alias StoredSession subject = {
   subject : subject
-  expires_at : Float
+  expires_at : ExpiresAt
 }
 
 /// Persistence port for server-stored selectively revocable sessions (№25).
@@ -170,6 +192,15 @@ let ttl_seconds seconds =
 ttl_value : Ttl -> Float
 let ttl_value (Ttl seconds) = seconds
 
+/// Parses a finite Unix-seconds expiration timestamp into an `ExpiresAt`.
+parse_expires_at : Float -> Result ExpiryError ExpiresAt
+let parse_expires_at seconds =
+  if Float.is_finite seconds then Ok (ExpiresAt seconds) else Err NonFiniteExpiry
+
+/// Extracts the finite Unix-seconds expiration timestamp from an `ExpiresAt`.
+expires_at_seconds : ExpiresAt -> Float
+let expires_at_seconds (ExpiresAt seconds) = seconds
+
 /// Initial monotonic `TokenVersion` (`1`) assigned to a newly created subject.
 initial_version : TokenVersion
 let initial_version = TokenVersion 1
@@ -185,6 +216,31 @@ let parse_token_version n = if n >= 1 then Ok (TokenVersion n) else Err InvalidT
 /// Extracts the positive integer representation of a `TokenVersion`.
 token_version_value : TokenVersion -> Int
 let token_version_value (TokenVersion n) = n
+
+/// Constructs validated stateless `TokenClaims` requiring a non-blank `sub` and finite `ExpiresAt`.
+stateless_claims : String -> ExpiresAt -> Result ClaimsError TokenClaims
+let stateless_claims sub exp =
+  if String.trim sub == "" then Err BlankSubject else Ok (StatelessClaims { sub = sub; exp = exp })
+
+/// Constructs validated versioned `TokenClaims` requiring a non-blank `sub`, finite `ExpiresAt`,
+/// and a `TokenVersion`.
+versioned_claims : String -> ExpiresAt -> TokenVersion -> Result ClaimsError TokenClaims
+let versioned_claims sub exp ver =
+  if String.trim sub == "" then
+    Err BlankSubject
+  else
+    Ok (VersionedClaims { sub = sub; exp = exp; ver = ver })
+
+/// Eliminator projecting opaque `TokenClaims` for `TokenCodec` wire encoders (`VOID-03`).
+fold_claims :
+  (String -> ExpiresAt ->{r} a) ->
+  (String -> ExpiresAt -> TokenVersion ->{r} a) ->
+  TokenClaims ->{r}
+  a
+let fold_claims on_stateless on_versioned claims =
+  match claims with
+  | StatelessClaims body -> on_stateless body.sub body.exp
+  | VersionedClaims body -> on_versioned body.sub body.exp body.ver
 
 /// Validates and wraps a canonical unpadded 32-byte base64url handle from a redacted credential.
 parse_session_handle : Redacted String ->{} Result SessionError SessionHandle
@@ -230,31 +286,32 @@ let system_random_bytes count =
   try Ok (Crypto.random_bytes count) with
   | Crypto.CryptoError _ -> Err CryptoFailure
 
-compute_expiry : Float -> Ttl ->{} Result IssueError Float
+compute_expiry : Float -> Ttl -> Result IssueError ExpiresAt
 let compute_expiry now ttl =
   if not (Float.is_finite now) then
     Err NonFiniteTimestamp
   else
-    let exp = now + ttl_value ttl
-    if Float.is_finite exp then Ok exp else Err NonFiniteTimestamp
+    match parse_expires_at (now + ttl_value ttl) with
+    | Ok exp -> Ok exp
+    | Err NonFiniteExpiry -> Err NonFiniteTimestamp
 
-check_expiry : Float -> Float ->{} Result SessionError Unit
+check_expiry : Float -> ExpiresAt -> Result SessionError Unit
 let check_expiry now exp =
-  if not (Float.is_finite now) || not (Float.is_finite exp) then
+  if not (Float.is_finite now) then
     Err Malformed
-  else if now >= exp then
+  else if now >= expires_at_seconds exp then
     Err Expired
   else
     Ok ()
 
-decode_subject : SubjectCodec subject -> String ->{} Result SessionError subject
+decode_subject : SubjectCodec subject -> String -> Result SessionError subject
 let decode_subject codec raw_sub =
   match codec.decode raw_sub with
   | Some found -> Ok found
   | None -> Err Malformed
 
 verify_stateless_claims :
-  StatelessConfig subject r -> Float -> TokenClaims ->{} Result SessionError subject
+  StatelessConfig subject r -> Float -> TokenClaims -> Result SessionError subject
 let verify_stateless_claims config now claims =
   match claims with
   | VersionedClaims _ -> Err Malformed
@@ -269,7 +326,10 @@ let stateless config =
   let issue now subj =
     match compute_expiry now config.ttl with
     | Err err -> Err err
-    | Ok exp -> config.codec.sign (StatelessClaims { sub = config.subject.encode subj; exp = exp })
+    | Ok exp ->
+      match stateless_claims (config.subject.encode subj) exp with
+      | Err BlankSubject -> Err InvalidSubject
+      | Ok claims -> config.codec.sign claims
   let verify now raw_token =
     if not (Float.is_finite now) then
       Err Malformed
@@ -306,7 +366,9 @@ let versioned config =
     match compute_expiry now config.ttl with
     | Err err -> Err err
     | Ok exp ->
-      config.codec.sign (VersionedClaims { sub = config.subject.encode subj; exp = exp; ver = ver })
+      match versioned_claims (config.subject.encode subj) exp ver with
+      | Err BlankSubject -> Err InvalidSubject
+      | Ok claims -> config.codec.sign claims
   let verify now raw_token =
     if not (Float.is_finite now) then
       Err Malformed

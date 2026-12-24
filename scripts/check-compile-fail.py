@@ -104,6 +104,20 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `Ttl`, found `Int`",
     ),
+    CompileFailCase(
+        name="sess07-raw-float-expires-at",
+        project_dir="tests/compile-fail/sess07-raw-float-expires-at",
+        expected_path="tests/compile-fail/sess07-raw-float-expires-at/src/Sess07RawFloatExpiresAt.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `ExpiresAt`, found `Float`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-record-token-claims",
+        project_dir="tests/compile-fail/sess07-raw-record-token-claims",
+        expected_path="tests/compile-fail/sess07-raw-record-token-claims/src/Sess07RawRecordTokenClaims.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `TokenClaims`, found `RawClaims`",
+    ),
 )
 
 FORBIDDEN_PREFIXES: tuple[str, ...] = ("FLICK-R", "FLICK-S", "FLICK-P")
