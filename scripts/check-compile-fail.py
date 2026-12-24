@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify negative compile-fail fixtures (T12, P05, A09) against Flick 0.4.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07) against Flick 0.4.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;
@@ -75,6 +75,48 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/a09-unverified-subject-identity/src/A09UnverifiedSubjectIdentity.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Identity AuthMethod Account`, found `Account`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-string-session-handle",
+        project_dir="tests/compile-fail/sess07-raw-string-session-handle",
+        expected_path="tests/compile-fail/sess07-raw-string-session-handle/src/Sess07RawStringSessionHandle.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `SessionHandle`, found `String`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-int-token-version",
+        project_dir="tests/compile-fail/sess07-raw-int-token-version",
+        expected_path="tests/compile-fail/sess07-raw-int-token-version/src/Sess07RawIntTokenVersion.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `TokenVersion`, found `Int`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-float-ttl",
+        project_dir="tests/compile-fail/sess07-raw-float-ttl",
+        expected_path="tests/compile-fail/sess07-raw-float-ttl/src/Sess07RawFloatTtl.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Ttl`, found `Float`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-int-ttl",
+        project_dir="tests/compile-fail/sess07-raw-int-ttl",
+        expected_path="tests/compile-fail/sess07-raw-int-ttl/src/Sess07RawIntTtl.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Ttl`, found `Int`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-float-expires-at",
+        project_dir="tests/compile-fail/sess07-raw-float-expires-at",
+        expected_path="tests/compile-fail/sess07-raw-float-expires-at/src/Sess07RawFloatExpiresAt.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `ExpiresAt`, found `Float`",
+    ),
+    CompileFailCase(
+        name="sess07-raw-record-token-claims",
+        project_dir="tests/compile-fail/sess07-raw-record-token-claims",
+        expected_path="tests/compile-fail/sess07-raw-record-token-claims/src/Sess07RawRecordTokenClaims.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `TokenClaims`, found `RawClaims`",
     ),
 )
 

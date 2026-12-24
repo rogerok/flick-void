@@ -1,0 +1,256 @@
+/// Unit tests for `Void.Auth.Jwt` (`SESS04`) across Flick VM, Go, and JS.
+module Void.Auth.JwtTest
+
+import Bytes
+import Codec
+import Crypto
+import Host
+import Int
+import Jwt
+import Redacted
+import Ref
+import Test exposing (expect, to)
+import Void.Auth.Jwt as AuthJwt
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Auth.Session as Session exposing (
+  SessionError(..),
+  TokenClaims,
+  TokenVersion,
+  Ttl,
+)
+
+type alias StatelessRawWire = { sub : String; exp : Float }
+  deriving Schema
+
+type alias BadVersionWire = { sub : String; exp : Float; ver : Int }
+  deriving Schema
+
+type alias ExtraFieldWire = { sub : String; exp : Float; extra : String }
+  deriving Schema
+
+stateless_raw_wire : PureCodec Json StatelessRawWire
+let stateless_raw_wire = Codec.json StatelessRawWire.schema
+
+bad_version_wire : PureCodec Json BadVersionWire
+let bad_version_wire = Codec.json BadVersionWire.schema
+
+extra_field_wire : PureCodec Json ExtraFieldWire
+let extra_field_wire = Codec.json ExtraFieldWire.schema
+
+int_subject : Session.SubjectCodec Int
+let int_subject = { encode = Int.to_string; decode = Int.parse }
+
+with_key :
+  String -> (SigningKey ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_key raw run =
+  match Secret.from_redacted_string (Redacted.make raw) with
+  | Ok key -> run key
+  | Err err -> Test.check (Test.is_true "expected valid test key, got \{show err}" false)
+
+with_ttl : Float -> (Ttl ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_ttl seconds run =
+  match Session.ttl_seconds seconds with
+  | Ok ttl -> run ttl
+  | Err err -> Test.check (Test.is_true "expected valid test TTL, got \{show err}" false)
+
+make_stateless_claims : String -> Float -> Result String TokenClaims
+let make_stateless_claims sub exp =
+  match Session.parse_expires_at exp with
+  | Err err -> Err (show err)
+  | Ok valid_exp ->
+    match Session.stateless_claims sub valid_exp with
+    | Ok claims -> Ok claims
+    | Err err -> Err (show err)
+
+make_versioned_claims : String -> Float -> TokenVersion -> Result String TokenClaims
+let make_versioned_claims sub exp ver =
+  match Session.parse_expires_at exp with
+  | Err err -> Err (show err)
+  | Ok valid_exp ->
+    match Session.versioned_claims sub valid_exp ver with
+    | Ok claims -> Ok claims
+    | Err err -> Err (show err)
+
+decode_jwt_segment : Int -> String -> Option String
+let decode_jwt_segment index raw_jwt =
+  match List.get index (String.split "." raw_jwt) with
+  | None -> None
+  | Some part -> Option.bind Bytes.to_string (Bytes.from_base64url part)
+
+tamper_signature : String -> String
+let tamper_signature raw_jwt =
+  match String.split "." raw_jwt with
+  | [header, payload, sig] ->
+    let flipped = if String.starts_with "A" sig then "B" ++ sig else "A" ++ sig
+    "\{header}.\{payload}.\{flipped}"
+  | _ -> raw_jwt
+
+sign_raw_wire :
+  PureCodec Json c -> SigningKey -> c ->{Async, Crypto.Crypto} Result String (Redacted String)
+let sign_raw_wire wire key payload =
+  Secret.with_bytes key (fun secret ->
+    try Ok (Redacted.make (Jwt.sign wire secret payload)) with
+    | Crypto.CryptoError _ -> Err "crypto error"
+    | SchemaError _ -> Err "schema error"
+  )
+
+check_jwt_error_mapping :
+  SigningKey -> SigningKey ->{Async, Crypto.Crypto, Host.Clock; Test.AssertionFailed} Unit
+let check_jwt_error_mapping key_a key_b =
+  let codec_a = AuthJwt.hs256 key_a
+  let codec_b = AuthJwt.hs256 key_b
+  let now = Jwt.now ()
+
+  match make_stateless_claims "7" (now + 300.0) with
+  | Ok live_claims ->
+    match codec_a.sign live_claims with
+    | Ok tok ->
+      expect (codec_b.verify tok) |> to.equal (Err Tampered)
+      let altered = Redacted.make (tamper_signature (Redacted.reveal tok))
+      expect (codec_a.verify altered) |> to.equal (Err Tampered)
+    | Err err -> Test.check (Test.is_true "sign failed: \{show err}" false)
+  | Err msg -> Test.check (Test.is_true msg false)
+
+  match make_stateless_claims "7" (now - 60.0) with
+  | Ok expired_st_claims ->
+    match codec_a.sign expired_st_claims with
+    | Ok expired_st -> expect (codec_a.verify expired_st) |> to.equal (Err Expired)
+    | Err err -> Test.check (Test.is_true "sign failed: \{show err}" false)
+  | Err msg -> Test.check (Test.is_true msg false)
+
+  match make_versioned_claims "7" (now - 60.0) Session.initial_version with
+  | Ok expired_ver_claims ->
+    match codec_a.sign expired_ver_claims with
+    | Ok expired_ver -> expect (codec_a.verify expired_ver) |> to.equal (Err Expired)
+    | Err err -> Test.check (Test.is_true "sign failed: \{show err}" false)
+  | Err msg -> Test.check (Test.is_true msg false)
+
+  expect (codec_a.verify (Redacted.make "")) |> to.equal (Err Malformed)
+  expect (codec_a.verify (Redacted.make "not-a-jwt")) |> to.equal (Err Malformed)
+  expect (codec_a.verify (Redacted.make "a.b.c")) |> to.equal (Err Malformed)
+
+  match sign_raw_wire stateless_raw_wire key_a { sub = "   "; exp = now + 300.0 } with
+  | Ok blank_sub_tok -> expect (codec_a.verify blank_sub_tok) |> to.equal (Err Malformed)
+  | Err msg -> Test.check (Test.is_true msg false)
+
+  match sign_raw_wire bad_version_wire key_a { sub = "7"; exp = now + 300.0; ver = 0 } with
+  | Ok zero_ver_tok -> expect (codec_a.verify zero_ver_tok) |> to.equal (Err Malformed)
+  | Err msg -> Test.check (Test.is_true msg false)
+
+  match sign_raw_wire extra_field_wire key_a { sub = "7"; exp = now + 300.0; extra = "junk" } with
+  | Ok extra_tok -> expect (codec_a.verify extra_tok) |> to.equal (Err Malformed)
+  | Err msg -> Test.check (Test.is_true msg false)
+
+suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
+  test "SESS04: round-trips stateless TokenClaims and emits exact {sub, exp} HS256 JWT without ver" {
+    with_key "jwt-stateless-secret-key" (fun key ->
+      provide Crypto.system {
+        let codec = AuthJwt.hs256 key
+        let exp = Jwt.now () + 300.0
+        match make_stateless_claims "42" exp with
+        | Err msg -> Test.check (Test.is_true msg false)
+        | Ok expected ->
+          match codec.sign expected with
+          | Ok token ->
+            expect (show token) |> to.equal "<redacted>"
+            let raw = Redacted.reveal token
+            expect (List.length (String.split "." raw)) |> to.equal 3
+            expect (decode_jwt_segment 0 raw)
+              |> to.equal (Some "{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+            match decode_jwt_segment 1 raw with
+            | Some payload_json ->
+              expect (String.contains "\"sub\":\"42\"" payload_json) |> to.be_true
+              expect (String.contains "\"ver\"" payload_json) |> to.equal false
+            | None -> Test.check (Test.is_true "expected decodable JWT payload segment" false)
+            expect (codec.verify token) |> to.equal (Ok expected)
+          | Err err -> Test.check (Test.is_true "expected Ok signed token, got \{show err}" false)
+      }
+    )
+  }
+
+  test "SESS04: round-trips versioned TokenClaims and emits {sub, exp, ver} payload" {
+    with_key "jwt-versioned-secret-key" (fun key ->
+      provide Crypto.system {
+        let codec = AuthJwt.hs256 key
+        let exp = Jwt.now () + 300.0
+        let v2 = Session.next_version Session.initial_version
+        match make_versioned_claims "99" exp v2 with
+        | Err msg -> Test.check (Test.is_true msg false)
+        | Ok expected ->
+          match codec.sign expected with
+          | Ok token ->
+            expect (show token) |> to.equal "<redacted>"
+            match decode_jwt_segment 1 (Redacted.reveal token) with
+            | Some payload_json ->
+              expect (String.contains "\"sub\":\"99\"" payload_json) |> to.be_true
+              expect (String.contains "\"ver\":2" payload_json) |> to.be_true
+            | None -> Test.check (Test.is_true "expected decodable JWT payload segment" false)
+            expect (codec.verify token) |> to.equal (Ok expected)
+          | Err err -> Test.check (Test.is_true "expected Ok versioned token, got \{show err}" false)
+      }
+    )
+  }
+
+  test "SESS04: maps BadSignature, Expired, and Malformed across stateless and versioned tokens" {
+    with_key "jwt-key-one" (fun key_a ->
+      with_key "jwt-key-two" (fun key_b ->
+        provide Crypto.system { check_jwt_error_mapping key_a key_b }
+      )
+    )
+  }
+
+  test "SESS04: composes with Session.stateless and Session.versioned enforcing format separation" {
+    with_key "jwt-integration-secret" (fun key ->
+      with_ttl 300.0 (fun ttl ->
+        provide Crypto.system {
+          let codec = AuthJwt.hs256 key
+          let now = Jwt.now ()
+          let active_ver : Ref (Option TokenVersion) = Ref.make (Some Session.initial_version)
+
+          let stateless_strat = Session.stateless { codec = codec; ttl = ttl; subject = int_subject }
+          let versioned_strat =
+            Session.versioned {
+              codec = codec
+              ttl = ttl
+              subject = int_subject
+              current_version = (if _ == 11 then Ref.get active_ver else None)
+            }
+
+          match
+            (
+              stateless_strat.issue now 11,
+              versioned_strat.issue now 11 Session.initial_version,
+            )
+          with
+          | (Ok st_tok, Ok ver_tok) ->
+            expect (stateless_strat.verify now st_tok) |> to.equal (Ok 11)
+            expect (versioned_strat.verify now ver_tok) |> to.equal (Ok 11)
+
+            expect (stateless_strat.verify now ver_tok) |> to.equal (Err Malformed)
+            expect (versioned_strat.verify now st_tok) |> to.equal (Err Malformed)
+
+            Ref.set active_ver (Some (Session.next_version Session.initial_version))
+            expect (versioned_strat.verify now ver_tok) |> to.equal (Err Superseded)
+
+            Ref.set active_ver None
+            expect (versioned_strat.verify now ver_tok) |> to.equal (Err Revoked)
+          | _ -> Test.check (Test.is_true "expected both HS256 tokens to issue" false)
+        }
+      )
+    )
+  }
+
+  test "SESS04: rejects alg=none unsigned header tokens as Malformed" {
+    with_key "jwt-alg-none-secret" (fun key ->
+      provide Crypto.system {
+        let codec = AuthJwt.hs256 key
+        let header = Bytes.to_base64url (Bytes.from_string "{\"alg\":\"none\",\"typ\":\"JWT\"}")
+        let payload =
+          Bytes.to_base64url (Bytes.from_string "{\"sub\":\"7\",\"exp\":9999999999}")
+        expect (codec.verify (Redacted.make "\{header}.\{payload}.")) |> to.equal (Err Malformed)
+        expect (codec.verify (Redacted.make "\{header}.\{payload}.fake-sig"))
+          |> to.equal (Err Malformed)
+      }
+    )
+  }
+}

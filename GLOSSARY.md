@@ -98,6 +98,26 @@ _Avoid_: Raw user, session payload, unchecked account
 The typed request caller context distinguishing an anonymous guest from an authenticated identity across optional and required operations.
 _Avoid_: Nullable session, current user flag, anonymous struct
 
+**Session Strategy**:
+An explicit choice of how issued sessions are represented and revoked — bounded-TTL stateless token, versioned token for mass revocation, or server-stored handle for selective revocation — with no hidden global default.
+_Avoid_: Default token, global session mode, auth preset
+
+**Token Version**:
+A monotonically increasing per-subject marker embedded in versioned tokens and compared against the subject's current version so advancing it immediately supersedes all previously issued tokens.
+_Avoid_: Draft revision, read version, row version
+
+**Session Handle**:
+An opaque, redacted bearer credential representing a server-stored session whose raw value never enters logs or persistence layers.
+_Avoid_: Session string, raw cookie value, session key
+
+**Session Key**:
+The non-secret cryptographic digest of a session handle used to index and selectively revoke stored sessions without persisting replayable credentials.
+_Avoid_: Session handle, raw token, secret key
+
+**Auth Scheme**:
+An explicit HTTP `Authorization` scheme (such as `Token` or `Bearer`) matched case-insensitively against an application's non-empty allow-list before credential verification.
+_Avoid_: Header prefix, raw auth string
+
 ## Authorization
 
 **Policy**:
