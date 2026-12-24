@@ -1,0 +1,140 @@
+/// Pure unit tests for `Void.Security.Csrf` (SEC01, SEC04)
+/// running on Flick VM, Go, and JS.
+module Void.Security.CsrfTest
+
+import Bytes
+import Crypto
+import Redacted
+import Test exposing (expect, to)
+import Void.Security exposing (RequestMethod(..), SecurityDecision(..), SecurityRejection(..))
+import Void.Security.Csrf as Csrf exposing (
+  CsrfConfigError(..),
+  CsrfGenerateError(..),
+  CsrfTokenError(..),
+)
+
+sample_entropy_32 : List Int
+let sample_entropy_32 = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+  28, 29, 30, 31, 32,
+]
+
+suite "Void.Security.Csrf SEC04 opaque token parsing, redaction, and comparison" {
+  test "SEC04: rejects empty, whitespace-only, control-char, and cookie-delimiter inputs" {
+    expect (Result.is_err (Csrf.parse_token_string "")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "   \t\n")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "has space")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "line\r\nbreak")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "semi;colon")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "quote\"tok")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "comma,tok")) |> to.be_true
+    expect (Result.is_err (Csrf.parse_token_string "back\\slash")) |> to.be_true
+
+    match Csrf.parse_token (Redacted.make "  ") with
+    | Err EmptyCsrfToken -> expect true |> to.be_true
+    | _ -> Test.check (Test.is_true "expected EmptyCsrfToken" false)
+
+    match Csrf.parse_token (Redacted.make "bad token") with
+    | Err InvalidCsrfTokenFormat -> expect true |> to.be_true
+    | _ -> Test.check (Test.is_true "expected InvalidCsrfTokenFormat" false)
+  }
+
+  test "SEC04: Show masks CsrfToken as <redacted> and never leaks raw token" {
+    let secret = "super-secret-csrf-token-value-12345"
+    match Csrf.parse_token (Redacted.make secret) with
+    | Err err -> Test.check (Test.is_true "expected Ok CsrfToken, got \{show err}" false)
+    | Ok token ->
+      expect (show token) |> to.equal "<redacted>"
+      expect (String.contains "super-secret" (show token)) |> to.equal false
+      expect (Csrf.with_token token (== secret)) |> to.be_true
+      expect (show (Csrf.to_redacted token)) |> to.equal "<redacted>"
+  }
+
+  test "SEC04: constant-time equivalent and verify_token accept exact match and reject mismatch or missing" {
+    match
+      (
+        Csrf.parse_token_string "token-alpha-0123456789",
+        Csrf.parse_token_string "token-alpha-0123456789",
+        Csrf.parse_token_string "token-alpha-0123456788",
+        Csrf.parse_token_string "token-alpha-longer-value",
+      )
+    with
+    | (Ok t1, Ok t2, Ok same_len_diff, Ok diff_len) ->
+      expect (Csrf.equivalent t1 t2) |> to.be_true
+      expect (Csrf.equivalent t1 same_len_diff) |> to.equal false
+      expect (Csrf.equivalent t1 diff_len) |> to.equal false
+      expect (Csrf.verify_token t1 (Some t2)) |> to.equal Allowed
+      expect (Csrf.verify_token t1 (Some same_len_diff)) |> to.equal (Rejected InvalidCsrfToken)
+      expect (Csrf.verify_token t1 (Some diff_len)) |> to.equal (Rejected InvalidCsrfToken)
+      expect (Csrf.verify_token t1 None) |> to.equal (Rejected InvalidCsrfToken)
+      expect (Csrf.verify_submitted_raw t1 (Some (Redacted.make "token-alpha-0123456789")))
+        |> to.equal Allowed
+      expect (Csrf.verify_submitted_raw t1 (Some (Redacted.make "   ")))
+        |> to.equal (Rejected InvalidCsrfToken)
+      expect (Csrf.verify_submitted_raw t1 None) |> to.equal (Rejected InvalidCsrfToken)
+    | _ -> Test.check (Test.is_true "expected valid tokens to parse" false)
+  }
+
+  test "SEC01 & SEC04: evaluate_csrf allows safe methods and enforces matching tokens on unsafe methods" {
+    match
+      (Csrf.parse_token_string "csrf-valid-token", Csrf.parse_token_string "csrf-other-token")
+    with
+    | (Ok expected, Ok wrong) ->
+      expect (Csrf.evaluate_csrf Get None None) |> to.equal Allowed
+      expect (Csrf.evaluate_csrf Head (Some expected) None) |> to.equal Allowed
+      expect (Csrf.evaluate_csrf Options (Some expected) (Some wrong)) |> to.equal Allowed
+      expect (Csrf.evaluate_csrf Post (Some expected) (Some expected)) |> to.equal Allowed
+      expect (Csrf.evaluate_csrf Put (Some expected) None) |> to.equal (Rejected InvalidCsrfToken)
+      expect (Csrf.evaluate_csrf Patch None (Some expected))
+        |> to.equal (Rejected InvalidCsrfToken)
+      expect (Csrf.evaluate_csrf Delete (Some expected) (Some wrong))
+        |> to.equal (Rejected InvalidCsrfToken)
+    | _ -> Test.check (Test.is_true "expected valid tokens to parse" false)
+  }
+
+  test "generate_token_with builds a 32-byte base64url CsrfToken and rejects bad entropy" {
+    let expected_b64url = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+    match Csrf.generate_token_with (fun _n -> Ok sample_entropy_32) with
+    | Err err -> Test.check (Test.is_true "expected generated token, got \{show err}" false)
+    | Ok token ->
+      expect (show token) |> to.equal "<redacted>"
+      expect (Csrf.with_token token String.length) |> to.equal 43
+      expect (Csrf.with_token token (== expected_b64url)) |> to.be_true
+      expect (Csrf.with_token token Bytes.from_base64url) |> to.equal (Some sample_entropy_32)
+
+    expect (Result.is_err (Csrf.generate_token_with (fun _n -> Ok [1, 2, 3]))) |> to.be_true
+    expect (Result.is_err (Csrf.generate_token_with (fun _n -> Ok (List.map (+ 256) sample_entropy_32))))
+      |> to.be_true
+    expect (Result.is_err (Csrf.generate_token_with (fun _n -> Err CryptoFailure))) |> to.be_true
+
+    let generated =
+      provide Crypto.system {
+        (Csrf.generate_token (), Csrf.generate_token ())
+      }
+    match generated with
+    | (Ok first, Ok second) ->
+      expect (show first) |> to.equal "<redacted>"
+      expect (Csrf.with_token first String.length) |> to.equal 43
+      expect (Csrf.with_token first (fun raw -> not (String.contains "+" raw || String.contains "/" raw || String.contains "=" raw)))
+        |> to.be_true
+      expect (Csrf.with_token first (fun raw -> Option.map List.length (Bytes.from_base64url raw)))
+        |> to.equal (Some 32)
+      expect (Csrf.equivalent first second) |> to.equal false
+    | _ -> Test.check (Test.is_true "expected Crypto.system Csrf.generate_token to succeed" false)
+  }
+
+  test "CsrfConfig validates header and cookie names and exposes canonical defaults" {
+    expect (Csrf.config_header_name Csrf.default_config) |> to.equal "x-csrf-token"
+    expect (Csrf.config_cookie_name Csrf.default_config) |> to.equal "csrf_token"
+    expect (Csrf.csrf_config "" "csrf_token") |> to.equal (Err InvalidHeaderName)
+    expect (Csrf.csrf_config "bad header" "csrf_token") |> to.equal (Err InvalidHeaderName)
+    expect (Csrf.csrf_config "X-XSRF-Token" "") |> to.equal (Err InvalidCookieName)
+    expect (Csrf.csrf_config "X-XSRF-Token" "bad;cookie") |> to.equal (Err InvalidCookieName)
+
+    match Csrf.csrf_config "X-XSRF-Token" "__Host-csrf" with
+    | Ok cfg ->
+      expect (Csrf.config_header_name cfg) |> to.equal "x-xsrf-token"
+      expect (Csrf.config_cookie_name cfg) |> to.equal "__Host-csrf"
+    | Err err -> Test.check (Test.is_true "expected valid CsrfConfig, got \{show err}" false)
+  }
+}

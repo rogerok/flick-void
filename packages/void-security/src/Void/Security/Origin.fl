@@ -1,0 +1,444 @@
+/// Pure Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` write-request
+/// evaluation, strictly `std`-only and portable across VM, Go, and JS.
+module Void.Security.Origin exposing (
+  OriginScheme(..),
+  OriginError(..),
+  FetchSite(..),
+  MissingOriginPolicy(..),
+  TrustedOrigin,
+  OriginPolicy,
+  OriginCheckInput,
+  parse_origin,
+  parse_trusted_origins,
+  origin_text,
+  origin_scheme,
+  origin_host,
+  origin_port,
+  parse_fetch_site,
+  default_policy,
+  strict_policy,
+  with_trusted_origins,
+  with_missing_origin_policy,
+  with_expected_scheme,
+  policy_trusted_origins,
+  evaluate_origin,
+)
+
+import Bytes
+import Void.Security exposing (
+  MethodSafety(..),
+  RequestMethod,
+  SecurityDecision(..),
+  SecurityRejection(..),
+  classify_method,
+)
+
+/// Supported web origin schemes (`http` or `https`).
+type OriginScheme = Http | Https
+  deriving Eq, Show
+
+/// Failure when parsing a configured `TrustedOrigin`.
+type OriginError = EmptyOrigin | InvalidOrigin
+  deriving Eq, Show
+
+/// Parsed W3C Fetch Metadata `Sec-Fetch-Site` value.
+type FetchSite = SameOrigin | SameSite | CrossSite | UserInitiated | UnknownFetchSite String
+  deriving Eq, Show
+
+/// Policy when an unsafe request carries neither `Sec-Fetch-Site` nor `Origin`.
+type MissingOriginPolicy = AllowWhenHeadersAbsent | RejectWhenHeadersAbsent
+  deriving Eq, Show
+
+type alias ParsedAuthority = {
+  host : String
+  port : Option Int
+}
+
+/// Opaque validated web origin (`scheme://host[:port]`, lowercase normalized,
+/// default ports stripped, no path/query/fragment/userinfo).
+opaque type TrustedOrigin =
+  | TrustedOrigin {
+    scheme : OriginScheme
+    host : String
+    port : Option Int
+    canonical : String
+  }
+  deriving Eq, Show
+
+/// Opaque parsed cross-origin protection policy.
+opaque type OriginPolicy =
+  | OriginPolicy {
+    trusted_origins : List TrustedOrigin
+    missing_origin : MissingOriginPolicy
+    expected_scheme : Option OriginScheme
+  }
+  deriving Eq, Show
+
+/// Raw transport-independent request inputs for pure origin evaluation.
+type alias OriginCheckInput = {
+  method : RequestMethod
+  sec_fetch_site : Option String
+  origin : Option String
+  host : Option String
+}
+
+scheme_text : OriginScheme -> String
+let scheme_text scheme =
+  match scheme with
+  | Http -> "http"
+  | Https -> "https"
+
+parse_scheme : String -> Option OriginScheme
+let parse_scheme raw =
+  match String.to_lower raw with
+  | "http" -> Some Http
+  | "https" -> Some Https
+  | _ -> None
+
+normalize_port : OriginScheme -> Option Int -> Option Int
+let normalize_port scheme port =
+  match (scheme, port) with
+  | (Http, Some 80) -> None
+  | (Https, Some 443) -> None
+  | (_, other) -> other
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit byte = byte >= 48 && byte <= 57
+
+is_hex_byte : Int -> Bool
+let is_hex_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+
+is_hex_group : String -> Bool
+let is_hex_group group =
+  let bytes = Bytes.from_string group
+  let n = List.length bytes
+  n >= 1 && n <= 4 && List.all is_hex_byte bytes
+
+parse_octet_digits : List Int -> Int -> Option Int
+let rec parse_octet_digits digits acc =
+  match digits with
+  | [] -> if acc <= 255 then Some acc else None
+  | [byte, ...rest] ->
+    let next = acc * 10 + (byte - 48)
+    if next > 255 then None else parse_octet_digits rest next
+
+is_valid_ipv4_octet : String -> Bool
+let is_valid_ipv4_octet raw =
+  let bytes = Bytes.from_string raw
+  let leading_zero = String.length raw > 1 && String.starts_with "0" raw
+  if List.is_empty bytes || leading_zero || not (List.all is_ascii_digit bytes) then
+    false
+  else
+    Option.is_some (parse_octet_digits bytes 0)
+
+is_valid_ipv4 : String -> Bool
+let is_valid_ipv4 raw =
+  let parts = String.split "." raw
+  List.length parts == 4 && List.all is_valid_ipv4_octet parts
+
+count_ipv6_groups : List String -> Int -> Option Int
+let rec count_ipv6_groups groups acc =
+  match groups with
+  | [] -> Some acc
+  | [last] ->
+    if is_hex_group last then
+      Some (acc + 1)
+    else if is_valid_ipv4 last then
+      Some (acc + 2)
+    else
+      None
+  | [group, ...rest] -> if is_hex_group group then count_ipv6_groups rest (acc + 1) else None
+
+has_edge_colon : String -> Bool
+let has_edge_colon text = String.starts_with ":" text || String.ends_with ":" text
+
+count_ipv6_left : String -> Option Int
+let count_ipv6_left left =
+  if left == "" then
+    Some 0
+  else if has_edge_colon left then
+    None
+  else
+    let groups = String.split ":" left
+    if List.all is_hex_group groups then Some (List.length groups) else None
+
+count_ipv6_right : String -> Option Int
+let count_ipv6_right right =
+  if right == "" then
+    Some 0
+  else if has_edge_colon right then
+    None
+  else
+    count_ipv6_groups (String.split ":" right) 0
+
+is_valid_ipv6 : String -> Bool
+let is_valid_ipv6 inner =
+  if not (String.contains ":" inner) || String.contains ":::" inner then
+    false
+  else
+    match String.split "::" inner with
+    | [single] ->
+      not (has_edge_colon single) && count_ipv6_groups (String.split ":" single) 0 == Some 8
+    | [left, right] ->
+      match (count_ipv6_left left, count_ipv6_right right) with
+      | (Some l, Some r) -> l + r <= 7
+      | _ -> false
+    | _ -> false
+
+is_host_byte : Int -> Bool
+let is_host_byte byte =
+  (byte >= 48 && byte <= 57)
+    || (byte >= 65 && byte <= 90)
+    || (byte >= 97 && byte <= 122)
+    || byte == 45
+    || byte == 46
+    || byte == 95
+
+parse_port_digits : List Int -> Int -> Option Int
+let rec parse_port_digits digits acc =
+  match digits with
+  | [] -> if acc >= 1 && acc <= 65535 then Some acc else None
+  | [byte, ...rest] ->
+    let next = acc * 10 + (byte - 48)
+    if next > 65535 then None else parse_port_digits rest next
+
+parse_port : String -> Option Int
+let parse_port raw =
+  let bytes = Bytes.from_string raw
+  if List.is_empty bytes || String.starts_with "0" raw || not (List.all is_ascii_digit bytes) then
+    None
+  else
+    parse_port_digits bytes 0
+
+parse_optional_port : String -> Option (Option Int)
+let parse_optional_port suffix =
+  if suffix == "" then
+    Some None
+  else if String.starts_with ":" suffix then
+    Option.map Some (parse_port (String.slice 1 (String.length suffix) suffix))
+  else
+    None
+
+parse_ipv6_authority : String -> Option ParsedAuthority
+let parse_ipv6_authority raw =
+  match String.index_of "]" raw with
+  | None -> None
+  | Some close_idx ->
+    let inner = String.slice 1 close_idx raw
+    let rest = String.slice (close_idx + 1) (String.length raw) raw
+    if is_valid_ipv6 inner then
+      Option.map
+        ({ host = String.to_lower (String.slice 0 (close_idx + 1) raw); port = _ })
+        (parse_optional_port rest)
+    else
+      None
+
+is_valid_hostname : String -> Bool
+let is_valid_hostname host =
+  let bytes = Bytes.from_string host
+  not (List.is_empty bytes)
+    && List.all is_host_byte bytes
+    && not (String.starts_with "." host)
+    && not (String.ends_with "." host)
+    && not (String.contains ".." host)
+
+parse_host_authority : String -> Option ParsedAuthority
+let parse_host_authority raw =
+  match String.index_of ":" raw with
+  | None -> if is_valid_hostname raw then Some { host = String.to_lower raw; port = None } else None
+  | Some colon ->
+    let host_part = String.slice 0 colon raw
+    let port_part = String.slice (colon + 1) (String.length raw) raw
+    if String.last_index_of ":" raw != Some colon || not (is_valid_hostname host_part) then
+      None
+    else
+      Option.map
+        (fun port -> { host = String.to_lower host_part; port = Some port })
+        (parse_port port_part)
+
+parse_authority : String -> Option ParsedAuthority
+let parse_authority raw =
+  if raw == "" then
+    None
+  else if String.starts_with "[" raw then
+    parse_ipv6_authority raw
+  else
+    parse_host_authority raw
+
+format_canonical : OriginScheme -> String -> Option Int -> String
+let format_canonical scheme host port =
+  let suffix =
+    match port with
+    | None -> ""
+    | Some p -> ":\{show p}"
+  scheme_text scheme ++ "://" ++ host ++ suffix
+
+/// Parses and canonicalizes an `http://` or `https://` origin string.
+parse_origin : String -> Result OriginError TrustedOrigin
+let parse_origin raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err EmptyOrigin
+  else
+    match String.index_of "://" trimmed with
+    | None -> Err InvalidOrigin
+    | Some sep ->
+      let raw_scheme = String.slice 0 sep trimmed
+      let raw_authority = String.slice (sep + 3) (String.length trimmed) trimmed
+      match (parse_scheme raw_scheme, parse_authority raw_authority) with
+      | (Some scheme, Some auth) ->
+        let port = normalize_port scheme auth.port
+        Ok
+          (TrustedOrigin {
+            scheme = scheme
+            host = auth.host
+            port = port
+            canonical = format_canonical scheme auth.host port
+          })
+      | _ -> Err InvalidOrigin
+
+parse_trusted_loop : List String -> List TrustedOrigin -> Result OriginError (List TrustedOrigin)
+let rec parse_trusted_loop remaining acc =
+  match remaining with
+  | [] -> Ok (List.dedupe (List.reverse acc))
+  | [raw, ...rest] ->
+    match parse_origin raw with
+    | Err err -> Err err
+    | Ok parsed -> parse_trusted_loop rest ([parsed] ++ acc)
+
+/// Parses a list of origin strings into deduplicated `TrustedOrigin` values.
+parse_trusted_origins : List String -> Result OriginError (List TrustedOrigin)
+let parse_trusted_origins raws = parse_trusted_loop raws []
+
+/// Returns the canonical `scheme://host[:port]` string of a `TrustedOrigin`.
+origin_text : TrustedOrigin -> String
+let origin_text (TrustedOrigin inner) = inner.canonical
+
+/// Returns the scheme of a `TrustedOrigin`.
+origin_scheme : TrustedOrigin -> OriginScheme
+let origin_scheme (TrustedOrigin inner) = inner.scheme
+
+/// Returns the normalized lowercase host of a `TrustedOrigin`.
+origin_host : TrustedOrigin -> String
+let origin_host (TrustedOrigin inner) = inner.host
+
+/// Returns the explicit non-default port of a `TrustedOrigin`, if any.
+origin_port : TrustedOrigin -> Option Int
+let origin_port (TrustedOrigin inner) = inner.port
+
+/// Parses a `Sec-Fetch-Site` header value (trimmed, case-insensitive).
+parse_fetch_site : String -> FetchSite
+let parse_fetch_site raw =
+  let normalized = String.to_lower (String.trim raw)
+  match normalized with
+  | "same-origin" -> SameOrigin
+  | "same-site" -> SameSite
+  | "cross-site" -> CrossSite
+  | "none" -> UserInitiated
+  | other -> UnknownFetchSite other
+
+/// Default `OriginPolicy`: no extra trusted cross-origins, allows non-browser
+/// requests that send neither `Sec-Fetch-Site` nor `Origin`.
+default_policy : OriginPolicy
+let default_policy =
+  OriginPolicy {
+    trusted_origins = []
+    missing_origin = AllowWhenHeadersAbsent
+    expected_scheme = None
+  }
+
+/// Strict `OriginPolicy`: rejects unsafe requests that omit both `Sec-Fetch-Site` and `Origin`.
+strict_policy : OriginPolicy
+let strict_policy =
+  OriginPolicy {
+    trusted_origins = []
+    missing_origin = RejectWhenHeadersAbsent
+    expected_scheme = None
+  }
+
+/// Sets explicitly trusted origins on an `OriginPolicy` (deduplicated).
+with_trusted_origins : List TrustedOrigin -> OriginPolicy -> OriginPolicy
+let with_trusted_origins origins (OriginPolicy inner) =
+  OriginPolicy { ...inner; trusted_origins = List.dedupe origins }
+
+/// Sets how an `OriginPolicy` handles unsafe requests with neither `Sec-Fetch-Site` nor `Origin`.
+with_missing_origin_policy : MissingOriginPolicy -> OriginPolicy -> OriginPolicy
+let with_missing_origin_policy mode (OriginPolicy inner) =
+  OriginPolicy { ...inner; missing_origin = mode }
+
+/// Sets an optional expected scheme when matching `Origin` against `Host`.
+with_expected_scheme : Option OriginScheme -> OriginPolicy -> OriginPolicy
+let with_expected_scheme expected (OriginPolicy inner) =
+  OriginPolicy { ...inner; expected_scheme = expected }
+
+/// Extracts the explicitly trusted origins configured on an `OriginPolicy`.
+policy_trusted_origins : OriginPolicy -> List TrustedOrigin
+let policy_trusted_origins (OriginPolicy inner) = inner.trusted_origins
+
+is_trusted_origin : List TrustedOrigin -> Option String -> Bool
+let is_trusted_origin trusted raw_origin =
+  match raw_origin with
+  | None -> false
+  | Some raw ->
+    match parse_origin raw with
+    | Err _ -> false
+    | Ok parsed -> List.any (== parsed) trusted
+
+scheme_matches : Option OriginScheme -> OriginScheme -> Bool
+let scheme_matches expected actual =
+  match expected with
+  | None -> true
+  | Some req_scheme -> req_scheme == actual
+
+origin_matches_host : Option OriginScheme -> TrustedOrigin -> Option String -> Bool
+let origin_matches_host expected_scheme (TrustedOrigin parsed) raw_host =
+  match raw_host with
+  | None -> false
+  | Some host_header ->
+    if not (scheme_matches expected_scheme parsed.scheme) then
+      false
+    else
+      match parse_authority (String.trim host_header) with
+      | None -> false
+      | Some host_auth ->
+        parsed.host == host_auth.host && parsed.port == normalize_port parsed.scheme host_auth.port
+
+evaluate_without_fetch_site : OriginPolicy -> Option String -> Option String -> SecurityDecision
+let evaluate_without_fetch_site (OriginPolicy policy) raw_origin raw_host =
+  match raw_origin with
+  | None ->
+    match policy.missing_origin with
+    | AllowWhenHeadersAbsent -> Allowed
+    | RejectWhenHeadersAbsent -> Rejected CrossOrigin
+  | Some origin_header ->
+    match parse_origin origin_header with
+    | Err _ -> Rejected CrossOrigin
+    | Ok parsed ->
+      if List.any (== parsed) policy.trusted_origins
+        || origin_matches_host policy.expected_scheme parsed raw_host then
+        Allowed
+      else
+        Rejected CrossOrigin
+
+evaluate_with_fetch_site : OriginPolicy -> String -> Option String -> SecurityDecision
+let evaluate_with_fetch_site (OriginPolicy policy) raw_site raw_origin =
+  match parse_fetch_site raw_site with
+  | SameOrigin -> Allowed
+  | UserInitiated -> Allowed
+  | SameSite ->
+    if is_trusted_origin policy.trusted_origins raw_origin then Allowed else Rejected CrossOrigin
+  | CrossSite ->
+    if is_trusted_origin policy.trusted_origins raw_origin then Allowed else Rejected CrossOrigin
+  | UnknownFetchSite _ ->
+    if is_trusted_origin policy.trusted_origins raw_origin then Allowed else Rejected CrossOrigin
+
+/// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` rules for a request.
+evaluate_origin : OriginPolicy -> OriginCheckInput -> SecurityDecision
+let evaluate_origin policy input =
+  match classify_method input.method with
+  | SafeMethod -> Allowed
+  | UnsafeMethod ->
+    match input.sec_fetch_site with
+    | Some raw_site -> evaluate_with_fetch_site policy raw_site input.origin
+    | None -> evaluate_without_fetch_site policy input.origin input.host

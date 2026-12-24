@@ -1,0 +1,267 @@
+/// HTTP middleware adapter for browser write protection (Origin / `Sec-Fetch-Site`
+/// and CSRF verification) and configurable baseline security response headers.
+///
+/// Decoupled from `void-auth` and `Database`: callers supply an explicit
+/// `ProtectionScope` selecting which requests are protected (`SEC06`).
+/// Gated to `@when "go"` because Flick `0.4.0` VM lacks `flick:http/*` bindings
+/// (`FLICK-P012`) and JS `rt` lacks `Http.Middleware.with_pre_response_handler` (`FLICK-P064`).
+@when "go"
+module Void.Security.Middleware exposing (
+  ProtectionScope(..),
+  CsrfExtractors,
+  CsrfVerification(..),
+  WriteProtection,
+  from_http_method,
+  matches_scope,
+  origin_only_protection,
+  double_submit_protection,
+  custom_csrf_protection,
+  with_on_rejected,
+  default_rejection_response,
+  extract_cookie_token,
+  extract_header_token,
+  protect_origin,
+  protect_csrf,
+  protect_writes,
+  apply_security_headers,
+  security_headers,
+)
+
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Http.Status
+import Redacted
+import Void.Security exposing (
+  MethodSafety(..),
+  RequestMethod(..),
+  SecurityDecision(..),
+  SecurityRejection(..),
+  classify_method,
+)
+import Void.Security.Csrf as Csrf exposing (CsrfConfig, CsrfToken)
+import Void.Security.Headers as Headers exposing (SecurityHeadersPolicy)
+import Void.Security.Origin as Origin exposing (OriginPolicy)
+
+/// Explicit scope selecting which requests are subject to browser write protection.
+type ProtectionScope = AllRequests | CookieBearingRequests | CustomScope (ServerRequest -> Bool)
+
+/// Explicit request extractors for custom CSRF verification (e.g. session-backed or form-field tokens).
+type alias CsrfExtractors (r : ServiceRow) (e : ErrorRow) = {
+  expected : ServerRequest ->{r; e} Option CsrfToken
+  submitted : ServerRequest ->{r; e} Option (Redacted String)
+}
+
+/// Strategy for verifying CSRF tokens on unsafe requests.
+type CsrfVerification (r : ServiceRow) (e : ErrorRow) =
+  | DoubleSubmitCookie CsrfConfig
+  | CustomCsrf (CsrfExtractors r e)
+
+type CsrfMode (r : ServiceRow) (e : ErrorRow) = NoCsrfCheck | RequireCsrf (CsrfVerification r e)
+
+type alias WriteProtectionFields (r : ServiceRow) (e : ErrorRow) = {
+  protection_scope : ProtectionScope
+  origin_policy : OriginPolicy
+  csrf_mode : CsrfMode r e
+  on_rejected : SecurityRejection -> ServerResponse
+}
+
+/// Opaque composed browser write-protection configuration (`VOID-03`, `VOID-06`).
+opaque type WriteProtection (r : ServiceRow) (e : ErrorRow) =
+  | WriteProtection (WriteProtectionFields r e)
+
+/// Maps Flick's `Http.Method.Method` to pure `Void.Security.RequestMethod`.
+from_http_method : Http.Method.Method -> RequestMethod
+let from_http_method method =
+  match method with
+  | Http.Method.GET -> Get
+  | Http.Method.HEAD -> Head
+  | Http.Method.OPTIONS -> Options
+  | Http.Method.POST -> Post
+  | Http.Method.PUT -> Put
+  | Http.Method.PATCH -> Patch
+  | Http.Method.DELETE -> Delete
+  | Http.Method.TRACE -> OtherMethod "TRACE"
+  | Http.Method.QUERY -> OtherMethod "QUERY"
+
+has_cookie_header : ServerRequest -> Bool
+let has_cookie_header req =
+  match Http.Headers.get "cookie" (Http.ServerRequest.headers req) with
+  | None -> false
+  | Some raw -> String.trim raw != ""
+
+/// Reports whether a `ServerRequest` falls inside a `ProtectionScope`.
+matches_scope : ProtectionScope -> ServerRequest -> Bool
+let matches_scope protection_scope req =
+  match protection_scope with
+  | AllRequests -> true
+  | CookieBearingRequests -> has_cookie_header req
+  | CustomScope predicate -> predicate req
+
+/// Default `403 Forbidden` plain-text rejection response that never echoes tokens or secrets.
+default_rejection_response : SecurityRejection -> ServerResponse
+let default_rejection_response rejection =
+  let message =
+    match rejection with
+    | CrossOrigin -> "Forbidden: cross-origin write request rejected"
+    | InvalidCsrfToken -> "Forbidden: invalid or missing CSRF token"
+  Http.ServerResponse.text message {
+    ...Http.ServerResponse.defaults
+    status = Some (Http.Status.from_literal Http.Status.Forbidden)
+  }
+
+/// Builds a `WriteProtection` checking Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` only.
+origin_only_protection : ProtectionScope^{} -> OriginPolicy -> WriteProtection r e
+let origin_only_protection protection_scope origin_policy =
+  WriteProtection {
+    protection_scope = protection_scope
+    origin_policy = origin_policy
+    csrf_mode = NoCsrfCheck
+    on_rejected = default_rejection_response
+  }
+
+/// Builds a `WriteProtection` enforcing Origin/`Sec-Fetch-Site` plus double-submit cookie CSRF.
+double_submit_protection : ProtectionScope^{} -> OriginPolicy -> CsrfConfig -> WriteProtection r e
+let double_submit_protection protection_scope origin_policy csrf_cfg =
+  WriteProtection {
+    protection_scope = protection_scope
+    origin_policy = origin_policy
+    csrf_mode = RequireCsrf (DoubleSubmitCookie csrf_cfg)
+    on_rejected = default_rejection_response
+  }
+
+/// Builds a `WriteProtection` enforcing Origin/`Sec-Fetch-Site` plus custom CSRF extractors.
+custom_csrf_protection :
+  ProtectionScope^{} -> OriginPolicy -> (CsrfExtractors r e)^{} -> WriteProtection r e
+let custom_csrf_protection protection_scope origin_policy extractors =
+  WriteProtection {
+    protection_scope = protection_scope
+    origin_policy = origin_policy
+    csrf_mode = RequireCsrf (CustomCsrf extractors)
+    on_rejected = default_rejection_response
+  }
+
+/// Overrides the `ServerResponse` returned when write protection rejects a request.
+with_on_rejected :
+  (SecurityRejection -> ServerResponse)^{} -> WriteProtection r e -> WriteProtection r e
+let with_on_rejected render (WriteProtection inner) =
+  WriteProtection { ...inner; on_rejected = render }
+
+cookie_segment_matches : String -> String -> Bool
+let cookie_segment_matches target segment =
+  match String.index_of "=" segment with
+  | Some eq -> String.trim (String.slice 0 eq segment) == target
+  | None -> false
+
+count_cookie_occurrences : String -> ServerRequest -> Int
+let count_cookie_occurrences cookie_name req =
+  match Http.Headers.get "cookie" (Http.ServerRequest.headers req) with
+  | None -> 0
+  | Some raw ->
+    List.length (List.filter (cookie_segment_matches cookie_name) (String.split ";" raw))
+
+/// Extracts and parses a unique CSRF token cookie from a `ServerRequest`.
+/// Returns `None` when the cookie is absent, malformed, or duplicated (preventing cookie tossing).
+extract_cookie_token : String -> ServerRequest ->{} Option CsrfToken
+let extract_cookie_token cookie_name req =
+  if count_cookie_occurrences cookie_name req != 1 then
+    None
+  else
+    match List.find (fun (name, _) -> name == cookie_name) (Http.ServerRequest.cookies req) with
+    | None -> None
+    | Some (_, raw_redacted) ->
+      match Csrf.parse_token raw_redacted with
+      | Ok token -> Some token
+      | Err _ -> None
+
+/// Extracts a raw redacted CSRF token from a request header.
+extract_header_token : String -> ServerRequest ->{} Option (Redacted String)
+let extract_header_token header_name req =
+  match Http.Headers.get header_name (Http.ServerRequest.headers req) with
+  | None -> None
+  | Some raw -> Some (Redacted.make raw)
+
+evaluate_request_origin : OriginPolicy -> ServerRequest -> SecurityDecision
+let evaluate_request_origin policy req =
+  let headers = Http.ServerRequest.headers req
+  Origin.evaluate_origin policy {
+    method = from_http_method (Http.ServerRequest.method req)
+    sec_fetch_site = Http.Headers.get "sec-fetch-site" headers
+    origin = Http.Headers.get "origin" headers
+    host = Http.Headers.get "host" headers
+  }
+
+verify_expected_with_raw : Option CsrfToken -> Option (Redacted String) ->{} SecurityDecision
+let verify_expected_with_raw expected submitted =
+  match expected with
+  | None -> Rejected InvalidCsrfToken
+  | Some expected_token -> Csrf.verify_submitted_raw expected_token submitted
+
+evaluate_request_csrf : CsrfVerification r e -> ServerRequest ->{r; e} SecurityDecision
+let evaluate_request_csrf verification req =
+  match classify_method (from_http_method (Http.ServerRequest.method req)) with
+  | SafeMethod -> Allowed
+  | UnsafeMethod ->
+    match verification with
+    | DoubleSubmitCookie cfg ->
+      let expected = extract_cookie_token (Csrf.config_cookie_name cfg) req
+      let submitted = extract_header_token (Csrf.config_header_name cfg) req
+      verify_expected_with_raw expected submitted
+    | CustomCsrf extractors ->
+      match extractors.expected req with
+      | None -> Rejected InvalidCsrfToken
+      | Some expected_token -> Csrf.verify_submitted_raw expected_token (extractors.submitted req)
+
+evaluate_csrf_mode : CsrfMode r e -> ServerRequest ->{r; e} SecurityDecision
+let evaluate_csrf_mode mode req =
+  match mode with
+  | NoCsrfCheck -> Allowed
+  | RequireCsrf verification -> evaluate_request_csrf verification req
+
+/// Middleware enforcing Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` write protection.
+protect_origin : ProtectionScope^{} -> OriginPolicy -> Handler r e -> Handler r e
+let protect_origin protection_scope origin_policy handler =
+  protect_writes (origin_only_protection protection_scope origin_policy) handler
+
+/// Middleware enforcing CSRF token verification on unsafe requests within `protection_scope`.
+protect_csrf : ProtectionScope^{} -> (CsrfVerification r e)^{} -> Handler r e -> Handler r e
+let protect_csrf protection_scope verification handler req =
+  if matches_scope protection_scope req then
+    match evaluate_request_csrf verification req with
+    | Allowed -> handler req
+    | Rejected reason -> default_rejection_response reason
+  else
+    handler req
+
+/// Middleware enforcing combined Origin/`Sec-Fetch-Site` and optional CSRF write protection.
+protect_writes : WriteProtection r e -> Handler r e -> Handler r e
+let protect_writes (WriteProtection cfg) handler req =
+  if matches_scope cfg.protection_scope req then
+    match evaluate_request_origin cfg.origin_policy req with
+    | Rejected reason -> cfg.on_rejected reason
+    | Allowed ->
+      match evaluate_csrf_mode cfg.csrf_mode req with
+      | Allowed -> handler req
+      | Rejected reason -> cfg.on_rejected reason
+  else
+    handler req
+
+/// Applies missing baseline security headers from `SecurityHeadersPolicy` to a `ServerResponse`.
+apply_security_headers : SecurityHeadersPolicy -> ServerResponse -> ServerResponse
+let apply_security_headers policy response =
+  let existing = Http.ServerResponse.headers response
+  let missing =
+    List.filter
+      (fun (name, _) -> not (Http.Headers.has name existing))
+      (Headers.to_header_pairs policy)
+  if List.is_empty missing then response else Http.ServerResponse.set_headers missing response
+
+/// Middleware attaching configured baseline security response headers without overwriting
+/// route-specific headers or interfering with CORS / error responses.
+security_headers : SecurityHeadersPolicy -> Handler r e -> Handler r e
+let security_headers policy handler =
+  Http.Middleware.with_pre_response_handler
+    (fun _req resp -> apply_security_headers policy resp)
+    (fun req -> apply_security_headers policy (handler req))

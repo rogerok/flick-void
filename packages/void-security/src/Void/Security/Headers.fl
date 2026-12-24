@@ -1,0 +1,193 @@
+/// Pure configurable baseline HTTP security response header policies,
+/// strictly `std`-only and portable across VM, Go, and JS.
+module Void.Security.Headers exposing (
+  ContentTypeOptions(..),
+  FrameOptions(..),
+  ReferrerPolicy(..),
+  ReferrerPolicySetting(..),
+  CrossOriginOpenerPolicy(..),
+  HstsError(..),
+  HstsPolicy,
+  SecurityHeadersPolicy,
+  hsts_policy,
+  default_policy,
+  with_content_type_options,
+  with_frame_options,
+  with_referrer_policy,
+  with_opener_policy,
+  with_hsts,
+  to_header_pairs,
+)
+
+/// Configuration for `X-Content-Type-Options`.
+type ContentTypeOptions = NoSniff | DisableContentTypeOptions
+  deriving Eq, Show
+
+/// Configuration for `X-Frame-Options`.
+type FrameOptions = DenyFrame | SameOriginFrame | DisableFrameOptions
+  deriving Eq, Show
+
+/// Standard W3C `Referrer-Policy` directives.
+type ReferrerPolicy =
+  | NoReferrer
+  | NoReferrerWhenDowngrade
+  | OriginOnly
+  | OriginWhenCrossOrigin
+  | SameOriginReferrer
+  | StrictOrigin
+  | StrictOriginWhenCrossOrigin
+  | UnsafeUrl
+  deriving Eq, Show
+
+/// Configuration for `Referrer-Policy`.
+type ReferrerPolicySetting = SetReferrerPolicy ReferrerPolicy | DisableReferrerPolicy
+  deriving Eq, Show
+
+/// Standard `Cross-Origin-Opener-Policy` directives.
+type CrossOriginOpenerPolicy = SameOriginOpener | SameOriginAllowPopups | UnsafeNoneOpener
+  deriving Eq, Show
+
+/// Failure when constructing a `Strict-Transport-Security` (`HstsPolicy`) value.
+type HstsError = NegativeMaxAge | InvalidHstsPreload
+  deriving Eq, Show
+
+/// Opaque validated `Strict-Transport-Security` header policy.
+opaque type HstsPolicy =
+  | HstsPolicy {
+    max_age_seconds : Int
+    include_subdomains : Bool
+    preload : Bool
+  }
+  deriving Eq, Show
+
+/// Opaque configurable baseline security response headers policy.
+opaque type SecurityHeadersPolicy =
+  | SecurityHeadersPolicy {
+    content_type_options : ContentTypeOptions
+    frame_options : FrameOptions
+    referrer_policy : ReferrerPolicySetting
+    cross_origin_opener_policy : Option CrossOriginOpenerPolicy
+    hsts : Option HstsPolicy
+  }
+  deriving Eq, Show
+
+min_preload_max_age : Int
+let min_preload_max_age = 31536000
+
+/// Constructs a validated `HstsPolicy` (`preload` requires `include_subdomains` and `max_age >= 31536000`).
+hsts_policy : Int -> Bool -> Bool -> Result HstsError HstsPolicy
+let hsts_policy max_age include_subdomains preload =
+  if max_age < 0 then
+    Err NegativeMaxAge
+  else if preload && (not include_subdomains || max_age < min_preload_max_age) then
+    Err InvalidHstsPreload
+  else
+    Ok
+      (HstsPolicy {
+        max_age_seconds = max_age
+        include_subdomains = include_subdomains
+        preload = preload
+      })
+
+/// Baseline security response headers safe for APIs and SPAs (`nosniff`, `DENY`,
+/// `strict-origin-when-cross-origin`, no HSTS on plain HTTP by default).
+default_policy : SecurityHeadersPolicy
+let default_policy =
+  SecurityHeadersPolicy {
+    content_type_options = NoSniff
+    frame_options = DenyFrame
+    referrer_policy = SetReferrerPolicy StrictOriginWhenCrossOrigin
+    cross_origin_opener_policy = None
+    hsts = None
+  }
+
+/// Updates `X-Content-Type-Options` on a `SecurityHeadersPolicy`.
+with_content_type_options : ContentTypeOptions -> SecurityHeadersPolicy -> SecurityHeadersPolicy
+let with_content_type_options setting (SecurityHeadersPolicy inner) =
+  SecurityHeadersPolicy { ...inner; content_type_options = setting }
+
+/// Updates `X-Frame-Options` on a `SecurityHeadersPolicy`.
+with_frame_options : FrameOptions -> SecurityHeadersPolicy -> SecurityHeadersPolicy
+let with_frame_options setting (SecurityHeadersPolicy inner) =
+  SecurityHeadersPolicy { ...inner; frame_options = setting }
+
+/// Updates `Referrer-Policy` on a `SecurityHeadersPolicy`.
+with_referrer_policy : ReferrerPolicySetting -> SecurityHeadersPolicy -> SecurityHeadersPolicy
+let with_referrer_policy setting (SecurityHeadersPolicy inner) =
+  SecurityHeadersPolicy { ...inner; referrer_policy = setting }
+
+/// Updates optional `Cross-Origin-Opener-Policy` on a `SecurityHeadersPolicy`.
+with_opener_policy :
+  Option CrossOriginOpenerPolicy -> SecurityHeadersPolicy -> SecurityHeadersPolicy
+let with_opener_policy setting (SecurityHeadersPolicy inner) =
+  SecurityHeadersPolicy { ...inner; cross_origin_opener_policy = setting }
+
+/// Updates optional `Strict-Transport-Security` on a `SecurityHeadersPolicy`.
+with_hsts : Option HstsPolicy -> SecurityHeadersPolicy -> SecurityHeadersPolicy
+let with_hsts setting (SecurityHeadersPolicy inner) =
+  SecurityHeadersPolicy { ...inner; hsts = setting }
+
+content_type_pair : ContentTypeOptions -> List (String, String)
+let content_type_pair setting =
+  match setting with
+  | NoSniff -> [("X-Content-Type-Options", "nosniff")]
+  | DisableContentTypeOptions -> []
+
+frame_options_pair : FrameOptions -> List (String, String)
+let frame_options_pair setting =
+  match setting with
+  | DenyFrame -> [("X-Frame-Options", "DENY")]
+  | SameOriginFrame -> [("X-Frame-Options", "SAMEORIGIN")]
+  | DisableFrameOptions -> []
+
+referrer_policy_value : ReferrerPolicy -> String
+let referrer_policy_value policy =
+  match policy with
+  | NoReferrer -> "no-referrer"
+  | NoReferrerWhenDowngrade -> "no-referrer-when-downgrade"
+  | OriginOnly -> "origin"
+  | OriginWhenCrossOrigin -> "origin-when-cross-origin"
+  | SameOriginReferrer -> "same-origin"
+  | StrictOrigin -> "strict-origin"
+  | StrictOriginWhenCrossOrigin -> "strict-origin-when-cross-origin"
+  | UnsafeUrl -> "unsafe-url"
+
+referrer_policy_pair : ReferrerPolicySetting -> List (String, String)
+let referrer_policy_pair setting =
+  match setting with
+  | SetReferrerPolicy value -> [("Referrer-Policy", referrer_policy_value value)]
+  | DisableReferrerPolicy -> []
+
+opener_policy_value : CrossOriginOpenerPolicy -> String
+let opener_policy_value policy =
+  match policy with
+  | SameOriginOpener -> "same-origin"
+  | SameOriginAllowPopups -> "same-origin-allow-popups"
+  | UnsafeNoneOpener -> "unsafe-none"
+
+opener_policy_pair : Option CrossOriginOpenerPolicy -> List (String, String)
+let opener_policy_pair setting =
+  match setting with
+  | None -> []
+  | Some value -> [("Cross-Origin-Opener-Policy", opener_policy_value value)]
+
+format_hsts : HstsPolicy -> String
+let format_hsts (HstsPolicy inner) =
+  let base = "max-age=" ++ show inner.max_age_seconds
+  let with_sub = if inner.include_subdomains then base ++ "; includeSubDomains" else base
+  if inner.preload then with_sub ++ "; preload" else with_sub
+
+hsts_pair : Option HstsPolicy -> List (String, String)
+let hsts_pair setting =
+  match setting with
+  | None -> []
+  | Some value -> [("Strict-Transport-Security", format_hsts value)]
+
+/// Projects a `SecurityHeadersPolicy` into canonical HTTP `(name, value)` header pairs.
+to_header_pairs : SecurityHeadersPolicy -> List (String, String)
+let to_header_pairs (SecurityHeadersPolicy inner) =
+  content_type_pair inner.content_type_options
+    ++ frame_options_pair inner.frame_options
+    ++ referrer_policy_pair inner.referrer_policy
+    ++ opener_policy_pair inner.cross_origin_opener_policy
+    ++ hsts_pair inner.hsts

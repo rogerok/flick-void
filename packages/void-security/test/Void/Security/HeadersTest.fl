@@ -1,0 +1,64 @@
+/// Pure unit tests for `Void.Security.Headers` (SEC05)
+/// running on Flick VM, Go, and JS.
+module Void.Security.HeadersTest
+
+import Test exposing (expect, to)
+import Void.Security.Headers as Headers exposing (
+  ContentTypeOptions(..),
+  CrossOriginOpenerPolicy(..),
+  FrameOptions(..),
+  HstsError(..),
+  ReferrerPolicy(..),
+  ReferrerPolicySetting(..),
+)
+
+suite "Void.Security.Headers SEC05 baseline and configurable response headers" {
+  test "SEC05: default_policy emits nosniff, DENY, and strict-origin-when-cross-origin without HSTS" {
+    expect (Headers.to_header_pairs Headers.default_policy)
+      |> to.equal [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "strict-origin-when-cross-origin"),
+      ]
+  }
+
+  test "supports custom FrameOptions, ReferrerPolicy, COOP, and disabling individual headers" {
+    let custom =
+      Headers.default_policy
+      |> Headers.with_frame_options SameOriginFrame
+      |> Headers.with_referrer_policy (SetReferrerPolicy NoReferrer)
+      |> Headers.with_opener_policy (Some SameOriginOpener)
+    expect (Headers.to_header_pairs custom)
+      |> to.equal [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+      ]
+
+    let minimal =
+      Headers.default_policy
+      |> Headers.with_content_type_options DisableContentTypeOptions
+      |> Headers.with_frame_options DisableFrameOptions
+      |> Headers.with_referrer_policy DisableReferrerPolicy
+    expect (Headers.to_header_pairs minimal) |> to.equal []
+  }
+
+  test "validates HstsPolicy invariants and formats Strict-Transport-Security" {
+    expect (Headers.hsts_policy (-1) false false) |> to.equal (Err NegativeMaxAge)
+    expect (Headers.hsts_policy 31536000 false true) |> to.equal (Err InvalidHstsPreload)
+    expect (Headers.hsts_policy 3600 true true) |> to.equal (Err InvalidHstsPreload)
+
+    match Headers.hsts_policy 63072000 true true with
+    | Err err -> Test.check (Test.is_true "expected valid HstsPolicy, got \{show err}" false)
+    | Ok hsts ->
+      let policy = Headers.default_policy |> Headers.with_hsts (Some hsts)
+      expect (Headers.to_header_pairs policy)
+        |> to.equal [
+          ("X-Content-Type-Options", "nosniff"),
+          ("X-Frame-Options", "DENY"),
+          ("Referrer-Policy", "strict-origin-when-cross-origin"),
+          ("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload"),
+        ]
+  }
+}

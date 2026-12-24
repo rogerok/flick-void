@@ -10,7 +10,18 @@ import Conduit.Server.Publishing as Publishing exposing (DenyReason(..))
 import Conduit.Server.Session as AuthSession
 import Conduit.Server.Slug as Slug
 import Conduit.Server.Validate as Validate
+import Crypto
+import Database exposing (Database)
+import Host
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import PlatformError
 import Redacted
+import Ref
 import Test exposing (expect, to)
 import Void.Auth.Secret as Secret
 import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
@@ -188,5 +199,85 @@ suite "Conduit.Server secret layer" {
       expect (Secret.equivalent provided key) |> to.be_true
       expect (Secret.equivalent provided other) |> to.equal false
     | _ -> Test.check (Test.is_true "expected Ok SigningKey values" false)
+  }
+}
+
+stub_database : Layer none none {Database}
+let stub_database = Layer.succeed Database { run_query = fun _q -> []; run_execute = fun _q -> 0 }
+
+make_server_request : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_server_request method url headers =
+  Http.ClientRequest.make method url Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+run_conduit_request : ServerRequest ->{Host.Clock, Async} Option ServerResponse
+let run_conduit_request req =
+  match Secret.from_redacted_string (Redacted.make "conduit-header-test-secret") with
+  | Err _ -> None
+  | Ok key ->
+    let layers = Layer.merge stub_database (Layer.merge (ServerApp.keys key) Crypto.system)
+    provide layers {
+      let maybe_handler =
+        try Some (ServerApp.router None) with
+        | PlatformError.PlatformError _ -> None
+      match maybe_handler with
+      | None -> None
+      | Some handler ->
+        let captured = Ref.make None
+        let handled =
+          Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+        let _ =
+          try handled req with
+          | _ -> ()
+        Ref.get captured
+    }
+
+expect_baseline_security_headers : ServerResponse ->{Async; Test.AssertionFailed} Unit
+let expect_baseline_security_headers resp =
+  let h = Http.ServerResponse.headers resp
+  expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+  expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
+  expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "DENY")
+  expect (Http.Headers.get "referrer-policy" h)
+  |> to.equal (Some "strict-origin-when-cross-origin")
+
+suite "Conduit.Server security response headers (SEC05)" {
+  test "SEC05: GET /api/tags returns 200 with baseline security headers and CORS intact" {
+    let req = make_server_request Http.Method.GET "http://127.0.0.1:8037/api/tags" [("host", "127.0.0.1:8037")]
+    match run_conduit_request req with
+    | None -> Test.check (Test.is_true "expected response for GET /api/tags" false)
+    | Some resp ->
+      expect (Http.ServerResponse.status resp) |> to.equal 200
+      expect_baseline_security_headers resp
+  }
+
+  test "SEC05: OPTIONS preflight preserves CORS headers alongside baseline security headers" {
+    let req =
+      make_server_request
+        Http.Method.OPTIONS
+        "http://127.0.0.1:8037/api/articles"
+        [
+          ("host", "127.0.0.1:8037"),
+          ("origin", "http://localhost:3000"),
+          ("access-control-request-headers", "authorization, content-type"),
+        ]
+    match run_conduit_request req with
+    | None -> Test.check (Test.is_true "expected response for OPTIONS /api/articles" false)
+    | Some resp ->
+      let h = Http.ServerResponse.headers resp
+      expect (Http.ServerResponse.status resp) |> to.equal 204
+      expect (Http.Headers.get "access-control-allow-headers" h)
+        |> to.equal (Some "authorization, content-type")
+      expect_baseline_security_headers resp
+  }
+
+  test "SEC05: 404 RouteNotFound responses still carry baseline security headers and CORS" {
+    let req = make_server_request Http.Method.GET "http://127.0.0.1:8037/nonexistent" [("host", "127.0.0.1:8037")]
+    match run_conduit_request req with
+    | None -> Test.check (Test.is_true "expected 404 response for GET /nonexistent" false)
+    | Some resp ->
+      expect (Http.ServerResponse.status resp) |> to.equal 404
+      expect_baseline_security_headers resp
   }
 }
