@@ -13,6 +13,7 @@ import concurrent.futures
 import json
 import os
 import secrets
+import select
 import subprocess
 import time
 import unittest
@@ -20,12 +21,46 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import IO, Any
 
 BARRIER_CLASS_ID = 4545
 
 ApiResponse = tuple[int, dict[str, Any], str]
+
+
+def _safe_response_summary(res: ApiResponse) -> str:
+    """Format an HTTP response for test assertions without tokens or raw bodies."""
+    status, body, _ = res
+    return f"status={status} errors={body.get('errors')!r}"
+
+
+def _wait_for_marker(
+    stream: IO[bytes],
+    marker: bytes,
+    timeout_s: float,
+) -> tuple[bool, bytes, bool]:
+    """Read unbuffered bytes from `stream` until a line equals `marker`, EOF, or timeout.
+
+    Returns `(found, accumulated_output, hit_eof)`.
+    """
+    fd = stream.fileno()
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        lines = [line.strip() for line in buf.splitlines()]
+        if marker in lines:
+            return True, bytes(buf), False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, bytes(buf), False
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            return False, bytes(buf), False
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return False, bytes(buf), True
+        buf.extend(chunk)
 
 
 @dataclass(frozen=True)
@@ -34,27 +69,27 @@ class BarrierHandle:
     release: Callable[[], None]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class UsernameUpdateAttempt:
     orig_username: str
     email: str
-    orig_pw: str
-    new_pw: str
+    orig_pw: str = field(repr=False)
+    new_pw: str = field(repr=False)
     orig_bio: str
     orig_image: str
     new_bio: str
     new_image: str
-    token: str
-    res: ApiResponse
+    token: str = field(repr=False)
+    res: ApiResponse = field(repr=False)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class EmailUpdateAttempt:
     orig_username: str
     orig_email: str
     new_username: str
     new_bio: str
-    res: ApiResponse
+    res: ApiResponse = field(repr=False)
 
 
 def _env(name: str, default: str | None = None) -> str:
@@ -246,7 +281,7 @@ class PostgresRaceHelper:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
         )
         holder_stdin = holder.stdin
         holder_stdout = holder.stdout
@@ -261,12 +296,14 @@ class PostgresRaceHelper:
             released = True
             try:
                 holder_stdin.write(
-                    f"SELECT pg_advisory_unlock({BARRIER_CLASS_ID}, {case_id});\n"
-                    "SELECT 'UNLOCKED';\n"
+                    (
+                        f"SELECT pg_advisory_unlock({BARRIER_CLASS_ID}, {case_id});\n"
+                        "SELECT 'UNLOCKED';\n"
+                    ).encode()
                 )
                 holder_stdin.flush()
-                holder_stdout.readline()
-                holder_stdin.write("\\q\n")
+                _wait_for_marker(holder_stdout, b"UNLOCKED", timeout_s=5.0)
+                holder_stdin.write(b"\\q\n")
                 holder_stdin.flush()
             except BrokenPipeError:
                 pass
@@ -297,22 +334,25 @@ class PostgresRaceHelper:
 
         try:
             holder_stdin.write(
-                f"SELECT pg_advisory_lock({BARRIER_CLASS_ID}, {case_id});\n"
-                "SELECT 'LOCKED';\n"
+                (
+                    f"SELECT pg_advisory_lock({BARRIER_CLASS_ID}, {case_id});\n"
+                    "SELECT 'LOCKED';\n"
+                ).encode()
             )
             holder_stdin.flush()
-            lines: list[str] = []
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                line = holder_stdout.readline()
-                if not line:
-                    err = holder.stderr.read() if holder.stderr else ""
+            locked, output, hit_eof = _wait_for_marker(
+                holder_stdout, b"LOCKED", timeout_s=10.0
+            )
+            if not locked:
+                if hit_eof:
+                    err = (
+                        holder.stderr.read().decode("utf-8", errors="replace")
+                        if holder.stderr
+                        else ""
+                    )
                     raise RuntimeError(f"barrier holder exited early: {err}")
-                lines.append(line.strip())
-                if line.strip() == "LOCKED":
-                    break
-            else:
-                raise RuntimeError(f"barrier lock did not confirm; saw {lines}")
+                seen = output.decode("utf-8", errors="replace").splitlines()
+                raise RuntimeError(f"timed out waiting for barrier lock; saw {seen}")
 
             escaped_prefix = match_prefix.replace("'", "''")
             self.psql(
@@ -423,7 +463,7 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
             "pg_advisory",
             "violates unique constraint",
         ]:
-            self.assertNotIn(leak, lowered, f"SQL diagnostic leaked in response: {raw!r}")
+            self.assertNotIn(leak, lowered, f"SQL diagnostic {leak!r} leaked in response")
 
     def test_01_users_table_has_expected_unique_constraints(self) -> None:
         constraints = self.pg.unique_constraints_on_users()
@@ -455,7 +495,8 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
 
         results = [("a", email_a, "password-a-1", res_a), ("b", email_b, "password-b-1", res_b)]
         statuses = sorted(r[3][0] for r in results)
-        self.assertEqual(statuses, [201, 409], f"unexpected statuses: {results}")
+        summaries = [(r[0], _safe_response_summary(r[3])) for r in results]
+        self.assertEqual(statuses, [201, 409], f"unexpected statuses: {summaries}")
 
         winner = next(r for r in results if r[3][0] == 201)
         loser = next(r for r in results if r[3][0] == 409)
@@ -466,7 +507,7 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
         self.assertEqual(
             lose_body.get("errors", {}).get("username"),
             ["has already been taken"],
-            f"unexpected 409 body: {lose_raw}",
+            f"unexpected 409 body: {_safe_response_summary(loser[3])}",
         )
         self.assertNotIn("email", lose_body.get("errors", {}))
         self.assertNotIn("user", lose_body)
@@ -477,8 +518,9 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
         self.assertEqual(self.pg.count_users_by_email(lose_email), 0)
 
         # Winner's issued session is valid; loser cannot log in.
-        st, me_body, me_raw = self.client.current_user(win_body["user"]["token"])
-        self.assertEqual(st, 200, f"winner session invalid: {st} {me_raw}")
+        me_res = self.client.current_user(win_body["user"]["token"])
+        st, me_body, _ = me_res
+        self.assertEqual(st, 200, f"winner session invalid: {_safe_response_summary(me_res)}")
         self.assertEqual(me_body["user"]["email"], win_email)
         st, _, _ = self.client.login(lose_email, lose_pw)
         self.assertEqual(st, 401)
@@ -508,7 +550,8 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
 
         results = [("a", user_a, res_a), ("b", user_b, res_b)]
         statuses = sorted(r[2][0] for r in results)
-        self.assertEqual(statuses, [201, 409], f"unexpected statuses: {results}")
+        summaries = [(r[0], _safe_response_summary(r[2])) for r in results]
+        self.assertEqual(statuses, [201, 409], f"unexpected statuses: {summaries}")
 
         winner = next(r for r in results if r[2][0] == 201)
         loser = next(r for r in results if r[2][0] == 409)
@@ -519,7 +562,7 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
         self.assertEqual(
             lose_body.get("errors", {}).get("email"),
             ["has already been taken"],
-            f"unexpected 409 body: {lose_raw}",
+            f"unexpected 409 body: {_safe_response_summary(loser[2])}",
         )
         self.assertNotIn("username", lose_body.get("errors", {}))
         self.assertNotIn("user", lose_body)
@@ -529,8 +572,9 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
         self.assertEqual(self.pg.count_users_by_username(win_user), 1)
         self.assertEqual(self.pg.count_users_by_username(lose_user), 0)
 
-        st, me_body, me_raw = self.client.current_user(win_body["user"]["token"])
-        self.assertEqual(st, 200, f"winner session invalid: {st} {me_raw}")
+        me_res = self.client.current_user(win_body["user"]["token"])
+        st, me_body, _ = me_res
+        self.assertEqual(st, 200, f"winner session invalid: {_safe_response_summary(me_res)}")
         self.assertEqual(me_body["user"]["username"], win_user)
 
     def test_04_concurrent_update_same_username_no_partial_update(self) -> None:
@@ -539,21 +583,21 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
 
         u1, e1, pw1 = f"{prefix}_u1", f"{prefix}_u1@example.com", "orig-pw-u1"
         u2, e2, pw2 = f"{prefix}_u2", f"{prefix}_u2@example.com", "orig-pw-u2"
-        st1, b1, r1 = self.client.register(u1, e1, pw1)
-        st2, b2, r2 = self.client.register(u2, e2, pw2)
-        self.assertEqual(st1, 201, r1)
-        self.assertEqual(st2, 201, r2)
-        tok1, tok2 = b1["user"]["token"], b2["user"]["token"]
+        reg1 = self.client.register(u1, e1, pw1)
+        reg2 = self.client.register(u2, e2, pw2)
+        self.assertEqual(reg1[0], 201, _safe_response_summary(reg1))
+        self.assertEqual(reg2[0], 201, _safe_response_summary(reg2))
+        tok1, tok2 = reg1[1]["user"]["token"], reg2[1]["user"]["token"]
 
         # Seed distinct original bio/image so partial update detection is unmistakable.
-        st, _, r = self.client.update_user(
+        seed1 = self.client.update_user(
             tok1, {"bio": "orig-bio-1", "image": "https://example.com/orig1.png"}
         )
-        self.assertEqual(st, 200, r)
-        st, _, r = self.client.update_user(
+        self.assertEqual(seed1[0], 200, _safe_response_summary(seed1))
+        seed2 = self.client.update_user(
             tok2, {"bio": "orig-bio-2", "image": "https://example.com/orig2.png"}
         )
-        self.assertEqual(st, 200, r)
+        self.assertEqual(seed2[0], 200, _safe_response_summary(seed2))
 
         payload1 = {
             "username": target_username,
@@ -608,7 +652,8 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
             ),
         ]
         statuses = sorted(a.res[0] for a in accounts)
-        self.assertEqual(statuses, [200, 409], f"unexpected statuses: {accounts}")
+        summaries = [(a.orig_username, _safe_response_summary(a.res)) for a in accounts]
+        self.assertEqual(statuses, [200, 409], f"unexpected statuses: {summaries}")
 
         winner = next(a for a in accounts if a.res[0] == 200)
         loser = next(a for a in accounts if a.res[0] == 409)
@@ -617,7 +662,7 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
         self.assertEqual(
             lose_body.get("errors", {}).get("username"),
             ["has already been taken"],
-            f"unexpected 409 body: {lose_raw}",
+            f"unexpected 409 body: {_safe_response_summary(loser.res)}",
         )
         self.assertNotIn("email", lose_body.get("errors", {}))
         self._assert_no_sql_diagnostics(lose_raw)
@@ -661,11 +706,11 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
 
         u1, e1, pw1 = f"{prefix}_e1", f"{prefix}_e1@example.com", "orig-pw-e1"
         u2, e2, pw2 = f"{prefix}_e2", f"{prefix}_e2@example.com", "orig-pw-e2"
-        st1, b1, r1 = self.client.register(u1, e1, pw1)
-        st2, b2, r2 = self.client.register(u2, e2, pw2)
-        self.assertEqual(st1, 201, r1)
-        self.assertEqual(st2, 201, r2)
-        tok1, tok2 = b1["user"]["token"], b2["user"]["token"]
+        reg1 = self.client.register(u1, e1, pw1)
+        reg2 = self.client.register(u2, e2, pw2)
+        self.assertEqual(reg1[0], 201, _safe_response_summary(reg1))
+        self.assertEqual(reg2[0], 201, _safe_response_summary(reg2))
+        tok1, tok2 = reg1[1]["user"]["token"], reg2[1]["user"]["token"]
 
         payload1 = {
             "email": target_email,
@@ -708,7 +753,8 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
             ),
         ]
         statuses = sorted(a.res[0] for a in accounts)
-        self.assertEqual(statuses, [200, 409], f"unexpected statuses: {accounts}")
+        summaries = [(a.orig_username, _safe_response_summary(a.res)) for a in accounts]
+        self.assertEqual(statuses, [200, 409], f"unexpected statuses: {summaries}")
 
         winner = next(a for a in accounts if a.res[0] == 200)
         loser = next(a for a in accounts if a.res[0] == 409)
@@ -717,7 +763,7 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
         self.assertEqual(
             lose_body.get("errors", {}).get("email"),
             ["has already been taken"],
-            f"unexpected 409 body: {lose_raw}",
+            f"unexpected 409 body: {_safe_response_summary(loser.res)}",
         )
         self.assertNotIn("username", lose_body.get("errors", {}))
         self._assert_no_sql_diagnostics(lose_raw)
@@ -768,8 +814,11 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
                     constraint=constraint,
                     detail_marker=marker,
                 ):
-                    st, _, raw = self.client.register(reg_user, reg_email, "password123")
-                self.assertGreaterEqual(st, 500, f"register {label} returned {st}: {raw}")
+                    reg_res = self.client.register(reg_user, reg_email, "password123")
+                st, _, raw = reg_res
+                self.assertGreaterEqual(
+                    st, 500, f"register {label}: {_safe_response_summary(reg_res)}"
+                )
                 self.assertNotEqual(st, 409)
                 self.assertEqual(self.pg.count_users_by_username(reg_user), 0)
                 self.assertNotIn(marker, raw)
@@ -778,9 +827,9 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
                 # Update path
                 upd_user = f"{prefix}_upd"
                 upd_email = f"{prefix}_upd@example.com"
-                st, body, raw = self.client.register(upd_user, upd_email, "password123")
-                self.assertEqual(st, 201, raw)
-                token = body["user"]["token"]
+                seed_res = self.client.register(upd_user, upd_email, "password123")
+                self.assertEqual(seed_res[0], 201, _safe_response_summary(seed_res))
+                token = seed_res[1]["user"]["token"]
                 with self.pg.fault_trigger(
                     event="UPDATE",
                     case_id=case_id * 10 + 2,
@@ -789,10 +838,13 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
                     constraint=constraint,
                     detail_marker=marker,
                 ):
-                    st, _, raw = self.client.update_user(
+                    upd_res = self.client.update_user(
                         token, {"username": f"{prefix}_upd_next", "bio": "should-not-stick"}
                     )
-                self.assertGreaterEqual(st, 500, f"update {label} returned {st}: {raw}")
+                st, _, raw = upd_res
+                self.assertGreaterEqual(
+                    st, 500, f"update {label}: {_safe_response_summary(upd_res)}"
+                )
                 self.assertNotEqual(st, 409)
                 self.assertEqual(
                     self.pg.user_row_by_email(upd_email),
@@ -823,11 +875,15 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
             fut_2 = pool.submit(self.client.register, u2, e2, "password123")
             barrier.wait_for_waiters(2)
             barrier.release()
-            st1, b1, r1 = fut_1.result(timeout=20)
-            st2, b2, r2 = fut_2.result(timeout=20)
-        self.assertEqual((st1, st2), (201, 201), f"distinct registers failed: {r1} / {r2}")
+            reg1 = fut_1.result(timeout=20)
+            reg2 = fut_2.result(timeout=20)
+        self.assertEqual(
+            (reg1[0], reg2[0]),
+            (201, 201),
+            f"distinct registers failed: {_safe_response_summary(reg1)} / {_safe_response_summary(reg2)}",
+        )
 
-        tok1, tok2 = b1["user"]["token"], b2["user"]["token"]
+        tok1, tok2 = reg1[1]["user"]["token"], reg2[1]["user"]["token"]
         with (
             self.pg.write_barrier(
                 event="UPDATE", case_id=6, match_prefix=prefix
@@ -842,20 +898,24 @@ class ConcurrentAccountConflictTest(unittest.TestCase):
             )
             barrier.wait_for_waiters(2)
             barrier.release()
-            st1, _, r1 = fut_1.result(timeout=20)
-            st2, _, r2 = fut_2.result(timeout=20)
-        self.assertEqual((st1, st2), (200, 200), f"distinct updates failed: {r1} / {r2}")
+            upd1 = fut_1.result(timeout=20)
+            upd2 = fut_2.result(timeout=20)
+        self.assertEqual(
+            (upd1[0], upd2[0]),
+            (200, 200),
+            f"distinct updates failed: {_safe_response_summary(upd1)} / {_safe_response_summary(upd2)}",
+        )
 
         # Sequential conflict still reports both username and email when both are taken,
         # and validation (422) still runs before conflict checks.
-        st, body, raw = self.client.register(f"{prefix}_d1_next", e1, "password123")
-        self.assertEqual(st, 409, raw)
-        self.assertEqual(body["errors"]["username"], ["has already been taken"])
-        self.assertEqual(body["errors"]["email"], ["has already been taken"])
+        dup_res = self.client.register(f"{prefix}_d1_next", e1, "password123")
+        self.assertEqual(dup_res[0], 409, _safe_response_summary(dup_res))
+        self.assertEqual(dup_res[1]["errors"]["username"], ["has already been taken"])
+        self.assertEqual(dup_res[1]["errors"]["email"], ["has already been taken"])
 
-        st, body, raw = self.client.register(f"{prefix}_d1_next", e1, "short")
-        self.assertEqual(st, 422, raw)
-        self.assertIn("password", body["errors"])
+        inv_res = self.client.register(f"{prefix}_d1_next", e1, "short")
+        self.assertEqual(inv_res[0], 422, _safe_response_summary(inv_res))
+        self.assertIn("password", inv_res[1]["errors"])
 
 
 if __name__ == "__main__":
