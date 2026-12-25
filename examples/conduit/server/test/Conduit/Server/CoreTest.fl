@@ -1,11 +1,12 @@
 /// Pure validation, slug, and policy-adapter unit tests for `examples/conduit/server`.
 module Conduit.Server.CoreTest
 
-import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems)
+import Conduit.Problem as Problem exposing (Conflict(..), Forbidden(..), NotFound(..), Problems)
+import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
 import Conduit.Server.Articles as Articles
 import Conduit.Server.Comments as Comments
-import Conduit.Server.People exposing (Account)
+import Conduit.Server.People as People exposing (Account, AccountConflict(..))
 import Conduit.Server.Publishing as Publishing exposing (DenyReason(..))
 import Conduit.Server.Session as AuthSession
 import Conduit.Server.Slug as Slug
@@ -23,6 +24,7 @@ import Http.ServerResponse exposing (ServerResponse)
 import PlatformError
 import Redacted
 import Ref
+import Sql exposing (DbError(..))
 import Test exposing (expect, to)
 import Void.Auth.Password as Password exposing (PasswordError(..))
 import Void.Auth.Secret as Secret
@@ -495,5 +497,107 @@ suite "Conduit.Server security response headers (SEC05)" {
     | Some resp ->
       expect (Http.ServerResponse.status resp) |> to.equal 404
       expect_baseline_security_headers resp
+  }
+}
+
+type WriteProbe a = WriteOk a | WriteConflict AccountConflict | WriteDefect String
+  deriving Eq, Show
+
+type WrittenOutcome a = WrittenValue a | WrittenConflict Problems
+  deriving Eq, Show
+
+eval_written : Result AccountConflict BigInt ->{} WrittenOutcome BigInt
+let eval_written res =
+  try WrittenValue (Accounts.written res) with
+  | Conflict problems -> WrittenConflict problems
+
+failing_database : DbError -> Layer none none {Database}
+let failing_database db_err =
+  Layer.succeed Database {
+    run_query = fun _q -> Fail.fail db_err
+    run_execute = fun _q -> Fail.fail db_err
+  }
+
+probe_account_write :
+  Layer none none {Database} ->
+  (Unit ->{Async, Database} Result AccountConflict a) ->{Async}
+  WriteProbe a
+let probe_account_write db_layer write_action = provide db_layer {
+  Effect.catch_defect
+    WriteDefect
+    (task {
+      match write_action () with
+      | Ok v -> WriteOk v
+      | Err conflict -> WriteConflict conflict
+    })
+}
+
+db_err : String -> String -> Option String -> DbError
+let db_err code message constraint =
+  DbError { code = code; message = message; constraint = constraint }
+
+suite "Conduit.Server concurrent account conflict classification (#45)" {
+  test "classify_conflict maps only SQLSTATE 23505 for verified users constraints" {
+    expect (People.classify_conflict (db_err "23505" "dup" (Some "users_username_key")))
+      |> to.equal (Some UsernameTaken)
+    expect (People.classify_conflict (db_err "23505" "dup" (Some "users_email_key")))
+      |> to.equal (Some EmailTaken)
+    expect (People.classify_conflict (db_err "23505" "dup" (Some "users_other_key")))
+      |> to.equal None
+    expect (People.classify_conflict (db_err "23505" "dup" None)) |> to.equal None
+    expect (People.classify_conflict (db_err "23514" "check" (Some "users_email_key")))
+      |> to.equal None
+    expect (People.classify_conflict (db_err "23503" "fk" (Some "users_username_key")))
+      |> to.equal None
+    expect (People.classify_conflict (db_err "" "driver" (Some "users_username_key")))
+      |> to.equal None
+  }
+
+  test "Accounts.written maps AccountConflict to RealWorld 409 Problems" {
+    expect (eval_written (Ok 42n)) |> to.equal (WrittenValue 42n)
+    expect (eval_written (Err UsernameTaken))
+      |> to.equal (WrittenConflict [("username", ["has already been taken"])])
+    expect (eval_written (Err EmailTaken))
+      |> to.equal (WrittenConflict [("email", ["has already been taken"])])
+  }
+
+  test "People.insert and People.save return Err only for verified 23505 constraints and die on other DB errors" {
+    match
+      Validate.registration
+        { username = Some "raceuser"; email = Some "race@example.com"; password = Some "password123" }
+    with
+    | Err errs -> Test.check (Test.is_true "expected valid registration, got \{show errs}" false)
+    | Ok parsed ->
+      let u_err = db_err "23505" "duplicate key users_username_key" (Some "users_username_key")
+      let e_err = db_err "23505" "duplicate key users_email_key" (Some "users_email_key")
+      let unknown_err = db_err "23505" "raw-sql-secret-marker" (Some "users_custom_key")
+      let missing_err = db_err "23505" "raw-sql-secret-marker" None
+      let non_unique_err = db_err "23514" "raw-sql-secret-marker" (Some "users_email_key")
+
+      expect (probe_account_write (failing_database u_err) (fun () -> People.insert parsed "h"))
+        |> to.equal (WriteConflict UsernameTaken)
+      expect (probe_account_write (failing_database e_err) (fun () -> People.insert parsed "h"))
+        |> to.equal (WriteConflict EmailTaken)
+      expect (probe_account_write (failing_database u_err) (fun () -> People.save author_account))
+        |> to.equal (WriteConflict UsernameTaken)
+      expect (probe_account_write (failing_database e_err) (fun () -> People.save author_account))
+        |> to.equal (WriteConflict EmailTaken)
+      expect (probe_account_write stub_database (fun () -> People.save author_account))
+        |> to.equal (WriteOk ())
+
+      List.each_effect
+        (fun unexpected ->
+          match probe_account_write (failing_database unexpected) (fun () -> People.insert parsed "h") with
+          | WriteDefect msg ->
+            expect (String.contains "raw-sql-secret-marker" msg) |> to.equal false
+            expect (String.contains "users_custom_key" msg) |> to.equal false
+          | other -> Test.check (Test.is_true "expected WriteDefect on insert, got \{show other}" false)
+          match probe_account_write (failing_database unexpected) (fun () -> People.save author_account) with
+          | WriteDefect msg ->
+            expect (String.contains "raw-sql-secret-marker" msg) |> to.equal false
+            expect (String.contains "users_custom_key" msg) |> to.equal false
+          | other -> Test.check (Test.is_true "expected WriteDefect on save, got \{show other}" false)
+        )
+        [unknown_err, missing_err, non_unique_err]
   }
 }

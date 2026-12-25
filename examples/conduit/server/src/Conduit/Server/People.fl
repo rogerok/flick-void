@@ -5,8 +5,42 @@ import Conduit.Server.Db as Db
 import Conduit.Server.Schema exposing (Follows, Users)
 import Conduit.Server.Validate as Validate exposing (Registration)
 import Database exposing (Database)
+import Effect
+import Sql exposing (DbError(..))
 
 type alias Account = Users
+
+/// Verified unique-constraint conflict on `users` (`VOID-06`).
+type AccountConflict = UsernameTaken | EmailTaken
+  deriving Eq, Show
+
+username_unique_constraint : String
+let username_unique_constraint = "users_username_key"
+
+email_unique_constraint : String
+let email_unique_constraint = "users_email_key"
+
+/// Maps PostgreSQL `DbError` to a typed `AccountConflict` only for SQLSTATE `23505`
+/// with one of the verified `users` unique constraints.
+classify_conflict : DbError ->{} Option AccountConflict
+let classify_conflict (DbError err) =
+  if err.code != Db.unique_violation then
+    None
+  else if err.constraint == Some username_unique_constraint then
+    Some UsernameTaken
+  else if err.constraint == Some email_unique_constraint then
+    Some EmailTaken
+  else
+    None
+
+capture_conflict :
+  (Unit ->{Async, Database; DbError} a) ->{Async, Database} Result AccountConflict a
+let capture_conflict action =
+  try Ok (action ()) with
+  | DbError e ->
+    match classify_conflict (DbError e) with
+    | Some conflict -> Err conflict
+    | None -> Effect.die "unexpected database error during account write"
 
 by_id : BigInt ->{Async, Database} Option Account
 let by_id id =
@@ -53,7 +87,7 @@ let taken except username email =
   (if other except name then ["username"] else [])
     ++ (if other except address then ["email"] else [])
 
-insert : Registration -> String ->{Async, Database} BigInt
+insert : Registration -> String ->{Async, Database} Result AccountConflict BigInt
 let insert registration password_hash =
   let fields = Validate.registration_fields registration
   let q = sql {
@@ -65,9 +99,9 @@ let insert registration password_hash =
     }
     returning { id = Users.id }
   }
-  Db.insert_id q
+  capture_conflict (fun () -> Db.insert_id_checked q)
 
-save : Account ->{Async, Database} Unit
+save : Account ->{Async, Database} Result AccountConflict Unit
 let save account =
   let q = sql {
     update Users
@@ -80,7 +114,7 @@ let save account =
     }
     where Users.id == $account.id
   }
-  Db.run q
+  capture_conflict (fun () -> Db.run_checked q)
 
 follows : Option BigInt -> BigInt ->{Async, Database} Bool
 let follows reader author =
