@@ -1,11 +1,31 @@
 /// Articles, tags, and favorites persistence queries.
-module Conduit.Server.Articles exposing (..)
+module Conduit.Server.Articles exposing (
+  Filter,
+  Row,
+  EditOutcome(..),
+  everything,
+  page,
+  find,
+  tags_of,
+  all_tags,
+  create,
+  apply_edit,
+  delete,
+  favorite,
+  unfavorite,
+)
 
 import BigInt
 import Conduit.Server.Db as Db
 import Conduit.Server.Schema exposing (ArticleTags, Articles, Favorites, Follows, Tags, Users)
-import Conduit.Server.Validate as Validate exposing (ArticleFields)
+import Conduit.Server.Validate as Validate exposing (
+  ArticleChanges,
+  Draft,
+  DraftFields,
+  Edit,
+)
 import Database exposing (Database)
+import Effect
 import Sql exposing (Pg)
 import Void.Policy as Policy exposing (Permit)
 
@@ -140,30 +160,37 @@ let all_tags () =
   }
   List.map .name (Db.rows q)
 
-tag_id : String ->{Async, Database} BigInt
-let tag_id name =
+tags_name_unique_constraint : String
+let tags_name_unique_constraint = "tags_name_key"
+
+lookup_tag_id : String ->{Async, Database} Option BigInt
+let lookup_tag_id name =
   let lookup = sql {
     from t in Tags
     where t.name == $name
     select t.id
   }
-  match Db.first lookup with
-  | Some row -> row.id
+  Option.map .id (Db.first lookup)
+
+tag_id : String ->{Async, Database} BigInt
+let tag_id name =
+  match lookup_tag_id name with
+  | Some id -> id
   | None ->
-    let create = sql {
+    let create_tag = sql {
       insert_into Tags
       values { name = $name }
       returning { id = Tags.id }
     }
-    Db.insert_id create
+    match Db.try_insert_id tags_name_unique_constraint create_tag with
+    | Some id -> id
+    | None ->
+      match lookup_tag_id name with
+      | Some id -> id
+      | None -> Effect.die "tag missing after unique conflict"
 
-set_tags : BigInt -> List String ->{Async, Database} Unit
-let set_tags article names =
-  let clear = sql {
-    delete_from ArticleTags
-    where ArticleTags.article_id == $article
-  }
-  Db.run clear
+insert_tags : BigInt -> List String ->{Async, Database} Unit
+let insert_tags article names =
   List.each_effect
     (fun (position, name) ->
       let tag = tag_id name
@@ -175,9 +202,17 @@ let set_tags article names =
     )
     (List.map_indexed (fun i name -> (i, name)) names)
 
-insert : BigInt -> String -> ArticleFields -> String ->{Async, Database} BigInt
-let insert author slug validated_fields now =
-  let fields = Validate.article_fields_data validated_fields
+replace_tags : BigInt -> List String ->{Async, Database} Unit
+let replace_tags article names =
+  let clear = sql {
+    delete_from ArticleTags
+    where ArticleTags.article_id == $article
+  }
+  Db.run clear
+  insert_tags article names
+
+insert : BigInt -> String -> DraftFields -> String ->{Async, Database} BigInt
+let insert author slug fields now =
   let q = sql {
     insert_into Articles
     values {
@@ -193,21 +228,57 @@ let insert author slug validated_fields now =
   }
   Db.insert_id q
 
-save : Permit Row -> ArticleFields -> String ->{Async, Database} Unit
-let save permit validated_fields now =
-  let id = (Policy.permitted permit).id
-  let fields = Validate.article_fields_data validated_fields
+save : Permit Row -> ArticleChanges -> String ->{Async, Database} Unit
+let save permit changes now =
+  let row = Policy.permitted permit
+  let id = row.id
+  let title = Option.with_default row.title (Validate.change_title changes)
+  let description = Option.with_default row.description (Validate.change_description changes)
+  let body = Option.with_default row.body (Validate.change_body changes)
   let q = sql {
     update Articles
     set {
-      title = $fields.title;
-      description = $fields.description;
-      body = $fields.body;
+      title = $title;
+      description = $description;
+      body = $body;
       updated_at = $now;
     }
     where Articles.id == $id
   }
   Db.run q
+
+/// Atomically creates an article and its ordered tag links in one PostgreSQL transaction.
+create : BigInt -> String -> Draft -> String ->{Async, Database} BigInt
+let create author slug parsed_draft now =
+  let draft = Validate.draft_fields parsed_draft
+  Db.transaction
+    (task {
+      let id = insert author slug draft now
+      insert_tags id draft.tags
+      id
+    })
+
+/// Explicit outcome of applying a validated article `Edit` (`VOID-06`).
+type EditOutcome = Unchanged | Updated
+  deriving Eq, Show
+
+/// Applies a validated `Edit` to a `Permit`-protected article.
+/// An empty `{}` edit issues zero database writes (`Unchanged`); a non-empty edit
+/// updates `articles` and any requested tag replacement inside one PostgreSQL transaction.
+apply_edit : Permit Row -> Edit -> String ->{Async, Database} EditOutcome
+let apply_edit permit parsed_edit now =
+  Validate.fold_edit
+    Unchanged
+    (fun changes ->
+      let article_id = (Policy.permitted permit).id
+      Db.transaction
+        (task {
+          save permit changes now
+          Validate.fold_tag_plan () (replace_tags article_id) (Validate.change_tags changes)
+        })
+      Updated
+    )
+    parsed_edit
 
 delete : Permit Row ->{Async, Database} Unit
 let delete permit =

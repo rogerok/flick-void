@@ -8,14 +8,26 @@ module Conduit.Server.Db exposing (
   insert_id,
   insert_id_checked,
   run_checked,
+  try_insert_id,
+  transaction,
 )
 
 import Database exposing (Database)
 import Effect
-import Sql exposing (DbError, DecodeError(..), EncodeError(..), Pg)
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..), Pg)
 
 unique_violation : String
 let unique_violation = "23505"
+
+commit_unknown : String
+let commit_unknown = "commit_unknown"
+
+die_db_error : String -> DbError ->{} a
+let die_db_error context (DbError e) =
+  if e.code == commit_unknown then
+    Effect.die "database commit outcome is unknown; transaction may have committed"
+  else
+    Effect.die "\{context} (\{e.code})"
 
 rows : Sql.Template Pg {} a ->{Async, Database} List a
 let rows query = Effect.or_die (Database.query (Sql.bind query {}))
@@ -59,3 +71,33 @@ run_checked : Sql.Template Pg {} a ->{Async, Database; DbError} Unit
 let run_checked query =
   try ignore (Database.execute (Sql.bind query {})) with
   | EncodeError e -> Effect.die "sql encode error: \{e.parameter}: \{e.message}"
+
+/// Executes an `INSERT ... RETURNING id` inside a savepoint (or standalone
+/// transaction), returning `None` only when PostgreSQL reports SQLSTATE `23505`
+/// on `constraint_name`. All other errors roll back and become defects.
+try_insert_id : String -> Sql.Template Pg {} { id : BigInt } ->{Async, Database} Option BigInt
+let try_insert_id constraint_name query =
+  try
+    Database.transaction
+      (task {
+        match Database.query (Sql.bind query {}) with
+        | [row] -> Some row.id
+        | _ -> Effect.die "an insert returned no row"
+      })
+  with
+  | DbError e ->
+    if e.code == unique_violation && e.constraint == Some constraint_name then
+      None
+    else
+      die_db_error "database insert failed" (DbError e)
+  | EncodeError e -> Effect.die "sql encode error: \{e.parameter}: \{e.message}"
+  | DecodeError e -> Effect.die "sql decode error: \{e.column}: \{e.message}"
+
+/// Runs `action` inside a single PostgreSQL transaction, propagating failures
+/// to roll back without retrying `commit_unknown`.
+/// Inner queries already collapse `EncodeError`/`DecodeError` to defects (`none` error row),
+/// so `Database.transaction` only adds `Sql.DbError`.
+transaction : (Eff {Database | r} none a)^c ->{Database | r} a
+let transaction action =
+  try Database.transaction action with
+  | DbError e -> die_db_error "database transaction failed" (DbError e)

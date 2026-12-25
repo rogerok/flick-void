@@ -1,16 +1,20 @@
 /// Pure validation, slug, and policy-adapter unit tests for `examples/conduit/server`.
 module Conduit.Server.CoreTest
 
+import Conduit.Input exposing (UpdateArticle)
 import Conduit.Problem as Problem exposing (Conflict(..), Forbidden(..), NotFound(..), Problems)
 import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
-import Conduit.Server.Articles as Articles
+import Conduit.Server.Articles as Articles exposing (EditOutcome(..))
 import Conduit.Server.Comments as Comments
 import Conduit.Server.People as People exposing (Account, AccountConflict(..))
 import Conduit.Server.Publishing as Publishing exposing (DenyReason(..))
 import Conduit.Server.Session as AuthSession
 import Conduit.Server.Slug as Slug
-import Conduit.Server.Validate as Validate
+import Conduit.Server.Validate as Validate exposing (
+  EditView(..),
+  TagPlanView(..),
+)
 import Crypto
 import Database exposing (Database)
 import Effect
@@ -599,5 +603,98 @@ suite "Conduit.Server concurrent account conflict classification (#45)" {
           | other -> Test.check (Test.is_true "expected WriteDefect on save, got \{show other}" false)
         )
         [unknown_err, missing_err, non_unique_err]
+  }
+}
+
+no_db_calls : Layer none none {Database}
+let no_db_calls =
+  Layer.succeed Database {
+    run_query = fun _q -> Effect.die "unexpected database query"
+    run_execute = fun _q -> Effect.die "unexpected database execute"
+  }
+
+edit_view_for : UpdateArticle ->{} Result Problems EditView
+let edit_view_for input = Result.map Validate.view_edit (Validate.edit input)
+
+suite "Conduit.Server atomic article edit plan and tagList validation (#46)" {
+  test "empty edit {} parses to NoOpEditView and applies zero DB calls" {
+    let empty_input = { title = None; description = None; body = None; tagList = None }
+    match Validate.edit empty_input with
+    | Err errs -> Test.check (Test.is_true "expected Ok empty edit, got \{show errs}" false)
+    | Ok parsed ->
+      expect (Validate.view_edit parsed) |> to.equal NoOpEditView
+      match Policy.authorize Publishing.article_owner_policy author_account (Some sample_article) with
+      | Granted permit ->
+        let outcome =
+          provide no_db_calls { Articles.apply_edit permit parsed "2026-01-02T00:00:00Z" }
+        expect outcome |> to.equal Unchanged
+      | other -> Test.check (Test.is_true "expected Granted permit, got \{show other}" false)
+  }
+
+  test "omitted tagList preserves KeepingTags on field edits while explicit [] and whitespace lists clear tags" {
+    expect (edit_view_for { title = Some "  Updated Title  "; description = None; body = None; tagList = None })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = Some "Updated Title"
+            description = None
+            body = None
+            tags = KeepingTags
+          }))
+
+    expect (edit_view_for { title = None; description = None; body = None; tagList = Some (Some []) })
+      |> to.equal
+        (Ok (MutateEditView { title = None; description = None; body = None; tags = ReplacingTags [] }))
+
+    expect
+      (edit_view_for {
+        title = None
+        description = None
+        body = None
+        tagList = Some (Some ["  ", "\t\n"])
+      })
+      |> to.equal
+        (Ok (MutateEditView { title = None; description = None; body = None; tags = ReplacingTags [] }))
+  }
+
+  test "tagList null returns validation error, and duplicate/padded tags preserve first occurrence order" {
+    expect (edit_view_for { title = None; description = None; body = None; tagList = Some None })
+      |> to.equal (Err [("tagList", ["can't be null"])])
+
+    expect
+      (edit_view_for { title = Some "   "; description = None; body = None; tagList = Some None })
+      |> to.equal (Err [("title", ["can't be blank"]), ("tagList", ["can't be null"])])
+
+    expect
+      (edit_view_for {
+        title = None
+        description = Some "  New Desc  "
+        body = None
+        tagList = Some (Some ["  zeta ", "", "alpha", "zeta", "  ", "beta", "alpha "])
+      })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = None
+            description = Some "New Desc"
+            body = None
+            tags = ReplacingTags ["zeta", "alpha", "beta"]
+          }))
+
+    match
+      Validate.draft {
+        title = Some "  First  "
+        description = Some "  Desc  "
+        body = Some "  Body  "
+        tagList = Some ["  t2 ", "", "t1", "t2 ", "t3", "t1"]
+      }
+    with
+    | Err errs -> Test.check (Test.is_true "expected Ok draft, got \{show errs}" false)
+    | Ok parsed ->
+      let fields = Validate.draft_fields parsed
+      expect fields.title |> to.equal "First"
+      expect fields.description |> to.equal "Desc"
+      expect fields.body |> to.equal "Body"
+      expect fields.tags |> to.equal ["t2", "t1", "t3"]
   }
 }
