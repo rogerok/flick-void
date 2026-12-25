@@ -12,7 +12,7 @@ import Conduit.Problem as Problem exposing (
   Unprocessable(..),
 )
 import Conduit.Route exposing (Username)
-import Conduit.Server.People as People exposing (Account)
+import Conduit.Server.People as People exposing (Account, AccountConflict(..))
 import Conduit.Server.Present as Present
 import Conduit.Server.Session as Auth exposing (Authorized, Keys, Session, Signing)
 import Conduit.Server.Validate as Validate
@@ -28,10 +28,24 @@ let valid = fun
   | Ok value -> value
   | Err problems -> Fail.fail (Unprocessable problems)
 
+already_taken_message : String
+let already_taken_message = "has already been taken"
+
 unique : List String ->{; Conflict} Unit
 let unique taken =
   if not (List.is_empty taken) then
-    Fail.fail (Conflict (List.map (_, ["has already been taken"]) taken))
+    Fail.fail (Conflict (List.map (_, [already_taken_message]) taken))
+
+conflict_field : AccountConflict -> String
+let conflict_field = fun
+  | UsernameTaken -> "username"
+  | EmailTaken -> "email"
+
+written : Result AccountConflict a ->{; Conflict} a
+let written = fun
+  | Ok value -> value
+  | Err conflict ->
+    Fail.fail (Conflict (Problem.problem (conflict_field conflict) already_taken_message))
 
 hash : Validate.NewPassword ->{Async, Crypto.Crypto} String
 let hash password =
@@ -45,7 +59,7 @@ let register request =
   let parsed = valid (Validate.registration request.payload.user)
   let given = Validate.registration_fields parsed
   unique (People.taken None (Some given.username) (Some given.email))
-  let id = People.insert parsed (hash given.password)
+  let id = written (People.insert parsed (hash given.password))
   match People.by_id id with
   | Some account -> signed account
   | None -> Effect.die "a new user is not there"
@@ -93,7 +107,7 @@ let update_user request =
   let fields = Validate.change_fields parsed_change
   unique (People.taken (Some current.id) fields.username fields.email)
   let account = changed current parsed_change
-  People.save account
+  written (People.save account)
   { user = Present.user account (Redacted.reveal (Auth.signed_token me)) }
 
 named : String ->{Async, Database; NotFound} Account
