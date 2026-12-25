@@ -6,7 +6,7 @@ Void — проект типобезопасного fullstack-фреймвор�
 
 ## С чего начать
 
-Первая задача — отправка комментария в [Conduit](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/README.md) через `Void.Submit`. Пользователь должен увидеть комментарий один раз и не потерять черновик, если ответ сервера не пришёл. Сначала реализуем библиотеку на обычном Flick, без нового DSL и замены сервера.
+Первая задача — отправка комментария в [Conduit](https://github.com/bondiano/flick-lang/blob/f3d9be1684322226f1297cde75b6494c703b1e8c/examples/conduit/README.md) через `Void.Submit`. Пользователь должен увидеть комментарий один раз и не потерять черновик, если ответ сервера не пришёл. Сначала реализуем библиотеку на обычном Flick, без нового DSL и замены сервера.
 
 - [План разработки Void.Submit](docs/submit/README.md) — общий контракт S0, пять параллельных задач и интеграция S6.
 - [12 сценариев приёмки](docs/submit/acceptance.md) — от валидации до гонок между чтением и записью.
@@ -34,7 +34,7 @@ Void — проект типобезопасного fullstack-фреймвор�
 
 ## Границы проекта
 
-[Реализация Conduit на Flick](https://github.com/bondiano/flick-lang/tree/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit) — ориентир поведения RealWorld. Ссылки на код и [справочник языка](https://github.com/bondiano/flick-lang/tree/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/docs/src/content/docs/ru/reference) привязаны к ревизии [`0ee625f`](https://github.com/bondiano/flick-lang/commit/0ee625f798c19b1f82dc078fc5f278df90a5c0ad) (`v0.4.0`). Возможности каждого хоста нужно проверять отдельно. Упомянутые в документах экспериментальные генераторы и прототипы не входят в этот репозиторий и не нужны для чтения предложений.
+[Реализация Conduit на Flick](https://github.com/bondiano/flick-lang/tree/f3d9be1684322226f1297cde75b6494c703b1e8c/examples/conduit) — ориентир поведения RealWorld. Ссылки на код и [справочник языка](https://github.com/bondiano/flick-lang/tree/f3d9be1684322226f1297cde75b6494c703b1e8c/docs/src/content/docs/ru/reference) привязаны к ревизии [`f3d9be1`](https://github.com/bondiano/flick-lang/commit/f3d9be1684322226f1297cde75b6494c703b1e8c) (`v0.5.0`). Возможности каждого хоста нужно проверять отдельно. Упомянутые в документах экспериментальные генераторы и прототипы не входят в этот репозиторий и не нужны для чтения предложений.
 
 Для UI рассматриваем `component` и `ui {}` из Flick UI, а не отдельный `screen` DSL. Обозначение `token : Credential String` использует прозрачный псевдоним как маркер, не как защиту значения. Остальные замены аннотаций открыты. `repository`, `projection`, `endpoints`, `collection`, `compose`, `Submit.to` и `scenario` описывают будущий интерфейс Void.
 
