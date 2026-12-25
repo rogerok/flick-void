@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07) against Flick 0.4.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07) against Flick 0.5.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;

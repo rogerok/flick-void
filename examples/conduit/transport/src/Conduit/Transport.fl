@@ -114,7 +114,7 @@ let has_response_status failure =
 /// Maps decoded RealWorld `422` `ErrorProblems` into `Void.Submit`'s `FailureKind`.
 /// Injected by the integrator (`S6`) from `S2` so `conduit-transport` never imports
 /// `conduit-binding`.
-type alias ValidationMapper = ErrorProblems -> FailureKind CommentField CommentOperationError
+type alias ValidationMapper = (ErrorProblems -> FailureKind CommentField CommentOperationError)^{}
 
 /// Default validation mapper preserving all `422` entries as `UnmappedValidation`.
 default_validation_mapper : ValidationMapper
@@ -130,7 +130,7 @@ type alias TransportConfig = {
 /// Builds a `TransportConfig` with `default_validation_mapper`.
 transport_config : String -> TransportConfig
 let transport_config base_url = {
-  base_url = base_url
+  base_url
   map_validation = default_validation_mapper
 }
 
@@ -180,7 +180,7 @@ let to_reload_completed reload =
     match reload.result with
     | Ok _ -> ReloadSucceeded
     | Err err -> ReloadFailed err
-  ReloadCompleted { attempt = reload.attempt; outcome = outcome }
+  ReloadCompleted { attempt = reload.attempt; outcome }
 
 /// Resolves the comments endpoint URL without doubling a trailing `/api` prefix.
 comments_url : String -> ArticleSlug -> String
@@ -196,7 +196,7 @@ let session_token session auth_token =
   | Anonymous -> None
   | Authenticated _ -> auth_token
 
-authorization_header : Option (Redacted String) ->{} Option String
+authorization_header : Option (Redacted String) -> Option String
 let authorization_header auth_token =
   match auth_token with
   | None -> None
@@ -204,7 +204,7 @@ let authorization_header auth_token =
     let trimmed = String.trim (Redacted.reveal secret)
     if String.length trimmed == 0 then None else Some ("Token " ++ trimmed)
 
-apply_auth : Option (Redacted String) -> ClientRequest ->{} ClientRequest
+apply_auth : Option (Redacted String) -> ClientRequest -> ClientRequest
 let apply_auth auth_token req =
   match authorization_header auth_token with
   | Some header -> Http.ClientRequest.set_header "Authorization" header req
@@ -216,7 +216,7 @@ build_add_comment_request :
   String ->
   ArticleSlug ->
   Option (Redacted String) ->
-  NewCommentBody ->{}
+  NewCommentBody ->
   Result SchemaError ClientRequest
 let build_add_comment_request base_url slug auth_token payload =
   let url = comments_url base_url slug
@@ -230,7 +230,7 @@ let build_add_comment_request base_url slug auth_token payload =
     Ok (apply_auth auth_token base_req)
 
 /// Builds the `GET /api/articles/{slug}/comments` request.
-build_list_comments_request : String -> ArticleSlug -> Option (Redacted String) ->{} ClientRequest
+build_list_comments_request : String -> ArticleSlug -> Option (Redacted String) -> ClientRequest
 let build_list_comments_request base_url slug auth_token =
   let url = comments_url base_url slug
   let base_req = Http.ClientRequest.get url |> Http.ClientRequest.accept_json
@@ -238,7 +238,7 @@ let build_list_comments_request base_url slug auth_token =
 
 /// Builds the `DELETE /api/articles/{slug}/comments/{id}` request.
 build_delete_comment_request :
-  String -> ArticleSlug -> CommentId -> Option (Redacted String) ->{} ClientRequest
+  String -> ArticleSlug -> CommentId -> Option (Redacted String) -> ClientRequest
 let build_delete_comment_request base_url slug id auth_token =
   let url = comment_url base_url slug id
   let base_req = Http.ClientRequest.delete url |> Http.ClientRequest.accept_json
@@ -256,7 +256,7 @@ let detail_or fallback description =
   | Some text -> if String.length (String.trim text) == 0 then fallback else text
   | None -> fallback
 
-token_needle : Option (Redacted String) ->{} Option String
+token_needle : Option (Redacted String) -> Option String
 let token_needle auth_token =
   match auth_token with
   | None -> None
@@ -308,12 +308,12 @@ let redact_op_error needle err =
   | ResponseDecodeFailure detail ->
     ResponseDecodeFailure (redact_detail needle "response decode failure" detail)
 
-sanitize_op_error : Option (Redacted String) -> CommentOperationError ->{} CommentOperationError
+sanitize_op_error : Option (Redacted String) -> CommentOperationError -> CommentOperationError
 let sanitize_op_error auth_token err = redact_op_error (token_needle auth_token) err
 
 sanitize_write_outcome :
   Option (Redacted String) ->
-  SubmitOutcome CommentBody CommentField CommentOperationError ->{}
+  SubmitOutcome CommentBody CommentField CommentOperationError ->
   SubmitOutcome CommentBody CommentField CommentOperationError
 let sanitize_write_outcome auth_token outcome =
   let needle = token_needle auth_token
@@ -361,9 +361,9 @@ let classify_write_status_without_body slug status detail =
   else if status == 422 then
     ConfirmedFailure (OperationRejected (ResponseDecodeFailure detail))
   else if is_server_error status then
-    UncertainOutcome (ServerError { status = status; detail = detail })
+    UncertainOutcome (ServerError { status; detail })
   else
-    UncertainOutcome (UnexpectedStatus { status = status; detail = detail })
+    UncertainOutcome (UnexpectedStatus { status; detail })
 
 /// Classifies a raw HTTP response to `POST /api/articles/{slug}/comments`.
 /// Keeps `Accepted` payloads as `CommentBody` so `S2` owns `extract_comment`.
@@ -424,9 +424,9 @@ let classify_read_status_without_body slug status detail =
   else if status == 422 then
     ResponseDecodeFailure detail
   else if is_server_error status then
-    ServerError { status = status; detail = detail }
+    ServerError { status; detail }
   else
-    UnexpectedStatus { status = status; detail = detail }
+    UnexpectedStatus { status; detail }
 
 /// Classifies a raw HTTP response to `GET /api/articles/{slug}/comments`.
 classify_read_response :
@@ -496,16 +496,16 @@ send_with_client :
 let send_with_client client req =
   let response = Http.Client.execute_with client req
   let body = Http.ClientResponse.text response
-  { status = Http.ClientResponse.status response; body = body }
+  { status = Http.ClientResponse.status response; body }
 
 /// Executes one `POST /api/articles/{slug}/comments` command via `send` without
 /// automatic retries, returning a correlated `WriteCompleted` event.
 /// When `scope_key.session` is `Anonymous`, `auth_token` is always ignored.
 execute_write_with :
   TransportConfig ->
-  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
   Option (Redacted String) ->
-  WriteCommand ->{Async}
+  WriteCommand ->{Async | r}
   SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
 let execute_write_with config send auth_token cmd =
   let slug = cmd.scope_key.article
@@ -518,16 +518,16 @@ let execute_write_with config send auth_token cmd =
         try classify_write_response config slug (send req) with
         | HttpClientError reason -> classify_write_error slug (HttpClientError reason)
       sanitize_write_outcome effective_token raw_outcome
-  WriteCompleted { attempt = cmd.attempt; outcome = outcome }
+  WriteCompleted { attempt = cmd.attempt; outcome }
 
 /// Executes one `GET /api/articles/{slug}/comments` command via `send`,
 /// returning a correlated `ReloadResult`.
 /// When `scope_key.session` is `Anonymous`, `auth_token` is always ignored.
 execute_reload_with :
   TransportConfig ->
-  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
   Option (Redacted String) ->
-  ReloadCommand ->{Async}
+  ReloadCommand ->{Async | r}
   ReloadResult
 let execute_reload_with config send auth_token cmd =
   let slug = cmd.scope_key.article
@@ -540,16 +540,16 @@ let execute_reload_with config send auth_token cmd =
     match raw_result with
     | Ok comments -> Ok comments
     | Err err -> Err (sanitize_op_error effective_token err)
-  { attempt = cmd.attempt; scope_key = cmd.scope_key; result = result }
+  { attempt = cmd.attempt; scope_key = cmd.scope_key; result }
 
 /// Executes one `GET /api/articles/{slug}/comments` command for `ThreadStore`,
 /// returning `SnapshotLoaded` or `SnapshotLoadFailed` correlated to `read_version`.
 /// When `thread_scope.session` is `Anonymous`, `auth_token` is always ignored.
 execute_fetch_with :
   TransportConfig ->
-  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
   Option (Redacted String) ->
-  FetchCommand ->{Async}
+  FetchCommand ->{Async | r}
   ThreadEvent
 let execute_fetch_with config send auth_token cmd =
   let slug = cmd.thread_scope.article
@@ -563,7 +563,7 @@ let execute_fetch_with config send auth_token cmd =
     SnapshotLoaded {
       thread_scope = cmd.thread_scope
       read_version = cmd.read_version
-      comments = comments
+      comments
     }
   | Err err ->
     SnapshotLoadFailed {
@@ -576,9 +576,9 @@ let execute_fetch_with config send auth_token cmd =
 /// When `thread_scope.session` is `Anonymous`, `auth_token` is always ignored.
 execute_delete_with :
   TransportConfig ->
-  (ClientRequest ->{Async; HttpClientError} RawHttpResponse) ->
+  (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
   Option (Redacted String) ->
-  DeleteCommand ->{Async}
+  DeleteCommand ->{Async | r}
   Result CommentOperationError Unit
 let execute_delete_with config send auth_token cmd =
   let slug = cmd.thread_scope.article

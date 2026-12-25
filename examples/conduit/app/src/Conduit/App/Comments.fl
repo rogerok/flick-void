@@ -54,12 +54,13 @@ import Http.ClientError exposing (HttpClientError)
 import Http.FetchClient
 import List
 import Queue
-import Ui
+import Ui exposing (Ui, plugin component, plugin ui)
 import Void.Submit.Contract exposing (EditPolicy, SubmitMsg)
+import Void.Submit.Identity exposing (SessionId(..))
 import Void.Submit.Ui exposing (FormConfig, form_config, submit_form)
 
 /// Reads the current browser origin so `Http.Client` always receives an absolute URL.
-browser_origin : Unit ->{} String
+browser_origin : Unit -> String
 foreign pure browser_origin from inline """
   () => (typeof window !== "undefined" && window.location && window.location.origin
     ? window.location.origin
@@ -74,9 +75,11 @@ type alias PanelProps = {
   edit_policy : EditPolicy
 }
 
+type CommandSink = Buffering (List AppCommand) | Mounted (Queue.Queue none AppCommand)
+
 type alias DeleteActionPayload = {
   state_atom : Atom.Writable CoordinatorState
-  cmd_queue : Queue.Queue none AppCommand
+  sink_atom : Atom.Writable CommandSink
   comment_id : CommentId
 }
 
@@ -88,68 +91,91 @@ let comment_form_config =
 scope_for : Option SessionUser -> ArticleSlug -> ThreadScope
 let scope_for reader slug = { session = Session.session_of_user reader; article = slug }
 
-enqueue_commands : Queue.Queue none AppCommand -> List AppCommand ->{Async} Unit
-let enqueue_commands cmd_queue commands =
-  List.each_effect (fun cmd -> ignore (Queue.offer cmd cmd_queue)) commands
+enqueue_commands : Atom.Writable CommandSink -> List AppCommand ->{Async, Atom.Write} Unit
+let enqueue_commands sink_atom commands =
+  if not (List.is_empty commands) then
+    let target_queue =
+      Atom.modify sink_atom (fun sink ->
+        match sink with
+        | Buffering pending -> (None, Buffering (List.concat [pending, commands]))
+        | Mounted q -> (Some q, sink)
+      )
+    match target_queue with
+    | None -> ()
+    | Some q -> List.each (fun cmd -> ignore (Queue.offer cmd q)) commands
+
+mount_queue : Atom.Writable CommandSink -> Queue.Queue none AppCommand ->{Async, Atom.Write} Unit
+let mount_queue sink_atom cmd_queue =
+  let buffered =
+    Atom.modify sink_atom (fun sink ->
+      match sink with
+      | Buffering pending -> (pending, Mounted cmd_queue)
+      | Mounted _ -> ([], Mounted cmd_queue)
+    )
+  List.each (fun cmd -> ignore (Queue.offer cmd cmd_queue)) buffered
 
 apply_transition :
   Atom.Writable CoordinatorState ->
-  Queue.Queue none AppCommand ->
+  Atom.Writable CommandSink ->
   (CoordinatorState -> CoordinatorTransition) ->{Async, Atom.Write}
   Unit
-let apply_transition state_atom cmd_queue step =
+let apply_transition state_atom sink_atom step =
   let commands =
     Atom.modify state_atom (fun current ->
       let tr = step current
       (tr.commands, tr.state)
     )
-  enqueue_commands cmd_queue commands
+  enqueue_commands sink_atom commands
 
-type alias RunnerEnv s = {
+type alias RunnerEnv = {
   config : TransportConfig
-  client : Http.Client.Client none {HttpClientError}
-  fibers : FiberSet.FiberSet s none Unit
   cmd_queue : Queue.Queue none AppCommand
   state_atom : Atom.Writable CoordinatorState
+  sink_atom : Atom.Writable CommandSink
 }
 
-run_one_command : RunnerEnv s -> AppCommand ->{Async, Atom.Write} Unit
+run_one_command : RunnerEnv -> AppCommand ->{Async, Atom.Write, Http.Client.HttpClient} Unit
 let run_one_command env cmd =
+  let client = Http.Client.current ()
   let auth_token = Session.read_redacted_token ()
   match cmd with
   | RunWrite write_cmd ->
-    let msg = execute_write env.config env.client auth_token write_cmd
-    apply_transition env.state_atom env.cmd_queue (on_submit_msg msg)
+    let msg = execute_write env.config client auth_token write_cmd
+    apply_transition env.state_atom env.sink_atom (on_submit_msg msg)
   | RunFetch fetch_cmd ->
-    let event = execute_fetch env.config env.client auth_token fetch_cmd
-    apply_transition env.state_atom env.cmd_queue (on_thread_event event)
+    let event = execute_fetch env.config client auth_token fetch_cmd
+    apply_transition env.state_atom env.sink_atom (on_thread_event event)
   | RunDelete del_cmd ->
-    let res = execute_delete env.config env.client auth_token del_cmd
+    let res = execute_delete env.config client auth_token del_cmd
     apply_transition
       env.state_atom
-      env.cmd_queue
+      env.sink_atom
       (on_delete_completed del_cmd.thread_scope del_cmd.comment_id res)
 
-run_command_loop : Fiber.Provided {Atom.Write} s => RunnerEnv s ->{Async, Atom.Write} Unit
-let rec run_command_loop env =
+run_command_loop :
+  Fiber.Provided {Atom.Write, Http.Client.HttpClient} s =>
+  FiberSet.FiberSet s none Unit ->
+  RunnerEnv ->{State, Async, Atom.Write, Http.Client.HttpClient}
+  Unit
+let rec run_command_loop fibers env =
   match Queue.take env.cmd_queue with
   | None -> ()
   | Some cmd ->
     let run_opts = { propagateInterruption = false; startImmediately = true }
-    ignore (FiberSet.run run_opts (task { run_one_command env cmd }) env.fibers)
-    run_command_loop env
+    ignore (FiberSet.run run_opts (task { run_one_command env cmd }) fibers)
+    run_command_loop fibers env
 
 delete_comment_action : Action.Action (DeleteActionPayload, Ui.ClickSnapshot)
 let delete_comment_action =
   Action.exhaust (fun (payload, _) -> task {
-    apply_transition payload.state_atom payload.cmd_queue (on_delete_requested payload.comment_id)
+    apply_transition payload.state_atom payload.sink_atom (on_delete_requested payload.comment_id)
   })
 
 component comment_card (props : {
   reader : Option SessionUser
   comment : Comment
   state_atom : Atom.Writable CoordinatorState
-  cmd_queue : Queue.Queue none AppCommand
+  sink_atom : Atom.Writable CommandSink
 }) = ui {
   let comment = props.comment
   let mine =
@@ -159,7 +185,7 @@ component comment_card (props : {
     if mine then
       let payload = {
         state_atom = props.state_atom
-        cmd_queue = props.cmd_queue
+        sink_atom = props.sink_atom
         comment_id = comment_id_of comment
       }
       span { class_name = "mod-options" }
@@ -214,9 +240,9 @@ render_comments_list :
   Option SessionUser ->
   CoordinatorState ->
   Atom.Writable CoordinatorState ->
-  Queue.Queue none AppCommand ->
+  Atom.Writable CommandSink ->
   List Ui
-let render_comments_list reader state state_atom cmd_queue =
+let render_comments_list reader state state_atom sink_atom =
   let tv = thread_view state
   match tv.snapshot with
   | Warm comments ->
@@ -225,10 +251,10 @@ let render_comments_list reader state state_atom cmd_queue =
         Ui.keyed
           (Int.to_string item.id)
           (Ui.render comment_card {
-            reader = reader
+            reader
             comment = item
-            state_atom = state_atom
-            cmd_queue = cmd_queue
+            state_atom
+            sink_atom
           })
       )
       comments
@@ -247,36 +273,41 @@ let render_comments_list reader state state_atom cmd_queue =
 component panel (props : PanelProps) =
   let initial_scope = scope_for props.reader props.slug
   let state_atom = Atom.fresh (init_coordinator initial_scope props.edit_policy)
-  let cmd_queue : Queue.Queue none AppCommand = Queue.unbounded ()
+  let sink_atom = Atom.fresh (Buffering [])
   let scope_atom = Atom.fresh initial_scope
+  // Pin `sink_atom` while `panel` is mounted: `Atom.fresh` nodes with zero subscribers are evicted
+  // by `Registry.dropLater`, and `Atom.local`'s `{s}` region cannot enter `Ui.on_mount` (`Fiber.Outlives`).
+  let _keep_sink = Ui.watch (fun () -> Atom.value sink_atom) (fun _ -> task { () })
   let _runner =
     Ui.on_mount
       (task {
         provide Http.FetchClient.layer {
-          let client = Http.Client.current ()
           let config = comment_transport_config (browser_origin ())
+          let cmd_queue = Queue.unbounded ()
+          mount_queue sink_atom cmd_queue
           scope {
             let fibers = FiberSet.make ()
-            apply_transition state_atom cmd_queue request_initial_snapshot
-            run_command_loop {
-              config = config
-              client = client
-              fibers = fibers
-              cmd_queue = cmd_queue
-              state_atom = state_atom
-            }
+            apply_transition state_atom sink_atom request_initial_snapshot
+            run_command_loop
+              fibers
+              {
+                config = config
+                cmd_queue = cmd_queue
+                state_atom = state_atom
+                sink_atom = sink_atom
+              }
           }
         }
       })
   let _watch_scope =
     Ui.watch
       (fun () -> Atom.value scope_atom)
-      (fun next_scope -> task { apply_transition state_atom cmd_queue (on_scope_changed next_scope) })
+      (fun next_scope -> task { apply_transition state_atom sink_atom (on_scope_changed next_scope) })
   ui {
     let desired_scope = scope_for props.reader props.slug
     let state = Atom.value state_atom
-    let dispatch_msg = fun msg -> apply_transition state_atom cmd_queue (on_submit_msg msg)
-    let cards = render_comments_list props.reader state state_atom cmd_queue
+    let dispatch_msg = fun msg -> apply_transition state_atom sink_atom (on_submit_msg msg)
+    let cards = render_comments_list props.reader state state_atom sink_atom
     let sync_scope_notice =
       if state.submit.scope_key == desired_scope then
         Ui.empty
