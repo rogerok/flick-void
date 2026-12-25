@@ -1,19 +1,26 @@
 /// HS256 JWT `TokenCodec` adapter for `Void.Auth.Session` built over Flick's `std`
-/// `Jwt` module and opaque `SigningKey` (№25, №39).
+/// `Jwt.sign` / `Crypto.hmac` and opaque `SigningKey` (№25, №39).
 ///
 /// Kept in its own `std`-only package (`packages/void-auth-jwt`) so `packages/void-auth`
 /// remains completely JWT-free (`VOID-01`) while staying portable across VM, Go, and JS.
+/// Verification checks HS256 header, constant-time HMAC-SHA256 signature, and `TokenClaims`
+/// directly without consulting ambient `Host.Clock`, so explicit `now : Float` is the
+/// single clock source (`#38`).
 module Void.Auth.Jwt exposing (
   hs256,
   sign_hs256,
   verify_hs256,
 )
 
+import Bytes
 import Codec
+import Codec.Derive
 import Crypto
-import Host
+import Float
+import Json
 import Jwt
 import Redacted
+import Std.Base exposing (field, ignore_extra_fields)
 import Void.Auth.Secret as Secret exposing (SigningKey)
 import Void.Auth.Session as Session exposing (
   ExpiresAt,
@@ -24,23 +31,28 @@ import Void.Auth.Session as Session exposing (
   TokenVersion,
 )
 
+type alias HeaderWire = { alg : String }
+  deriving Schema
+
 type alias StatelessWire = { sub : String; exp : Float }
   deriving Schema
 
 type alias VersionedWire = { sub : String; exp : Float; ver : Int }
   deriving Schema
 
+header_codec : PureCodec Json HeaderWire
+let header_codec = codec HeaderWire.schema {
+  alg = field "alg" String.json
+}
+
+header_wire : PureCodec Json HeaderWire
+let header_wire = ignore_extra_fields header_codec
+
 stateless_wire : PureCodec Json StatelessWire
 let stateless_wire = Codec.json StatelessWire.schema
 
 versioned_wire : PureCodec Json VersionedWire
 let versioned_wire = Codec.json VersionedWire.schema
-
-map_jwt_problem : Jwt.Problem -> SessionError
-let map_jwt_problem = fun
-  | Jwt.Malformed -> Malformed
-  | Jwt.BadSignature -> Tampered
-  | Jwt.Expired -> Expired
 
 sign_stateless_wire :
   List Int -> String -> ExpiresAt ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
@@ -71,6 +83,33 @@ sign_with_secret :
 let sign_with_secret secret claims =
   Session.fold_claims (sign_stateless_wire secret) (sign_versioned_wire secret) claims
 
+decode_json_segment : String -> Option Unknown
+let decode_json_segment segment =
+  Option.bind
+    (fun json_text -> Result.to_option (Json.parse json_text))
+    (Option.bind Bytes.to_string (Bytes.from_base64url segment))
+
+has_hs256_header : String -> Bool
+let has_hs256_header header_segment =
+  match decode_json_segment header_segment with
+  | None -> false
+  | Some header_json ->
+    match Codec.decode_result header_wire header_json with
+    | Ok header -> header.alg == "HS256"
+    | Err _ -> false
+
+verify_signature :
+  List Int -> String -> String ->{Async, Crypto.Crypto | r} Result SessionError Unit
+let verify_signature secret signing_input sig_segment =
+  match Bytes.from_base64url sig_segment with
+  | None -> Err Malformed
+  | Some given ->
+    try
+      let expected = Crypto.hmac Crypto.Sha256 secret (Bytes.from_string signing_input)
+      if Bytes.equal given expected then Ok () else Err Tampered
+    with
+    | Crypto.CryptoError _ -> Err Tampered
+
 parse_stateless_wire : StatelessWire -> Result SessionError TokenClaims
 let parse_stateless_wire wire =
   match Session.parse_expires_at wire.exp with
@@ -89,39 +128,69 @@ let parse_versioned_wire wire =
     | Ok claims -> Ok claims
   | _ -> Err Malformed
 
-verify_versioned_wire :
-  List Int -> String ->{Async, Crypto.Crypto, Host.Clock | r} Result SessionError TokenClaims
-let verify_versioned_wire secret raw =
-  try parse_versioned_wire (Jwt.verify versioned_wire secret raw) with
-  | Jwt.JwtError problem -> Err (map_jwt_problem problem)
-  | Crypto.CryptoError _ -> Err Tampered
+decode_payload_claims : String -> Result SessionError TokenClaims
+let decode_payload_claims payload_segment =
+  match decode_json_segment payload_segment with
+  | None -> Err Malformed
+  | Some payload_json ->
+    match Codec.decode_result stateless_wire payload_json with
+    | Ok wire -> parse_stateless_wire wire
+    | Err _ ->
+      match Codec.decode_result versioned_wire payload_json with
+      | Ok wire -> parse_versioned_wire wire
+      | Err _ -> Err Malformed
 
-verify_with_secret :
-  List Int -> String ->{Async, Crypto.Crypto, Host.Clock | r} Result SessionError TokenClaims
-let verify_with_secret secret raw =
-  let stateless_attempt =
-    try parse_stateless_wire (Jwt.verify stateless_wire secret raw) with
-    | Jwt.JwtError problem -> Err (map_jwt_problem problem)
-    | Crypto.CryptoError _ -> Err Tampered
-  match stateless_attempt with
-  | Err Malformed -> verify_versioned_wire secret raw
-  | outcome -> outcome
+verify_claims_with_secret :
+  List Int -> String ->{Async, Crypto.Crypto | r} Result SessionError TokenClaims
+let verify_claims_with_secret secret raw =
+  match String.split "." raw with
+  | [header, payload, sig] ->
+    if not (has_hs256_header header) then
+      Err Malformed
+    else
+      match verify_signature secret "\{header}.\{payload}" sig with
+      | Err err -> Err err
+      | Ok () -> decode_payload_claims payload
+  | _ -> Err Malformed
+
+verify_claims_hs256 :
+  SigningKey -> Redacted String ->{Async, Crypto.Crypto | r} Result SessionError TokenClaims
+let verify_claims_hs256 key token =
+  let raw = Redacted.reveal token
+  Secret.with_bytes key (verify_claims_with_secret _ raw)
+
+claims_expiry : TokenClaims ->{} ExpiresAt
+let claims_expiry = Session.fold_claims (fun _ exp -> exp) (fun _ exp _ -> exp)
+
+check_claims_expiry : Float -> TokenClaims ->{} Result SessionError TokenClaims
+let check_claims_expiry now claims =
+  if now >= Session.expires_at_seconds (claims_expiry claims) then Err Expired else Ok claims
 
 /// Signs opaque `TokenClaims` into a redacted HS256 JWT using an opaque `SigningKey`.
 sign_hs256 :
   SigningKey -> TokenClaims ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
 let sign_hs256 key claims = Secret.with_bytes key (sign_with_secret _ claims)
 
-/// Verifies an HS256 JWT into opaque validated `TokenClaims`, mapping
-/// `Jwt.Malformed`/`BadSignature`/`Expired` to `Malformed`/`Tampered`/`Expired`.
+/// Verifies an HS256 JWT's header, signature, opaque `TokenClaims`, and expiry against
+/// an explicit Unix-seconds timestamp `now` (`now < exp` valid, `now >= exp` `Expired`,
+/// non-finite `now` `Malformed`), without consulting ambient `Host.Clock`.
 verify_hs256 :
   SigningKey ->
-  Redacted String ->{Async, Crypto.Crypto, Host.Clock | r}
+  Float ->
+  Redacted String ->{Async, Crypto.Crypto | r}
   Result SessionError TokenClaims
-let verify_hs256 key token =
-  let raw = Redacted.reveal token
-  Secret.with_bytes key (verify_with_secret _ raw)
+let verify_hs256 key now token =
+  if not (Float.is_finite now) then
+    Err Malformed
+  else
+    match verify_claims_hs256 key token with
+    | Err err -> Err err
+    | Ok claims -> check_claims_expiry now claims
 
 /// Builds a `Void.Auth.Session.TokenCodec` backed by HS256 JWTs and `SigningKey`.
-hs256 : SigningKey -> TokenCodec {Async, Crypto.Crypto, Host.Clock | r}
-let hs256 key = { sign = sign_hs256 key; verify = verify_hs256 key }
+///
+/// Authenticates the HS256 header, HMAC-SHA256 signature, and opaque `TokenClaims`
+/// without consulting ambient `Host.Clock`, leaving expiry enforcement (`now >= exp`)
+/// to `Void.Auth.Session` as the single clock source.
+hs256 : SigningKey -> TokenCodec {Async, Crypto.Crypto | r}
+let hs256 key = { sign = sign_hs256 key; verify = verify_claims_hs256 key }
