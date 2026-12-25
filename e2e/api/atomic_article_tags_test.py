@@ -196,7 +196,16 @@ class PostgresArticleHelper:
     def article_by_slug(self, slug: str) -> ArticleSnapshot | None:
         out = self.psql(
             """
-            SELECT id, slug, title, description, body, created_at, updated_at, xmin::text
+            SELECT json_build_object(
+              'article_id', id,
+              'slug', slug,
+              'title', title,
+              'description', description,
+              'body', body,
+              'created_at', created_at,
+              'updated_at', updated_at,
+              'xmin', xmin::text
+            )::text
             FROM articles
             WHERE slug = :'slug';
             """,
@@ -204,24 +213,22 @@ class PostgresArticleHelper:
         )
         if not out:
             return None
-        art_id, row_slug, title, desc, body, created_at, updated_at, xmin = out.split(
-            "|", 7
-        )
+        row = json.loads(out)
         return ArticleSnapshot(
-            article_id=int(art_id),
-            slug=row_slug,
-            title=title,
-            description=desc,
-            body=body,
-            created_at=created_at,
-            updated_at=updated_at,
-            xmin=xmin,
+            article_id=int(row["article_id"]),
+            slug=str(row["slug"]),
+            title=str(row["title"]),
+            description=str(row["description"]),
+            body=str(row["body"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            xmin=str(row["xmin"]),
         )
 
     def article_tags_ordered(self, article_id: int) -> list[tuple[int, str]]:
         out = self.psql(
             f"""
-            SELECT at.position, t.name
+            SELECT json_build_array(at.position, t.name)::text
             FROM article_tags at
             JOIN tags t ON t.id = at.tag_id
             WHERE at.article_id = {article_id}
@@ -230,9 +237,9 @@ class PostgresArticleHelper:
         )
         rows: list[tuple[int, str]] = []
         for line in out.splitlines():
-            if "|" in line:
-                pos, name = line.split("|", 1)
-                rows.append((int(pos), name))
+            if line:
+                pos, name = json.loads(line)
+                rows.append((int(pos), str(name)))
         return rows
 
     def count_article_tag_links_by_tag_name(self, tag_name: str) -> int:

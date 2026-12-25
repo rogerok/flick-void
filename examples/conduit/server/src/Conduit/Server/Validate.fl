@@ -24,18 +24,19 @@ module Conduit.Server.Validate exposing (
   Draft,
   DraftFields,
   draft_fields,
-  TagPlan(..),
+  TagPlan,
+  fold_tag_plan,
+  TagPlanView(..),
   ArticleChanges,
-  EditIntent(..),
+  change_title,
+  change_description,
+  change_body,
+  change_tags,
   Edit,
-  edit_intent,
-  ArticleFields,
-  ArticleFieldsData,
-  PlannedUpdate,
-  UpdatePlan(..),
-  draft_article_fields,
-  plan_article_edit,
-  article_fields_data,
+  fold_edit,
+  EditView(..),
+  EditChangesView,
+  view_edit,
   ValidatedCommentText,
   validated_comment_text,
   registration,
@@ -117,17 +118,41 @@ opaque type Draft = Draft DraftFields
 draft_fields : Draft -> DraftFields
 let draft_fields (Draft fields) = fields
 
-/// Whether an article update preserves existing tags or replaces them (`VOID-06`).
-type TagPlan = KeepTags | ReplaceTags (List String)
+/// Opaque tag plan constructed only by `retag` inside `edit` (`VOID-03`, `VOID-06`).
+opaque type TagPlan = KeepTags | ReplaceTags (List String)
   deriving Eq, Show
 
-/// Validated non-empty article field/tag changes parsed from `UpdateArticle`.
-type alias ArticleChanges = {
+fold_tag_plan : a -> (List String ->{r; e} a) -> TagPlan ->{r; e} a
+let fold_tag_plan on_keep on_replace = fun
+  | KeepTags -> on_keep
+  | ReplaceTags names -> on_replace names
+
+/// Read-only inspection view of a `TagPlan` for assertions without exposing constructors.
+type TagPlanView = KeepingTags | ReplacingTags (List String)
+  deriving Eq, Show
+
+type alias ArticleChangesData = {
   title : Option String
   description : Option String
   body : Option String
   tags : TagPlan
 }
+
+/// Opaque validated non-empty article field/tag patch (`VOID-03`, `VOID-06`).
+opaque type ArticleChanges = ArticleChanges ArticleChangesData
+  deriving Eq, Show
+
+change_title : ArticleChanges -> Option String
+let change_title (ArticleChanges c) = c.title
+
+change_description : ArticleChanges -> Option String
+let change_description (ArticleChanges c) = c.description
+
+change_body : ArticleChanges -> Option String
+let change_body (ArticleChanges c) = c.body
+
+change_tags : ArticleChanges -> TagPlan
+let change_tags (ArticleChanges c) = c.tags
 
 /// Explicit edit intent held inside opaque `Edit` so `{}` cannot reach
 /// persistence as a mutating update (`VOID-06`).
@@ -138,45 +163,40 @@ type EditIntent = NoOpEdit | MutateEdit ArticleChanges
 opaque type Edit = Edit EditIntent
   deriving Eq, Show
 
-edit_intent : Edit -> EditIntent
-let edit_intent (Edit intent) = intent
-
-type alias ArticleFieldsData = { title : String; description : String; body : String }
-
-/// Opaque validated article content (`title`, `description`, `body`) constructed
-/// only from a parsed `Draft` or by resolving a non-empty `Edit` against persisted fields (`VOID-03`).
-opaque type ArticleFields = ArticleFields ArticleFieldsData
-  deriving Eq, Show
-
-/// Validated mutation payload passed to `Articles.apply_edit` (`VOID-06`).
-type alias PlannedUpdate = { fields : ArticleFields; tags : TagPlan }
-
-/// Authoritative update plan produced by applying a parsed `Edit` to persisted
-/// article fields (`VOID-06`).
-type UpdatePlan = NoOpUpdate | ApplyUpdate PlannedUpdate
-  deriving Eq, Show
-
-draft_article_fields : Draft -> ArticleFields
-let draft_article_fields (Draft fields) =
-  ArticleFields { title = fields.title; description = fields.description; body = fields.body }
-
-plan_article_edit : ArticleFieldsData -> Edit -> UpdatePlan
-let plan_article_edit current (Edit intent) =
+fold_edit : a -> (ArticleChanges ->{r; e} a) -> Edit ->{r; e} a
+let fold_edit on_noop on_mutate (Edit intent) =
   match intent with
-  | NoOpEdit -> NoOpUpdate
-  | MutateEdit changes ->
-    ApplyUpdate {
-      fields =
-        ArticleFields {
-          title = Option.with_default current.title changes.title
-          description = Option.with_default current.description changes.description
-          body = Option.with_default current.body changes.body
-        }
-      tags = changes.tags
-    }
+  | NoOpEdit -> on_noop
+  | MutateEdit changes -> on_mutate changes
 
-article_fields_data : ArticleFields -> ArticleFieldsData
-let article_fields_data (ArticleFields data) = data
+/// Read-only projection of a parsed `Edit` for tests; cannot be passed to persistence.
+type alias EditChangesView = {
+  title : Option String
+  description : Option String
+  body : Option String
+  tags : TagPlanView
+}
+
+/// Read-only ADT view of a parsed `Edit` for unit assertions.
+type EditView = NoOpEditView | MutateEditView EditChangesView
+  deriving Eq, Show
+
+tag_plan_view : TagPlan -> TagPlanView
+let tag_plan_view = fun
+  | KeepTags -> KeepingTags
+  | ReplaceTags names -> ReplacingTags names
+
+view_edit : Edit -> EditView
+let view_edit (Edit intent) =
+  match intent with
+  | NoOpEdit -> NoOpEditView
+  | MutateEdit (ArticleChanges c) ->
+    MutateEditView {
+      title = c.title
+      description = c.description
+      body = c.body
+      tags = tag_plan_view c.tags
+    }
 
 /// Opaque validated non-blank comment text constructed only via `comment`.
 opaque unboxed type ValidatedCommentText = ValidatedCommentText String
@@ -348,7 +368,9 @@ let build_edit title description body tag_plan =
   match (title, description, body, tag_plan) with
   | (None, None, None, KeepTags) -> Edit NoOpEdit
   | _ ->
-    Edit (MutateEdit { title = title; description = description; body = body; tags = tag_plan })
+    Edit
+      (MutateEdit
+        (ArticleChanges { title = title; description = description; body = body; tags = tag_plan }))
 
 edit : UpdateArticle -> Result Problems Edit
 let edit input =
