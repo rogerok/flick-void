@@ -133,13 +133,12 @@ create_article :
   Request Unit Unit NewArticleBody ->{Host.Clock, ...Authorized, Crypto.Crypto | r; Unprocessable}
   ArticleBody
 let create_article request =
+  let author_id = (Auth.signed_account (Auth.signed_in ())).id
   let parsed_draft = Accounts.valid (Validate.draft request.payload.article)
   let draft = Validate.draft_fields parsed_draft
   let suffix = String.slice 0 8 (Effect.or_die (Crypto.random_uuid_v4 ()))
   let slug = Slug.slug draft.title suffix
-  let fields = Validate.draft_article_fields parsed_draft
-  let id = Articles.insert (Auth.signed_account (Auth.signed_in ())).id slug fields (now ())
-  Articles.set_tags id draft.tags
+  let _id = Articles.create author_id slug parsed_draft (now ())
   match Articles.find (Auth.reader ()) slug with
   | Some row -> { article = shown row }
   | None -> Effect.die "a new article is not there"
@@ -151,16 +150,13 @@ let update_article request =
   let permit = authorize_article (Route.Slug.value request.path.slug)
   let row = Policy.permitted permit
   let parsed_edit = Accounts.valid (Validate.edit request.payload.article)
-  let edit = Validate.edit_fields parsed_edit
-  let fields =
-    Validate.apply_article_edit
+  let plan =
+    Validate.plan_article_edit
       { title = row.title; description = row.description; body = row.body }
       parsed_edit
-  Articles.save permit fields (now ())
-  match edit.tags with
-  | Some tags -> Articles.set_tags row.id tags
-  | None -> ()
-  { article = shown (found row.slug) }
+  match Articles.apply_edit permit plan (now ()) with
+  | Articles.Unchanged -> { article = shown row }
+  | Articles.Updated -> { article = shown (found row.slug) }
 
 delete_article : Request ArticlePath Unit Unit ->{...Reading | r; Forbidden} Unit
 let delete_article request =

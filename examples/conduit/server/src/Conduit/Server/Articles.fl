@@ -1,11 +1,31 @@
 /// Articles, tags, and favorites persistence queries.
-module Conduit.Server.Articles exposing (..)
+module Conduit.Server.Articles exposing (
+  Filter,
+  Row,
+  EditOutcome(..),
+  everything,
+  page,
+  find,
+  tags_of,
+  all_tags,
+  create,
+  apply_edit,
+  delete,
+  favorite,
+  unfavorite,
+)
 
 import BigInt
 import Conduit.Server.Db as Db
 import Conduit.Server.Schema exposing (ArticleTags, Articles, Favorites, Follows, Tags, Users)
-import Conduit.Server.Validate as Validate exposing (ArticleFields)
+import Conduit.Server.Validate as Validate exposing (
+  ArticleFields,
+  Draft,
+  TagPlan(..),
+  UpdatePlan(..),
+)
 import Database exposing (Database)
+import Effect
 import Sql exposing (Pg)
 import Void.Policy as Policy exposing (Permit)
 
@@ -140,30 +160,37 @@ let all_tags () =
   }
   List.map .name (Db.rows q)
 
-tag_id : String ->{Async, Database} BigInt
-let tag_id name =
+tags_name_unique_constraint : String
+let tags_name_unique_constraint = "tags_name_key"
+
+lookup_tag_id : String ->{Async, Database} Option BigInt
+let lookup_tag_id name =
   let lookup = sql {
     from t in Tags
     where t.name == $name
     select t.id
   }
-  match Db.first lookup with
-  | Some row -> row.id
+  Option.map .id (Db.first lookup)
+
+tag_id : String ->{Async, Database} BigInt
+let tag_id name =
+  match lookup_tag_id name with
+  | Some id -> id
   | None ->
-    let create = sql {
+    let create_tag = sql {
       insert_into Tags
       values { name = $name }
       returning { id = Tags.id }
     }
-    Db.insert_id create
+    match Db.try_insert_id tags_name_unique_constraint create_tag with
+    | Some id -> id
+    | None ->
+      match lookup_tag_id name with
+      | Some id -> id
+      | None -> Effect.die "tag missing after unique conflict"
 
-set_tags : BigInt -> List String ->{Async, Database} Unit
-let set_tags article names =
-  let clear = sql {
-    delete_from ArticleTags
-    where ArticleTags.article_id == $article
-  }
-  Db.run clear
+insert_tags : BigInt -> List String ->{Async, Database} Unit
+let insert_tags article names =
   List.each_effect
     (fun (position, name) ->
       let tag = tag_id name
@@ -174,6 +201,15 @@ let set_tags article names =
       Db.run link
     )
     (List.map_indexed (fun i name -> (i, name)) names)
+
+replace_tags : BigInt -> List String ->{Async, Database} Unit
+let replace_tags article names =
+  let clear = sql {
+    delete_from ArticleTags
+    where ArticleTags.article_id == $article
+  }
+  Db.run clear
+  insert_tags article names
 
 insert : BigInt -> String -> ArticleFields -> String ->{Async, Database} BigInt
 let insert author slug validated_fields now =
@@ -208,6 +244,40 @@ let save permit validated_fields now =
     where Articles.id == $id
   }
   Db.run q
+
+/// Atomically creates an article and its ordered tag links in one PostgreSQL transaction.
+create : BigInt -> String -> Draft -> String ->{Async, Database} BigInt
+let create author slug parsed_draft now =
+  let draft = Validate.draft_fields parsed_draft
+  let fields = Validate.draft_article_fields parsed_draft
+  Db.transaction
+    (task {
+      let id = insert author slug fields now
+      insert_tags id draft.tags
+      id
+    })
+
+/// Explicit outcome of applying a validated article `UpdatePlan` (`VOID-06`).
+type EditOutcome = Unchanged | Updated
+  deriving Eq, Show
+
+/// Applies a validated `UpdatePlan` to a `Permit`-protected article.
+/// `NoOpUpdate` issues zero database writes; `ApplyUpdate` updates `articles`
+/// and any requested tag replacement inside a single PostgreSQL transaction.
+apply_edit : Permit Row -> UpdatePlan -> String ->{Async, Database} EditOutcome
+let apply_edit permit plan now =
+  match plan with
+  | NoOpUpdate -> Unchanged
+  | ApplyUpdate update ->
+    let article_id = (Policy.permitted permit).id
+    Db.transaction
+      (task {
+        save permit update.fields now
+        match update.tags with
+        | KeepTags -> ()
+        | ReplaceTags names -> replace_tags article_id names
+      })
+    Updated
 
 delete : Permit Row ->{Async, Database} Unit
 let delete permit =
