@@ -47,11 +47,12 @@ conduit-run: conduit-build
     server=$!
     wait "$server"
 
-# Run the unmodified RealWorld Hurl API suite against a fresh PostgreSQL + Go Conduit server.
+# Run the unmodified RealWorld Hurl API suite plus first-party API/PostgreSQL regressions against a fresh PostgreSQL + Go Conduit server.
 conduit-api: conduit-build
     #!/usr/bin/env bash
     set -euo pipefail
-    trap 'kill "${server:-}" 2>/dev/null || true; docker stop void-conduit-api-db >/dev/null 2>&1 || true' EXIT
+    server_log="$(mktemp)"
+    trap 'kill "${server:-}" 2>/dev/null || true; docker stop void-conduit-api-db >/dev/null 2>&1 || true; rm -f "${server_log:-}"' EXIT
     docker rm -f void-conduit-api-db >/dev/null 2>&1 || true
     docker run --detach --rm --name void-conduit-api-db --env POSTGRES_PASSWORD=conduit --publish 127.0.0.1:54330:5432 postgres:17-alpine >/dev/null
     until docker exec void-conduit-api-db psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 0.5; done
@@ -59,10 +60,36 @@ conduit-api: conduit-build
       JWT_SECRET=void-conduit-api \
       PORT=8037 \
       STATIC_DIR=examples/conduit/app/dist \
-      examples/conduit/server/dist/flick-main &
+      examples/conduit/server/dist/flick-main >"$server_log" 2>&1 &
     server=$!
     until curl --silent --fail --output /dev/null http://127.0.0.1:8037/api/tags; do sleep 0.5; done
     bash scripts/run-hurl.sh --test --jobs 1 --variable host=http://127.0.0.1:8037 --variable uid=void e2e/vendor/realworld/specs/api/hurl/*.hurl
+    BASE_URL=http://127.0.0.1:8037 \
+      PG_CONTAINER=void-conduit-api-db \
+      SERVER_LOG_FILE="$server_log" \
+      python3 -m unittest discover -s e2e/api -p '*_test.py' -v
+
+# Run first-party Conduit HTTP/PostgreSQL API regressions only (fast server-only loop).
+conduit-api-regressions:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    flick build --package server --warnings-as-errors
+    server_log="$(mktemp)"
+    trap 'kill "${server:-}" 2>/dev/null || true; docker stop void-conduit-api-reg-db >/dev/null 2>&1 || true; rm -f "${server_log:-}"' EXIT
+    docker rm -f void-conduit-api-reg-db >/dev/null 2>&1 || true
+    docker run --detach --rm --name void-conduit-api-reg-db --env POSTGRES_PASSWORD=conduit --publish 127.0.0.1:54333:5432 postgres:17-alpine >/dev/null
+    until docker exec void-conduit-api-reg-db psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+    DATABASE_URL=postgres://postgres:conduit@127.0.0.1:54333/postgres \
+      JWT_SECRET=void-conduit-api-reg \
+      PORT=8041 \
+      STATIC_DIR=examples/conduit/app/public \
+      examples/conduit/server/dist/flick-main >"$server_log" 2>&1 &
+    server=$!
+    until curl --silent --fail --output /dev/null http://127.0.0.1:8041/api/tags; do sleep 0.5; done
+    BASE_URL=http://127.0.0.1:8041 \
+      PG_CONTAINER=void-conduit-api-reg-db \
+      SERVER_LOG_FILE="$server_log" \
+      python3 -m unittest discover -s e2e/api -p '*_test.py' -v
 
 # Run the unmodified RealWorld Playwright E2E suite (fullstack mode) against Void.Submit Conduit.
 conduit-e2e: conduit-build
