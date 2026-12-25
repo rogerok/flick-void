@@ -1,10 +1,13 @@
 /// Database query execution helpers over Flick's typed PostgreSQL `Database` service.
 module Conduit.Server.Db exposing (
+  unique_violation,
   rows,
   first,
   run,
   run_once,
   insert_id,
+  insert_id_checked,
+  run_checked,
   try_insert_id,
   transaction,
 )
@@ -48,6 +51,26 @@ let insert_id query =
   match first query with
   | Some row -> row.id
   | None -> Effect.die "an insert returned no row"
+
+/// Executes an `INSERT ... RETURNING id` preserving `Sql.DbError` (SQLSTATE and
+/// constraint metadata) for domain-level classification while turning encode/decode
+/// mismatches into defects.
+insert_id_checked : Sql.Template Pg {} { id : BigInt } ->{Async, Database; DbError} BigInt
+let insert_id_checked query =
+  let found =
+    try Database.query (Sql.bind query {}) with
+    | EncodeError e -> Effect.die "sql encode error: \{e.parameter}: \{e.message}"
+    | DecodeError e -> Effect.die "sql decode error: \{e.column}: \{e.message}"
+  match List.head found with
+  | Some row -> row.id
+  | None -> Effect.die "an insert returned no row"
+
+/// Executes a SQL command preserving `Sql.DbError` (SQLSTATE and constraint metadata)
+/// for domain-level classification while turning encode mismatches into defects.
+run_checked : Sql.Template Pg {} a ->{Async, Database; DbError} Unit
+let run_checked query =
+  try ignore (Database.execute (Sql.bind query {})) with
+  | EncodeError e -> Effect.die "sql encode error: \{e.parameter}: \{e.message}"
 
 /// Executes an `INSERT ... RETURNING id` inside a savepoint (or standalone
 /// transaction), returning `None` only when PostgreSQL reports SQLSTATE `23505`
