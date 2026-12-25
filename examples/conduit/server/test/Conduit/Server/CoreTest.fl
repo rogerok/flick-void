@@ -12,6 +12,7 @@ import Conduit.Server.Slug as Slug
 import Conduit.Server.Validate as Validate
 import Crypto
 import Database exposing (Database)
+import Effect
 import Host
 import Http.ClientRequest
 import Http.Headers
@@ -23,6 +24,7 @@ import PlatformError
 import Redacted
 import Ref
 import Test exposing (expect, to)
+import Void.Auth.Password as Password exposing (PasswordError(..))
 import Void.Auth.Secret as Secret
 import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
 
@@ -38,14 +40,14 @@ let eval_require_access parent_name resource_name access =
   | Forbidden p -> GotForbidden p
 
 problems :
-  { username : Option String; email : Option String; password : Option String } ->
+  { username : Option String; email : Option String; password : Option String } ->{}
   List (String, List String)
 let problems input =
   match Validate.registration input with
   | Ok _ -> []
   | Err found -> found
 
-bio_of : Option (Option String) -> Result (List (String, List String)) (Option (Option String))
+bio_of : Option (Option String) ->{} Result (List (String, List String)) (Option (Option String))
 let bio_of bio =
   Result.map
     (fun parsed -> (Validate.change_fields parsed).bio)
@@ -79,6 +81,220 @@ suite "Conduit.Server core validation and slugs" {
       |> to.equal ["dragons", "training"]
     expect (Slug.base "How to train your Dragon?!") |> to.equal "how-to-train-your-dragon"
     expect (Slug.base "!!!") |> to.equal "article"
+  }
+}
+
+expect_no_secret : String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_no_secret marker rendered =
+  expect (String.contains marker rendered) |> to.equal false
+  expect (String.contains (String.trim marker) rendered) |> to.equal false
+
+suite "Conduit.Server password preservation and redaction (#43)" {
+  test "registration, login, and change preserve leading and trailing spaces while trimming username and email" {
+    let raw_pw = " abcdefgh "
+    match
+      Validate.registration
+        { username = Some "  alice  "; email = Some "  alice@example.com  "; password = Some raw_pw }
+    with
+    | Ok parsed ->
+      let fields = Validate.registration_fields parsed
+      expect fields.username |> to.equal "alice"
+      expect fields.email |> to.equal "alice@example.com"
+      expect (Validate.with_new_password fields.password (fun raw -> raw)) |> to.equal raw_pw
+    | Err errs -> Test.check (Test.is_true "expected Ok registration, got \{show errs}" false)
+
+    match Validate.credentials { email = Some "  alice@example.com  "; password = Some raw_pw } with
+    | Ok parsed ->
+      let fields = Validate.credentials_fields parsed
+      expect fields.email |> to.equal "alice@example.com"
+      expect (Validate.with_login_password fields.password (fun raw -> raw)) |> to.equal raw_pw
+    | Err errs -> Test.check (Test.is_true "expected Ok credentials, got \{show errs}" false)
+
+    match
+      Validate.change
+        {
+          email = Some (Some "  alice2@example.com  ")
+          username = Some (Some "  alice2  ")
+          password = Some (Some raw_pw)
+          bio = None
+          image = None
+        }
+    with
+    | Ok parsed ->
+      let fields = Validate.change_fields parsed
+      expect fields.username |> to.equal (Some "alice2")
+      expect fields.email |> to.equal (Some "alice2@example.com")
+      match fields.password with
+      | Some pw -> expect (Validate.with_new_password pw (fun raw -> raw)) |> to.equal raw_pw
+      | None -> Test.check (Test.is_true "expected Some password in change" false)
+    | Err errs -> Test.check (Test.is_true "expected Ok change, got \{show errs}" false)
+  }
+
+  test "blank, whitespace-only, and explicit null passwords fail with 422 while omitted password on change is None" {
+    let blank_err = [("password", ["can't be blank"])]
+    List.each_effect
+      (fun bad ->
+        expect
+          (Result.map
+            (fun _ -> ())
+            (Validate.registration
+              { username = Some "alice"; email = Some "alice@example.com"; password = bad }))
+          |> to.equal (Err blank_err)
+        expect
+          (Result.map
+            (fun _ -> ())
+            (Validate.credentials { email = Some "alice@example.com"; password = bad }))
+          |> to.equal (Err blank_err)
+        expect
+          (Result.map
+            (fun _ -> ())
+            (Validate.change
+              { email = None; username = None; password = Some bad; bio = None; image = None }))
+          |> to.equal (Err blank_err)
+      )
+      [None, Some "", Some "   ", Some "        ", Some "\t \n"]
+
+    match
+      Validate.change { email = None; username = None; password = None; bio = None; image = None }
+    with
+    | Ok parsed ->
+      match (Validate.change_fields parsed).password with
+      | None -> expect true |> to.be_true
+      | Some _ -> Test.check (Test.is_true "expected None password when omitted" false)
+    | Err errs -> Test.check (Test.is_true "expected Ok omitted password, got \{show errs}" false)
+  }
+
+  test "8-character minimum applies to original input on registration and change only, including edge spaces and 64 chars" {
+    let short_err = [("password", ["is too short (minimum is 8 characters)"])]
+    let pw64 = " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "
+    expect (String.length pw64) |> to.equal 64
+
+    List.each_effect
+      (fun short_pw ->
+        expect
+          (Result.map
+            (fun _ -> ())
+            (Validate.registration
+              { username = Some "alice"; email = Some "alice@example.com"; password = Some short_pw }))
+          |> to.equal (Err short_err)
+        expect
+          (Result.map
+            (fun _ -> ())
+            (Validate.change
+              {
+                email = None
+                username = None
+                password = Some (Some short_pw)
+                bio = None
+                image = None
+              }))
+          |> to.equal (Err short_err)
+        match Validate.credentials { email = Some "alice@example.com"; password = Some short_pw } with
+        | Ok parsed ->
+          expect (Validate.with_login_password (Validate.credentials_fields parsed).password (fun raw -> raw))
+            |> to.equal short_pw
+        | Err errs ->
+          Test.check (Test.is_true "expected login to accept short non-blank password, got \{show errs}" false)
+      )
+      ["1234567", " 123456", "123456 "]
+
+    List.each_effect
+      (fun valid_pw ->
+        match
+          Validate.registration
+            { username = Some "alice"; email = Some "alice@example.com"; password = Some valid_pw }
+        with
+        | Ok parsed ->
+          expect
+            (Validate.with_new_password (Validate.registration_fields parsed).password (fun raw -> raw))
+            |> to.equal valid_pw
+        | Err errs -> Test.check (Test.is_true "expected Ok registration, got \{show errs}" false)
+
+        match
+          Validate.change
+            {
+              email = None
+              username = None
+              password = Some (Some valid_pw)
+              bio = None
+              image = None
+            }
+        with
+        | Ok parsed ->
+          match (Validate.change_fields parsed).password with
+          | Some pw -> expect (Validate.with_new_password pw (fun raw -> raw)) |> to.equal valid_pw
+          | None -> Test.check (Test.is_true "expected Some password" false)
+        | Err errs -> Test.check (Test.is_true "expected Ok change, got \{show errs}" false)
+      )
+      [" abcdefg", "abcdefg ", " abcdefgh ", pw64]
+  }
+
+  test "parsed payloads and validation errors never print password markers" {
+    let marker = " void-unit-secret-43 "
+    let short_marker = " s43u "
+
+    match
+      Validate.registration
+        { username = Some "alice"; email = Some "alice@example.com"; password = Some marker }
+    with
+    | Ok parsed ->
+      let fields = Validate.registration_fields parsed
+      expect (show fields.password) |> to.equal "<redacted>"
+      expect_no_secret marker (show parsed)
+      expect_no_secret marker (show fields)
+    | Err errs -> Test.check (Test.is_true "expected Ok registration, got \{show errs}" false)
+
+    match Validate.credentials { email = Some "alice@example.com"; password = Some marker } with
+    | Ok parsed ->
+      let fields = Validate.credentials_fields parsed
+      expect (show fields.password) |> to.equal "<redacted>"
+      expect_no_secret marker (show parsed)
+      expect_no_secret marker (show fields)
+    | Err errs -> Test.check (Test.is_true "expected Ok credentials, got \{show errs}" false)
+
+    match
+      Validate.change
+        { email = None; username = None; password = Some (Some marker); bio = None; image = None }
+    with
+    | Ok parsed ->
+      let fields = Validate.change_fields parsed
+      expect_no_secret marker (show parsed)
+      expect_no_secret marker (show fields)
+    | Err errs -> Test.check (Test.is_true "expected Ok change, got \{show errs}" false)
+
+    match
+      Validate.registration
+        { username = Some "alice"; email = Some "alice@example.com"; password = Some short_marker }
+    with
+    | Err errs -> expect_no_secret short_marker (show errs)
+    | Ok _ -> Test.check (Test.is_true "expected short password error" false)
+  }
+
+  test "PBKDF2 hashes verify exact untrimmed values and legacy effective values only" {
+    provide Crypto.system {
+      let exact_pw = " abcdefgh "
+      let exact_hash = Effect.or_die (Crypto.hash_password exact_pw)
+      let candidate = Some (author_account, exact_hash)
+      expect (Effect.or_die (Password.verify_password_login exact_pw candidate))
+        |> to.equal (Ok author_account)
+      List.each_effect
+        (fun altered ->
+          expect (Effect.or_die (Password.verify_password_login altered candidate))
+            |> to.equal (Err InvalidCredentials)
+        )
+        ["abcdefgh ", " abcdefgh", "abcdefgh"]
+
+      let legacy_hash = Effect.or_die (Crypto.hash_password "legacy88")
+      let legacy_candidate = Some (author_account, legacy_hash)
+      expect (Effect.or_die (Password.verify_password_login "legacy88" legacy_candidate))
+        |> to.equal (Ok author_account)
+      List.each_effect
+        (fun padded ->
+          expect (Effect.or_die (Password.verify_password_login padded legacy_candidate))
+            |> to.equal (Err InvalidCredentials)
+        )
+        [" legacy88 ", " legacy88", "legacy88 "]
+    }
   }
 }
 

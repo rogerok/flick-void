@@ -1,7 +1,17 @@
 /// Pure server-side request parsers matching RealWorld error wording (`VOID-06`).
 /// Every validated payload is an `opaque` type whose constructor stays private
 /// to this module, so handlers and persistence cannot bypass parsing.
+///
+/// Passwords are never trimmed: blank detection checks `String.trim`, while
+/// non-blank inputs are preserved verbatim inside redacted opaque types
+/// (`NewPassword`, `LoginPassword`). Legacy hashes created before exact
+/// password preservation verify only their previously stored effective
+/// (trimmed) value; discarded edge spaces cannot be recovered from hashes.
 module Conduit.Server.Validate exposing (
+  NewPassword,
+  with_new_password,
+  LoginPassword,
+  with_login_password,
   Registration,
   RegistrationFields,
   registration_fields,
@@ -35,21 +45,46 @@ module Conduit.Server.Validate exposing (
 
 import Conduit.Input exposing (Login, NewArticle, NewUser, UpdateArticle, UpdateUser)
 import Conduit.Problem exposing (Problems)
+import Redacted
 
-type alias RegistrationFields = { username : String; email : String; password : String }
+/// Opaque validated password for sign-up and password changes (`VOID-03`, `VOID-04`).
+/// Guaranteed non-blank with at least 8 characters in the original untrimmed input,
+/// and always redacted by `Show`.
+opaque type NewPassword = NewPassword (Redacted String)
+
+instance Show NewPassword =
+  let show _password = "<redacted>"
+
+/// Scoped explicit reveal of a validated new password at a hashing boundary.
+with_new_password : NewPassword -> (String ->{r; e} a) ->{r; e} a
+let with_new_password (NewPassword value) use_password = use_password (Redacted.reveal value)
+
+/// Opaque validated non-blank password for login verification (`VOID-03`, `VOID-04`).
+/// Preserves the exact untrimmed input without applying the registration length minimum,
+/// and is always redacted by `Show`.
+opaque type LoginPassword = LoginPassword (Redacted String)
+
+instance Show LoginPassword =
+  let show _password = "<redacted>"
+
+/// Scoped explicit reveal of a validated login password at a verification boundary.
+with_login_password : LoginPassword -> (String ->{r; e} a) ->{r; e} a
+let with_login_password (LoginPassword value) use_password = use_password (Redacted.reveal value)
+
+type alias RegistrationFields = { username : String; email : String; password : NewPassword }
 
 /// Opaque validated registration payload constructed only via `registration`.
 opaque type Registration = Registration RegistrationFields
-  deriving Eq, Show
+  deriving Show
 
 registration_fields : Registration -> RegistrationFields
 let registration_fields (Registration fields) = fields
 
-type alias CredentialsFields = { email : String; password : String }
+type alias CredentialsFields = { email : String; password : LoginPassword }
 
 /// Opaque validated login credentials constructed only via `credentials`.
 opaque type Credentials = Credentials CredentialsFields
-  deriving Eq, Show
+  deriving Show
 
 credentials_fields : Credentials -> CredentialsFields
 let credentials_fields (Credentials fields) = fields
@@ -57,14 +92,14 @@ let credentials_fields (Credentials fields) = fields
 type alias ChangeFields = {
   email : Option String
   username : Option String
-  password : Option String
+  password : Option NewPassword
   bio : Option (Option String)
   image : Option (Option String)
 }
 
 /// Opaque validated user settings update constructed only via `change`.
 opaque type Change = Change ChangeFields
-  deriving Eq, Show
+  deriving Show
 
 change_fields : Change -> ChangeFields
 let change_fields (Change fields) = fields
@@ -150,14 +185,34 @@ let updated = fun
 shortest : Int
 let shortest = 8
 
-secret : Result Problems String -> Result Problems String
-let secret = fun
-  | Ok text ->
-    if String.length text >= shortest then
-      Ok text
+nonblank_exact : String -> Option String -> Result Problems String
+let nonblank_exact field = fun
+  | Some raw -> if String.trim raw == "" then Err [(field, [blank_message])] else Ok raw
+  | None -> Err [(field, [blank_message])]
+
+new_password : Option String ->{} Result Problems NewPassword
+let new_password input =
+  match nonblank_exact "password" input with
+  | Ok raw ->
+    if String.length raw >= shortest then
+      Ok (NewPassword (Redacted.make raw))
     else
       Err [("password", ["is too short (minimum is 8 characters)"])]
   | Err problems -> Err problems
+
+login_password : Option String ->{} Result Problems LoginPassword
+let login_password input =
+  match nonblank_exact "password" input with
+  | Ok raw -> Ok (LoginPassword (Redacted.make raw))
+  | Err problems -> Err problems
+
+updated_password : Option (Option String) ->{} Result Problems (Option NewPassword)
+let updated_password = fun
+  | None -> Ok None
+  | Some text ->
+    match new_password text with
+    | Ok pw -> Ok (Some pw)
+    | Err problems -> Err problems
 
 is_email : String -> Bool
 let is_email text =
@@ -187,19 +242,19 @@ let problems_of results =
 check : Result Problems a -> Result Problems Unit
 let check = Result.map (fun _ -> ()) _
 
-registration : NewUser -> Result Problems Registration
+registration : NewUser ->{} Result Problems Registration
 let registration input =
   let username = required "username" input.username
   let address = email (required "email" input.email)
-  let password = secret (required "password" input.password)
+  let password = new_password input.password
   match (username, address, password) with
   | (Ok u, Ok e, Ok p) -> Ok (Registration { username = u; email = e; password = p })
   | _ -> Err (problems_of [check username, check address, check password])
 
-credentials : Login -> Result Problems Credentials
+credentials : Login ->{} Result Problems Credentials
 let credentials input =
   let address = email (required "email" input.email)
-  let password = required "password" input.password
+  let password = login_password input.password
   match (address, password) with
   | (Ok e, Ok p) -> Ok (Credentials { email = e; password = p })
   | _ -> Err (problems_of [check address, check password])
@@ -207,17 +262,14 @@ let credentials input =
 cleared : Option (Option String) -> Option (Option String)
 let cleared = Option.map present _
 
-change : UpdateUser -> Result Problems Change
+change : UpdateUser ->{} Result Problems Change
 let change input =
   let username = updated "username" input.username
   let address =
     match updated "email" input.email with
     | Ok (Some text) -> Result.map Some (email (Ok text))
     | other -> other
-  let password =
-    match updated "password" input.password with
-    | Ok (Some text) -> Result.map Some (secret (Ok text))
-    | other -> other
+  let password = updated_password input.password
   match (username, address, password) with
   | (Ok u, Ok e, Ok p) ->
     Ok
