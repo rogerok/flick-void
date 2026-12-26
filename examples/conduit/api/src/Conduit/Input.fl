@@ -1,9 +1,30 @@
 /// Request wire types and JSON codecs for the Conduit REST API.
 /// Reuses `NewComment` and `NewCommentBody` from pure `Conduit.Model` so
 /// comment request contracts stay single-sourced across `S0`–`S6`.
+///
+/// Flick `0.5.0` evaluation notes (`#59`):
+/// - Optional record fields (`field? : T`) are used on request/query/header
+///   records so Flick callers can omit unset fields in record literals (defaulting
+///   to `None`) while keeping field types `Option T` / `Option (Option T)`.
+/// - All manual `PureCodec Json` bindings (`optional_field`, `option_as_null`,
+///   `Codec.number_from_string`) are intentionally retained:
+///   1. Derived `Codec.json` from `deriving Schema` still rejects missing JSON
+///      keys on `{ a? : T }` (`SchemaError: a missing key`).
+///   2. `deriving HttpApi` rejects derived codecs for `Option (Option T)` with
+///      `FLICK-D011` because `None` and `Some None` would collapse to `null`.
+///   3. `Record.AllFields` is a higher-kinded record constraint and does not
+///      replace missing-key, tri-state `null`, or query-string numeric decoding.
+///   4. Query codecs (`list_query`, `page`) use a strict `query_number` codec
+///      instead of `Codec.number_from_string` or `Codec.finite_from_string`:
+///      on Flick `0.5.0`, `Codec.number_from_string` follows JS `Number`
+///      semantics (`"abc"` -> `Ok NaN`, `""` -> `Ok 0`) across VM, Go, and JS,
+///      and `Codec.finite_from_string` still decodes `""`/`"  "` to `Ok 0`.
+///      JSON body codecs keep strict `String.json` / `Codec.list` decoding with
+///      no unintended `Float`-from-string coercion or password trimming.
 module Conduit.Input exposing (..)
 
 import Codec
+import Float
 import Conduit.Model exposing (
   NewComment,
   NewCommentBody,
@@ -13,36 +34,36 @@ import Conduit.Model exposing (
 import Conduit.Route exposing (CommentId, Slug, Username)
 
 /// Registration request fields (all optional on wire so server returns 422).
-type alias NewUser = { username : Option String; email : Option String; password : Option String }
+type alias NewUser = { username? : String; email? : String; password? : String }
   deriving Schema
 
 /// Login request fields.
-type alias Login = { email : Option String; password : Option String }
+type alias Login = { email? : String; password? : String }
   deriving Schema
 
 /// User update fields (`Some None` represents explicit JSON `null` to clear).
 type alias UpdateUser = {
-  email : Option (Option String)
-  username : Option (Option String)
-  password : Option (Option String)
-  bio : Option (Option String)
-  image : Option (Option String)
+  email? : Option String
+  username? : Option String
+  password? : Option String
+  bio? : Option String
+  image? : Option String
 } deriving Schema
 
 /// New article request fields.
 type alias NewArticle = {
-  title : Option String
-  description : Option String
-  body : Option String
-  tagList : Option (List String)
+  title? : String
+  description? : String
+  body? : String
+  tagList? : List String
 } deriving Schema
 
 /// Article update request fields.
 type alias UpdateArticle = {
-  title : Option String
-  description : Option String
-  body : Option String
-  tagList : Option (Option (List String))
+  title? : String
+  description? : String
+  body? : String
+  tagList? : Option (List String)
 } deriving Schema
 
 /// Request envelope for `POST /api/users`.
@@ -67,19 +88,19 @@ type alias UpdateArticleBody = { article : UpdateArticle }
 
 /// Query parameters for `GET /api/articles`.
 type alias ListQuery = {
-  tag : Option String
-  author : Option String
-  favorited : Option String
-  limit : Option Float
-  offset : Option Float
+  tag? : String
+  author? : String
+  favorited? : String
+  limit? : Float
+  offset? : Float
 } deriving Schema
 
 /// Pagination query parameters for `GET /api/articles/feed`.
-type alias Page = { limit : Option Float; offset : Option Float }
+type alias Page = { limit? : Float; offset? : Float }
   deriving Schema
 
 /// Optional `Authorization` request header (`Token <jwt>`).
-type alias Credentials = { authorization : Option String }
+type alias Credentials = { authorization? : String }
   deriving Schema
 
 /// Path parameters for profile endpoints.
@@ -168,19 +189,37 @@ let update_article_body = codec UpdateArticleBody.schema {
 new_comment_body : PureCodec Json NewCommentBody
 let new_comment_body = new_comment_body_codec
 
+/// Parses a non-empty, unpadded finite numeric query parameter string using
+/// `Float.parse`, rejecting blank, whitespace-padded, non-numeric, `NaN`, and
+/// `Infinity` inputs consistently across VM, Go, and JS.
+parse_query_number : String -> Result SchemaError Float
+let parse_query_number raw =
+  let invalid =
+    Err (SchemaError [{ path = "(root)"; message = "expected a finite numeric string" }])
+  if String.length raw == 0 || String.trim raw != raw then
+    invalid
+  else
+    match Float.parse raw with
+    | Some n when Float.is_finite n -> Ok n
+    | _ -> invalid
+
+/// Strict numeric query-string codec for `limit` and `offset`.
+query_number : PureCodec Json Float
+let query_number = Codec.transform_result parse_query_number Float.to_string String.json
+
 list_query : PureCodec Json ListQuery
 let list_query = codec ListQuery.schema {
   tag = optional_field "tag" String.json
   author = optional_field "author" String.json
   favorited = optional_field "favorited" String.json
-  limit = optional_field "limit" Codec.number_from_string
-  offset = optional_field "offset" Codec.number_from_string
+  limit = optional_field "limit" query_number
+  offset = optional_field "offset" query_number
 }
 
 page : PureCodec Json Page
 let page = codec Page.schema {
-  limit = optional_field "limit" Codec.number_from_string
-  offset = optional_field "offset" Codec.number_from_string
+  limit = optional_field "limit" query_number
+  offset = optional_field "offset" query_number
 }
 
 credentials : PureCodec Json Credentials
