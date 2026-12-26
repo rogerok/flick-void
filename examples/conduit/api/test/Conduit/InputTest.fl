@@ -1,8 +1,20 @@
-/// Wire codec tests for `examples/conduit/api`.
+/// Independent wire codec tests for `examples/conduit/api` (`#59`).
+/// Verifies RealWorld JSON request, query, header, and error payloads directly
+/// against independent wire JSON fixtures (missing key / `null` / valid / invalid)
+/// rather than round-trip serialization alone.
 module Conduit.InputTest
 
 import Codec
-import Conduit.Input as Input
+import Conduit.Input as Input exposing (
+  Credentials,
+  ListQuery,
+  Login,
+  NewArticle,
+  NewUser,
+  Page,
+  UpdateArticle,
+  UpdateUser,
+)
 import Conduit.Problem as Problem exposing (Unprocessable(..))
 import Json
 import Test exposing (expect, to)
@@ -22,35 +34,158 @@ let encode wire value =
   | Ok json -> Json.stringify json
   | Err e -> show e
 
-bio : String -> Result String (Option (Option String))
-let bio text = Result.map .user.bio (decode Input.update_user_body text)
+expect_err : Result String a ->{Async; Test.AssertionFailed} Unit
+let expect_err res =
+  match res with
+  | Err _ -> expect true |> to.be_true
+  | Ok _ -> Test.check (Test.is_true "expected decode error, got Ok" false)
 
-suite "Conduit.Api inputs and problems" {
-  test "decodes partial registration payloads so server validation emits 422" {
+suite "Conduit.Api registration and login JSON fixtures" {
+  test "NewUser decodes omitted fields, preserves password whitespace, and rejects non-strings" {
+    let empty_user : NewUser = {}
+    let only_username : NewUser = { username = Some "ada" }
+    expect (Result.map .user (decode Input.new_user_body "{\"user\":{}}"))
+      |> to.equal (Ok empty_user)
     expect (Result.map .user (decode Input.new_user_body "{\"user\":{\"username\":\"ada\"}}"))
-      |> to.equal (Ok { username = Some "ada"; email = None; password = None })
+      |> to.equal (Ok only_username)
+    expect
+      (Result.map
+        .user
+        (decode
+          Input.new_user_body
+          "{\"user\":{\"username\":\"ada\",\"email\":\"a@b.c\",\"password\":\"  secret  \"}}"))
+      |> to.equal
+        (Ok { username = Some "ada"; email = Some "a@b.c"; password = Some "  secret  " })
+    expect_err (decode Input.new_user_body "{\"user\":{\"username\":123}}")
+    expect_err (decode Input.new_user_body "{\"user\":{\"email\":true}}")
+    expect_err (decode Input.new_user_body "{\"user\":{\"password\":42}}")
+    expect_err (decode Input.new_user_body "{\"user\":{\"password\":null}}")
   }
 
-  test "distinguishes omitted bio from explicit null bio in update payloads" {
-    expect (bio "{\"user\":{\"email\":\"a@b.c\"}}") |> to.equal (Ok None)
-    expect (bio "{\"user\":{\"bio\":null}}") |> to.equal (Ok (Some None))
-    expect (bio "{\"user\":{\"bio\":\"hi\"}}") |> to.equal (Ok (Some (Some "hi")))
+  test "Login decodes omitted fields, preserves password whitespace, and rejects non-strings" {
+    let empty_login : Login = {}
+    expect (Result.map .user (decode Input.login_body "{\"user\":{}}")) |> to.equal (Ok empty_login)
+    expect
+      (Result.map
+        .user
+        (decode Input.login_body "{\"user\":{\"email\":\"a@b.c\",\"password\":\"  pw 123  \"}}"))
+      |> to.equal (Ok { email = Some "a@b.c"; password = Some "  pw 123  " })
+    expect_err (decode Input.login_body "{\"user\":{\"email\":123}}")
+    expect_err (decode Input.login_body "{\"user\":{\"password\":false}}")
+    expect_err (decode Input.login_body "{\"user\":{\"password\":null}}")
   }
+}
 
-  test "decodes numeric list query fields from strings" {
-    expect (decode Input.list_query "{\"tag\":\"dragons\",\"limit\":\"5\"}")
+suite "Conduit.Api UpdateUser tri-state JSON fixtures" {
+  test "distinguishes omitted keys, explicit null, and values while preserving password spaces" {
+    let empty_update : UpdateUser = {}
+    expect (Result.map .user (decode Input.update_user_body "{\"user\":{}}"))
+      |> to.equal (Ok empty_update)
+
+    let wire =
+      "{\"user\":{\"email\":\"a@b.c\",\"bio\":null,\"image\":\"https://img.example/a.png\",\"password\":\"  secret  \"}}"
+    expect (Result.map .user (decode Input.update_user_body wire))
       |> to.equal
         (Ok {
-          tag = Some "dragons"
-          author = None
-          favorited = None
-          limit = Some 5
-          offset = None
+          email = Some (Some "a@b.c")
+          username = None
+          password = Some (Some "  secret  ")
+          bio = Some None
+          image = Some (Some "https://img.example/a.png")
         })
   }
 
-  test "decodes anonymous credentials and RealWorld error envelope" {
-    expect (decode Input.credentials "{}") |> to.equal (Ok { authorization = None })
+  test "rejects invalid non-string field types in UpdateUser" {
+    expect_err (decode Input.update_user_body "{\"user\":{\"email\":123}}")
+    expect_err (decode Input.update_user_body "{\"user\":{\"username\":true}}")
+    expect_err (decode Input.update_user_body "{\"user\":{\"password\":99999999}}")
+    expect_err (decode Input.update_user_body "{\"user\":{\"bio\":[]}}")
+    expect_err (decode Input.update_user_body "{\"user\":{\"image\":{}}}")
+  }
+}
+
+suite "Conduit.Api article payload JSON fixtures" {
+  test "NewArticle decodes omitted fields and rejects invalid types without coercion" {
+    let empty_article : NewArticle = {}
+    expect (Result.map .article (decode Input.new_article_body "{\"article\":{}}"))
+      |> to.equal (Ok empty_article)
+    expect
+      (Result.map
+        .article
+        (decode
+          Input.new_article_body
+          "{\"article\":{\"title\":\"T\",\"description\":\"D\",\"body\":\"B\",\"tagList\":[\"flick\",\"void\"]}}"))
+      |> to.equal
+        (Ok {
+          title = Some "T"
+          description = Some "D"
+          body = Some "B"
+          tagList = Some ["flick", "void"]
+        })
+    expect_err (decode Input.new_article_body "{\"article\":{\"title\":42}}")
+    expect_err (decode Input.new_article_body "{\"article\":{\"tagList\":\"flick\"}}")
+    expect_err (decode Input.new_article_body "{\"article\":{\"tagList\":[1,2]}}")
+  }
+
+  test "UpdateArticle distinguishes tagList omitted, null, and array and rejects invalid types" {
+    let empty_edit : UpdateArticle = {}
+    let null_tags : UpdateArticle = { tagList = Some None }
+    let title_and_tags : UpdateArticle = {
+      title = Some "New"
+      tagList = Some (Some ["alpha", "beta"])
+    }
+    expect (Result.map .article (decode Input.update_article_body "{\"article\":{}}"))
+      |> to.equal (Ok empty_edit)
+    expect
+      (Result.map .article (decode Input.update_article_body "{\"article\":{\"tagList\":null}}"))
+      |> to.equal (Ok null_tags)
+    expect
+      (Result.map
+        .article
+        (decode
+          Input.update_article_body
+          "{\"article\":{\"title\":\"New\",\"tagList\":[\"alpha\",\"beta\"]}}"))
+      |> to.equal (Ok title_and_tags)
+    expect_err (decode Input.update_article_body "{\"article\":{\"title\":123}}")
+    expect_err (decode Input.update_article_body "{\"article\":{\"tagList\":\"not-a-list\"}}")
+    expect_err (decode Input.update_article_body "{\"article\":{\"tagList\":[42]}}")
+  }
+}
+
+suite "Conduit.Api query, header, and problem JSON fixtures" {
+  test "ListQuery and Page decode numeric query strings and reject non-numeric strings" {
+    let empty_query : ListQuery = {}
+    let tagged_query : ListQuery = { tag = Some "dragons"; limit = Some 5; offset = Some 10 }
+    let empty_page : Page = {}
+    expect (decode Input.list_query "{}") |> to.equal (Ok empty_query)
+    expect (decode Input.list_query "{\"tag\":\"dragons\",\"limit\":\"5\",\"offset\":\"10\"}")
+      |> to.equal (Ok tagged_query)
+    expect (decode Input.page "{}") |> to.equal (Ok empty_page)
+    expect (decode Input.page "{\"limit\":\"20\",\"offset\":\"0\"}")
+      |> to.equal (Ok { limit = Some 20; offset = Some 0 })
+    expect (encode Input.page { limit = Some 10; offset = Some 0 })
+      |> to.equal "{\"limit\":\"10\",\"offset\":\"0\"}"
+    expect_err (decode Input.list_query "{\"limit\":\"abc\"}")
+    expect_err (decode Input.list_query "{\"offset\":\"\"}")
+    expect_err (decode Input.list_query "{\"limit\":\"  \"}")
+    expect_err (decode Input.list_query "{\"limit\":\"NaN\"}")
+    expect_err (decode Input.list_query "{\"offset\":\"Infinity\"}")
+    expect_err (decode Input.list_query "{\"limit\":5}")
+    expect_err (decode Input.page "{\"limit\":\"not-a-number\"}")
+    expect_err (decode Input.page "{\"offset\":true}")
+  }
+
+  test "derived Codec.json does not accept missing keys on ? records or coerce Float from string" {
+    expect_err (decode (Codec.json NewUser.schema) "{}")
+    expect_err (decode (Codec.json Page.schema) "{\"limit\":\"5\",\"offset\":null}")
+  }
+
+  test "Credentials decodes omitted and present authorization header and Problem encodes RealWorld JSON" {
+    let anon : Credentials = {}
+    expect (decode Input.credentials "{}") |> to.equal (Ok anon)
+    expect (decode Input.credentials "{\"authorization\":\"Token abc\"}")
+      |> to.equal (Ok { authorization = Some "Token abc" })
+    expect_err (decode Input.credentials "{\"authorization\":123}")
     expect (encode Problem.unprocessable (Unprocessable (Problem.problem "email" "can't be blank")))
       |> to.equal "{\"errors\":{\"email\":[\"can't be blank\"]}}"
   }
