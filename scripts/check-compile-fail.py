@@ -42,6 +42,13 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_message_substring="expected `ValidatedComment`, found `CommentDraft`",
     ),
     CompileFailCase(
+        name="t12-raw-record-field-error",
+        project_dir="tests/compile-fail/t12-raw-record-field-error",
+        expected_path="tests/compile-fail/t12-raw-record-field-error/src/T12RawRecordFieldError.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `FieldError SampleField`, found `{",
+    ),
+    CompileFailCase(
         name="p05-unpermitted-write",
         project_dir="tests/compile-fail/p05-unpermitted-write",
         expected_path="tests/compile-fail/p05-unpermitted-write/src/P05UnpermittedWrite.fl",

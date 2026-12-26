@@ -26,7 +26,11 @@ import Void.Submit.Contract exposing (
   cross_field_error,
   default_edit_policy,
   field_error,
+  field_error_depends_on,
+  field_error_field,
+  field_error_message,
   fresh_field_errors,
+  map_field_error_message,
 )
 
 type SampleField = Title | Body | Summary
@@ -60,14 +64,48 @@ suite "Void.Submit.Identity" {
 
 suite "Void.Submit.Contract" {
   test "pins contract version and default edit policy" {
-    expect contract_version |> to.equal "s0-v2"
+    expect contract_version |> to.equal "s0-v3"
     expect default_edit_policy |> to.equal LockDuringSubmit
   }
 
-  test "cross_field_error always includes primary field in depends_on" {
+  test "field_error exposes field, message, and singleton depends_on" {
+    let err = field_error Body "cannot be blank"
+    expect (field_error_field err) |> to.equal Body
+    expect (field_error_message err) |> to.equal "cannot be blank"
+    expect (field_error_depends_on err) |> to.equal [Body]
+  }
+
+  test "cross_field_error always includes primary field and deduplicates depends_on" {
     let err = cross_field_error Body [Title] "must mention title"
-    expect err.field |> to.equal Body
-    expect err.depends_on |> to.equal [Body, Title]
+    expect (field_error_field err) |> to.equal Body
+    expect (field_error_message err) |> to.equal "must mention title"
+    expect (field_error_depends_on err) |> to.equal [Body, Title]
+
+    let deduped = cross_field_error Body [Title, Body, Title] "must mention title"
+    expect (field_error_depends_on deduped) |> to.equal [Body, Title]
+    expect deduped |> to.equal err
+
+    let single_empty = cross_field_error Body [] "only body"
+    let single_self = cross_field_error Body [Body] "only body"
+    expect (field_error_depends_on single_empty) |> to.equal [Body]
+    expect single_empty |> to.equal (field_error Body "only body")
+    expect single_self |> to.equal (field_error Body "only body")
+  }
+
+  test "map_field_error_message transforms message while preserving field and depends_on" {
+    let single = field_error Body "secret leak"
+    let mapped_single = map_field_error_message (fun _ -> "validation error") single
+    expect (field_error_field mapped_single) |> to.equal Body
+    expect (field_error_message mapped_single) |> to.equal "validation error"
+    expect (field_error_depends_on mapped_single) |> to.equal [Body]
+    expect mapped_single |> to.equal (field_error Body "validation error")
+
+    let cross = cross_field_error Summary [Title, Body] "mismatch"
+    let mapped_cross = map_field_error_message ("redacted: " ++) cross
+    expect (field_error_field mapped_cross) |> to.equal Summary
+    expect (field_error_message mapped_cross) |> to.equal "redacted: mismatch"
+    expect (field_error_depends_on mapped_cross) |> to.equal [Summary, Title, Body]
+    expect mapped_cross |> to.equal (cross_field_error Summary [Title, Body] "redacted: mismatch")
   }
 
   test "fresh_field_errors hides edited and dependent fields while keeping unrelated errors" {

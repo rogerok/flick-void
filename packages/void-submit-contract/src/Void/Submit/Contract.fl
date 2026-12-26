@@ -10,6 +10,10 @@ module Void.Submit.Contract exposing (
   FieldError,
   field_error,
   cross_field_error,
+  field_error_field,
+  field_error_message,
+  field_error_depends_on,
+  map_field_error_message,
   ChangedFields(..),
   FieldRevision,
   RecordedFieldError,
@@ -40,7 +44,7 @@ import Void.Submit.Identity exposing (
 
 /// Pinned S0 contract version shared by `S1`–`S6`.
 contract_version : String
-let contract_version = "s0-v2"
+let contract_version = "s0-v3"
 
 /// Whether user edits are blocked or allowed while a submission attempt is in flight.
 type EditPolicy = LockDuringSubmit | AllowEditDuringSubmit
@@ -58,23 +62,49 @@ type AfterSuccess output draft =
   | Custom (output -> draft -> draft)
 
 /// Typed validation error attached to a specific field ADT key and its
-/// dependency set (at minimum `[field]`) so edits invalidate stale errors.
-type alias FieldError field = {
-  field : field
-  message : String
-  depends_on : List field
-}
+/// dependency set (guaranteed to include `field`) so edits invalidate stale errors.
+/// Construct via `field_error` or `cross_field_error`.
+opaque type FieldError field =
+  | FieldError {
+    field : field
+    message : String
+    depends_on : List field
+  }
+  deriving Eq, Show
 
 /// Builds a single-field validation error whose `depends_on` is `[field]`.
 field_error : field -> String -> FieldError field
-let field_error field message = { field; message; depends_on = [field] }
+let field_error field message = FieldError { field; message; depends_on = [field] }
 
-/// Builds a cross-field validation error ensuring `field` is present in `depends_on`.
+/// Builds a cross-field validation error whose `depends_on` places `field` first,
+/// followed by unique entries from `extra_deps` preserving first-seen order.
 cross_field_error : Eq field => field -> List field -> String -> FieldError field
 let cross_field_error field extra_deps message =
   let deps =
-    if List.any (== field) extra_deps then extra_deps else List.concat [[field], extra_deps]
-  { field; message; depends_on = deps }
+    List.fold_left
+      (fun acc dep -> if List.any (== dep) acc then acc else List.concat [acc, [dep]])
+      [field]
+      extra_deps
+  FieldError { field; message; depends_on = deps }
+
+/// Returns the primary field key attached to a `FieldError`.
+field_error_field : FieldError field -> field
+let field_error_field (FieldError inner) = inner.field
+
+/// Returns the human-readable validation message of a `FieldError`.
+field_error_message : FieldError field -> String
+let field_error_message (FieldError inner) = inner.message
+
+/// Returns the dependency field list of a `FieldError` (always includes
+/// `field_error_field err`).
+field_error_depends_on : FieldError field -> List field
+let field_error_depends_on (FieldError inner) = inner.depends_on
+
+/// Transforms the validation message of a `FieldError` while preserving its
+/// primary `field` and `depends_on` invariant.
+map_field_error_message : (String -> String) -> FieldError field -> FieldError field
+let map_field_error_message transform (FieldError inner) =
+  FieldError { ...inner; message = transform inner.message }
 
 /// Which fields changed in a `DraftChanged` event.
 type ChangedFields field = SpecificFields (List field) | WholeDraft
@@ -218,7 +248,7 @@ let is_field_error_fresh whole_rev field_revs recorded =
   let deps_unchanged =
     List.all
       (fun dep -> lookup_field_revision dep field_revs <= recorded.submitted_revision)
-      recorded.issue.depends_on
+      (field_error_depends_on recorded.issue)
   whole_unchanged && deps_unchanged
 
 /// Filters recorded field errors down to those still fresh for the current
