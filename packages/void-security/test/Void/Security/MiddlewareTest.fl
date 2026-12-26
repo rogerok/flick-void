@@ -8,17 +8,20 @@
 @when "go || js"
 module Void.Security.MiddlewareTest
 
+import Fail
 import Http.Body
 import Http.ClientRequest
 import Http.Headers
 import Http.Method
-import Http.ServerRequest
-import Http.ServerResponse
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Http.Status
 import Redacted
 import Ref
 import Test exposing (expect, to)
 import Void.Security exposing (SecurityRejection(..))
-import Void.Security.Csrf as Csrf
+import Void.Security.Csrf as Csrf exposing (CsrfConfig, CsrfToken)
 import Void.Security.Headers as Headers exposing (
   ContentTypeOptions(..),
   FrameOptions(..),
@@ -27,13 +30,82 @@ import Void.Security.Headers as Headers exposing (
 import Void.Security.Middleware as SecurityMiddleware exposing (
   CsrfVerification(..),
   ProtectionScope(..),
+  WriteProtection,
 )
 import Void.Security.MiddlewareTestSupport exposing (
   expect_baseline_headers,
   make_request,
   ok_handler,
 )
-import Void.Security.Origin as Origin
+import Void.Security.Origin as Origin exposing (OriginPolicy)
+
+type error ExpectedTokenStoreError = ExpectedTokenStoreError
+  deriving Eq, Show
+
+type error SubmittedTokenReadError = SubmittedTokenReadError
+  deriving Eq, Show
+
+service ExpectedTokenReader =
+  read_expected : ServerRequest ->{State; ExpectedTokenStoreError} Option CsrfToken
+
+service SubmittedTokenReader =
+  read_submitted : ServerRequest ->{State; SubmittedTokenReadError} Option (Redacted String)
+
+type ExtractorRunOutcome =
+  | ReturnedResponse ServerResponse
+  | PropagatedExpectedError ExpectedTokenStoreError
+  | PropagatedSubmittedError SubmittedTokenReadError
+
+run_extractor_handler :
+  Handler
+    {State, ExpectedTokenReader, SubmittedTokenReader}
+    {ExpectedTokenStoreError, SubmittedTokenReadError} ->
+  ServerRequest ->{State, ExpectedTokenReader, SubmittedTokenReader}
+  ExtractorRunOutcome
+let run_extractor_handler handler req =
+  try ReturnedResponse (handler req) with
+  | ExpectedTokenStoreError -> PropagatedExpectedError ExpectedTokenStoreError
+  | SubmittedTokenReadError -> PropagatedSubmittedError SubmittedTokenReadError
+
+run_lookup_handler :
+  Handler {State} {ExpectedTokenStoreError} -> ServerRequest ->{State} ExtractorRunOutcome
+let run_lookup_handler handler req =
+  try ReturnedResponse (handler req) with
+  | ExpectedTokenStoreError -> PropagatedExpectedError ExpectedTokenStoreError
+
+render_typed_denial : SecurityRejection -> ServerResponse
+let render_typed_denial rejection =
+  let body =
+    match rejection with
+    | CrossOrigin -> "denied: cross-origin"
+    | InvalidCsrfToken -> "denied: invalid-csrf"
+  Http.ServerResponse.text body {
+    ...Http.ServerResponse.defaults
+    status = Some (Http.Status.from_literal Http.Status.Forbidden)
+  }
+
+paired_cookie_writes : OriginPolicy -> CsrfConfig -> Handler r e -> Handler r e
+let paired_cookie_writes origin_policy csrf_cfg handler =
+  let protection =
+    SecurityMiddleware.double_submit_protection CookieBearingRequests origin_policy csrf_cfg
+    |> SecurityMiddleware.with_on_rejected render_typed_denial
+  SecurityMiddleware.protect_writes protection handler
+
+custom_lookup_writes :
+  OriginPolicy ->
+  CsrfConfig ->
+  (ServerRequest ->{r; e} Option CsrfToken)^{} ->
+  Handler r e ->
+  Handler r e
+let custom_lookup_writes origin_policy csrf_cfg lookup_expected handler =
+  let header_name = Csrf.config_header_name csrf_cfg
+  let protection : WriteProtection r e =
+    SecurityMiddleware.custom_csrf_protection CookieBearingRequests origin_policy {
+      expected = lookup_expected
+      submitted = SecurityMiddleware.extract_header_token header_name _
+    }
+    |> SecurityMiddleware.with_on_rejected render_typed_denial
+  SecurityMiddleware.protect_writes protection handler
 
 suite "Void.Security.Middleware SEC01-SEC03 Origin and Sec-Fetch-Site protection" {
   test "SEC01: safe methods GET/HEAD/OPTIONS reach handler without Origin/CSRF rejection" {
@@ -303,5 +375,309 @@ suite "Void.Security.Middleware SEC05 apply_security_headers response transform"
     expect (Http.Headers.has "x-content-type-options" plain_headers) |> to.equal false
     expect (Http.Headers.has "x-frame-options" plain_headers) |> to.equal false
     expect (Http.Headers.has "referrer-policy" plain_headers) |> to.equal false
+  }
+}
+
+suite "Void.Security.Middleware effectful CSRF extractor ordering and typed errors" {
+  test "skips failing submitted reader when expected returns None and preserves 403 denial without calling handler" {
+    let calls = Ref.make 0
+    let expected_calls = Ref.make 0
+    let submitted_calls = Ref.make 0
+    let extractors = {
+      expected = ExpectedTokenReader.read_expected _
+      submitted = SubmittedTokenReader.read_submitted _
+    }
+    let req =
+      make_request
+        Http.Method.POST
+        [("host", "app.example"), ("sec-fetch-site", "same-origin")]
+    let write_protected =
+      ok_handler calls
+      |> SecurityMiddleware.protect_writes
+        (SecurityMiddleware.custom_csrf_protection AllRequests Origin.default_policy extractors)
+    let csrf_protected =
+      ok_handler calls |> SecurityMiddleware.protect_csrf AllRequests (CustomCsrf extractors)
+    let expected_layer =
+      Layer.succeed ExpectedTokenReader {
+        read_expected = fun _req ->
+          let _ = Ref.modify expected_calls (_1, _1 + 1)
+          None
+      }
+    let submitted_layer =
+      Layer.succeed SubmittedTokenReader {
+        read_submitted = fun _req ->
+          let _ = Ref.modify submitted_calls (_1, _1 + 1)
+          Fail.fail SubmittedTokenReadError
+      }
+    let (write_outcome, csrf_outcome) =
+      provide (Layer.merge expected_layer submitted_layer) {
+        (run_extractor_handler write_protected req, run_extractor_handler csrf_protected req)
+      }
+    match write_outcome with
+    | ReturnedResponse resp ->
+      expect (Http.ServerResponse.status resp) |> to.equal 403
+      expect (Http.Body.to_text (Http.ServerResponse.body resp))
+        |> to.equal (Some "Forbidden: invalid or missing CSRF token")
+    | PropagatedExpectedError err ->
+      Test.check (Test.is_true "unexpected expected error: \{show err}" false)
+    | PropagatedSubmittedError err ->
+      Test.check
+        (Test.is_true "submitted reader must not run when expected is None: \{show err}" false)
+
+    match csrf_outcome with
+    | ReturnedResponse resp -> expect (Http.ServerResponse.status resp) |> to.equal 403
+    | PropagatedExpectedError err ->
+      Test.check (Test.is_true "unexpected expected error: \{show err}" false)
+    | PropagatedSubmittedError err ->
+      Test.check (Test.is_true "submitted reader must not run on protect_csrf: \{show err}" false)
+
+    expect (Ref.get expected_calls) |> to.equal 2
+    expect (Ref.get submitted_calls) |> to.equal 0
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "propagates typed expected reader error without calling submitted reader or handler" {
+    let calls = Ref.make 0
+    let expected_calls = Ref.make 0
+    let submitted_calls = Ref.make 0
+    let protected =
+      ok_handler calls
+      |> SecurityMiddleware.protect_writes
+        (SecurityMiddleware.custom_csrf_protection
+          AllRequests
+          Origin.default_policy
+          {
+            expected = ExpectedTokenReader.read_expected _
+            submitted = SubmittedTokenReader.read_submitted _
+          })
+    let req =
+      make_request
+        Http.Method.POST
+        [("host", "app.example"), ("sec-fetch-site", "same-origin")]
+    let expected_layer =
+      Layer.succeed ExpectedTokenReader {
+        read_expected = fun _req ->
+          let _ = Ref.modify expected_calls (_1, _1 + 1)
+          Fail.fail ExpectedTokenStoreError
+      }
+    let submitted_layer =
+      Layer.succeed SubmittedTokenReader {
+        read_submitted = fun _req ->
+          let _ = Ref.modify submitted_calls (_1, _1 + 1)
+          Fail.fail SubmittedTokenReadError
+      }
+    let outcome =
+      provide (Layer.merge expected_layer submitted_layer) {
+        run_extractor_handler protected req
+      }
+    match outcome with
+    | PropagatedExpectedError ExpectedTokenStoreError -> expect true |> to.be_true
+    | ReturnedResponse resp ->
+      Test.check
+        (Test.is_true
+          "expected store error, got HTTP \{show (Http.ServerResponse.status resp)}"
+          false)
+    | PropagatedSubmittedError err ->
+      Test.check (Test.is_true "expected store error before submitted error: \{show err}" false)
+
+    expect (Ref.get expected_calls) |> to.equal 1
+    expect (Ref.get submitted_calls) |> to.equal 0
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "propagates typed submitted reader error after expected returns Some without calling handler" {
+    match Csrf.parse_token_string "effectful-expected-token" with
+    | Err err -> Test.check (Test.is_true "expected valid token, got \{show err}" false)
+    | Ok expected_token ->
+      let calls = Ref.make 0
+      let expected_calls = Ref.make 0
+      let submitted_calls = Ref.make 0
+      let protected =
+        ok_handler calls
+        |> SecurityMiddleware.protect_writes
+          (SecurityMiddleware.custom_csrf_protection
+            AllRequests
+            Origin.default_policy
+            {
+              expected = ExpectedTokenReader.read_expected _
+              submitted = SubmittedTokenReader.read_submitted _
+            })
+      let req =
+        make_request
+          Http.Method.POST
+          [("host", "app.example"), ("sec-fetch-site", "same-origin")]
+      let expected_layer =
+        Layer.succeed ExpectedTokenReader {
+          read_expected = fun _req ->
+            let _ = Ref.modify expected_calls (_1, _1 + 1)
+            Some expected_token
+        }
+      let submitted_layer =
+        Layer.succeed SubmittedTokenReader {
+          read_submitted = fun _req ->
+            let _ = Ref.modify submitted_calls (_1, _1 + 1)
+            Fail.fail SubmittedTokenReadError
+        }
+      let outcome =
+        provide (Layer.merge expected_layer submitted_layer) {
+          run_extractor_handler protected req
+        }
+      match outcome with
+      | PropagatedSubmittedError SubmittedTokenReadError -> expect true |> to.be_true
+      | ReturnedResponse resp ->
+        Test.check
+          (Test.is_true
+            "expected submitted error, got HTTP \{show (Http.ServerResponse.status resp)}"
+            false)
+      | PropagatedExpectedError err ->
+        Test.check (Test.is_true "unexpected expected error: \{show err}" false)
+
+      expect (Ref.get expected_calls) |> to.equal 1
+      expect (Ref.get submitted_calls) |> to.equal 1
+      expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "invokes handler once for valid effectful pair and rejects mismatch without calling handler" {
+    match Csrf.parse_token_string "effectful-valid-token" with
+    | Err err -> Test.check (Test.is_true "expected valid token, got \{show err}" false)
+    | Ok expected_token ->
+      let calls = Ref.make 0
+      let expected_calls = Ref.make 0
+      let submitted_calls = Ref.make 0
+      let header_name = Csrf.config_header_name Csrf.default_config
+      let protected =
+        ok_handler calls
+        |> SecurityMiddleware.protect_writes
+          (SecurityMiddleware.custom_csrf_protection
+            AllRequests
+            Origin.default_policy
+            {
+              expected = ExpectedTokenReader.read_expected _
+              submitted = SubmittedTokenReader.read_submitted _
+            })
+      let valid_req =
+        make_request
+          Http.Method.POST
+          [
+            ("host", "app.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("x-csrf-token", "effectful-valid-token"),
+          ]
+      let wrong_req =
+        make_request
+          Http.Method.POST
+          [
+            ("host", "app.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("x-csrf-token", "effectful-wrong-token"),
+          ]
+      let expected_layer =
+        Layer.succeed ExpectedTokenReader {
+          read_expected = fun _req ->
+            let _ = Ref.modify expected_calls (_1, _1 + 1)
+            Some expected_token
+        }
+      let submitted_layer =
+        Layer.succeed SubmittedTokenReader {
+          read_submitted = fun req ->
+            let _ = Ref.modify submitted_calls (_1, _1 + 1)
+            SecurityMiddleware.extract_header_token header_name req
+        }
+      let (ok_outcome, bad_outcome) =
+        provide (Layer.merge expected_layer submitted_layer) {
+          (run_extractor_handler protected valid_req, run_extractor_handler protected wrong_req)
+        }
+      match (ok_outcome, bad_outcome) with
+      | (ReturnedResponse ok_resp, ReturnedResponse bad_resp) ->
+        expect (Http.ServerResponse.status ok_resp) |> to.equal 200
+        expect (Http.ServerResponse.status bad_resp) |> to.equal 403
+      | _ ->
+        Test.check (Test.is_true "expected 200 and 403 responses without extractor errors" false)
+
+      expect (Ref.get expected_calls) |> to.equal 2
+      expect (Ref.get submitted_calls) |> to.equal 2
+      expect (Ref.get calls) |> to.equal 1
+  }
+
+  test "reuses configured header with extract_header_token placeholder and keeps lookup errors distinct from typed denials" {
+    match
+      (Csrf.csrf_config "X-App-Csrf" "__Host-csrf", Csrf.parse_token_string "supplied-csrf-token")
+    with
+    | (Ok cfg, Ok expected_token) ->
+      let paired_calls = Ref.make 0
+      let paired = ok_handler paired_calls |> paired_cookie_writes Origin.default_policy cfg
+      let paired_ok =
+        paired
+          (make_request
+            Http.Method.POST
+            [
+              ("host", "app.example"),
+              ("sec-fetch-site", "same-origin"),
+              ("cookie", "__Host-csrf=supplied-csrf-token"),
+              ("x-app-csrf", "supplied-csrf-token"),
+            ])
+      expect (Http.ServerResponse.status paired_ok) |> to.equal 200
+      expect (Ref.get paired_calls) |> to.equal 1
+
+      let custom_calls = Ref.make 0
+      lookup : (ServerRequest ->{; ExpectedTokenStoreError} Option CsrfToken)^{}
+      let lookup req =
+        match Http.Headers.get "x-store-mode" (Http.ServerRequest.headers req) with
+        | Some "fail" -> Fail.fail ExpectedTokenStoreError
+        | Some "missing" -> None
+        | _ -> Some expected_token
+      let custom =
+        ok_handler custom_calls |> custom_lookup_writes Origin.default_policy cfg lookup
+      let valid_req =
+        make_request
+          Http.Method.POST
+          [
+            ("host", "app.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("cookie", "session=active"),
+            ("x-app-csrf", "supplied-csrf-token"),
+          ]
+      let denied_req =
+        make_request
+          Http.Method.POST
+          [
+            ("host", "app.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("cookie", "session=active"),
+            ("x-store-mode", "missing"),
+          ]
+      let failing_req =
+        make_request
+          Http.Method.POST
+          [
+            ("host", "app.example"),
+            ("sec-fetch-site", "same-origin"),
+            ("cookie", "session=active"),
+            ("x-store-mode", "fail"),
+          ]
+      match
+        (
+          run_lookup_handler custom valid_req,
+          run_lookup_handler custom denied_req,
+          run_lookup_handler custom failing_req,
+        )
+      with
+      | (
+          ReturnedResponse ok_resp,
+          ReturnedResponse denied_resp,
+          PropagatedExpectedError ExpectedTokenStoreError,
+        ) ->
+        expect (Http.ServerResponse.status ok_resp) |> to.equal 200
+        expect (Http.ServerResponse.status denied_resp) |> to.equal 403
+        expect (Http.Body.to_text (Http.ServerResponse.body denied_resp))
+          |> to.equal (Some "denied: invalid-csrf")
+      | _ ->
+        Test.check
+          (Test.is_true
+            "expected 200, typed 403 denial, and propagated ExpectedTokenStoreError"
+            false)
+
+      expect (Ref.get custom_calls) |> to.equal 1
+    | _ -> Test.check (Test.is_true "expected valid CsrfConfig and CsrfToken" false)
   }
 }
