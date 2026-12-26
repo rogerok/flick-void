@@ -4,6 +4,8 @@
 @when "js"
 module Conduit.AppTest
 
+import Atom
+import Conduit.ApiModel exposing (User)
 import Conduit.App exposing (wired_contract_version)
 import Conduit.App.Coordinator exposing (
   AppCommand(..),
@@ -20,6 +22,7 @@ import Conduit.App.Coordinator exposing (
   submit_view,
   thread_view,
 )
+import Conduit.App.Session as Session
 import Conduit.Comment exposing (
   ArticleSlug,
   CommentField(..),
@@ -93,6 +96,67 @@ suite "Conduit.App contract pin and error formatting" {
   test "formats TransportFailure with Unable to connect wording for RealWorld and T07" {
     let text = format_comment_error (TransportFailure "fetch failed")
     expect (String.contains "Unable to connect" text) |> to.be_true
+  }
+
+  test "Session parses stored auth tokens into opaque AuthToken and maps malformed storage to None" {
+    expect (Session.credentials_of None).authorization |> to.equal None
+    expect (Option.is_none (Session.parse_stored_token None)) |> to.be_true
+    expect (Option.is_none (Session.parse_stored_token (Some ""))) |> to.be_true
+    expect (Option.is_none (Session.parse_stored_token (Some "   \t\n"))) |> to.be_true
+    expect (Option.is_none (Session.parse_stored_token (Some " leading-space"))) |> to.be_true
+    expect (Option.is_none (Session.parse_stored_token (Some "trailing-space "))) |> to.be_true
+    expect (Option.is_none (Session.parse_stored_token (Some "bad\r\nHeader: x"))) |> to.be_true
+
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-123"
+    match Session.parse_stored_token (Some jwt) with
+    | None -> Test.check (Test.is_true "expected valid stored token to parse" false)
+    | Some tok ->
+      expect (show tok) |> to.equal "<redacted>"
+      expect (Session.credentials_of (Some tok)).authorization |> to.equal (Some ("Token " ++ jwt))
+      expect (Session.asking (Some tok)).headers.authorization |> to.equal (Some ("Token " ++ jwt))
+  }
+
+  test "Session.accept_user authenticates valid tokens and clears session on invalid tokens" {
+    let valid_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-456"
+    let valid_user : User = {
+      email = "alice@example.com"
+      token = valid_jwt
+      username = "alice"
+      bio = Some "writer"
+      image = None
+    }
+    let expected_viewer : Session.SessionUser = {
+      email = "alice@example.com"
+      username = "alice"
+      bio = Some "writer"
+      image = None
+    }
+    let blank_token_user : User = { ...valid_user; token = "   " }
+    let crlf_token_user : User = { ...valid_user; token = "bad\r\nHeader: x" }
+
+    provide Atom.layer {
+      let e0 = Atom.current Session.epoch
+      expect (Session.accept_user valid_user) |> to.equal (Ok expected_viewer)
+      expect (Atom.current Session.auth_state) |> to.equal
+        (Session.AuthAuthenticated expected_viewer)
+      expect (Atom.current Session.token) |> to.equal (Some valid_jwt)
+      expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
+
+      let e1 = Atom.current Session.epoch
+      expect (Session.accept_user blank_token_user) |> to.equal
+        (Err [("", ["Received an invalid authentication token."])])
+      expect (Atom.current Session.auth_state) |> to.equal Session.AuthUnauthenticated
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
+
+      expect (Session.accept_user valid_user) |> to.equal (Ok expected_viewer)
+      let e2 = Atom.current Session.epoch
+      expect (Session.accept_user crlf_token_user) |> to.equal
+        (Err [("", ["Received an invalid authentication token."])])
+      expect (Atom.current Session.auth_state) |> to.equal Session.AuthUnauthenticated
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.epoch) |> to.equal (e2 + 1)
+    }
   }
 }
 

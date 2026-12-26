@@ -1,0 +1,96 @@
+/// Portable unit tests for `Conduit.AuthToken` across Flick VM, Go, and JS.
+/// Covers empty/whitespace rejection, RFC 9110 visible-ASCII enforcement (no silent
+/// trimming), valid JWTs, `Show` redaction (`VOID-04`), header formatting, and
+/// constant-time equivalence.
+module Conduit.AuthTokenTest
+
+import Conduit.AuthToken exposing (
+  AuthTokenError(..),
+  auth_token_equivalent,
+  auth_token_header_value,
+  auth_token_secret,
+  parse_auth_token,
+  parse_auth_token_string,
+)
+import Redacted
+import Test exposing (expect, to)
+
+expect_error : AuthTokenError -> String ->{Async; Test.AssertionFailed} Unit
+let expect_error expected raw =
+  match parse_auth_token (Redacted.make raw) with
+  | Err actual -> expect actual |> to.equal expected
+  | Ok _ -> Test.check (Test.is_true "expected Err \{show expected} for \{show raw}" false)
+  match parse_auth_token_string raw with
+  | Err actual -> expect actual |> to.equal expected
+  | Ok _ -> Test.check (Test.is_true "expected Err \{show expected} for \{show raw}" false)
+
+suite "Conduit.AuthToken opaque credential boundary" {
+  test.each [
+    ("empty string", ""),
+    ("spaces only", "   "),
+    ("tab only", "\t"),
+    ("newline only", "\n"),
+    ("crlf only", "\r\n"),
+    ("mixed whitespace", " \t\r\n "),
+  ] "rejects {0} with EmptyAuthToken" (_label, raw) {
+    expect_error EmptyAuthToken raw
+  }
+
+  test.each [
+    ("leading space", " eyJ.abc.def"),
+    ("trailing space", "eyJ.abc.def "),
+    ("surrounding spaces", " tok "),
+    ("leading tab", "\ttok"),
+    ("trailing newline", "tok\n"),
+    ("trailing crlf", "tok\r\n"),
+    ("internal space", "tok one"),
+    ("internal tab", "tok\tone"),
+    ("internal crlf header injection", "tok\r\nX-Injected: 1"),
+    ("internal lf", "tok\nnext"),
+    ("internal cr", "tok\rnext"),
+    ("NUL control byte", "tok\u{0000}end"),
+    ("US control byte 0x1f", "tok\u{001f}end"),
+    ("DEL byte 0x7f", "tok\u{007f}end"),
+    ("non-ASCII latin", "tök"),
+    ("non-ASCII cyrillic", "токен"),
+  ] "rejects {0} with InvalidAuthToken without trimming" (_label, raw) {
+    expect_error InvalidAuthToken raw
+  }
+
+  test "accepts valid JWT and visible ASCII boundaries, redacts Show, and formats Token header" {
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.abc_def-123"
+    match parse_auth_token (Redacted.make jwt) with
+    | Err err -> Test.check (Test.is_true "expected Ok AuthToken, got \{show err}" false)
+    | Ok token ->
+      expect (show token) |> to.equal "<redacted>"
+      expect (String.contains jwt (show token)) |> to.equal false
+      expect (String.contains "eyJhbGci" (show token)) |> to.equal false
+      expect (show (auth_token_secret token)) |> to.equal "<redacted>"
+      expect (auth_token_header_value token) |> to.equal ("Token " ++ jwt)
+      expect (Redacted.reveal (auth_token_secret token)) |> to.equal jwt
+
+    let boundary_chars = "!\"#$%&'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~"
+    match parse_auth_token_string boundary_chars with
+    | Err err -> Test.check (Test.is_true "expected Ok boundary token, got \{show err}" false)
+    | Ok token ->
+      expect (auth_token_header_value token) |> to.equal ("Token " ++ boundary_chars)
+      expect (show token) |> to.equal "<redacted>"
+  }
+
+  test "compares AuthToken values via constant-time auth_token_equivalent without leaking" {
+    match
+      (
+        parse_auth_token_string "jwt-alpha-0123456789",
+        parse_auth_token (Redacted.make "jwt-alpha-0123456789"),
+        parse_auth_token_string "jwt-alpha-0123456788",
+        parse_auth_token_string "jwt-alpha-longer-token",
+      )
+    with
+    | (Ok t1, Ok t2, Ok same_len_diff, Ok diff_len) ->
+      expect (auth_token_equivalent t1 t2) |> to.be_true
+      expect (auth_token_equivalent t2 t1) |> to.be_true
+      expect (auth_token_equivalent t1 same_len_diff) |> to.equal false
+      expect (auth_token_equivalent t1 diff_len) |> to.equal false
+    | _ -> Test.check (Test.is_true "expected all test auth tokens to parse" false)
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07) against Flick 0.5.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07, Conduit AuthToken) against Flick 0.5.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;
@@ -138,6 +138,20 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sec07-raw-string-trusted-origin/src/Sec07RawStringTrustedOrigin.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `TrustedOrigin`, found `String`",
+    ),
+    CompileFailCase(
+        name="conduit-raw-redacted-auth-token",
+        project_dir="tests/compile-fail/conduit-raw-redacted-auth-token",
+        expected_path="tests/compile-fail/conduit-raw-redacted-auth-token/src/ConduitRawRedactedAuthToken.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Option AuthToken`, found `Option (Redacted String)`",
+    ),
+    CompileFailCase(
+        name="conduit-raw-string-auth-token",
+        project_dir="tests/compile-fail/conduit-raw-string-auth-token",
+        expected_path="tests/compile-fail/conduit-raw-string-auth-token/src/ConduitRawStringAuthToken.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Option AuthToken`, found `Option String`",
     ),
 )
 

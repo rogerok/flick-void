@@ -1,0 +1,75 @@
+/// Opaque non-empty Conduit HTTP authentication token boundary (`VOID-03`, `VOID-04`, `VOID-06`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, and JS (zero `http`,
+/// `void-auth`, or `foreign` dependencies). Rejects blank, whitespace-containing,
+/// control, and non-ASCII credentials once at the boundary so downstream HTTP
+/// transports never re-trim or re-validate raw strings.
+module Conduit.AuthToken exposing (
+  AuthTokenError(..),
+  AuthToken,
+  parse_auth_token,
+  parse_auth_token_string,
+  auth_token_header_value,
+  auth_token_secret,
+  auth_token_equivalent,
+)
+
+import Bytes
+import Redacted
+
+/// Validation failure when parsing an `AuthToken`.
+type AuthTokenError = EmptyAuthToken | InvalidAuthToken
+  deriving Eq, Show
+
+/// Opaque non-empty visible-ASCII Conduit auth credential backed by `Redacted String`.
+///
+/// Always renders as `"<redacted>"` via `Show` and omits `Eq` in favor of
+/// constant-time `auth_token_equivalent` so raw credentials never leak into
+/// logs, errors, or model state (`VOID-04`).
+opaque type AuthToken = AuthToken (Redacted String)
+
+instance Show AuthToken =
+  let show _token = "<redacted>"
+
+is_visible_ascii_byte : Int -> Bool
+let is_visible_ascii_byte byte = byte >= 33 && byte <= 126
+
+/// Parses and validates a non-empty visible-ASCII `AuthToken` from a `Redacted String`
+/// without silently trimming surrounding whitespace (`VOID-06`).
+///
+/// Returns `Err EmptyAuthToken` for empty or whitespace-only input, and
+/// `Err InvalidAuthToken` for any leading, trailing, or internal whitespace,
+/// control character, or non-ASCII byte (`byte < 33 || byte > 126`, matching
+/// RFC 9110 and `Void.Auth.Http`).
+parse_auth_token : Redacted String -> Result AuthTokenError AuthToken
+let parse_auth_token raw_redacted =
+  let raw = Redacted.reveal raw_redacted
+  if String.trim raw == "" then
+    Err EmptyAuthToken
+  else
+    let bytes = Bytes.from_string raw
+    if not (List.is_empty bytes) && List.all is_visible_ascii_byte bytes then
+      Ok (AuthToken (Redacted.make raw))
+    else
+      Err InvalidAuthToken
+
+/// Parses and validates an `AuthToken` from a raw `String` at an input boundary.
+parse_auth_token_string : String -> Result AuthTokenError AuthToken
+let parse_auth_token_string raw = parse_auth_token (Redacted.make raw)
+
+/// Formats a validated `AuthToken` as a RealWorld `Authorization` header value (`Token <credential>`).
+auth_token_header_value : AuthToken -> String
+let auth_token_header_value (AuthToken secret) = "Token " ++ Redacted.reveal secret
+
+/// Exposes the underlying `Redacted String` credential at a narrow transport or storage boundary
+/// (such as error redaction needles in `Conduit.Transport`).
+auth_token_secret : AuthToken -> Redacted String
+let auth_token_secret (AuthToken secret) = secret
+
+/// Compares two `AuthToken` values without revealing raw text (constant-time for equal lengths).
+auth_token_equivalent : AuthToken -> AuthToken -> Bool
+let auth_token_equivalent (AuthToken left) (AuthToken right) =
+  Redacted.equivalent
+    (fun a b -> Bytes.equal (Bytes.from_string a) (Bytes.from_string b))
+    left
+    right
