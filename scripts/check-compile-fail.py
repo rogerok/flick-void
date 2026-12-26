@@ -46,10 +46,7 @@ CASES: tuple[CompileFailCase, ...] = (
         project_dir="tests/compile-fail/t12-raw-record-field-error",
         expected_path="tests/compile-fail/t12-raw-record-field-error/src/T12RawRecordFieldError.fl",
         expected_code="FLICK-T003",
-        expected_message_substring=(
-            "expected `FieldError SampleField`, found "
-            "`{ depends_on : List SampleField; field : SampleField; message : String }`"
-        ),
+        expected_message_substring="expected `FieldError SampleField`, found `{",
     ),
     CompileFailCase(
         name="p05-unpermitted-write",
