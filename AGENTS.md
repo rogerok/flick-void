@@ -24,6 +24,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 | Module roadmap (38 domains) | `docs/modules.md` |
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
 | Agent workflow, Flick testing & validation guides | `docs/agents/` |
+| Resumable repository audit («Продолжи аудит») | Start with [docs/audit/STATE.md](docs/audit/STATE.md); follow its resume instructions for one step only. |
 | Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
 | PR review, compile-fail & SQL hygiene check automation | `scripts/`, `.github/workflows/` |
 
