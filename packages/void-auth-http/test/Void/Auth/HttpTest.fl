@@ -38,6 +38,26 @@ let fallback_method calls req =
   | None -> Absent
   | Some key -> if key == "good-api-key" then Accepted FallbackApiKey 99 else Rejected Tampered
 
+type CustomAuthError = CustomMalformed | CustomDenied
+  deriving Eq, Show
+
+counting_custom_verifier : Ref Int -> Redacted String ->{State} Result CustomAuthError Int
+let counting_custom_verifier calls token =
+  Ref.update calls (+ 1)
+  if Redacted.reveal token == "synthetic-accept" then Ok 701 else Err CustomDenied
+
+counting_session_verifier : Ref Int -> Redacted String ->{State} Result SessionError Int
+let counting_session_verifier calls token =
+  Ref.update calls (+ 1)
+  if Redacted.reveal token == "synthetic-session-ok" then Ok 702 else Err Expired
+
+expect_malformed : String -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_malformed label raw =
+  match AuthHttp.extract_authorization AuthHttp.token_only raw with
+  | HeaderMalformed -> expect true |> to.be_true
+  | other ->
+    Test.check (Test.is_true "expected HeaderMalformed for \{label}, got \{show other}" false)
+
 suite "Void.Auth.Http SESS06 scheme config parser" {
   test "SESS06: accepted_schemes rejects empty list and deduplicates valid scheme lists" {
     expect (AuthHttp.accepted_schemes []) |> to.equal (Err EmptySchemes)
@@ -111,6 +131,64 @@ suite "Void.Auth.Http SESS05 Authorization extraction & fail-fast composition" {
     match AuthHttp.extract_authorization AuthHttp.bearer_only (Some "Token abc") with
     | HeaderMalformed -> expect true |> to.be_true
     | other -> Test.check (Test.is_true "expected HeaderMalformed, got \{show other}" false)
+  }
+
+  test "SESS05: accepts visible ASCII token bounds (! to ~) and rejects DEL (127) and non-ASCII" {
+    match AuthHttp.extract_authorization AuthHttp.token_only (Some "Token !X~") with
+    | HeaderAccepted cred ->
+      expect (AuthHttp.credential_scheme cred) |> to.equal Token
+      expect (Redacted.reveal (AuthHttp.credential_token cred)) |> to.equal "!X~"
+      expect (show (AuthHttp.credential_token cred)) |> to.equal "<redacted>"
+      expect (String.contains "!X~" (show cred)) |> to.equal false
+    | other ->
+      Test.check
+        (Test.is_true "expected HeaderAccepted for visible ASCII bounds, got \{show other}" false)
+
+    expect_malformed "DEL byte 127" (Some "Token a\u{007f}b")
+    expect_malformed "non-ASCII character" (Some "Token a\u{00e9}b")
+  }
+
+  test.each [
+    ("missing header", None, Absent, 0),
+    ("malformed token", Some "Token ", Rejected CustomMalformed, 0),
+    ("unselected scheme", Some "Bearer synthetic-accept", Rejected CustomMalformed, 0),
+    ("accepted credential", Some "Token synthetic-accept", Accepted AuthHeader 701, 1),
+    ("refused credential", Some "Token synthetic-refuse", Rejected CustomDenied, 1),
+  ] "SESS05: with_authorization verifier calls ({0})" (_label, header, expected, expected_calls) {
+    let calls = Ref.make 0
+    let method =
+      AuthHttp.with_authorization
+        {
+          schemes = AuthHttp.token_only
+          tag = AuthHeader
+          header = fun (req : FakeHttpRequest) -> req.authorization
+          on_malformed = CustomMalformed
+        }
+        (counting_custom_verifier calls)
+    let req : FakeHttpRequest = { authorization = header; api_key = None }
+    expect (method req) |> to.equal expected
+    expect (Ref.get calls) |> to.equal expected_calls
+  }
+
+  test.each [
+    ("missing header", None, Absent, 0),
+    ("malformed token", Some "Token ", Rejected Malformed, 0),
+    ("unselected scheme", Some "Bearer synthetic-session-ok", Rejected Malformed, 0),
+    ("accepted credential", Some "Token synthetic-session-ok", Accepted AuthHeader 702, 1),
+    ("refused credential", Some "Token synthetic-session-refuse", Rejected Expired, 1),
+  ] "SESS05: with_session_header verifier calls ({0})" (_label, header, expected, expected_calls) {
+    let calls = Ref.make 0
+    let method =
+      AuthHttp.with_session_header
+        {
+          schemes = AuthHttp.token_only
+          tag = AuthHeader
+          header = fun (req : FakeHttpRequest) -> req.authorization
+        }
+        (counting_session_verifier calls)
+    let req : FakeHttpRequest = { authorization = header; api_key = None }
+    expect (method req) |> to.equal expected
+    expect (Ref.get calls) |> to.equal expected_calls
   }
 
   test "SESS05: with_session_header composes fail-fast with Void.Auth resolve_optional and resolve_required" {
