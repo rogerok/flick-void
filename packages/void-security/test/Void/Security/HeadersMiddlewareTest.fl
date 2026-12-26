@@ -1,0 +1,157 @@
+/// Pre-response security headers middleware tests (`SEC05`) across Go and JS (`effect`).
+/// Gated to `@when "go || (js && (effect || effect-adapter))"` (`effect` selects JS
+/// `[target.js] runtime = "effect"`; `effect-adapter` selects JS `rt` with `@flick-lang/effect-ts`
+/// in `package.json`). Flick `0.5.0` VM lacks `flick:http/*` bindings (`FLICK-P012`) and plain
+/// JS `rt` lacks `Http.Middleware.with_pre_response_handler`, `cors`, and `to_handled`
+/// (`FLICK-P064`). The `Http.Router.router []` 404 subcase lives in
+/// `HeadersMiddlewareRouterTest` (`@when "go"`).
+@when "go || (js && (effect || effect-adapter))"
+module Void.Security.HeadersMiddlewareTest
+
+import Fail
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Ref
+import Test exposing (expect, to)
+import Void.Security.HandledTestSupport exposing (
+  HandledResult(..),
+  describe_handled_result,
+  run_handled,
+)
+import Void.Security.Headers as Headers
+import Void.Security.HeadersMiddleware as HeadersMiddleware
+import Void.Security.Middleware as SecurityMiddleware exposing (ProtectionScope(..))
+import Void.Security.MiddlewareTestSupport exposing (
+  expect_baseline_headers,
+  make_request,
+  ok_handler,
+)
+import Void.Security.Origin as Origin
+
+type error FailingHandlerError = FailingHandlerError
+  deriving Eq, Show
+
+suite "Void.Security.HeadersMiddleware SEC05 security response headers and CORS compatibility" {
+  test "SEC05: attaches baseline security headers alongside CORS on GET 200 and OPTIONS 204" {
+    let calls = Ref.make 0
+    let app =
+      ok_handler calls
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> HeadersMiddleware.security_headers Headers.default_policy
+
+    match run_handled app (make_request Http.Method.GET [("host", "app.example")]) with
+    | HandledOk get_resp ->
+      let h = Http.ServerResponse.headers get_resp
+      expect (Http.ServerResponse.status get_resp) |> to.equal 200
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect_baseline_headers h
+    | other ->
+      Test.check
+        (Test.is_true "expected HandledOk GET response, got \{describe_handled_result other}" false)
+
+    let preflight_req =
+      make_request
+        Http.Method.OPTIONS
+        [
+          ("host", "app.example"),
+          ("origin", "http://localhost:3000"),
+          ("access-control-request-headers", "authorization, content-type"),
+        ]
+    match run_handled app preflight_req with
+    | HandledOk opt_resp ->
+      let h = Http.ServerResponse.headers opt_resp
+      expect (Http.ServerResponse.status opt_resp) |> to.equal 204
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect (Http.Headers.get "access-control-allow-headers" h)
+        |> to.equal (Some "authorization, content-type")
+      expect_baseline_headers h
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledOk OPTIONS response, got \{describe_handled_result other}"
+          false)
+
+    expect (Ref.get calls) |> to.equal 1
+  }
+
+  test "SEC05: preserves route-specific header overrides without clobbering" {
+    let calls = Ref.make 0
+    custom_route : Handler {State} {Http.ServerError.HttpServerError}
+    let custom_route req =
+      if Http.ServerRequest.url req == "/embed" then
+        Http.ServerResponse.text "embed" { ...Http.ServerResponse.defaults; status = Some 200 }
+        |> Http.ServerResponse.set_header "X-Frame-Options" "SAMEORIGIN"
+      else
+        ok_handler calls req
+    let app =
+      custom_route
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> HeadersMiddleware.security_headers Headers.default_policy
+
+    let embed_req =
+      Http.ClientRequest.get "http://app.example/embed"
+      |> Http.ClientRequest.set_header "host" "app.example"
+      |> Http.ServerRequest.from_client_request
+    match run_handled app embed_req with
+    | HandledOk embed_resp ->
+      let h = Http.ServerResponse.headers embed_resp
+      expect (Http.ServerResponse.status embed_resp) |> to.equal 200
+      expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "SAMEORIGIN")
+      expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
+      expect (Http.Headers.get "referrer-policy" h)
+        |> to.equal (Some "strict-origin-when-cross-origin")
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledOk /embed response, got \{describe_handled_result other}"
+          false)
+
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "SEC05: attaches baseline security headers to 403 write-protection rejections" {
+    let calls = Ref.make 0
+    let guarded =
+      ok_handler calls
+      |> SecurityMiddleware.protect_origin AllRequests Origin.default_policy
+      |> HeadersMiddleware.security_headers Headers.default_policy
+    let req =
+      make_request
+        Http.Method.POST
+        [("host", "app.example"), ("sec-fetch-site", "cross-site")]
+    match run_handled guarded req with
+    | HandledOk rejected_resp ->
+      expect (Http.ServerResponse.status rejected_resp) |> to.equal 403
+      expect_baseline_headers (Http.ServerResponse.headers rejected_resp)
+    | other ->
+      Test.check
+        (Test.is_true "expected HandledOk 403 response, got \{describe_handled_result other}" false)
+
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "SEC05: attaches baseline security headers and CORS to failing handler 500 responses via with_pre_response_handler" {
+    failing : Handler {} {FailingHandlerError}
+    let failing _req = Fail.fail FailingHandlerError
+    let app =
+      failing
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> HeadersMiddleware.security_headers Headers.default_policy
+    match run_handled app (make_request Http.Method.GET [("host", "app.example")]) with
+    | HandledAfterFailure err_resp ->
+      let h = Http.ServerResponse.headers err_resp
+      expect (Http.ServerResponse.status err_resp) |> to.equal 500
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect_baseline_headers h
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledAfterFailure 500 response, got \{describe_handled_result other}"
+          false)
+  }
+}
