@@ -8,6 +8,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 - Follow [docs/agents/workflow.md](docs/agents/workflow.md) for every task — including **Step 0: pre-implementation grilling** (`/grill-me`) before coding a non-trivial issue.
 - Read [docs/agents/flick-testing.md](docs/agents/flick-testing.md) before writing Flick code or tests.
 - Use the [validation matrix](docs/agents/validation.md) to select checks by affected behavior, not just edited paths.
+- When working on refactoring [Epic #87](https://github.com/rogerok/flick-void/issues/87), run `just epic-queue` and follow [docs/agents/refactoring-epic.md](docs/agents/refactoring-epic.md) (pick only `ready-for-agent` issues with zero open native `blocked_by` dependencies; skip `needs-decision`).
 - Align public names with [GLOSSARY.md](GLOSSARY.md) and check accepted ADRs in [docs/adr/](docs/adr/).
 - First vertical slice **`Void.Submit`** is complete ([docs/submit/README.md](docs/submit/README.md), [docs/submit/acceptance.md](docs/submit/acceptance.md), Epic `#1`, sub-issues `#2`–`#8`, contract `s0-v3`). Its `T01`–`T12` checks remain the regression baseline. The next slice is not chosen yet; see roadmap epics `#9`–`#14`.
 - Inspect the current branch and working tree before editing. Treat existing changes and other worktrees as someone else's work; do not overwrite or clean them.
@@ -23,7 +24,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 | Architectural proposals (№1–163, pre-code context) | `docs/decisions/01-contract-data.md` … `07-repo-tests.md` |
 | Module roadmap (38 domains) | `docs/modules.md` |
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
-| Agent workflow, Flick testing & validation guides | `docs/agents/` |
+| Agent workflow, Flick testing, validation & Epic #87 playbook | `docs/agents/` (`workflow.md`, `flick-testing.md`, `validation.md`, `refactoring-epic.md`) |
 | Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
 | PR review, compile-fail & SQL hygiene check automation | `scripts/`, `.github/workflows/` |
 
