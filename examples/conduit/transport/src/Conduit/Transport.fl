@@ -67,6 +67,11 @@ module Conduit.Transport exposing (
   execute_delete,
 )
 
+import Conduit.AuthToken exposing (
+  AuthToken,
+  auth_token_header_value,
+  auth_token_secret,
+)
 import Conduit.Comment exposing (
   ArticleSlug,
   CommentDraft,
@@ -125,7 +130,7 @@ default_validation_mapper : ValidationMapper
 let default_validation_mapper problems = OperationRejected (UnmappedValidation problems)
 
 /// Non-secret configuration for the Conduit comment HTTP transport.
-/// Auth tokens are never stored here; callers pass `Option (Redacted String)` per call.
+/// Auth tokens are never stored here; callers pass `Option AuthToken` per call.
 type alias TransportConfig = {
   base_url : String
   map_validation : ValidationMapper
@@ -194,34 +199,25 @@ let comments_url base_url slug = resolve_api_url base_url (comments_path slug)
 comment_url : String -> ArticleSlug -> CommentId -> String
 let comment_url base_url slug id = resolve_api_url base_url (comment_item_path slug id)
 
-session_token : SessionId -> Option (Redacted String) -> Option (Redacted String)
+session_token : SessionId -> Option AuthToken -> Option AuthToken
 let session_token session auth_token =
   match session with
   | Anonymous -> None
   | Authenticated _ -> auth_token
 
-authorization_header : Option (Redacted String) -> Option String
-let authorization_header auth_token =
-  match auth_token with
-  | None -> None
-  | Some secret ->
-    let trimmed = String.trim (Redacted.reveal secret)
-    if String.length trimmed == 0 then None else Some ("Token " ++ trimmed)
+authorization_header : Option AuthToken -> Option String
+let authorization_header = Option.map auth_token_header_value _
 
-apply_auth : Option (Redacted String) -> ClientRequest -> ClientRequest
+apply_auth : Option AuthToken -> ClientRequest -> ClientRequest
 let apply_auth auth_token req =
   match authorization_header auth_token with
   | Some header -> Http.ClientRequest.set_header "Authorization" header req
   | None -> req
 
 /// Builds the `POST /api/articles/{slug}/comments` request without custom
-/// idempotency headers. Blank or missing tokens omit `Authorization`.
+/// idempotency headers. Missing tokens omit `Authorization`.
 build_add_comment_request :
-  String ->
-  ArticleSlug ->
-  Option (Redacted String) ->
-  NewCommentBody ->
-  Result SchemaError ClientRequest
+  String -> ArticleSlug -> Option AuthToken -> NewCommentBody -> Result SchemaError ClientRequest
 let build_add_comment_request base_url slug auth_token payload =
   let url = comments_url base_url slug
   match encode_new_comment_json payload with
@@ -234,7 +230,7 @@ let build_add_comment_request base_url slug auth_token payload =
     Ok (apply_auth auth_token base_req)
 
 /// Builds the `GET /api/articles/{slug}/comments` request.
-build_list_comments_request : String -> ArticleSlug -> Option (Redacted String) -> ClientRequest
+build_list_comments_request : String -> ArticleSlug -> Option AuthToken -> ClientRequest
 let build_list_comments_request base_url slug auth_token =
   let url = comments_url base_url slug
   let base_req = Http.ClientRequest.get url |> Http.ClientRequest.accept_json
@@ -242,7 +238,7 @@ let build_list_comments_request base_url slug auth_token =
 
 /// Builds the `DELETE /api/articles/{slug}/comments/{id}` request.
 build_delete_comment_request :
-  String -> ArticleSlug -> CommentId -> Option (Redacted String) -> ClientRequest
+  String -> ArticleSlug -> CommentId -> Option AuthToken -> ClientRequest
 let build_delete_comment_request base_url slug id auth_token =
   let url = comment_url base_url slug id
   let base_req = Http.ClientRequest.delete url |> Http.ClientRequest.accept_json
@@ -260,13 +256,8 @@ let detail_or fallback description =
   | Some text -> if String.length (String.trim text) == 0 then fallback else text
   | None -> fallback
 
-token_needle : Option (Redacted String) -> Option String
-let token_needle auth_token =
-  match auth_token with
-  | None -> None
-  | Some secret ->
-    let trimmed = String.trim (Redacted.reveal secret)
-    if String.length trimmed > 0 then Some trimmed else None
+token_needle : Option AuthToken -> Option String
+let token_needle = Option.map (fun tok -> Redacted.reveal (auth_token_secret tok)) _
 
 redact_detail : Option String -> String -> String -> String
 let redact_detail needle fallback detail =
@@ -306,11 +297,11 @@ let redact_op_error needle err =
   | ResponseDecodeFailure detail ->
     ResponseDecodeFailure (redact_detail needle "response decode failure" detail)
 
-sanitize_op_error : Option (Redacted String) -> CommentOperationError -> CommentOperationError
+sanitize_op_error : Option AuthToken -> CommentOperationError -> CommentOperationError
 let sanitize_op_error auth_token err = redact_op_error (token_needle auth_token) err
 
 sanitize_write_outcome :
-  Option (Redacted String) ->
+  Option AuthToken ->
   SubmitOutcome CommentBody CommentField CommentOperationError ->
   SubmitOutcome CommentBody CommentField CommentOperationError
 let sanitize_write_outcome auth_token outcome =
@@ -502,7 +493,7 @@ let send_with_client client req =
 execute_write_with :
   TransportConfig ->
   (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   WriteCommand ->{Async | r}
   SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
 let execute_write_with config send auth_token cmd =
@@ -524,7 +515,7 @@ let execute_write_with config send auth_token cmd =
 execute_reload_with :
   TransportConfig ->
   (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   ReloadCommand ->{Async | r}
   ReloadResult
 let execute_reload_with config send auth_token cmd =
@@ -546,7 +537,7 @@ let execute_reload_with config send auth_token cmd =
 execute_fetch_with :
   TransportConfig ->
   (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   FetchCommand ->{Async | r}
   ThreadEvent
 let execute_fetch_with config send auth_token cmd =
@@ -575,7 +566,7 @@ let execute_fetch_with config send auth_token cmd =
 execute_delete_with :
   TransportConfig ->
   (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   DeleteCommand ->{Async | r}
   Result CommentOperationError Unit
 let execute_delete_with config send auth_token cmd =
@@ -593,7 +584,7 @@ let execute_delete_with config send auth_token cmd =
 execute_write :
   TransportConfig ->
   Client none {HttpClientError} ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   WriteCommand ->{Async}
   SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
 let execute_write config client auth_token cmd =
@@ -603,7 +594,7 @@ let execute_write config client auth_token cmd =
 execute_reload :
   TransportConfig ->
   Client none {HttpClientError} ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   ReloadCommand ->{Async}
   ReloadResult
 let execute_reload config client auth_token cmd =
@@ -613,7 +604,7 @@ let execute_reload config client auth_token cmd =
 execute_fetch :
   TransportConfig ->
   Client none {HttpClientError} ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   FetchCommand ->{Async}
   ThreadEvent
 let execute_fetch config client auth_token cmd =
@@ -623,7 +614,7 @@ let execute_fetch config client auth_token cmd =
 execute_delete :
   TransportConfig ->
   Client none {HttpClientError} ->
-  Option (Redacted String) ->
+  Option AuthToken ->
   DeleteCommand ->{Async}
   Result CommentOperationError Unit
 let execute_delete config client auth_token cmd =
