@@ -299,50 +299,66 @@ suite "Void.Auth.Session SESS01 stateless strategy" {
   }
 }
 
+drain_subject_lookups : Ref (List Int) ->{State} List Int
+let drain_subject_lookups lookups =
+  let seen = Ref.get lookups
+  Ref.set lookups []
+  seen
+
 suite "Void.Auth.Session SESS02 versioned strategy (mass revocation)" {
-  test "SESS02: accepts matching TokenVersion, rejects stale with Superseded, missing subject with Revoked" {
+  test "SESS02: reads decoded subject version once for matching, Superseded, and Revoked outcomes" {
     with_ttl 120.0 (fun ttl ->
       let fake = make_fake_codec ()
       let active_version : Ref (Option TokenVersion) = Ref.make (Some Session.initial_version)
+      let lookups : Ref (List Int) = Ref.make []
       let strat =
         Session.versioned {
           codec = fake.codec
           ttl = ttl
           subject = int_subject
-          current_version = (if _ == 9 then Ref.get active_version else None)
+          current_version = fun subj ->
+            Ref.update lookups (++ [subj])
+            if subj == 9 then Ref.get active_version else None
         }
 
       match strat.issue 1000.0 9 Session.initial_version with
       | Ok tok_v1 ->
         expect (show tok_v1) |> to.equal "<redacted>"
+        expect (drain_subject_lookups lookups) |> to.equal []
         expect (strat.verify 1050.0 tok_v1) |> to.equal (Ok 9)
+        expect (drain_subject_lookups lookups) |> to.equal [9]
 
         let v2 = Session.next_version Session.initial_version
         Ref.set active_version (Some v2)
         expect (strat.verify 1050.0 tok_v1) |> to.equal (Err Superseded)
+        expect (drain_subject_lookups lookups) |> to.equal [9]
 
         match strat.issue 1050.0 9 v2 with
-        | Ok tok_v2 -> expect (strat.verify 1100.0 tok_v2) |> to.equal (Ok 9)
+        | Ok tok_v2 ->
+          expect (drain_subject_lookups lookups) |> to.equal []
+          expect (strat.verify 1100.0 tok_v2) |> to.equal (Ok 9)
+          expect (drain_subject_lookups lookups) |> to.equal [9]
         | Err err -> Test.check (Test.is_true "expected Ok tok_v2, got \{show err}" false)
 
         Ref.set active_version None
         expect (strat.verify 1050.0 tok_v1) |> to.equal (Err Revoked)
+        expect (drain_subject_lookups lookups) |> to.equal [9]
       | Err err -> Test.check (Test.is_true "expected Ok tok_v1, got \{show err}" false)
     )
   }
 
-  test "SESS02: rejects stateless token (missing ver) with Malformed and checks expiry before version lookup" {
+  test "SESS02: skips version lookup for stateless claims, expired tokens, and undecodable subjects" {
     with_ttl 60.0 (fun ttl ->
       with_expiry 2000.0 (fun exp ->
         let fake = make_fake_codec ()
-        let lookups = Ref.make 0
+        let lookups : Ref (List Int) = Ref.make []
         let strat =
           Session.versioned {
             codec = fake.codec
             ttl = ttl
             subject = int_subject
-            current_version = fun _ ->
-              Ref.update lookups (+ 1)
+            current_version = fun subj ->
+              Ref.update lookups (++ [subj])
               Some Session.initial_version
           }
 
@@ -350,13 +366,21 @@ suite "Void.Auth.Session SESS02 versioned strategy (mass revocation)" {
         | Ok st_claims ->
           fake.inject_claims "stateless-only" st_claims
           expect (strat.verify 1000.0 (Redacted.make "stateless-only")) |> to.equal (Err Malformed)
-          expect (Ref.get lookups) |> to.equal 0
+          expect (drain_subject_lookups lookups) |> to.equal []
         | Err err -> Test.check (Test.is_true "expected Ok st_claims, got \{show err}" false)
+
+        match Session.versioned_claims "not-an-int" exp Session.initial_version with
+        | Ok bad_sub_claims ->
+          fake.inject_claims "bad-sub-versioned" bad_sub_claims
+          expect (strat.verify 1000.0 (Redacted.make "bad-sub-versioned"))
+            |> to.equal (Err Malformed)
+          expect (drain_subject_lookups lookups) |> to.equal []
+        | Err err -> Test.check (Test.is_true "expected Ok bad_sub_claims, got \{show err}" false)
 
         match strat.issue 1000.0 9 Session.initial_version with
         | Ok tok ->
           expect (strat.verify 1060.0 tok) |> to.equal (Err Expired)
-          expect (Ref.get lookups) |> to.equal 0
+          expect (drain_subject_lookups lookups) |> to.equal []
         | Err err -> Test.check (Test.is_true "expected Ok tok, got \{show err}" false)
       )
     )
