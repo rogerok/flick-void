@@ -2,6 +2,185 @@
 ///
 /// Strictly `std`-only (no `http` dependency yet; cookie delivery is tracked separately
 /// in `#37` after `#29` CSRF protection) and portable across Flick VM, Go, and JS.
+///
+/// ## Header syntax and parse boundary
+///
+/// `extract_authorization` parses an optional `Authorization` header against an
+/// explicit `AcceptedSchemes` allow-list:
+///
+/// - The scheme is matched case-insensitively (`Token` or `Bearer`, RFC 9110 §11.1)
+///   and must appear in `AcceptedSchemes`.
+/// - Exactly one ASCII space (`0x20`, byte `32`) separates the scheme from the
+///   credential value (no leading, trailing, repeated, or tab whitespace).
+/// - The credential value must be non-empty and contain only visible-ASCII bytes
+///   `33`–`126` (`'!'` through `'~'`). Any empty value, whitespace, control byte
+///   (`0`–`32`, `127`), or non-ASCII byte (`>= 128`) yields `HeaderMalformed`.
+///
+/// Parsing produces a three-state `HeaderExtraction`:
+///
+/// - `HeaderAbsent` (missing header) maps to `Attempt.Absent`, allowing fallback
+///   to a later `Void.Auth` method or ending as `Guest` (`resolve_optional`) /
+///   `Err MissingCredentials` (`resolve_required`).
+/// - `HeaderMalformed` (any present header failing syntax or the scheme allow-list)
+///   maps to `Attempt.Rejected` and stops resolution fail-fast without falling back
+///   or downgrading to `Guest`.
+/// - `HeaderAccepted HeaderCredential` indicates **parse success only, not
+///   authentication**: the credential value stays wrapped in `Redacted String`
+///   (`VOID-04`), and the caller's verifier must still authenticate it and return
+///   a typed refusal (for example `SessionError.Expired`, `Tampered`, `Revoked`,
+///   or a custom reason) that fails fast as `Attempt.Rejected`.
+///
+/// ## Choosing an API: shared verifier vs. per-scheme dispatch
+///
+/// - **Shared verifier (`with_session_header` / `with_authorization`):** use a
+///   builder with `token_only`, `bearer_only`, or `token_or_bearer` when every
+///   accepted scheme uses the same method tag and the same verifier.
+/// - **Per-scheme dispatch (`extract_authorization` + `credential_scheme`):** do
+///   **not** chain two single-scheme builders (`token_only` followed by
+///   `bearer_only`) in `Void.Auth` — the first method rejects a `Bearer` header
+///   as `HeaderMalformed` (`Attempt.Rejected`) before the second method runs.
+///   Instead, call `extract_authorization` once with `token_or_bearer` inside one
+///   `Void.Auth` method, keep `HeaderMalformed` fail-fast, and dispatch on
+///   `credential_scheme`.
+///
+/// ### Shared verifier across schemes (`token_or_bearer`)
+///
+/// ```flick
+/// import Redacted
+/// import Void.Auth as Auth exposing (Attempt(..), AuthError(..), Viewer(..))
+/// import Void.Auth.Http as AuthHttp
+/// import Void.Auth.Session exposing (SessionError(..))
+///
+/// type MethodTag = SharedAuthHeader
+///   deriving Eq, Show
+///
+/// type alias Request = { authorization : Option String }
+///
+/// matches_demo_token : String -> Redacted String -> Bool
+/// let matches_demo_token expected candidate =
+///   Redacted.equivalent (==) (Redacted.make expected) candidate
+///
+/// verify_shared : Redacted String -> Result SessionError Int
+/// let verify_shared token =
+///   if matches_demo_token "demo.shared.active" token then
+///     Ok 101
+///   else if matches_demo_token "demo.shared.expired" token then
+///     Err Expired
+///   else
+///     Err Tampered
+///
+/// shared_header_method : Request -> Attempt MethodTag Int SessionError
+/// let shared_header_method =
+///   AuthHttp.with_session_header
+///     {
+///       schemes = AuthHttp.token_or_bearer
+///       tag = SharedAuthHeader
+///       header = fun (req : Request) -> req.authorization
+///     }
+///     verify_shared
+///
+/// // Both `Token` and `Bearer` share `SharedAuthHeader` and `verify_shared`:
+/// let token_ok =
+///   Auth.resolve_required [shared_header_method] { authorization = Some "Token demo.shared.active" }
+/// let bearer_ok =
+///   Auth.resolve_required [shared_header_method] { authorization = Some "Bearer demo.shared.active" }
+///
+/// // Absent resolves to `Guest` (optional); malformed syntax fails fast with
+/// // `Malformed`; valid syntax refused by the verifier fails fast with `Expired`.
+/// let absent_viewer = Auth.resolve_optional [shared_header_method] { authorization = None }
+/// let malformed_err =
+///   Auth.resolve_optional [shared_header_method] { authorization = Some "Bearer two words" }
+/// let expired_err =
+///   Auth.resolve_required [shared_header_method] { authorization = Some "Bearer demo.shared.expired" }
+///
+/// let shared_checks : Bool =
+///   Result.map Auth.method token_ok == Ok SharedAuthHeader
+///     && Result.map Auth.method bearer_ok == Ok SharedAuthHeader
+///     && absent_viewer == Ok Guest
+///     && malformed_err == Err Malformed
+///     && expired_err == Err (RejectedCredentials Expired)
+/// ```
+///
+/// ### Per-scheme dispatch (`extract_authorization` + `credential_scheme`)
+///
+/// ```flick
+/// import Redacted
+/// import Void.Auth as Auth exposing (Attempt(..), AuthError(..), Viewer(..))
+/// import Void.Auth.Http as AuthHttp exposing (AuthScheme(..), HeaderExtraction(..))
+/// import Void.Auth.Session exposing (SessionError(..))
+///
+/// type HeaderMethod = TokenHeader | BearerHeader
+///   deriving Eq, Show
+///
+/// type alias Request = { authorization : Option String }
+///
+/// matches_demo_token : String -> Redacted String -> Bool
+/// let matches_demo_token expected candidate =
+///   Redacted.equivalent (==) (Redacted.make expected) candidate
+///
+/// verify_token : Redacted String -> Result SessionError Int
+/// let verify_token token =
+///   if matches_demo_token "demo.token.active" token then Ok 7 else Err Tampered
+///
+/// verify_bearer : Redacted String -> Result SessionError Int
+/// let verify_bearer token =
+///   if matches_demo_token "demo.bearer.active" token then
+///     Ok 42
+///   else if matches_demo_token "demo.bearer.revoked" token then
+///     Err Revoked
+///   else
+///     Err Tampered
+///
+/// attempt_from_result :
+///   HeaderMethod -> Result SessionError Int -> Attempt HeaderMethod Int SessionError
+/// let attempt_from_result tag outcome =
+///   match outcome with
+///   | Ok user_id -> Accepted tag user_id
+///   | Err reason -> Rejected reason
+///
+/// auth_by_scheme : Request -> Attempt HeaderMethod Int SessionError
+/// let auth_by_scheme req =
+///   match AuthHttp.extract_authorization AuthHttp.token_or_bearer req.authorization with
+///   | HeaderAbsent -> Absent
+///   | HeaderMalformed -> Rejected Malformed
+///   | HeaderAccepted cred ->
+///     let token = AuthHttp.credential_token cred
+///     match AuthHttp.credential_scheme cred with
+///     | Token -> attempt_from_result TokenHeader (verify_token token)
+///     | Bearer -> attempt_from_result BearerHeader (verify_bearer token)
+///
+/// // Parse once, then dispatch to each scheme's own verifier and method tag:
+/// let via_token = Auth.resolve_required [auth_by_scheme] { authorization = Some "token demo.token.active" }
+/// let via_bearer =
+///   Auth.resolve_required [auth_by_scheme] { authorization = Some "Bearer demo.bearer.active" }
+///
+/// // Parse success (`HeaderAccepted`) still fails fast on typed verifier refusal;
+/// // absent yields `Guest`; unselected/malformed headers fail fast with `Malformed`.
+/// let wrong_scheme_token =
+///   Auth.resolve_required [auth_by_scheme] { authorization = Some "Token demo.bearer.active" }
+/// let revoked_bearer =
+///   Auth.resolve_required [auth_by_scheme] { authorization = Some "Bearer demo.bearer.revoked" }
+/// let absent_guest = Auth.resolve_optional [auth_by_scheme] { authorization = None }
+/// let foreign_scheme =
+///   Auth.resolve_optional [auth_by_scheme] { authorization = Some "Basic demo-other" }
+///
+/// // Parsed credentials stay redacted in diagnostic output (`VOID-04`):
+/// let redacted_ok : Bool =
+///   match AuthHttp.extract_authorization AuthHttp.token_or_bearer (Some "Bearer demo.bearer.active") with
+///   | HeaderAccepted cred -> show (AuthHttp.credential_token cred) == "<redacted>"
+///   | _ -> false
+///
+/// let dispatch_checks : Bool =
+///   Result.map Auth.method via_token == Ok TokenHeader
+///     && Result.map Auth.subject via_token == Ok 7
+///     && Result.map Auth.method via_bearer == Ok BearerHeader
+///     && Result.map Auth.subject via_bearer == Ok 42
+///     && wrong_scheme_token == Err (RejectedCredentials Tampered)
+///     && revoked_bearer == Err (RejectedCredentials Revoked)
+///     && absent_guest == Ok Guest
+///     && foreign_scheme == Err Malformed
+///     && redacted_ok
+/// ```
 module Void.Auth.Http exposing (
   AuthScheme(..),
   HeaderConfigError(..),
@@ -39,8 +218,11 @@ type HeaderConfigError = EmptySchemes
 opaque type AcceptedSchemes = AcceptedSchemes (List AuthScheme)
   deriving Eq, Show
 
-/// Opaque parsed `Authorization` credential pairing the matched scheme with a
-/// redacted token value (`VOID-04`).
+/// Opaque parsed `Authorization` credential pairing the matched `AuthScheme`
+/// with a redacted token value (`VOID-04`).
+///
+/// `Show` always masks the token as `<redacted>`. Holding a `HeaderCredential`
+/// proves syntactic header validity and allow-list match only, not authentication.
 opaque type HeaderCredential =
   | HeaderCredential {
     scheme : AuthScheme
@@ -52,7 +234,10 @@ instance Show HeaderCredential =
     "HeaderCredential { scheme = \{show inner.scheme}; token = <redacted> }"
 
 /// Three-state outcome of parsing an optional `Authorization` header:
-/// absent allows fallback; malformed fails fast; accepted carries a redacted credential.
+/// `HeaderAbsent` allows fallback to later methods or `Guest`;
+/// `HeaderMalformed` fails fast on invalid syntax or unselected schemes;
+/// `HeaderAccepted` carries a syntactically valid, redacted credential that
+/// still requires verification before authentication succeeds.
 type HeaderExtraction = HeaderAbsent | HeaderMalformed | HeaderAccepted HeaderCredential
   deriving Show
 
@@ -89,10 +274,16 @@ bearer_only : AcceptedSchemes
 let bearer_only = AcceptedSchemes [Bearer]
 
 /// Pre-validated allow-list accepting both `Token` and `Bearer` schemes.
+///
+/// With `with_authorization` or `with_session_header`, both schemes share the
+/// same method tag and verifier. To select a distinct verifier or tag per
+/// scheme, call `extract_authorization token_or_bearer` once and branch on
+/// `credential_scheme`.
 token_or_bearer : AcceptedSchemes
 let token_or_bearer = AcceptedSchemes [Token, Bearer]
 
-/// Extracts the matched `AuthScheme` from a parsed `HeaderCredential`.
+/// Extracts the matched `AuthScheme` from a parsed `HeaderCredential`
+/// (for example, to dispatch per-scheme verifiers after one `extract_authorization` call).
 credential_scheme : HeaderCredential -> AuthScheme
 let credential_scheme (HeaderCredential inner) = inner.scheme
 
@@ -132,9 +323,16 @@ let parse_present_header allowed raw =
 
 /// Parses an optional `Authorization` header against `AcceptedSchemes`.
 ///
-/// Scheme matching is case-insensitive (RFC 9110 §11.1). A missing header returns
-/// `HeaderAbsent`; any unselected/foreign scheme, empty token, or whitespace/control
-/// character returns `HeaderMalformed`.
+/// Scheme matching is case-insensitive (RFC 9110 §11.1). A valid header must
+/// consist of an allowed scheme, a single ASCII space (`0x20`, byte `32`), and
+/// a non-empty credential value whose bytes are all visible ASCII (`33`–`126`,
+/// `'!'` through `'~'`).
+///
+/// Returns `HeaderAbsent` when the header is `None`, `HeaderMalformed` for any
+/// unselected/foreign scheme, missing or extra spaces, empty value, or
+/// whitespace/control/non-ASCII byte, and `HeaderAccepted` with a redacted
+/// `HeaderCredential` on syntactic parse success (the caller must still verify
+/// `credential_token` to authenticate the subject).
 extract_authorization : AcceptedSchemes -> Option String -> HeaderExtraction
 let extract_authorization (AcceptedSchemes allowed) header =
   match header with
@@ -142,6 +340,13 @@ let extract_authorization (AcceptedSchemes allowed) header =
   | Some raw -> parse_present_header allowed raw
 
 /// Builds a fail-fast `Void.Auth` authentication method from an `Authorization` header.
+///
+/// Applies one `spec.tag` and one `verify` function to every scheme in `spec.schemes`:
+/// `HeaderAbsent` becomes `Absent`, `HeaderMalformed` fails fast with
+/// `Rejected spec.on_malformed`, and `verify` refusals fail fast with `Rejected reason`.
+/// Do not chain two single-scheme builders (`token_only` then `bearer_only`) on the
+/// same header, as the first rejects the second scheme as `HeaderMalformed`; use one
+/// `extract_authorization` call and dispatch on `credential_scheme` instead.
 with_authorization :
   HeaderMethodSpec method input reason ->
   (Redacted String ->{r} Result reason subject) ->
@@ -157,6 +362,11 @@ let with_authorization spec verify input =
     | Err reason -> Rejected reason
 
 /// Builds a fail-fast `Void.Auth` method mapping malformed headers directly to `SessionError.Malformed`.
+///
+/// Applies one `spec.tag` and one `SessionError`-returning verifier to every
+/// scheme in `spec.schemes`. When `Token` and `Bearer` need different verifiers
+/// or tags, call `extract_authorization token_or_bearer` once and dispatch on
+/// `credential_scheme` rather than chaining two single-scheme methods.
 with_session_header :
   SessionHeaderSpec method input ->
   (Redacted String ->{r} Result SessionError subject) ->
