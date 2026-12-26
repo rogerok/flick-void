@@ -4,7 +4,9 @@
 Fetches native sub-issues, open native `blocked_by` dependencies, and open PRs
 for the epic, classifies every open sub-issue into mutually exclusive buckets
 (`READY`, `IN_PR`, `BLOCKED`, `NEEDS_DECISION`, `UNTRIAGED`), and groups
-`READY` issues into non-overlapping write-scope batches for parallel agents.
+`READY` issues by inferred write scope (single-package batches are mutually
+disjoint; `multi-pkg:<a+b>` batches span multiple packages and must not run
+concurrently with their constituent package batches).
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ ISSUE_REF_RE = re.compile(
     r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|ref(?:s)?|issue|part of|tracks?)?\s*#(\d+)\b",
     re.IGNORECASE,
 )
+BRANCH_ISSUE_RE = re.compile(r"(?:^|[/\-_])(\d{1,5})(?=$|[/\-_])")
 BACKTICK_PATH_RE = re.compile(r"`([^`\n]+)`")
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
@@ -139,7 +142,11 @@ def extract_claimed_issues(prs: list[dict[str, Any]]) -> dict[int, list[ClaimedP
             ]
         )
         refs = {int(m.group(1)) for m in ISSUE_REF_RE.finditer(text)}
-        # Also detect trailing/delimited branch issue numbers like `feat/fix-107` or `batch-88-90`
+        # Also detect delimited branch issue numbers without `#` (e.g. `feat/fix-107`, `batch-88-90`)
+        for match in BRANCH_ISSUE_RE.finditer(pr_info.branch):
+            branch_num = int(match.group(1))
+            if not (2000 <= branch_num <= 2099):
+                refs.add(branch_num)
         for num in refs:
             claimed.setdefault(num, []).append(pr_info)
     for pr_list in claimed.values():
@@ -152,6 +159,7 @@ def _extract_scope_lines(en_body: str) -> str:
     in_dod = False
     scope_lines: list[str] = []
     task_lines: list[str] = []
+    non_dod_lines: list[str] = []
     for line in en_body.splitlines():
         stripped = line.strip()
         low = stripped.lower()
@@ -163,6 +171,7 @@ def _extract_scope_lines(en_body: str) -> str:
             continue
         if in_dod:
             continue
+        non_dod_lines.append(line)
         if "write scope:" in low or "scope:" in low:
             scope_lines.append(stripped)
         elif stripped.startswith("- [ ]"):
@@ -171,7 +180,7 @@ def _extract_scope_lines(en_body: str) -> str:
         return "\n".join(scope_lines)
     if task_lines:
         return "\n".join(task_lines)
-    return en_body
+    return "\n".join(non_dod_lines)
 
 
 def _extract_candidate_tokens(text: str) -> list[str]:
@@ -284,12 +293,14 @@ def infer_write_scope(en_body: str, title: str) -> tuple[str, tuple[str, ...]]:
     if pkg_kinds:
         # Prefer src batch if issue touches src (even if it also updates tests),
         # so test-only Wave 1 and src Wave 2 stay cleanly separated.
-        primary_pkg = sorted(pkg_kinds.keys())[0]
+        sorted_pkgs = sorted(pkg_kinds.keys())
+        primary_pkg = sorted_pkgs[0]
         kinds = pkg_kinds[primary_pkg]
         short_pkg = primary_pkg.split("/")[-1]
         bucket_kind = "src" if "src" in kinds else "test"
-        if len(pkg_kinds) > 1:
-            return (f"multi-pkg:{short_pkg}", tuple(paths))
+        if len(sorted_pkgs) > 1:
+            all_pkgs = "+".join(p.split("/")[-1] for p in sorted_pkgs)
+            return (f"multi-pkg:{all_pkgs}", tuple(paths))
         return (f"{short_pkg}:{bucket_kind}", tuple(paths))
 
     if "[packaging]" in title.lower():
@@ -352,7 +363,7 @@ def classify_issues(
 
 
 def group_ready_batches(items: list[QueueItem]) -> dict[str, list[QueueItem]]:
-    """Group READY items by non-overlapping write-scope batch key."""
+    """Group READY items by inferred write-scope batch key."""
     batches: dict[str, list[QueueItem]] = {}
     for item in items:
         if item.status == "READY":
@@ -481,7 +492,12 @@ def render_text(
             lines.append("  (none)")
         for batch_name, batch_items in batches.items():
             nums = ", ".join(f"#{i.number}" for i in batch_items)
-            lines.append(f"\n  [{batch_name}] ({len(batch_items)}): {nums}")
+            overlap_note = (
+                " [overlaps constituent packages — do not run concurrently with them]"
+                if batch_name.startswith("multi-pkg:")
+                else ""
+            )
+            lines.append(f"\n  [{batch_name}] ({len(batch_items)}): {nums}{overlap_note}")
             for item in batch_items:
                 lines.append(f"    - #{item.number} {_short_title(item.title)}")
         lines.append("")

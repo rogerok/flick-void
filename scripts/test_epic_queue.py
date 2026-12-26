@@ -174,6 +174,55 @@ class EpicQueueTests(unittest.TestCase):
         self.assertEqual(list(batches.keys()), ["compile-fail", "docs-root"])
         self.assertEqual([i.number for i in batches["compile-fail"]], [91, 95])
 
+    def test_branch_issue_numbers_without_hash_and_dod_exclusion_and_multi_pkg(self) -> None:
+        claimed = eq.extract_claimed_issues(
+            [
+                {
+                    "number": 201,
+                    "title": "fix(auth): check handle length",
+                    "headRefName": "feat/fix-107-and-batch-88-90",
+                    "body": "No hash ref yet",
+                    "isDraft": True,
+                    "url": "https://github.com/rogerok/flick-void/pull/201",
+                }
+            ]
+        )
+        self.assertIn(107, claimed)
+        self.assertIn(88, claimed)
+        self.assertIn(90, claimed)
+
+        # Fallback without Scope:/Tasks must still exclude ### Definition of Done
+        batch_dod, _ = eq.infer_write_scope(
+            "### Context\nGeneral repository housekeeping.\n### Definition of Done\nVerify Void.Auth stays clean.",
+            "[docs] Housekeeping",
+        )
+        self.assertEqual(batch_dod, "general")
+
+        # Multi-package issues name all constituent packages and warn in rendered text
+        batch_multi, _ = eq.infer_write_scope(
+            "### Tasks\n- [ ] Update `Void.Auth.Session` and `JwtTest`.",
+            "[auth] Keep TokenVersion positive",
+        )
+        self.assertEqual(batch_multi, "multi-pkg:void-auth+void-auth-jwt")
+        rendered = eq.render_text(
+            "rogerok/flick-void",
+            87,
+            eq.classify_issues(
+                [
+                    _issue(
+                        101,
+                        "[auth] Keep TokenVersion positive (Лимит)",
+                        "### Tasks\n- [ ] Update `Void.Auth.Session` and `JwtTest`.",
+                        ["ready-for-agent"],
+                    )
+                ],
+                {},
+                {},
+            ),
+        )
+        self.assertIn("[multi-pkg:void-auth+void-auth-jwt]", rendered)
+        self.assertIn("overlaps constituent packages", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

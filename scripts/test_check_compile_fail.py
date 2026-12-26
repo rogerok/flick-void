@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import unittest
@@ -122,6 +124,21 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(len(selected), 3)
         self.assertTrue(all(c.name.startswith("a09-") for c in selected))
         self.assertEqual(runner.select_cases(runner.CASES, ["does-not-exist"]), ())
+
+    def test_main_list_and_unmatched_filter_exit_codes(self) -> None:
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            rc_list = runner.main(["--list", "--filter", "a09-"])
+        self.assertEqual(rc_list, 0)
+        lines = [line for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all("a09-" in line for line in lines))
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            rc_empty = runner.main(["--filter", "does-not-exist-xyz"])
+        self.assertEqual(rc_empty, 2)
+        self.assertIn("No compile-fail fixtures matched", stderr_buf.getvalue())
 
     def test_all_registered_fixture_directories_exist(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
