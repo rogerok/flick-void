@@ -1,24 +1,28 @@
 /// Router 404 pre-response security headers test (`SEC05`) for `Void.Security.HeadersMiddleware`.
 /// Gated to `@when "go"` because:
 /// - Flick `0.5.0` VM lacks `flick:http/*` bindings (`FLICK-P012`);
-/// - JS `rt` lacks `Http.Middleware.with_pre_response_handler`, `cors`, and `to_handled` (`FLICK-P064`);
+/// - Plain JS `rt` lacks `Http.Middleware.with_pre_response_handler`, `cors`, and `to_handled` (`FLICK-P064`);
 /// - JS `effect` (`@flick-lang/effect-ts@0.5.0`) maps `Http.Router.router`'s `RouteNotFound` into Flick's
-///   `HttpServerError` ADT before `HttpEffect.toHandled` inspects `causeResponse`, causing a runtime
-///   `defect: die HttpServerError` instead of HTTP `404`.
+///   `HttpServerError` ADT before `HttpEffect.toHandled` inspects `causeResponse`, rendering HTTP `500`
+///   (with `Die`) instead of HTTP `404` (pre-response header attachment on error responses on JS `effect`
+///   is independently verified by `HeadersMiddlewareTest`'s failing-handler `500` test).
 @when "go"
 module Void.Security.HeadersMiddlewareRouterTest
 
-import Http.ClientRequest
 import Http.Headers
 import Http.Method
 import Http.Middleware
 import Http.Router
-import Http.ServerRequest
 import Http.ServerResponse
-import Ref
 import Test exposing (expect, to)
+import Void.Security.HandledTestSupport exposing (
+  HandledResult(..),
+  describe_handled_result,
+  run_handled,
+)
 import Void.Security.Headers as Headers
 import Void.Security.HeadersMiddleware as HeadersMiddleware
+import Void.Security.MiddlewareTestSupport exposing (expect_baseline_headers, make_request)
 
 suite "Void.Security.HeadersMiddleware SEC05 router 404 pre-response headers (Go)" {
   test "SEC05: attaches baseline security headers and CORS to router 404 RouteNotFound responses" {
@@ -26,24 +30,17 @@ suite "Void.Security.HeadersMiddleware SEC05 router 404 pre-response headers (Go
       Http.Router.router Http.Router.config []
       |> Http.Middleware.cors Http.Middleware.cors_options
       |> HeadersMiddleware.security_headers Headers.default_policy
-    let req =
-      Http.ClientRequest.make Http.Method.GET "http://app.example/api/items" Http.ClientRequest.defaults
-      |> Http.ClientRequest.set_headers [("host", "app.example")]
-      |> Http.ServerRequest.from_client_request
-    let captured = Ref.make None
-    let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) empty_router
-    let _ =
-      try handled req with
-      | _ -> ()
-    match Ref.get captured with
-    | None -> Test.check (Test.is_true "expected 404 response from router" false)
-    | Some missing_resp ->
+    let req = make_request Http.Method.GET [("host", "app.example")]
+    match run_handled empty_router req with
+    | HandledAfterFailure missing_resp ->
       let h = Http.ServerResponse.headers missing_resp
       expect (Http.ServerResponse.status missing_resp) |> to.equal 404
       expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
-      expect (Http.Headers.get "x-content-type-options" h) |> to.equal (Some "nosniff")
-      expect (Http.Headers.get "x-frame-options" h) |> to.equal (Some "DENY")
-      expect (Http.Headers.get "referrer-policy" h)
-        |> to.equal (Some "strict-origin-when-cross-origin")
+      expect_baseline_headers h
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledAfterFailure 404 response from router, got \{describe_handled_result other}"
+          false)
   }
 }

@@ -1,0 +1,46 @@
+/// Shared `Http.Middleware.to_handled` test harness using `Effect.exit` instead of
+/// wildcard `try ... with | _ -> ()` so both happy-path responses and failing-handler
+/// error responses are distinguished explicitly via an ADT (`VOID-06`).
+@when "go || (js && (effect || effect-adapter))"
+module Void.Security.HandledTestSupport exposing (
+  HandledResult(..),
+  describe_handled_result,
+  run_handled,
+)
+
+import Effect
+import Exit
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Ref
+
+/// Explicit outcome of executing a `Handler` through `Http.Middleware.to_handled`.
+type HandledResult =
+  | HandledOk ServerResponse
+  | HandledAfterFailure ServerResponse
+  | NoResponseSucceeded
+  | NoResponseFailed
+
+/// Renders a concise diagnostic label for a `HandledResult` when a test expectation fails.
+describe_handled_result : HandledResult -> String
+let describe_handled_result result =
+  match result with
+  | HandledOk resp -> "HandledOk(status=\{show (Http.ServerResponse.status resp)})"
+  | HandledAfterFailure resp ->
+    "HandledAfterFailure(status=\{show (Http.ServerResponse.status resp)})"
+  | NoResponseSucceeded -> "NoResponseSucceeded"
+  | NoResponseFailed -> "NoResponseFailed"
+
+/// Executes `handler` through `Http.Middleware.to_handled`, observing both the captured
+/// response and whether the handled invocation exited cleanly or propagated a failure/defect.
+run_handled : Handler r e -> ServerRequest ->{Async, State | r} HandledResult
+let run_handled handler req =
+  let captured = Ref.make None
+  let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+  let outcome = Effect.exit (task { handled req })
+  match (Exit.is_success outcome, Ref.get captured) with
+  | (true, Some resp) -> HandledOk resp
+  | (false, Some resp) -> HandledAfterFailure resp
+  | (true, None) -> NoResponseSucceeded
+  | (false, None) -> NoResponseFailed

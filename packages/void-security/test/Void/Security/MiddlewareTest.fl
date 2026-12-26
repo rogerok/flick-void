@@ -3,8 +3,8 @@
 /// Gated from VM because Flick `0.5.0` VM lowering lacks `flick:http/*` bindings
 /// (`FLICK-P012` on `HttpBody.flickToText`, `HttpClientRequest.{flickMake, post}`).
 /// Pre-response hook (`security_headers`) tests live in `HeadersMiddlewareTest`
-/// (`@when "go || effect || effect-adapter"`) and `HeadersMiddlewareRouterTest`
-/// (`@when "go"`).
+/// (`@when "go || (js && (effect || effect-adapter))"`) and
+/// `HeadersMiddlewareRouterTest` (`@when "go"`).
 @when "go || js"
 module Void.Security.MiddlewareTest
 
@@ -12,31 +12,28 @@ import Http.Body
 import Http.ClientRequest
 import Http.Headers
 import Http.Method
-import Http.Middleware exposing (Handler)
-import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerRequest
 import Http.ServerResponse
 import Redacted
 import Ref
 import Test exposing (expect, to)
 import Void.Security exposing (SecurityRejection(..))
 import Void.Security.Csrf as Csrf
-import Void.Security.Headers as Headers
+import Void.Security.Headers as Headers exposing (
+  ContentTypeOptions(..),
+  FrameOptions(..),
+  ReferrerPolicySetting(..),
+)
 import Void.Security.Middleware as SecurityMiddleware exposing (
   CsrfVerification(..),
   ProtectionScope(..),
 )
+import Void.Security.MiddlewareTestSupport exposing (
+  expect_baseline_headers,
+  make_request,
+  ok_handler,
+)
 import Void.Security.Origin as Origin
-
-ok_handler : Ref Int -> Handler {State} {}
-let ok_handler calls _req =
-  let _ = Ref.modify calls (_1, _1 + 1)
-  Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
-
-make_request : Http.Method.Method -> List (String, String) -> ServerRequest
-let make_request method headers =
-  Http.ClientRequest.make method "http://app.example/api/items" Http.ClientRequest.defaults
-  |> Http.ClientRequest.set_headers headers
-  |> Http.ServerRequest.from_client_request
 
 suite "Void.Security.Middleware SEC01-SEC03 Origin and Sec-Fetch-Site protection" {
   test "SEC01: safe methods GET/HEAD/OPTIONS reach handler without Origin/CSRF rejection" {
@@ -261,20 +258,19 @@ suite "Void.Security.Middleware SEC05 apply_security_headers response transform"
     let ok_resp =
       ok_handler calls (make_request Http.Method.GET [("host", "app.example")])
       |> SecurityMiddleware.apply_security_headers Headers.default_policy
-    let ok_headers = Http.ServerResponse.headers ok_resp
     expect (Http.ServerResponse.status ok_resp) |> to.equal 200
-    expect (Http.Headers.get "x-content-type-options" ok_headers) |> to.equal (Some "nosniff")
-    expect (Http.Headers.get "x-frame-options" ok_headers) |> to.equal (Some "DENY")
-    expect (Http.Headers.get "referrer-policy" ok_headers)
-      |> to.equal (Some "strict-origin-when-cross-origin")
+    expect_baseline_headers (Http.ServerResponse.headers ok_resp)
+    expect (Ref.get calls) |> to.equal 1
 
     let override_resp =
       Http.ServerResponse.text "embed" { ...Http.ServerResponse.defaults; status = Some 200 }
-      |> Http.ServerResponse.set_header "X-Frame-Options" "SAMEORIGIN"
+      |> Http.ServerResponse.set_header "x-frame-options" "SAMEORIGIN"
       |> SecurityMiddleware.apply_security_headers Headers.default_policy
     let override_headers = Http.ServerResponse.headers override_resp
     expect (Http.Headers.get "x-frame-options" override_headers) |> to.equal (Some "SAMEORIGIN")
     expect (Http.Headers.get "x-content-type-options" override_headers) |> to.equal (Some "nosniff")
+    expect (Http.Headers.get "referrer-policy" override_headers)
+      |> to.equal (Some "strict-origin-when-cross-origin")
 
     let guarded = ok_handler calls |> SecurityMiddleware.protect_origin AllRequests Origin.default_policy
     let rejected_resp =
@@ -283,9 +279,29 @@ suite "Void.Security.Middleware SEC05 apply_security_headers response transform"
           Http.Method.POST
           [("host", "app.example"), ("sec-fetch-site", "cross-site")])
       |> SecurityMiddleware.apply_security_headers Headers.default_policy
-    let rej_headers = Http.ServerResponse.headers rejected_resp
     expect (Http.ServerResponse.status rejected_resp) |> to.equal 403
-    expect (Http.Headers.get "x-content-type-options" rej_headers) |> to.equal (Some "nosniff")
-    expect (Http.Headers.get "x-frame-options" rej_headers) |> to.equal (Some "DENY")
+    expect_baseline_headers (Http.ServerResponse.headers rejected_resp)
+    expect (Ref.get calls) |> to.equal 1
+  }
+
+  test "SEC05: apply_security_headers is a no-op when all headers are already set or policy is disabled" {
+    let already_set =
+      Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+      |> SecurityMiddleware.apply_security_headers Headers.default_policy
+      |> SecurityMiddleware.apply_security_headers Headers.default_policy
+    expect_baseline_headers (Http.ServerResponse.headers already_set)
+
+    let disabled_policy =
+      Headers.default_policy
+      |> Headers.with_content_type_options DisableContentTypeOptions
+      |> Headers.with_frame_options DisableFrameOptions
+      |> Headers.with_referrer_policy DisableReferrerPolicy
+    let plain_resp =
+      Http.ServerResponse.text "plain" { ...Http.ServerResponse.defaults; status = Some 200 }
+      |> SecurityMiddleware.apply_security_headers disabled_policy
+    let plain_headers = Http.ServerResponse.headers plain_resp
+    expect (Http.Headers.has "x-content-type-options" plain_headers) |> to.equal false
+    expect (Http.Headers.has "x-frame-options" plain_headers) |> to.equal false
+    expect (Http.Headers.has "referrer-policy" plain_headers) |> to.equal false
   }
 }
