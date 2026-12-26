@@ -9,6 +9,7 @@ import Codec
 import Crypto
 import Float
 import Int
+import Json
 import Jwt
 import Redacted
 import Ref
@@ -25,6 +26,9 @@ import Void.Auth.Session as Session exposing (
 type alias StatelessRawWire = { sub : String; exp : Float }
   deriving Schema
 
+type alias VersionedRawWire = { sub : String; exp : Float; ver : Int }
+  deriving Schema
+
 type alias BadVersionWire = { sub : String; exp : Float; ver : Int }
   deriving Schema
 
@@ -33,6 +37,9 @@ type alias ExtraFieldWire = { sub : String; exp : Float; extra : String }
 
 stateless_raw_wire : PureCodec Json StatelessRawWire
 let stateless_raw_wire = Codec.json StatelessRawWire.schema
+
+versioned_raw_wire : PureCodec Json VersionedRawWire
+let versioned_raw_wire = Codec.json VersionedRawWire.schema
 
 bad_version_wire : PureCodec Json BadVersionWire
 let bad_version_wire = Codec.json BadVersionWire.schema
@@ -48,6 +55,12 @@ let synthetic_past_now = 1700000000.0
 
 synthetic_future_now : Float
 let synthetic_future_now = 4102444800.0
+
+fractional_expiry : Float
+let fractional_expiry = 1700000000.125
+
+just_before_fractional_expiry : Float
+let just_before_fractional_expiry = 1700000000.124
 
 with_key :
   String -> (SigningKey ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
@@ -85,6 +98,18 @@ let decode_jwt_segment index raw_jwt =
   match List.get index (String.split "." raw_jwt) with
   | None -> None
   | Some part -> Option.bind Bytes.to_string (Bytes.from_base64url part)
+
+decode_jwt_payload_json : PureCodec Json a -> Redacted String -> Result String a
+let decode_jwt_payload_json wire token =
+  match decode_jwt_segment 1 (Redacted.reveal token) with
+  | None -> Err "expected decodable JWT payload segment"
+  | Some payload_text ->
+    match Json.parse payload_text with
+    | Err _ -> Err "expected valid JSON in JWT payload segment"
+    | Ok payload_json ->
+      match Codec.decode_result wire payload_json with
+      | Err _ -> Err "JWT payload JSON did not match expected schema"
+      | Ok decoded -> Ok decoded
 
 tamper_signature : String -> String
 let tamper_signature raw_jwt =
@@ -202,6 +227,48 @@ let check_synthetic_clock_boundaries key ttl base_now =
     expect (versioned_strat.verify (base_now + 300.0) ver_tok) |> to.equal (Err Expired)
     expect (versioned_strat.verify (base_now + 300.5) ver_tok) |> to.equal (Err Expired)
   | _ -> Test.check (Test.is_true "expected both HS256 tokens to issue" false)
+
+check_stateless_fractional_expiry : SigningKey ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
+let check_stateless_fractional_expiry key =
+  let codec = AuthJwt.hs256 key
+  match make_stateless_claims "42" fractional_expiry with
+  | Err msg -> Test.check (Test.is_true msg false)
+  | Ok expected ->
+    match codec.sign expected with
+    | Err err -> Test.check (Test.is_true "expected Ok signed token, got \{show err}" false)
+    | Ok token ->
+      expect (show token) |> to.equal "<redacted>"
+      match decode_jwt_payload_json stateless_raw_wire token with
+      | Err msg -> Test.check (Test.is_true msg false)
+      | Ok payload ->
+        expect payload.sub |> to.equal "42"
+        expect payload.exp |> to.equal fractional_expiry
+      expect (codec.verify token) |> to.equal (Ok expected)
+      expect (AuthJwt.verify_hs256 key just_before_fractional_expiry token)
+      |> to.equal (Ok expected)
+      expect (AuthJwt.verify_hs256 key fractional_expiry token) |> to.equal (Err Expired)
+
+check_versioned_fractional_expiry : SigningKey ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
+let check_versioned_fractional_expiry key =
+  let codec = AuthJwt.hs256 key
+  let v2 = Session.next_version Session.initial_version
+  match make_versioned_claims "99" fractional_expiry v2 with
+  | Err msg -> Test.check (Test.is_true msg false)
+  | Ok expected ->
+    match codec.sign expected with
+    | Err err -> Test.check (Test.is_true "expected Ok versioned token, got \{show err}" false)
+    | Ok token ->
+      expect (show token) |> to.equal "<redacted>"
+      match decode_jwt_payload_json versioned_raw_wire token with
+      | Err msg -> Test.check (Test.is_true msg false)
+      | Ok payload ->
+        expect payload.sub |> to.equal "99"
+        expect payload.exp |> to.equal fractional_expiry
+        expect payload.ver |> to.equal 2
+      expect (codec.verify token) |> to.equal (Ok expected)
+      expect (AuthJwt.verify_hs256 key just_before_fractional_expiry token)
+      |> to.equal (Ok expected)
+      expect (AuthJwt.verify_hs256 key fractional_expiry token) |> to.equal (Err Expired)
 
 suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
   test "SESS04: round-trips stateless TokenClaims and emits exact {sub, exp} HS256 JWT without ver" {
@@ -355,6 +422,15 @@ suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
             expect (AuthJwt.verify_hs256 key Float.nan tok) |> to.equal (Err Malformed)
             expect (AuthJwt.verify_hs256 key Float.infinity tok) |> to.equal (Err Malformed)
             expect (AuthJwt.verify_hs256 key (0.0 - Float.infinity) tok) |> to.equal (Err Malformed)
+      }
+    )
+  }
+
+  test "SESS04/#117: preserves fractional expiry 1700000000.125 in stateless and versioned JWT payloads" {
+    with_key "jwt-fractional-expiry-secret" (fun key ->
+      provide Crypto.system {
+        check_stateless_fractional_expiry key
+        check_versioned_fractional_expiry key
       }
     )
   }
