@@ -3,19 +3,43 @@
 /// dispatches `SubmitMsg` events with zero direct HTTP commands and zero
 /// duplicate draft state.
 ///
+/// ## Host responsibility & bounded input queue (#158)
+///
+/// Hosts MUST keep `SubmitFormProps.on_msg` fast, synchronous, and non-blocking
+/// (for example updating an `Atom` and offering onto an unbounded `Queue` per
+/// `ADR-0003`). `Void.Submit.Ui` keeps textarea input dispatch bounded via
+/// `Action.queue 64` (1 running + 64 waiting = 65 in-flight edits). If rapid
+/// batched `onChange` events exceed that capacity in a single JS turn and the
+/// visible textarea value diverges from `view.draft`, `submit_form` surfaces a
+/// visible `role="alert"` saturation banner (`data-void-role="input-saturation"`),
+/// visibly blocks submission (disabling the submit button and guarding `onSubmit`
+/// so stale drafts cannot be submitted), and lets the user either click the sync
+/// recovery button (`FormLabels.sync_input_label`) to restore the DOM value to
+/// `view.draft` without writing or reconcile on the next accepted edit after the
+/// queue drains.
+///
+/// ## Multi-form DOM ID contract (#159)
+///
+/// Every concurrently rendered form on a page MUST pass a DOM-unique `field_id`
+/// in `FormConfigSpec` (or derive one via `with_field_id`). `submit_form` derives
+/// `<field_id>`, `<field_id>-error`, and `<field_id>-error-other` exclusively
+/// from `config.field_id`, never from `instance_key`.
+///
 /// ## Documented `ui = "0.5.0"` host workaround (#57)
 ///
 /// Flick `0.5.0` `Ui.textarea`, `Ui.field_area`, and `Ui.Host` still do not expose an
 /// HTML `disabled` or `readOnly` attribute, and `Ui.textarea` binds React
 /// `defaultValue` and `onChange` only (no external composition callbacks) without
 /// clearing DOM text on external resets. To enforce true HTML `disabled` (`T02`,
-/// `T07`) and synchronize external resets (`ClearIfUnchanged`,
-/// `ConfirmAlreadySaved`, `ContextReset`, `T03`, `T09`) while preserving caret
-/// position during concurrent editing (`T06`), `Void.Submit.Ui` wraps `Ui.textarea`
-/// with a minimal JS-only React `SyncTextarea` element adapter (`@when "js"`).
-/// `upgrade_textarea` is the sole constructor of `SyncTextarea` and supplies the
-/// single positive `input_queue_limit` and required text normalizer; recheck these
-/// host assumptions whenever upgrading `ui` (#57).
+/// `T07`), synchronize external resets (`ClearIfUnchanged`,
+/// `ConfirmAlreadySaved`, `ContextReset`, `T03`, `T09`), preserve caret
+/// position during concurrent editing (`T06`), and surface bounded queue
+/// saturation before submit (`#158`), `Void.Submit.Ui` wraps `<form>`,
+/// `<textarea>`, and `<button type="submit">` with minimal JS-only React
+/// adapters (`@when "js"`). `upgrade_textarea` is the sole constructor of
+/// `SyncTextarea` and supplies the single positive `input_queue_limit` and
+/// required text normalizer; recheck these host assumptions whenever upgrading
+/// `ui` (#57).
 /// `render_status_label` remains pure `Ui` compatible with `Ui.Server.to_html`.
 @when "js"
 module Void.Submit.Ui exposing (
@@ -25,8 +49,11 @@ module Void.Submit.Ui exposing (
   default_form_classes,
   FormLabels,
   default_comment_labels,
+  FormConfigSpec,
   FormConfig,
   form_config,
+  with_field_id,
+  with_field_name,
   SubmitFormProps,
   submit_form,
 )
@@ -49,7 +76,126 @@ import Void.Submit.Contract exposing (
 )
 
 foreign module inline """
-  import { createElement, useLayoutEffect, useRef } from "react";
+  import {
+    createContext,
+    createElement,
+    useCallback,
+    useContext,
+    useLayoutEffect,
+    useMemo,
+    useRef,
+    useState,
+  } from "react";
+
+  const FormSyncContext = createContext(null);
+
+  function setDomValue(el, nextValue) {
+    if (el !== null && el.value !== nextValue) {
+      el.value = nextValue;
+      const tracker = el._valueTracker;
+      if (tracker && typeof tracker.setValue === "function") {
+        tracker.setValue(nextValue);
+      }
+    }
+  }
+
+  function SyncForm(props) {
+    const { onSubmit, children, ...rest } = props;
+    const [saturated, setSaturatedState] = useState(false);
+    const saturatedRef = useRef(false);
+    const syncFnRef = useRef(null);
+
+    const setSaturated = useCallback((next) => {
+      const flag = Boolean(next);
+      if (saturatedRef.current === flag) return;
+      saturatedRef.current = flag;
+      setSaturatedState(flag);
+    }, []);
+
+    const registerSync = useCallback((fn) => {
+      syncFnRef.current = fn;
+    }, []);
+
+    const syncInput = useCallback(() => {
+      if (typeof syncFnRef.current === "function") {
+        syncFnRef.current();
+      }
+    }, []);
+
+    const ctx = useMemo(
+      () => ({ saturated, setSaturated, registerSync, syncInput }),
+      [saturated, setSaturated, registerSync, syncInput],
+    );
+
+    const handleSubmit = (event) => {
+      if (saturatedRef.current) {
+        if (event && typeof event.preventDefault === "function") {
+          event.preventDefault();
+        }
+        return;
+      }
+      if (typeof onSubmit === "function") {
+        onSubmit(event);
+      }
+    };
+
+    return createElement(
+      FormSyncContext.Provider,
+      { value: ctx },
+      createElement("form", { ...rest, onSubmit: handleSubmit }, children),
+    );
+  }
+
+  function SyncSubmitButton(props) {
+    const { type, disabled, children, ...rest } = props;
+    const syncCtx = useContext(FormSyncContext);
+    const isSaturated = syncCtx !== null && syncCtx.saturated;
+    return createElement(
+      "button",
+      { type, disabled: Boolean(disabled || isSaturated), ...rest },
+      children,
+    );
+  }
+
+  function SyncSaturationBanner(props) {
+    const {
+      _voidSaturatedLabel,
+      _voidSyncLabel,
+      _voidAlertClass,
+      _voidGroupClass,
+      _voidButtonClass,
+    } = props;
+    const syncCtx = useContext(FormSyncContext);
+    if (syncCtx === null || !syncCtx.saturated) {
+      return null;
+    }
+    return createElement(
+      "div",
+      {
+        className: _voidGroupClass,
+        "data-void-role": "input-saturation-panel",
+      },
+      createElement(
+        "div",
+        {
+          role: "alert",
+          className: _voidAlertClass,
+          "data-void-role": "input-saturation",
+        },
+        _voidSaturatedLabel,
+      ),
+      createElement(
+        "button",
+        {
+          type: "button",
+          className: _voidButtonClass,
+          "data-void-action": "sync-input",
+          onClick: () => syncCtx.syncInput(),
+        },
+        _voidSyncLabel,
+      ),
+    );
+  }
 
   function SyncTextarea(props) {
     const {
@@ -60,27 +206,76 @@ foreign module inline """
       onChange,
       ...rest
     } = props;
+    const syncCtx = useContext(FormSyncContext);
     const ref = useRef(null);
     const typedQueueRef = useRef([]);
     const lastPropRef = useRef(value);
     const composingRef = useRef(false);
     const pendingExternalSyncRef = useRef(false);
+    const localSaturatedRef = useRef(false);
+
+    const setSaturated = (next) => {
+      const flag = Boolean(next);
+      localSaturatedRef.current = flag;
+      if (syncCtx !== null) {
+        syncCtx.setSaturated(flag);
+      }
+    };
+
+    useLayoutEffect(() => {
+      if (syncCtx === null) return undefined;
+      syncCtx.registerSync(() => {
+        composingRef.current = false;
+        pendingExternalSyncRef.current = false;
+        typedQueueRef.current = [];
+        setDomValue(ref.current, lastPropRef.current);
+        setSaturated(false);
+      });
+      return () => {
+        syncCtx.registerSync(null);
+      };
+    }, [syncCtx]);
+
+    const maxInFlight = _voidQueueLimit + 1;
 
     const handleChange = (event) => {
+      if (disabled) return;
       const nextValue = event && event.target ? String(event.target.value ?? "") : "";
       const expectedValue = _voidNormalize(nextValue);
       const accepted = expectedValue === nextValue;
+
+      if (typedQueueRef.current.length >= maxInFlight) {
+        if (!accepted && !composingRef.current && ref.current !== null && ref.current.value === nextValue) {
+          setDomValue(ref.current, expectedValue);
+        }
+        const visibleValue = ref.current !== null ? ref.current.value : expectedValue;
+        if (visibleValue !== lastPropRef.current || typedQueueRef.current.length > 0) {
+          setSaturated(true);
+        }
+        return;
+      }
+
+      const wasEmpty = typedQueueRef.current.length === 0;
       if (accepted) {
         typedQueueRef.current.push(nextValue);
-        if (typedQueueRef.current.length > _voidQueueLimit) {
-          typedQueueRef.current.shift();
-        }
+      } else if (expectedValue !== lastPropRef.current) {
+        typedQueueRef.current.push(expectedValue);
       }
+
       if (typeof onChange === "function") {
         onChange(event);
       }
+
       if (!accepted && !composingRef.current && ref.current !== null && ref.current.value === nextValue) {
-        ref.current.value = expectedValue;
+        setDomValue(ref.current, expectedValue);
+      }
+
+      if (
+        localSaturatedRef.current &&
+        wasEmpty &&
+        expectedValue === lastPropRef.current
+      ) {
+        setSaturated(false);
       }
     };
 
@@ -92,9 +287,7 @@ foreign module inline """
       composingRef.current = false;
       if (pendingExternalSyncRef.current && ref.current !== null) {
         pendingExternalSyncRef.current = false;
-        if (ref.current.value !== lastPropRef.current) {
-          ref.current.value = lastPropRef.current;
-        }
+        setDomValue(ref.current, lastPropRef.current);
       }
     };
 
@@ -104,42 +297,56 @@ foreign module inline """
         pendingExternalSyncRef.current = false;
         typedQueueRef.current = [];
         lastPropRef.current = value;
-        if (ref.current !== null && ref.current.value !== value) {
-          ref.current.value = value;
+        setDomValue(ref.current, value);
+        if (localSaturatedRef.current) {
+          setSaturated(false);
         }
         return;
       }
       const queue = typedQueueRef.current;
-      const idx = queue.indexOf(value);
+      const idx = queue.lastIndexOf(value);
       if (idx !== -1) {
         typedQueueRef.current = queue.slice(idx + 1);
         lastPropRef.current = value;
         pendingExternalSyncRef.current = false;
+        if (
+          localSaturatedRef.current &&
+          typedQueueRef.current.length === 0 &&
+          ref.current !== null &&
+          ref.current.value === value
+        ) {
+          setSaturated(false);
+        }
         return;
       }
       if (lastPropRef.current !== value) {
         lastPropRef.current = value;
         typedQueueRef.current = [];
+        if (localSaturatedRef.current) {
+          setSaturated(false);
+        }
         if (composingRef.current) {
           pendingExternalSyncRef.current = true;
         } else {
           pendingExternalSyncRef.current = false;
-          if (ref.current !== null && ref.current.value !== value) {
-            ref.current.value = value;
-          }
+          setDomValue(ref.current, value);
         }
         return;
       }
       if (typedQueueRef.current.length === 0) {
+        if (localSaturatedRef.current) {
+          if (ref.current !== null && ref.current.value === value) {
+            setSaturated(false);
+          }
+          return;
+        }
         if (composingRef.current) {
           if (ref.current !== null && ref.current.value !== value) {
             pendingExternalSyncRef.current = true;
           }
         } else {
           pendingExternalSyncRef.current = false;
-          if (ref.current !== null && ref.current.value !== value) {
-            ref.current.value = value;
-          }
+          setDomValue(ref.current, value);
         }
       }
     });
@@ -161,6 +368,56 @@ type alias SyncTextareaMeta = {
   value : String
   queue_limit : Int
 }
+
+type alias SaturationBannerMeta = {
+  saturated_label : String
+  sync_label : String
+  alert_class : String
+  group_class : String
+  button_class : String
+}
+
+upgrade_form : Ui^c -> Ui^c
+foreign pure upgrade_form from inline """
+  (node) => {
+    if (!node || node.kind !== "element") return node;
+    return Object.freeze({
+      ...node,
+      tag: SyncForm,
+    });
+  }
+"""
+  retention call
+
+upgrade_submit_button : Ui^c -> Ui^c
+foreign pure upgrade_submit_button from inline """
+  (node) => {
+    if (!node || node.kind !== "element") return node;
+    return Object.freeze({
+      ...node,
+      tag: SyncSubmitButton,
+    });
+  }
+"""
+  retention call
+
+make_saturation_banner : SaturationBannerMeta -> Ui
+foreign pure make_saturation_banner from inline """
+  (meta) => Object.freeze({
+    kind: "element",
+    tag: SyncSaturationBanner,
+    attrs: Object.freeze({
+      _voidSaturatedLabel: meta.saturated_label,
+      _voidSyncLabel: meta.sync_label,
+      _voidAlertClass: meta.alert_class,
+      _voidGroupClass: meta.group_class,
+      _voidButtonClass: meta.button_class,
+    }),
+    events: Object.freeze({}),
+    children: [],
+  })
+"""
+  retention call
 
 upgrade_textarea : SyncTextareaMeta -> (String -> String) -> Ui^c -> Ui^c
 foreign pure upgrade_textarea from inline """
@@ -239,6 +496,8 @@ type alias FormLabels = {
   retry_reload_label : String
   resume_editing_label : String
   confirm_saved_label : String
+  input_saturated_label : String
+  sync_input_label : String
 }
 
 /// Default English accessible labels aligned with RealWorld comment placeholders.
@@ -257,6 +516,27 @@ let default_comment_labels = {
   retry_reload_label = "Retry check"
   resume_editing_label = "Keep editing draft"
   confirm_saved_label = "Confirm submitted version saved"
+  input_saturated_label =
+    "Too many rapid edits were queued and the input is out of sync with the draft. Edit again or sync the draft before submitting."
+  sync_input_label = "Sync draft"
+}
+
+/// Required configuration spec passed to `form_config`.
+///
+/// Every concurrently rendered form on a page MUST use a DOM-unique `field_id`.
+/// `submit_form` derives `<field_id>` on the textarea, `<field_id>-error` for
+/// primary field validation errors (referenced by `aria-describedby`), and
+/// `<field_id>-error-other` for secondary field errors. Reusing a `field_id`
+/// across two mounted forms causes assistive technologies to resolve
+/// `aria-describedby` to the first matching node in the document even when each
+/// form has a distinct `instance_key`.
+type alias FormConfigSpec draft field op_err = {
+  primary_field : field
+  field_id : String
+  field_name : String
+  read_text : draft -> String
+  write_text : String -> draft -> draft
+  format_op_error : op_err -> String
 }
 
 /// Domain adapter describing how a single-input form reads/writes `draft` and
@@ -276,32 +556,132 @@ type alias FormConfig draft field op_err = {
   classes : FormClasses
 }
 
-/// Builds a `FormConfig` with `field_id = "comment-body"`,
-/// `field_name = "comment"`, `default_comment_labels`, and `default_form_classes`.
-/// Override `field_id` / `field_name` on the returned record for other forms.
-form_config :
-  Eq field =>
-  field ->
-  (draft -> String) ->
-  (String -> draft -> draft) ->
-  (op_err -> String) ->
-  FormConfig draft field op_err
-let form_config primary_field read_text write_text format_op_error = {
-  primary_field
-  is_primary_field = (== primary_field)
-  field_id = "comment-body"
-  field_name = "comment"
-  read_text
-  write_text
-  format_op_error
+/// Builds a `FormConfig` from an explicit `FormConfigSpec` with
+/// `default_comment_labels` and `default_form_classes`.
+///
+/// Pass a DOM-unique `field_id` for each mounted form so `<field_id>`,
+/// `<field_id>-error`, and `<field_id>-error-other` remain local to that form.
+/// Use `with_field_id` (and optionally `with_field_name`) when rendering
+/// multiple instances of a shared configuration on the same page:
+///
+/// ```flick
+/// import Atom
+/// import String
+/// import Ui
+/// import Ui.Server
+/// import Void.Submit.Contract exposing (SubmitMsg, SubmitView, ViewStatus(..), field_error)
+/// import Void.Submit.Ui exposing (
+///   FormConfig,
+///   form_config,
+///   submit_form,
+///   with_field_id,
+///   with_field_name,
+/// )
+///
+/// type NoteField = Body | Title
+///   deriving Eq
+///
+/// type alias NoteDraft = { body : String }
+///
+/// form_a_config : FormConfig NoteDraft NoteField String
+/// let form_a_config =
+///   form_config {
+///     primary_field = Body
+///     field_id = "note-a-body"
+///     field_name = "note-a"
+///     read_text = .body
+///     write_text = fun text _ -> { body = text }
+///     format_op_error = identity
+///   }
+///
+/// form_b_config : FormConfig NoteDraft NoteField String
+/// let form_b_config =
+///   form_a_config |> with_field_id "note-b-body" |> with_field_name "note-b"
+///
+/// noop : SubmitMsg String NoteDraft String NoteField String ->{Async, Atom.Write} Unit
+/// let noop _ = ()
+///
+/// valid_view : SubmitView NoteDraft NoteField String
+/// let valid_view = {
+///   draft = { body = "Valid note A" }
+///   status = StatusIdle
+///   field_errors = []
+///   operation_error = None
+///   is_input_locked = false
+///   can_submit = true
+///   recovery_actions = []
+/// }
+///
+/// failing_view : SubmitView NoteDraft NoteField String
+/// let failing_view = {
+///   ...valid_view
+///   draft = { body = "" }
+///   field_errors = [field_error Body "can't be blank", field_error Title "missing heading"]
+/// }
+///
+/// main : Unit ->{Async} Unit
+/// let main () =
+///   let page =
+///     Ui.div { class_name = "two-forms" } [
+///       submit_form {
+///         instance_key = "form-a"
+///         view = valid_view
+///         config = form_a_config
+///         footer_leading = Ui.empty
+///         on_msg = noop
+///       },
+///       submit_form {
+///         instance_key = "form-b"
+///         view = failing_view
+///         config = form_b_config
+///         footer_leading = Ui.empty
+///         on_msg = noop
+///       },
+///     ]
+///   let html = provide Atom.layer { Ui.Server.render page }
+///   let _ok =
+///     String.contains "id=\"note-a-body\"" html
+///       && String.contains "aria-describedby=\"note-a-body-error\"" html
+///       && String.contains "id=\"note-a-body-error\"" html
+///       && String.contains "id=\"note-b-body\"" html
+///       && String.contains "aria-describedby=\"note-b-body-error\"" html
+///       && String.contains "id=\"note-b-body-error\"" html
+///       && String.contains "id=\"note-b-body-error-other\"" html
+///   ()
+/// ```
+form_config : Eq field => FormConfigSpec draft field op_err -> FormConfig draft field op_err
+let form_config spec = {
+  primary_field = spec.primary_field
+  is_primary_field = (== spec.primary_field)
+  field_id = spec.field_id
+  field_name = spec.field_name
+  read_text = spec.read_text
+  write_text = spec.write_text
+  format_op_error = spec.format_op_error
   labels = default_comment_labels
   classes = default_form_classes
 }
 
+/// Returns a copy of `config` with a distinct DOM `field_id` so `<field_id>`,
+/// `<field_id>-error`, and `<field_id>-error-other` stay unique when rendering
+/// multiple instances of a shared `FormConfig` on the same page.
+with_field_id : String -> FormConfig draft field op_err -> FormConfig draft field op_err
+let with_field_id field_id config = { ...config; field_id }
+
+/// Returns a copy of `config` with a distinct HTML `name` attribute (`field_name`).
+with_field_name : String -> FormConfig draft field op_err -> FormConfig draft field op_err
+let with_field_name field_name config = { ...config; field_name }
+
 /// Props passed to `submit_form`.
-/// `instance_key` isolates React DOM subtrees across remounts and `ContextReset`.
+/// `instance_key` isolates React DOM subtrees across remounts and `ContextReset`;
+/// DOM element IDs (`<field_id>`, `<field_id>-error`, `<field_id>-error-other`)
+/// come exclusively from `config.field_id` and MUST be unique per mounted form.
 /// `footer_leading` renders an optional leading element inside `.card-footer`
 /// (e.g. `.comment-author-img`); pass `Ui.empty` when none is needed.
+/// `on_msg` MUST be fast, synchronous, and non-blocking (e.g. `Atom.modify` +
+/// unbounded `Queue.offer` per `ADR-0003`); bounded `Action.queue` saturation
+/// (`input_queue_limit = 64`) is surfaced in the UI rather than silently
+/// submitting stale state.
 type alias SubmitFormProps scope_key draft wire_out field op_err = {
   instance_key : String
   view : SubmitView draft field op_err
@@ -485,8 +865,19 @@ let render_textarea_field props error_id has_field_error =
     normalize_text
     hosted
 
+render_saturation_banner : FormClasses -> FormLabels -> Ui
+let render_saturation_banner classes labels =
+  make_saturation_banner {
+    saturated_label = labels.input_saturated_label
+    sync_label = labels.sync_input_label
+    alert_class = classes.operation_error
+    group_class = classes.recovery_group
+    button_class = classes.recovery_button
+  }
+
 /// Renders the accessible form, field/operation error separation, submit
-/// locking, and explicit `Uncertain`/`Committed` recovery controls from `SubmitView`.
+/// locking, bounded input saturation visibility, and explicit
+/// `Uncertain`/`Committed` recovery controls from `SubmitView`.
 submit_form : SubmitFormProps scope_key draft wire_out field op_err -> Ui
 let submit_form props =
   let config = props.config
@@ -502,6 +893,29 @@ let submit_form props =
       Ui.empty
     else
       render_field_error_slot config.classes (error_id ++ "-other") other_errors
+  let submit_btn =
+    upgrade_submit_button
+      (Ui.with_host
+        { ...Ui.host; class_name = Some config.classes.submit_button }
+        (Ui.submit { disabled = not view.can_submit } [Ui.text config.labels.submit_label]))
+  let form_node =
+    upgrade_form
+      (Ui.form { on_submit = submit_handler } [
+        Ui.div { class_name = config.classes.field_group } [
+          Ui.span { class_name = config.classes.field_label } [
+            Ui.text config.labels.field_label,
+          ],
+          render_textarea_field props error_id (not (List.is_empty primary_errors)),
+          render_field_error_slot config.classes error_id primary_errors,
+          extra_errors_node,
+          render_saturation_banner config.classes config.labels,
+        ],
+        Ui.div { class_name = "card-footer" } [
+          props.footer_leading,
+          submit_btn,
+          render_recovery_controls props,
+        ],
+      ])
   let root =
     Ui.with_host
       {
@@ -515,24 +929,6 @@ let submit_form props =
       (Ui.div { class_name = config.classes.container } [
         render_status_banner config.classes config.labels config.format_op_error view.status,
         render_operation_error_banner config.classes config.format_op_error view.operation_error,
-        Ui.form { on_submit = submit_handler } [
-          Ui.div { class_name = config.classes.field_group } [
-            Ui.span { class_name = config.classes.field_label } [
-              Ui.text config.labels.field_label,
-            ],
-            render_textarea_field props error_id (not (List.is_empty primary_errors)),
-            render_field_error_slot config.classes error_id primary_errors,
-            extra_errors_node,
-          ],
-          Ui.div { class_name = "card-footer" } [
-            props.footer_leading,
-            Ui.with_host
-              { ...Ui.host; class_name = Some config.classes.submit_button }
-              (Ui.submit { disabled = not view.can_submit } [
-                Ui.text config.labels.submit_label,
-              ]),
-            render_recovery_controls props,
-          ],
-        ],
+        form_node,
       ])
   Ui.keyed props.instance_key root

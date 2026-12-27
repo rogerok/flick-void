@@ -22,6 +22,7 @@ import Void.Submit.Contract exposing (
 )
 import Void.Submit.Ui exposing (
   FormConfig,
+  FormConfigSpec,
   SubmitFormProps,
   default_comment_labels,
   default_form_classes,
@@ -29,6 +30,8 @@ import Void.Submit.Ui exposing (
   pinned_contract_version,
   render_status_label,
   submit_form,
+  with_field_id,
+  with_field_name,
 )
 
 type SampleField = Body | Title
@@ -38,8 +41,18 @@ type alias SampleDraft = { body : String }
 
 type alias SampleProps = SubmitFormProps String SampleDraft String SampleField String
 
+sample_spec : FormConfigSpec SampleDraft SampleField String
+let sample_spec = {
+  primary_field = Body
+  field_id = "comment-body"
+  field_name = "comment"
+  read_text = .body
+  write_text = fun text _ -> { body = text }
+  format_op_error = identity
+}
+
 sample_config : FormConfig SampleDraft SampleField String
-let sample_config = form_config Body .body (fun text _ -> { body = text }) identity
+let sample_config = form_config sample_spec
 
 idle_view : String -> SubmitView SampleDraft SampleField String
 let idle_view text = {
@@ -135,6 +148,16 @@ foreign module inline """
     return found;
   }
 
+  function findSaturationBanner(node) {
+    let found = null;
+    walkElements(node, (el) => {
+      if (found === null && typeof el.tag === "function" && el.attrs && "_voidSaturatedLabel" in el.attrs) {
+        found = el;
+      }
+    });
+    return found;
+  }
+
   let predicateCalls = 0;
 """
 
@@ -181,6 +204,15 @@ foreign pure textarea_has_external_composition_hooks from inline """
       "onCompositionStart" in events ||
       "onCompositionEnd" in events
     );
+  }
+"""
+
+saturation_banner_labels : Ui -> (String, String)
+foreign pure saturation_banner_labels from inline """
+  (node) => {
+    const el = findSaturationBanner(node);
+    if (el === null) return ["", ""];
+    return [String(el.attrs._voidSaturatedLabel ?? ""), String(el.attrs._voidSyncLabel ?? "")];
   }
 """
 
@@ -644,7 +676,11 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
   test "rejecting write_text FormConfig preserves existing draft on DraftChanged" {
     let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
       Atom.make []
-    let readonly_config = form_config Body .body (fun _ current -> current) identity
+    let readonly_config =
+      form_config {
+        ...sample_spec
+        write_text = fun _ current -> current
+      }
     provide Atom.layer {
       let ui_readonly =
         submit_form {
@@ -666,7 +702,10 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
     let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
       Atom.make []
     let normalizing_config =
-      form_config Body .body (fun text _ -> { body = String.to_upper (String.trim text) }) identity
+      form_config {
+        ...sample_spec
+        write_text = fun text _ -> { body = String.to_upper (String.trim text) }
+      }
     provide Atom.layer {
       let props = {
         instance_key = "inst-norm"
@@ -683,6 +722,8 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
       let html = Ui.Server.render ui_norm
       expect (String.contains "_voidNormalize" html) |> to.equal false
       expect (String.contains "_voidQueueLimit" html) |> to.equal false
+      expect (String.contains "_voidSaturatedLabel" html) |> to.equal false
+      expect (String.contains "_voidSyncLabel" html) |> to.equal false
       expect (String.contains "onCompositionStart" html) |> to.equal false
       expect (String.contains "onCompositionEnd" html) |> to.equal false
 
@@ -704,6 +745,69 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
       expect did_burst |> to.be_true
       expect (List.length (Atom.current dispatched)) |> to.equal 65
     }
+  }
+
+  test "#159: with_field_id and with_field_name isolate DOM IDs and derived error slots across two forms" {
+    let config_a =
+      form_config {
+        primary_field = Body
+        field_id = "reply-a"
+        field_name = "reply-a-name"
+        read_text = .body
+        write_text = fun text _ -> { body = text }
+        format_op_error = identity
+      }
+    let config_b = config_a |> with_field_id "reply-b" |> with_field_name "reply-b-name"
+
+    expect config_a.field_id |> to.equal "reply-a"
+    expect config_a.field_name |> to.equal "reply-a-name"
+    expect config_b.field_id |> to.equal "reply-b"
+    expect config_b.field_name |> to.equal "reply-b-name"
+
+    let props_a = { ...(make_props "form-a" (idle_view "Valid A")); config = config_a }
+    let failing_b = {
+      ...(idle_view "")
+      field_errors = [field_error Body "reply B is blank", field_error Title "reply B missing title"]
+    }
+    let props_b = { ...(make_props "form-b" failing_b); config = config_b }
+    let two_forms = Ui.div { class_name = "two-forms" } [submit_form props_a, submit_form props_b]
+    let html = provide Atom.layer { Ui.Server.render two_forms }
+
+    expect (String.contains "id=\"reply-a\"" html) |> to.be_true
+    expect (String.contains "name=\"reply-a-name\"" html) |> to.be_true
+    expect (String.contains "aria-describedby=\"reply-a-error\"" html) |> to.be_true
+    expect (String.contains "id=\"reply-a-error\" aria-hidden=\"true\"" html) |> to.be_true
+    expect (String.contains "id=\"reply-a-error-other\"" html) |> to.equal false
+
+    expect (String.contains "id=\"reply-b\"" html) |> to.be_true
+    expect (String.contains "name=\"reply-b-name\"" html) |> to.be_true
+    expect (String.contains "aria-describedby=\"reply-b-error\"" html) |> to.be_true
+    expect (String.contains "id=\"reply-b-error\" role=\"alert\"" html) |> to.be_true
+    expect (String.contains "reply B is blank" html) |> to.be_true
+    expect (String.contains "id=\"reply-b-error-other\" role=\"alert\"" html) |> to.be_true
+    expect (String.contains "reply B missing title" html) |> to.be_true
+    expect (String.contains "comment-body" html) |> to.equal false
+  }
+
+  test "#158: FormLabels exposes configurable saturation copy without rendering alert while unsaturated" {
+    expect (String.is_empty default_comment_labels.input_saturated_label) |> to.equal false
+    expect default_comment_labels.sync_input_label |> to.equal "Sync draft"
+
+    let custom_labels = {
+      ...default_comment_labels
+      input_saturated_label = "Custom queue saturated alert"
+      sync_input_label = "Restore draft"
+    }
+    let custom_config = { ...sample_config; labels = custom_labels }
+    let ui_node = submit_form { ...(make_props "inst-sat-labels" (idle_view "ok")); config = custom_config }
+    let (sat_label, sync_label) = saturation_banner_labels ui_node
+    expect sat_label |> to.equal "Custom queue saturated alert"
+    expect sync_label |> to.equal "Restore draft"
+
+    let html = provide Atom.layer { Ui.Server.render ui_node }
+    expect (String.contains "data-void-role=\"input-saturation\"" html) |> to.equal false
+    expect (String.contains "Custom queue saturated alert" html) |> to.equal false
+    expect (String.contains "Restore draft" html) |> to.equal false
   }
 
   test "T09: instance_key switch sets distinct Ui.keyed keys and isolates subtree" {
