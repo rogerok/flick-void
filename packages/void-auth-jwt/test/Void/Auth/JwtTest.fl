@@ -7,6 +7,7 @@ module Void.Auth.JwtTest
 import Bytes
 import Codec
 import Crypto
+import Fail
 import Float
 import Int
 import Json
@@ -17,6 +18,7 @@ import Test exposing (expect, to)
 import Void.Auth.Jwt as AuthJwt
 import Void.Auth.Secret as Secret exposing (SigningKey)
 import Void.Auth.Session as Session exposing (
+  IssueError(..),
   SessionError(..),
   TokenClaims,
   TokenVersion,
@@ -61,6 +63,22 @@ let fractional_expiry = 1700000000.125
 
 just_before_fractional_expiry : Float
 let just_before_fractional_expiry = 1700000000.124
+
+failing_crypto : Layer none none {Crypto.Crypto}
+let failing_crypto =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "simulated random outage")
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "simulated digest outage")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _ -> lo
+    random_int_between = fun lo _ -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "simulated uuid outage")
+    random_uuid_v7 = fun () -> Fail.fail (Crypto.CryptoError "simulated uuid outage")
+    random_ulid = fun () -> Fail.fail (Crypto.CryptoError "simulated ulid outage")
+  }
 
 with_key :
   String -> (SigningKey ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
@@ -248,27 +266,37 @@ let check_stateless_fractional_expiry key =
       |> to.equal (Ok expected)
       expect (AuthJwt.verify_hs256 key fractional_expiry token) |> to.equal (Err Expired)
 
+with_next_version :
+  TokenVersion ->
+  (TokenVersion ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e}
+  Unit
+let with_next_version prev run =
+  match Session.next_version prev with
+  | Ok next -> run next
+  | Err err -> Test.check (Test.is_true "expected Ok next TokenVersion, got \{show err}" false)
+
 check_versioned_fractional_expiry : SigningKey ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
 let check_versioned_fractional_expiry key =
   let codec = AuthJwt.hs256 key
-  let v2 = Session.next_version Session.initial_version
-  match make_versioned_claims "99" fractional_expiry v2 with
-  | Err msg -> Test.check (Test.is_true msg false)
-  | Ok expected ->
-    match codec.sign expected with
-    | Err err -> Test.check (Test.is_true "expected Ok versioned token, got \{show err}" false)
-    | Ok token ->
-      expect (show token) |> to.equal "<redacted>"
-      match decode_jwt_payload_json versioned_raw_wire token with
-      | Err msg -> Test.check (Test.is_true msg false)
-      | Ok payload ->
-        expect payload.sub |> to.equal "99"
-        expect payload.exp |> to.equal fractional_expiry
-        expect payload.ver |> to.equal 2
-      expect (codec.verify token) |> to.equal (Ok expected)
-      expect (AuthJwt.verify_hs256 key just_before_fractional_expiry token)
-      |> to.equal (Ok expected)
-      expect (AuthJwt.verify_hs256 key fractional_expiry token) |> to.equal (Err Expired)
+  with_next_version Session.initial_version (fun v2 ->
+    match make_versioned_claims "99" fractional_expiry v2 with
+    | Err msg -> Test.check (Test.is_true msg false)
+    | Ok expected ->
+      match codec.sign expected with
+      | Err err -> Test.check (Test.is_true "expected Ok versioned token, got \{show err}" false)
+      | Ok token ->
+        expect (show token) |> to.equal "<redacted>"
+        match decode_jwt_payload_json versioned_raw_wire token with
+        | Err msg -> Test.check (Test.is_true msg false)
+        | Ok payload ->
+          expect payload.sub |> to.equal "99"
+          expect payload.exp |> to.equal fractional_expiry
+          expect payload.ver |> to.equal 2
+        expect (codec.verify token) |> to.equal (Ok expected)
+        expect (AuthJwt.verify_hs256 key just_before_fractional_expiry token)
+        |> to.equal (Ok expected)
+        expect (AuthJwt.verify_hs256 key fractional_expiry token) |> to.equal (Err Expired)
+  )
 
 suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
   test "SESS04: round-trips stateless TokenClaims and emits exact {sub, exp} HS256 JWT without ver" {
@@ -305,21 +333,22 @@ suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
         let codec = AuthJwt.hs256 key
         let now = synthetic_past_now
         let exp = now + 300.0
-        let v2 = Session.next_version Session.initial_version
-        match make_versioned_claims "99" exp v2 with
-        | Err msg -> Test.check (Test.is_true msg false)
-        | Ok expected ->
-          match codec.sign expected with
-          | Ok token ->
-            expect (show token) |> to.equal "<redacted>"
-            match decode_jwt_segment 1 (Redacted.reveal token) with
-            | Some payload_json ->
-              expect (String.contains "\"sub\":\"99\"" payload_json) |> to.be_true
-              expect (String.contains "\"ver\":2" payload_json) |> to.be_true
-            | None -> Test.check (Test.is_true "expected decodable JWT payload segment" false)
-            expect (codec.verify token) |> to.equal (Ok expected)
-            expect (AuthJwt.verify_hs256 key now token) |> to.equal (Ok expected)
-          | Err err -> Test.check (Test.is_true "expected Ok versioned token, got \{show err}" false)
+        with_next_version Session.initial_version (fun v2 ->
+          match make_versioned_claims "99" exp v2 with
+          | Err msg -> Test.check (Test.is_true msg false)
+          | Ok expected ->
+            match codec.sign expected with
+            | Ok token ->
+              expect (show token) |> to.equal "<redacted>"
+              match decode_jwt_segment 1 (Redacted.reveal token) with
+              | Some payload_json ->
+                expect (String.contains "\"sub\":\"99\"" payload_json) |> to.be_true
+                expect (String.contains "\"ver\":2" payload_json) |> to.be_true
+              | None -> Test.check (Test.is_true "expected decodable JWT payload segment" false)
+              expect (codec.verify token) |> to.equal (Ok expected)
+              expect (AuthJwt.verify_hs256 key now token) |> to.equal (Ok expected)
+            | Err err -> Test.check (Test.is_true "expected Ok versioned token, got \{show err}" false)
+        )
       }
     )
   }
@@ -365,8 +394,10 @@ suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
             expect (stateless_strat.verify now ver_tok) |> to.equal (Err Malformed)
             expect (versioned_strat.verify now st_tok) |> to.equal (Err Malformed)
 
-            Ref.set active_ver (Some (Session.next_version Session.initial_version))
-            expect (versioned_strat.verify now ver_tok) |> to.equal (Err Superseded)
+            with_next_version Session.initial_version (fun v2 ->
+              Ref.set active_ver (Some v2)
+              expect (versioned_strat.verify now ver_tok) |> to.equal (Err Superseded)
+            )
 
             Ref.set active_ver None
             expect (versioned_strat.verify now ver_tok) |> to.equal (Err Revoked)
@@ -432,6 +463,44 @@ suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
         check_stateless_fractional_expiry key
         check_versioned_fractional_expiry key
       }
+    )
+  }
+
+  test "SESS04/#118: maps CryptoError during verification to CryptoUnavailable distinct from Tampered and resumes cleanly" {
+    with_key "jwt-crypto-outage-secret" (fun key ->
+      with_ttl 300.0 (fun ttl ->
+        let codec = AuthJwt.hs256 key
+        let now = synthetic_past_now
+        let strat = Session.stateless { codec; ttl; subject = int_subject }
+        match make_stateless_claims "42" (now + 300.0) with
+        | Err msg -> Test.check (Test.is_true msg false)
+        | Ok claims ->
+          let signed = provide Crypto.system { codec.sign claims }
+          match signed with
+          | Err err -> Test.check (Test.is_true "sign failed: \{show err}" false)
+          | Ok tok ->
+            let altered = Redacted.make (tamper_signature (Redacted.reveal tok))
+            provide Crypto.system {
+              expect (codec.verify altered) |> to.equal (Err Tampered)
+              expect (AuthJwt.verify_hs256 key now altered) |> to.equal (Err Tampered)
+              expect (strat.verify now tok) |> to.equal (Ok 42)
+            }
+
+            provide failing_crypto {
+              expect (codec.verify tok) |> to.equal (Err CryptoUnavailable)
+              expect (AuthJwt.verify_hs256 key now tok) |> to.equal (Err CryptoUnavailable)
+              expect (strat.verify now tok) |> to.equal (Err CryptoUnavailable)
+              expect (codec.sign claims |> Result.map (fun _ -> ())) |> to.equal (Err CryptoFailure)
+              expect (AuthJwt.sign_hs256 key claims |> Result.map (fun _ -> ()))
+                |> to.equal (Err CryptoFailure)
+            }
+
+            provide Crypto.system {
+              expect (codec.verify tok) |> to.equal (Ok claims)
+              expect (AuthJwt.verify_hs256 key now tok) |> to.equal (Ok claims)
+              expect (strat.verify now tok) |> to.equal (Ok 42)
+            }
+      )
     )
   }
 }
