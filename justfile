@@ -26,7 +26,7 @@ verify:
 doc-check:
     flick run doc-check
 
-# Inspect the live agent queue for refactoring Epic #87 (pass e.g. `--only ready`, `--format json`, `--check-triage`).
+# Inspect the live agent queue for a refactoring/tracking epic (default: #200; pass e.g. `--epic <number>`, `--only ready`, `--format json`, `--check-triage`).
 epic-queue *args:
     python3 scripts/epic-queue.py {{args}}
 
