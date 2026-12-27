@@ -17,6 +17,24 @@ type alias CommentRecord = { id : Int; article_id : Int; author_id : Int }
 type DenyReason = NotArticleOwner | NotCommentOwner | ArticleLocked
   deriving Eq, Show
 
+type Id = Id Int
+  deriving Eq
+
+type Reject = Limited Int
+
+type alias OwnedItem = { owner : Id; serial : Int }
+
+type Command = Send Int | Block Int | NoParent | NoResource
+  deriving Eq, Show
+
+project_command : Access OwnedItem Reject -> Command
+let project_command access =
+  match access with
+  | Granted permit -> Send (Policy.permitted permit).serial
+  | Denied (Limited code) -> Block code
+  | Missing MissingParent -> NoParent
+  | Missing MissingResource -> NoResource
+
 alice : Actor
 let alice = { id = 1; is_moderator = false }
 
@@ -125,5 +143,54 @@ suite "Void.Policy P01-P04 core guarantees" {
     let different = Policy.authorize by_bigint { id = 7n } (Some other_resource)
     expect first |> to.equal second
     expect (first != different) |> to.be_true
+
+    // Adjacent BigInt IDs beyond 2^53 collapse under lossy float64 / JS Number;
+    // exact integer equality distinguishes 9007199254740992n and 9007199254740993n.
+    let large_resource = { id = 9007199254740992n; author_id = 9007199254740993n }
+    let adjacent_large_resource = { id = 9007199254740993n; author_id = 9007199254740993n }
+    let even_owner_resource = { id = 9007199254740992n; author_id = 9007199254740992n }
+    expect (Policy.decide by_bigint { id = 9007199254740993n } large_resource) |> to.equal Allow
+    expect (Policy.decide by_bigint { id = 9007199254740992n } large_resource)
+      |> to.equal (Deny NotArticleOwner)
+    expect (Policy.decide by_bigint { id = 9007199254740993n } even_owner_resource)
+      |> to.equal (Deny NotArticleOwner)
+    expect (Policy.decide by_bigint { id = 9007199254740992n } even_owner_resource)
+      |> to.equal Allow
+    expect (Policy.authorize by_bigint { id = 9007199254740992n } (Some large_resource))
+      |> to.equal (Denied NotArticleOwner)
+
+    let large_first = Policy.authorize by_bigint { id = 9007199254740993n } (Some large_resource)
+    let large_second =
+      Policy.authorize by_bigint { id = 9007199254740993n } (Some {
+        id = 9007199254740992n;
+        author_id = 9007199254740993n;
+      })
+    let large_different =
+      Policy.authorize by_bigint { id = 9007199254740993n } (Some adjacent_large_resource)
+    expect large_first |> to.equal large_second
+    expect (large_first != large_different) |> to.be_true
+  }
+
+  test "owner policy works without Show on ID or denial reason" {
+    let owned_policy : Policy Id OwnedItem Reject = Policy.owner identity .owner (Limited 3)
+    let item = { owner = Id 17; serial = 77 }
+
+    expect (project_command (Policy.authorize owned_policy (Id 17) (Some item)))
+      |> to.equal (Send 77)
+    expect (project_command (Policy.authorize_scoped owned_policy (Id 17) (ScopedFound item)))
+      |> to.equal (Send 77)
+    expect (project_command (Policy.authorize owned_policy (Id 0) (Some item)))
+      |> to.equal (Block 3)
+    expect (project_command (Policy.authorize_scoped owned_policy (Id 0) (ScopedFound item)))
+      |> to.equal (Block 3)
+    expect (project_command (Policy.authorize owned_policy (Id 0) None)) |> to.equal NoResource
+    expect (project_command (Policy.authorize_scoped owned_policy (Id 0) ResourceMissing))
+      |> to.equal NoResource
+    expect (project_command (Policy.authorize_scoped owned_policy (Id 0) ParentMissing))
+      |> to.equal NoParent
+    expect (project_command (Policy.authorize_scoped owned_policy (Id 17) ResourceMissing))
+      |> to.equal NoResource
+    expect (project_command (Policy.authorize_scoped owned_policy (Id 17) ParentMissing))
+      |> to.equal NoParent
   }
 }
