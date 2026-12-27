@@ -146,6 +146,86 @@ let sign_raw_wire wire key payload =
     | SchemaError _ -> Err "schema error"
   )
 
+sign_raw_json_payload :
+  SigningKey -> String ->{Async, Crypto.Crypto} Result String (Redacted String)
+let sign_raw_json_payload key payload_json =
+  let header = Bytes.to_base64url (Bytes.from_string "{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+  let payload = Bytes.to_base64url (Bytes.from_string payload_json)
+  let signing_input = "\{header}.\{payload}"
+  Secret.with_bytes key (fun secret ->
+    try
+      let sig =
+        Bytes.to_base64url (Crypto.hmac Crypto.Sha256 secret (Bytes.from_string signing_input))
+      Ok (Redacted.make "\{signing_input}.\{sig}")
+    with
+    | Crypto.CryptoError _ -> Err "crypto error"
+  )
+
+malformed_payload_cases : List (String, String)
+let malformed_payload_cases = [
+  ("explicit ver null", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":null}"),
+  ("explicit ver null with fractional exp", "{\"sub\":\"u1\",\"exp\":1700000300.125,\"ver\":null}"),
+  ("string ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":\"2\"}"),
+  ("fractional float ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":2.5}"),
+  ("boolean ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":true}"),
+  ("array ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":[]}"),
+  ("object ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":{}}"),
+  ("zero ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":0}"),
+  ("negative ver", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":-1}"),
+  ("empty sub stateless", "{\"sub\":\"\",\"exp\":1700000300}"),
+  ("whitespace sub stateless", "{\"sub\":\"   \",\"exp\":1700000300}"),
+  ("empty sub versioned", "{\"sub\":\"\",\"exp\":1700000300,\"ver\":2}"),
+  ("whitespace sub versioned", "{\"sub\":\"   \",\"exp\":1700000300,\"ver\":2}"),
+  ("missing sub stateless", "{\"exp\":1700000300}"),
+  ("missing sub versioned", "{\"exp\":1700000300,\"ver\":2}"),
+  ("missing exp stateless", "{\"sub\":\"u1\"}"),
+  ("missing exp versioned", "{\"sub\":\"u1\",\"ver\":2}"),
+  ("empty object", "{}"),
+  ("string exp", "{\"sub\":\"u1\",\"exp\":\"1700000300\"}"),
+  ("lossless NaN exp string", "{\"sub\":\"u1\",\"exp\":\"NaN\"}"),
+  ("lossless Infinity exp string", "{\"sub\":\"u1\",\"exp\":\"Infinity\"}"),
+  ("null exp", "{\"sub\":\"u1\",\"exp\":null}"),
+  ("extra field stateless", "{\"sub\":\"u1\",\"exp\":1700000300,\"extra\":1}"),
+  ("extra null field stateless", "{\"sub\":\"u1\",\"exp\":1700000300,\"extra\":null}"),
+  ("extra field versioned", "{\"sub\":\"u1\",\"exp\":1700000300,\"ver\":2,\"extra\":1}"),
+  ("null payload", "null"),
+  ("array payload", "[]"),
+  ("string payload", "\"hello\""),
+]
+
+check_wire_token_accept :
+  SigningKey -> String -> TokenClaims ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
+let check_wire_token_accept key payload_json expected =
+  let codec = AuthJwt.hs256 key
+  match sign_raw_json_payload key payload_json with
+  | Err msg -> Test.check (Test.is_true msg false)
+  | Ok tok ->
+    expect (codec.verify tok) |> to.equal (Ok expected)
+    expect (AuthJwt.verify_hs256 key synthetic_past_now tok) |> to.equal (Ok expected)
+    expect (AuthJwt.verify_hs256 key (synthetic_past_now + 600.0) tok) |> to.equal (Err Expired)
+
+check_ver_null_strategy_rejection :
+  SigningKey -> Ttl ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
+let check_ver_null_strategy_rejection key ttl =
+  let codec = AuthJwt.hs256 key
+  let now = synthetic_past_now
+  let stateless_strat = Session.stateless { codec; ttl; subject = int_subject }
+  let versioned_strat =
+    Session.versioned {
+      codec
+      ttl
+      subject = int_subject
+      current_version = fun _ -> Some Session.initial_version
+    }
+  match sign_raw_json_payload key "{\"sub\":\"42\",\"exp\":1700000300,\"ver\":null}" with
+  | Err msg -> Test.check (Test.is_true msg false)
+  | Ok tok ->
+    expect (stateless_strat.verify now tok) |> to.equal (Err Malformed)
+    expect (versioned_strat.verify now tok) |> to.equal (Err Malformed)
+    let altered = Redacted.make (tamper_signature (Redacted.reveal tok))
+    expect (AuthJwt.verify_hs256 key now altered) |> to.equal (Err Tampered)
+    expect (AuthJwt.verify_hs256 key (now + 600.0) tok) |> to.equal (Err Malformed)
+
 check_signature_and_expiry_errors :
   SigningKey -> SigningKey ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
 let check_signature_and_expiry_errors key_a key_b =
@@ -501,6 +581,55 @@ suite "Void.Auth.Jwt SESS04 HS256 TokenCodec" {
               expect (strat.verify now tok) |> to.equal (Ok 42)
             }
       )
+    )
+  }
+
+  test "SESS04/#121: decodes existing raw stateless and versioned wire tokens regardless of key order without default version" {
+    with_key "jwt-single-dto-wire-compat" (fun key ->
+      provide Crypto.system {
+        let exp = synthetic_past_now + 300.0
+        with_next_version Session.initial_version (fun v2 ->
+          match
+            (
+              make_stateless_claims "42" exp,
+              make_stateless_claims "42" fractional_expiry,
+              make_versioned_claims "99" exp v2,
+              make_versioned_claims "99" fractional_expiry v2,
+            )
+          with
+          | (Ok st_int, Ok st_frac, Ok ver_int, Ok ver_frac) ->
+            check_wire_token_accept key "{\"sub\":\"42\",\"exp\":1700000300}" st_int
+            check_wire_token_accept key "{\"exp\":1700000300,\"sub\":\"42\"}" st_int
+            check_wire_token_accept key "{\"exp\":1700000000.125,\"sub\":\"42\"}" st_frac
+            check_wire_token_accept key "{\"sub\":\"99\",\"exp\":1700000300,\"ver\":2}" ver_int
+            check_wire_token_accept key "{\"ver\":2,\"exp\":1700000300,\"sub\":\"99\"}" ver_int
+            check_wire_token_accept key "{\"ver\":2,\"exp\":1700000000.125,\"sub\":\"99\"}" ver_frac
+          | _ -> Test.check (Test.is_true "expected valid claims fixtures" false)
+        )
+      }
+    )
+  }
+
+  test "SESS04/#121: rejects explicit ver=null across strategies and preserves signature-before-payload-before-expiry error order" {
+    with_key "jwt-single-dto-ver-null" (fun key ->
+      with_ttl 300.0 (fun ttl ->
+        provide Crypto.system { check_ver_null_strategy_rejection key ttl }
+      )
+    )
+  }
+
+  test.each malformed_payload_cases "SESS04/#121: rejects malformed payload ({0})" (label, payload_json) {
+    with_key "jwt-single-dto-malformed" (fun key ->
+      provide Crypto.system {
+        let codec = AuthJwt.hs256 key
+        let now = synthetic_past_now
+        match sign_raw_json_payload key payload_json with
+        | Err msg -> Test.check (Test.is_true "\{label}: \{msg}" false)
+        | Ok tok ->
+          expect (codec.verify tok) |> to.equal (Err Malformed)
+          expect (AuthJwt.verify_hs256 key now tok) |> to.equal (Err Malformed)
+          expect (AuthJwt.verify_hs256 key (now + 600.0) tok) |> to.equal (Err Malformed)
+      }
     )
   }
 }
