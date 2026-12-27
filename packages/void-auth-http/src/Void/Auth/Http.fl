@@ -8,8 +8,8 @@
 /// `extract_authorization` parses an optional `Authorization` header against an
 /// explicit `AcceptedSchemes` allow-list:
 ///
-/// - The scheme is matched case-insensitively (`Token` or `Bearer`, RFC 9110 §11.1)
-///   and must appear in `AcceptedSchemes`.
+/// - The scheme is matched ASCII case-insensitively (`Token` or `Bearer`,
+///   RFC 9110 §11.1 / §5.6.2) and must appear in `AcceptedSchemes`.
 /// - Exactly one ASCII space (`0x20`, byte `32`) separates the scheme from the
 ///   credential value (no leading, trailing, repeated, or tab whitespace).
 /// - The credential value must be non-empty and contain only visible-ASCII bytes
@@ -201,7 +201,6 @@ module Void.Auth.Http exposing (
   with_session_header,
 )
 
-import Bytes
 import Redacted
 import Void.Auth exposing (Attempt(..))
 import Void.Auth.Session exposing (SessionError(..))
@@ -291,39 +290,69 @@ let credential_scheme (HeaderCredential inner) = inner.scheme
 credential_token : HeaderCredential -> Redacted String
 let credential_token (HeaderCredential inner) = inner.token
 
-parse_scheme : String -> Option AuthScheme
-let parse_scheme raw =
-  match String.to_lower raw with
-  | "token" -> Some Token
-  | "bearer" -> Some Bearer
-  | _ -> None
+ascii_lower_code : Int -> Int
+let ascii_lower_code code = if code >= 65 && code <= 90 then code + 32 else code
 
-is_visible_ascii_byte : Int -> Bool
-let is_visible_ascii_byte byte = byte >= 33 && byte <= 126
+matches_ascii_code : Option Int -> Option Int -> Bool
+let matches_ascii_code actual expected =
+  match actual with
+  | None -> false
+  | Some code ->
+    match expected with
+    | Some target -> ascii_lower_code code == target
+    | None -> false
 
-is_valid_token : String -> Bool
-let is_valid_token raw =
-  let bytes = Bytes.from_string raw
-  not (List.is_empty bytes) && List.all is_visible_ascii_byte bytes
+matches_ascii_lower : String -> String -> Int -> Int -> Bool
+let rec matches_ascii_lower raw expected len idx =
+  if idx >= len then
+    true
+  else if matches_ascii_code (String.char_code_at idx raw) (String.char_code_at idx expected) then
+    matches_ascii_lower raw expected len (idx + 1)
+  else
+    false
+
+parse_scheme : String -> Int -> Option AuthScheme
+let parse_scheme raw sep =
+  if sep == 5 && matches_ascii_lower raw "token" 5 0 then
+    Some Token
+  else if sep == 6 && matches_ascii_lower raw "bearer" 6 0 then
+    Some Bearer
+  else
+    None
+
+is_visible_ascii_code : Int -> Bool
+let is_visible_ascii_code code = code >= 33 && code <= 126
+
+scan_token_end : String -> Int -> Int -> Option Int
+let rec scan_token_end raw start idx =
+  match String.char_code_at idx raw with
+  | None -> if idx > start then Some idx else None
+  | Some code -> if is_visible_ascii_code code then scan_token_end raw start (idx + 1) else None
+
+parse_allowed_token : AuthScheme -> String -> Int -> HeaderExtraction
+let parse_allowed_token scheme raw start =
+  match scan_token_end raw start start with
+  | None -> HeaderMalformed
+  | Some end_idx ->
+    let raw_token = String.slice start end_idx raw
+    HeaderAccepted (HeaderCredential { scheme; token = Redacted.make raw_token })
 
 parse_present_header : List AuthScheme -> String -> HeaderExtraction
 let parse_present_header allowed raw =
   match String.index_of " " raw with
   | None -> HeaderMalformed
   | Some sep ->
-    let raw_scheme = String.slice 0 sep raw
-    let raw_token = String.slice (sep + 1) (String.length raw) raw
-    match parse_scheme raw_scheme with
+    match parse_scheme raw sep with
     | None -> HeaderMalformed
     | Some scheme ->
-      if List.any (== scheme) allowed && is_valid_token raw_token then
-        HeaderAccepted (HeaderCredential { scheme; token = Redacted.make raw_token })
+      if List.any (== scheme) allowed then
+        parse_allowed_token scheme raw (sep + 1)
       else
         HeaderMalformed
 
 /// Parses an optional `Authorization` header against `AcceptedSchemes`.
 ///
-/// Scheme matching is case-insensitive (RFC 9110 §11.1). A valid header must
+/// Scheme matching is ASCII case-insensitive (RFC 9110 §11.1 / §5.6.2). A valid header must
 /// consist of an allowed scheme, a single ASCII space (`0x20`, byte `32`), and
 /// a non-empty credential value whose bytes are all visible ASCII (`33`–`126`,
 /// `'!'` through `'~'`).
