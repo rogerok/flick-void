@@ -1,0 +1,465 @@
+/// Dedicated unit tests for `Conduit.Server.Validate` (#165, #170, #173, #196, #198).
+module Conduit.Server.ValidateTest
+
+import Conduit.Input exposing (Login, NewArticle, NewUser, UpdateArticle, UpdateUser)
+import Conduit.Problem exposing (Problems)
+import Conduit.Server.Validate as Validate exposing (EditView(..), TagPlanView(..))
+import Test exposing (expect, to)
+
+expect_no_secret : String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_no_secret marker rendered =
+  expect (String.contains marker rendered) |> to.equal false
+  expect (String.contains (String.trim marker) rendered) |> to.equal false
+
+reg_errors : NewUser -> Result Problems Unit
+let reg_errors input =
+  match Validate.registration input with
+  | Ok _ -> Ok ()
+  | Err errs -> Err errs
+
+login_errors : Login -> Result Problems Unit
+let login_errors input =
+  match Validate.credentials input with
+  | Ok _ -> Ok ()
+  | Err errs -> Err errs
+
+change_errors : UpdateUser -> Result Problems Unit
+let change_errors input =
+  match Validate.change input with
+  | Ok _ -> Ok ()
+  | Err errs -> Err errs
+
+edit_view : UpdateArticle -> Result Problems EditView
+let edit_view input = Result.map Validate.view_edit (Validate.edit input)
+
+base_article : Option (List String) -> NewArticle
+let base_article tagList = {
+  title = Some "  Title  "
+  description = Some "  Description  "
+  body = Some "  Body  "
+  tagList
+}
+
+expect_email_accepted : String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_email_accepted raw expected =
+  match
+    Validate.registration {
+      username = Some "alice"
+      email = Some raw
+      password = Some "password123"
+    }
+  with
+  | Ok parsed -> expect (Validate.registration_fields parsed).email |> to.equal expected
+  | Err errs ->
+    Test.check (Test.is_true "expected valid registration email, got \{show errs}" false)
+
+  match Validate.credentials { email = Some raw; password = Some "pw" } with
+  | Ok parsed -> expect (Validate.credentials_fields parsed).email |> to.equal expected
+  | Err errs -> Test.check (Test.is_true "expected valid login email, got \{show errs}" false)
+
+  match
+    Validate.change {
+      email = Some (Some raw)
+      username = None
+      password = None
+      bio = None
+      image = None
+    }
+  with
+  | Ok parsed -> expect (Validate.change_fields parsed).email |> to.equal (Some expected)
+  | Err errs -> Test.check (Test.is_true "expected valid change email, got \{show errs}" false)
+
+expect_email_invalid : String ->{Async; Test.AssertionFailed} Unit
+let expect_email_invalid bad =
+  let invalid_err = Err [("email", ["is invalid"])]
+  expect (reg_errors { username = Some "alice"; email = Some bad; password = Some "password123" })
+  |> to.equal invalid_err
+  expect (login_errors { email = Some bad; password = Some "pw" }) |> to.equal invalid_err
+  expect
+    (change_errors {
+      email = Some (Some bad)
+      username = None
+      password = None
+      bio = None
+      image = None
+    })
+  |> to.equal invalid_err
+
+suite "Conduit.Server.Validate multibyte password length (#165)" {
+  test "rejects 7 multibyte characters (> 8 UTF-8 bytes) without printing input" {
+    let seven_cjk = "一二三四五六七"
+    let short_err = [("password", ["is too short (minimum is 8 characters)"])]
+
+    match
+      Validate.registration
+        { username = Some "alice"; email = Some "alice@example.com"; password = Some seven_cjk }
+    with
+    | Err errs ->
+      expect errs |> to.equal short_err
+      expect_no_secret seven_cjk (show errs)
+    | Ok _ -> Test.check (Test.is_true "expected 7-char CJK password to be rejected" false)
+
+    match
+      Validate.change
+        {
+          email = None
+          username = None
+          password = Some (Some seven_cjk)
+          bio = None
+          image = None
+        }
+    with
+    | Err errs ->
+      expect errs |> to.equal short_err
+      expect_no_secret seven_cjk (show errs)
+    | Ok _ -> Test.check (Test.is_true "expected 7-char CJK password change to be rejected" false)
+  }
+
+  test "accepts 7 multibyte characters plus one edge space as character 8 and preserves exact value redacted" {
+    let cases = [" 一二三四五六七", "一二三四五六七 "]
+    List.each
+      (fun pw ->
+        match
+          Validate.registration
+            { username = Some "alice"; email = Some "alice@example.com"; password = Some pw }
+        with
+        | Ok parsed ->
+          let fields = Validate.registration_fields parsed
+          expect (Validate.with_new_password fields.password (fun raw -> raw)) |> to.equal pw
+          expect (show fields.password) |> to.equal "<redacted>"
+          expect_no_secret pw (show parsed)
+          expect_no_secret pw (show fields)
+        | Err errs -> Test.check (Test.is_true "expected 8-char CJK+space to pass, got \{show errs}" false)
+
+        match
+          Validate.change
+            { email = None; username = None; password = Some (Some pw); bio = None; image = None }
+        with
+        | Ok parsed ->
+          let fields = Validate.change_fields parsed
+          expect_no_secret pw (show parsed)
+          expect_no_secret pw (show fields)
+          match fields.password with
+          | Some next_pw -> expect (Validate.with_new_password next_pw (fun raw -> raw)) |> to.equal pw
+          | None -> Test.check (Test.is_true "expected Some password on change" false)
+        | Err errs -> Test.check (Test.is_true "expected 8-char CJK+space change to pass, got \{show errs}" false)
+      )
+      cases
+  }
+}
+
+suite "Conduit.Server.Validate email structure (#170)" {
+  test "accepts valid ASCII, trimmed, BMP Unicode, and non-BMP local-part emails across all callers" {
+    let valid_cases = [
+      ("alice@example.com", "alice@example.com"),
+      ("  alice.smith+1@sub.example.co.uk  ", "alice.smith+1@sub.example.co.uk"),
+      ("a.b@example.com", "a.b@example.com"),
+      ("用户@例え.jp", "用户@例え.jp"),
+      ("пользователь@пример.рф", "пользователь@пример.рф"),
+      ("😀@example.com", "😀@example.com"),
+      ("  😀alice@sub.example.com  ", "😀alice@sub.example.com"),
+      ("alice@😀.example", "alice@😀.example"),
+    ]
+    List.each (fun (raw, expected) -> expect_email_accepted raw expected) valid_cases
+  }
+
+  test "rejects missing, extra, and edge separators, bad dots, spaces, and malformed non-BMP emails" {
+    let invalid_cases = [
+      "alice.example.com",
+      "plain",
+      "a@b@example.com",
+      "a@b@c@example.com",
+      "@example.com",
+      "alice@",
+      "@",
+      "alice@localhost",
+      "a.b@localhost",
+      "alice@.example.com",
+      "alice@example.com.",
+      "alice@.",
+      "al ice@example.com",
+      "alice@exam ple.com",
+      "alice @example.com",
+      "alice@ example.com",
+      "😀@localhost",
+      "😀@.example.com",
+      "😀@example.com.",
+      "😀@b@example.com",
+      "😀 @example.com",
+    ]
+    List.each expect_email_invalid invalid_cases
+  }
+}
+
+suite "Conduit.Server.Validate account field keys and error order (#173)" {
+  test "registration reports exact field keys, messages, and order for blank vs malformed combinations" {
+    expect (reg_errors { username = Some "  "; email = Some "   "; password = Some "  " })
+      |> to.equal
+        (Err [
+          ("username", ["can't be blank"]),
+          ("email", ["can't be blank"]),
+          ("password", ["can't be blank"]),
+        ])
+
+    expect (reg_errors { username = None; email = Some "bad-email"; password = Some "short" })
+      |> to.equal
+        (Err [
+          ("username", ["can't be blank"]),
+          ("email", ["is invalid"]),
+          ("password", ["is too short (minimum is 8 characters)"]),
+        ])
+
+    expect (reg_errors { username = Some "alice"; email = None; password = Some "1234567" })
+      |> to.equal
+        (Err [
+          ("email", ["can't be blank"]),
+          ("password", ["is too short (minimum is 8 characters)"]),
+        ])
+  }
+
+  test "credentials preserves email/password keys and login short-password rules" {
+    expect (login_errors { email = Some "  "; password = Some "  " })
+      |> to.equal (Err [("email", ["can't be blank"]), ("password", ["can't be blank"])])
+
+    expect (login_errors { email = Some "not-an-email"; password = None })
+      |> to.equal (Err [("email", ["is invalid"]), ("password", ["can't be blank"])])
+
+    expect (login_errors { email = Some "not-an-email"; password = Some "short" })
+      |> to.equal (Err [("email", ["is invalid"])])
+
+    match Validate.credentials { email = Some "  alice@example.com  "; password = Some " ab " } with
+    | Ok parsed ->
+      let fields = Validate.credentials_fields parsed
+      expect fields.email |> to.equal "alice@example.com"
+      expect (Validate.with_login_password fields.password (fun raw -> raw)) |> to.equal " ab "
+    | Err errs -> Test.check (Test.is_true "expected valid login, got \{show errs}" false)
+  }
+
+  test "change reports exact keys and order while preserving omission, trimming, and clear semantics" {
+    expect
+      (change_errors {
+        username = Some (Some "  ")
+        email = Some None
+        password = Some (Some "   ")
+        bio = None
+        image = None
+      })
+      |> to.equal
+        (Err [
+          ("username", ["can't be blank"]),
+          ("email", ["can't be blank"]),
+          ("password", ["can't be blank"]),
+        ])
+
+    expect
+      (change_errors {
+        username = Some None
+        email = Some (Some "bad@host")
+        password = Some (Some "1234567")
+        bio = None
+        image = None
+      })
+      |> to.equal
+        (Err [
+          ("username", ["can't be blank"]),
+          ("email", ["is invalid"]),
+          ("password", ["is too short (minimum is 8 characters)"]),
+        ])
+
+    match
+      Validate.change {
+        username = None
+        email = Some (Some "  updated@example.com  ")
+        password = Some (Some " 1234567")
+        bio = Some (Some "   ")
+        image = Some (Some "  https://example.com/a.png  ")
+      }
+    with
+    | Ok parsed ->
+      let fields = Validate.change_fields parsed
+      expect fields.username |> to.equal None
+      expect fields.email |> to.equal (Some "updated@example.com")
+      expect fields.bio |> to.equal (Some None)
+      expect fields.image |> to.equal (Some (Some "https://example.com/a.png"))
+      match fields.password with
+      | Some pw -> expect (Validate.with_new_password pw (fun raw -> raw)) |> to.equal " 1234567"
+      | None -> Test.check (Test.is_true "expected Some password" false)
+    | Err errs -> Test.check (Test.is_true "expected Ok change, got \{show errs}" false)
+  }
+}
+
+suite "Conduit.Server.Validate tag normalization (#196)" {
+  test "handles empty, single, blanks, trimming, duplicates, and exact Unicode equality in first-seen order" {
+    expect (Validate.tags []) |> to.equal []
+    expect (Validate.tags ["   "]) |> to.equal []
+    expect (Validate.tags ["  solo  "]) |> to.equal ["solo"]
+    expect (Validate.tags ["  zeta ", "", "alpha", "zeta", "  ", "beta", "alpha ", "gamma", "beta"])
+      |> to.equal ["zeta", "alpha", "beta", "gamma"]
+    expect (Validate.tags ["  日本語  ", "кириллица", "😀tag", "日本語", "😀tag ", "Tag", "tag"])
+      |> to.equal ["日本語", "кириллица", "😀tag", "Tag", "tag"]
+    expect (Validate.tags ["é", "e\u{0301}", " é "]) |> to.equal ["é", "e\u{0301}"]
+  }
+
+  test "preserves first-seen order across larger tag lists with interleaved duplicates" {
+    let expected = [
+      "z-01",
+      "m-02",
+      "a-03",
+      "y-04",
+      "b-05",
+      "x-06",
+      "c-07",
+      "w-08",
+      "d-09",
+      "v-10",
+      "e-11",
+      "u-12",
+      "f-13",
+      "t-14",
+      "g-15",
+      "s-16",
+    ]
+    let raw = [
+      "  z-01 ",
+      "",
+      "m-02",
+      "z-01",
+      "  a-03",
+      "y-04 ",
+      "m-02 ",
+      "b-05",
+      "   ",
+      "x-06",
+      "c-07",
+      "w-08",
+      "a-03",
+      "d-09",
+      "v-10",
+      "e-11",
+      "u-12",
+      "f-13",
+      "t-14",
+      "g-15",
+      "s-16",
+      "s-16 ",
+      "b-05",
+    ]
+    expect (Validate.tags raw) |> to.equal expected
+  }
+
+  test "draft normalizes tags on create path including omission, empty, and Unicode duplicates" {
+    expect (Result.map (fun d -> (Validate.draft_fields d).tags) (Validate.draft (base_article None)))
+      |> to.equal (Ok [])
+    expect
+      (Result.map (fun d -> (Validate.draft_fields d).tags) (Validate.draft (base_article (Some []))))
+      |> to.equal (Ok [])
+    expect
+      (Result.map
+        (fun d -> (Validate.draft_fields d).tags)
+        (Validate.draft (base_article (Some ["  😀 ", "", "alpha", "😀", "  beta  ", "alpha "]))))
+      |> to.equal (Ok ["😀", "alpha", "beta"])
+  }
+}
+
+suite "Conduit.Server.Validate edit view through folds and accessors (#198)" {
+  test "empty and single-field edits map each field independently without cross-wiring" {
+    expect (edit_view { title = None; description = None; body = None; tagList = None })
+      |> to.equal (Ok NoOpEditView)
+
+    expect
+      (edit_view { title = Some "  Only Title  "; description = None; body = None; tagList = None })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = Some "Only Title"
+            description = None
+            body = None
+            tags = KeepingTags
+          }))
+
+    expect
+      (edit_view { title = None; description = Some "  Only Desc  "; body = None; tagList = None })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = None
+            description = Some "Only Desc"
+            body = None
+            tags = KeepingTags
+          }))
+
+    expect
+      (edit_view { title = None; description = None; body = Some "  Only Body  "; tagList = None })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = None
+            description = None
+            body = Some "Only Body"
+            tags = KeepingTags
+          }))
+  }
+
+  test "combined edits, tag clears, ordered replacement, and multi-field validation errors" {
+    expect
+      (edit_view {
+        title = Some "  Alpha Title  "
+        description = Some "  Beta Description  "
+        body = Some "  Gamma Body  "
+        tagList = Some (Some ["  third ", "", "first", "third", "second", "first "])
+      })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = Some "Alpha Title"
+            description = Some "Beta Description"
+            body = Some "Gamma Body"
+            tags = ReplacingTags ["third", "first", "second"]
+          }))
+
+    expect (edit_view { title = None; description = None; body = None; tagList = Some (Some []) })
+      |> to.equal
+        (Ok (MutateEditView { title = None; description = None; body = None; tags = ReplacingTags [] }))
+
+    expect
+      (edit_view {
+        title = None
+        description = None
+        body = None
+        tagList = Some (Some ["  ", "\t\n"])
+      })
+      |> to.equal
+        (Ok (MutateEditView { title = None; description = None; body = None; tags = ReplacingTags [] }))
+
+    expect
+      (edit_view {
+        title = None
+        description = None
+        body = None
+        tagList = Some (Some ["  日本語 ", "😀", "日本語"])
+      })
+      |> to.equal
+        (Ok
+          (MutateEditView {
+            title = None
+            description = None
+            body = None
+            tags = ReplacingTags ["日本語", "😀"]
+          }))
+
+    expect
+      (edit_view {
+        title = Some "  "
+        description = Some ""
+        body = Some "\t"
+        tagList = Some None
+      })
+      |> to.equal
+        (Err [
+          ("title", ["can't be blank"]),
+          ("description", ["can't be blank"]),
+          ("body", ["can't be blank"]),
+          ("tagList", ["can't be null"]),
+        ])
+  }
+}
