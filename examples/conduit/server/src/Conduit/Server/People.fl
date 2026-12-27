@@ -6,7 +6,7 @@ import Conduit.Server.Schema exposing (Follows, Users)
 import Conduit.Server.Validate as Validate exposing (Registration)
 import Database exposing (Database)
 import Effect
-import Sql exposing (DbError(..))
+import Sql exposing (DbError(..), Pg)
 
 type alias Account = Users
 
@@ -69,23 +69,69 @@ let by_username username =
   }
   Db.first q
 
-other : Option BigInt -> Option Account -> Bool
-let other = fun
-  | except, Some account -> Some account.id != except
+/// Narrow username-to-ID query for availability checks without reading profile columns (#164).
+id_by_username_query : String -> Sql.Template Pg {} { id : BigInt }
+let id_by_username_query username = sql {
+  from u in Users
+  where u.username == $username
+  select { id = u.id }
+}
+
+/// Narrow email-to-ID query for availability checks without reading profile columns (#164).
+id_by_email_query : String -> Sql.Template Pg {} { id : BigInt }
+let id_by_email_query email = sql {
+  from u in Users
+  where u.email == $email
+  select { id = u.id }
+}
+
+/// Looks up only the owning user ID for a username.
+id_by_username : String ->{Async, Database} Option BigInt
+let id_by_username username = Option.map .id (Db.first (id_by_username_query username))
+
+/// Looks up only the owning user ID for an email address.
+id_by_email : String ->{Async, Database} Option BigInt
+let id_by_email email = Option.map .id (Db.first (id_by_email_query email))
+
+/// Narrow ID-only lookup pair used by preliminary availability checks.
+type alias AvailabilityLookup r = {
+  username_id : String ->{r} Option BigInt
+  email_id : String ->{r} Option BigInt
+}
+
+availability_lookup : AvailabilityLookup {Async, Database}
+let availability_lookup = { username_id = id_by_username; email_id = id_by_email }
+
+other_id : Option BigInt -> Option BigInt -> Bool
+let other_id = fun
+  | except, Some owner_id -> Some owner_id != except
   | _, None -> false
 
-taken : Option BigInt -> Option String -> Option String ->{Async, Database} List String
-let taken except username email =
-  let name =
+/// Evaluates preliminary conflicts from optional owner IDs, preserving
+/// username-then-email reporting order and self-exclusion.
+conflicts_for_owners : Option BigInt -> Option BigInt -> Option BigInt -> List AccountConflict
+let conflicts_for_owners except username_owner email_owner =
+  (if other_id except username_owner then [UsernameTaken] else [])
+    ++ (if other_id except email_owner then [EmailTaken] else [])
+
+/// Runs preliminary typed availability checks using the given ID lookups,
+/// skipping omitted (`None`) fields (#164, #167).
+taken_using :
+  AvailabilityLookup r -> Option BigInt -> Option String -> Option String ->{r} List AccountConflict
+let taken_using lookup except username email =
+  let username_owner =
     match username with
-    | Some n -> by_username n
+    | Some n -> lookup.username_id n
     | None -> None
-  let address =
+  let email_owner =
     match email with
-    | Some e -> by_email e
+    | Some e -> lookup.email_id e
     | None -> None
-  (if other except name then ["username"] else [])
-    ++ (if other except address then ["email"] else [])
+  conflicts_for_owners except username_owner email_owner
+
+/// Preliminary typed availability check over narrow ID-only lookups (#164, #167).
+taken : Option BigInt -> Option String -> Option String ->{Async, Database} List AccountConflict
+let taken except username email = taken_using availability_lookup except username email
 
 insert : Registration -> String ->{Async, Database} Result AccountConflict BigInt
 let insert registration password_hash =

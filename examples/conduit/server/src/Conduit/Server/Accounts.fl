@@ -3,7 +3,7 @@ module Conduit.Server.Accounts exposing (..)
 
 import Conduit.Api exposing (PublicRequest, Request)
 import Conduit.ApiModel exposing (ProfileBody, UserBody)
-import Conduit.Input exposing (LoginBody, NewUserBody, ProfilePath, UpdateUserBody)
+import Conduit.Input exposing (LoginBody, NewUserBody, ProfilePath, UpdateUser, UpdateUserBody)
 import Conduit.Problem as Problem exposing (
   Conflict(..),
   NotFound(..),
@@ -31,21 +31,22 @@ let valid = fun
 already_taken_message : String
 let already_taken_message = "has already been taken"
 
-unique : List String ->{; Conflict} Unit
-let unique taken =
-  if not (List.is_empty taken) then
-    Fail.fail (Conflict (List.map (_, [already_taken_message]) taken))
-
 conflict_field : AccountConflict -> String
 let conflict_field = fun
   | UsernameTaken -> "username"
   | EmailTaken -> "email"
 
+conflict_entry : AccountConflict -> (String, List String)
+let conflict_entry conflict = (conflict_field conflict, [already_taken_message])
+
+unique : List AccountConflict ->{; Conflict} Unit
+let unique conflicts =
+  if not (List.is_empty conflicts) then Fail.fail (Conflict (List.map conflict_entry conflicts))
+
 written : Result AccountConflict a ->{; Conflict} a
 let written = fun
   | Ok value -> value
-  | Err conflict ->
-    Fail.fail (Conflict (Problem.problem (conflict_field conflict) already_taken_message))
+  | Err conflict -> Fail.fail (Conflict [conflict_entry conflict])
 
 hash : Validate.NewPassword ->{Async, Crypto.Crypto} String
 let hash password =
@@ -54,20 +55,25 @@ let hash password =
 signed : Account ->{Async, Keys, Crypto.Crypto, Host.Clock} UserBody
 let signed account = { user = Present.user account (Auth.issue account) }
 
-register : PublicRequest Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable} UserBody
-let register request =
+register_with :
+  People.AvailabilityLookup {Async, Database | r} ->
+  PublicRequest Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable}
+  UserBody
+let register_with lookup request =
   let parsed = valid (Validate.registration request.payload.user)
   let given = Validate.registration_fields parsed
-  unique (People.taken None (Some given.username) (Some given.email))
+  unique (People.taken_using lookup None (Some given.username) (Some given.email))
   let id = written (People.insert parsed (hash given.password))
   match People.by_id id with
   | Some account -> signed account
   | None -> Effect.die "a new user is not there"
 
+register : PublicRequest Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable} UserBody
+let register request = register_with People.availability_lookup request
+
 login : PublicRequest Unit Unit LoginBody ->{...Signing | r; Unauthorized, Unprocessable} UserBody
 let login request =
   let given = Validate.credentials_fields (valid (Validate.credentials request.payload.user))
-  let refused = Unauthorized (Problem.problem "credentials" "invalid")
   let candidate = Option.map (_1, _1.password_hash) (People.by_email given.email)
   let verified =
     Validate.with_login_password given.password (fun raw ->
@@ -75,7 +81,7 @@ let login request =
     )
   match verified with
   | Ok account -> signed account
-  | Err InvalidCredentials -> Fail.fail refused
+  | Err InvalidCredentials -> Fail.fail (Unauthorized (Problem.problem "credentials" "invalid"))
 
 current_user : Request Unit Unit Unit ->{Session | r; Unauthorized} UserBody
 let current_user _ =
@@ -97,18 +103,45 @@ let changed account parsed_change =
     image = Option.with_default account.image fields.image
   }
 
+/// Explicit update plan derived from an opaque `Validate.Change` (`VOID-06`, #178).
+/// Distinguishes a wholly omitted payload (`{"user":{}}`) from any supplied field,
+/// including explicit clears such as `bio: null` or `bio: ""`.
+type UserUpdatePlan = KeepCurrentUser | PersistUserChange Validate.Change
+
+plan_user_update : Validate.Change -> UserUpdatePlan
+let plan_user_update parsed_change =
+  let fields = Validate.change_fields parsed_change
+  match (fields.email, fields.username, fields.password, fields.bio, fields.image) with
+  | (None, None, None, None, None) -> KeepCurrentUser
+  | _ -> PersistUserChange parsed_change
+
+apply_user_update_with :
+  People.AvailabilityLookup {Async, Database | r} ->
+  Account ->
+  Redacted String ->
+  UpdateUser ->{Async, Database, Crypto.Crypto | r; Conflict, Unprocessable}
+  UserBody
+let apply_user_update_with lookup current token input =
+  let parsed_change = valid (Validate.change input)
+  match plan_user_update parsed_change with
+  | KeepCurrentUser -> { user = Present.user current (Redacted.reveal token) }
+  | PersistUserChange change ->
+    let fields = Validate.change_fields change
+    unique (People.taken_using lookup (Some current.id) fields.username fields.email)
+    let account = changed current change
+    written (People.save account)
+    { user = Present.user account (Redacted.reveal token) }
+
 update_user :
   Request Unit Unit UpdateUserBody ->{...Authorized, Crypto.Crypto | r; Conflict, Unprocessable}
   UserBody
 let update_user request =
   let me = Auth.signed_in ()
-  let current = Auth.signed_account me
-  let parsed_change = valid (Validate.change request.payload.user)
-  let fields = Validate.change_fields parsed_change
-  unique (People.taken (Some current.id) fields.username fields.email)
-  let account = changed current parsed_change
-  written (People.save account)
-  { user = Present.user account (Redacted.reveal (Auth.signed_token me)) }
+  apply_user_update_with
+    People.availability_lookup
+    (Auth.signed_account me)
+    (Auth.signed_token me)
+    request.payload.user
 
 named : String ->{Async, Database; NotFound} Account
 let named username =

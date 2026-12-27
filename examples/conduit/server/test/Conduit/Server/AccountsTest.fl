@@ -1,0 +1,727 @@
+/// Focused unit and route tests for Conduit server accounts and people persistence
+/// (#164, #167, #169, #172, #178).
+module Conduit.Server.AccountsTest
+
+import Conduit.ApiModel exposing (UserBody)
+import Conduit.Input exposing (NewUser, UpdateUser)
+import Conduit.Problem exposing (Conflict(..), Problems, Unprocessable(..))
+import Conduit.Server.Accounts as Accounts
+import Conduit.Server.App as ServerApp
+import Conduit.Server.People as People exposing (Account, AccountConflict(..), AvailabilityLookup)
+import Conduit.Server.Session as AuthSession
+import Crypto
+import Database exposing (Database)
+import Effect
+import Exit
+import Host
+import Http.Body
+import Http.ClientRequest
+import Http.Method
+import Http.Middleware
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import PlatformError
+import Redacted
+import Ref
+import Sql exposing (DbError(..))
+import Test exposing (expect, to)
+import Void.Auth.Password as Password
+import Void.Auth.Secret as Secret
+
+alice_account : Account
+let alice_account = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = Some "Existing bio"
+  image = Some "https://example.com/alice.png"
+  password_hash = "stored-hash-alice"
+}
+
+db_err : String -> String -> Option String -> DbError
+let db_err code message constraint = DbError { code; message; constraint }
+
+type AccountOutcome a =
+  | GotOk a
+  | GotConflict Problems
+  | GotUnprocessable Problems
+  | GotDefect String
+  deriving Eq, Show
+
+type UniqueOutcome = UniqueOk | UniqueConflict Problems
+  deriving Eq, Show
+
+type RouteOutcome =
+  | RouteResponded ServerResponse
+  | RouteFailedWithResponse ServerResponse
+  | RouteNoResponse
+  deriving Show
+
+eval_unique : List AccountConflict -> UniqueOutcome
+let eval_unique conflicts =
+  try
+    Accounts.unique conflicts
+    UniqueOk
+  with
+  | Conflict problems -> UniqueConflict problems
+
+eval_written : Result AccountConflict BigInt -> UniqueOutcome
+let eval_written res =
+  try
+    ignore (Accounts.written res)
+    UniqueOk
+  with
+  | Conflict problems -> UniqueConflict problems
+
+catch_account_outcome :
+  (Unit ->{Async | r; Conflict, Unprocessable} a) ->{Async | r} AccountOutcome a
+let catch_account_outcome action =
+  Effect.catch_defect
+    GotDefect
+    (task {
+      try GotOk (action ()) with
+      | Conflict problems -> GotConflict problems
+      | Unprocessable problems -> GotUnprocessable problems
+    })
+
+no_db_layer : Layer none none {Database}
+let no_db_layer =
+  Layer.succeed Database {
+    run_query = fun _q -> Effect.die "unexpected database query"
+    run_execute = fun _q -> Effect.die "unexpected database execute"
+  }
+
+counting_stub_db : Ref Int -> Ref Int -> Layer {State} none {Database}
+let counting_stub_db reads writes =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      Ref.update reads (+ 1)
+      []
+    run_execute = fun _q ->
+      Ref.update writes (+ 1)
+      0
+  }
+
+recording_db : Ref (List String) -> Ref Int -> Layer {State} none {Database}
+let recording_db queries writes =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.update queries (++ [Sql.text q])
+      []
+    run_execute = fun _q ->
+      Ref.update writes (+ 1)
+      0
+  }
+
+counting_failing_db : Ref Int -> Ref Int -> DbError -> Layer {State} none {Database}
+let counting_failing_db reads writes err =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      Ref.update reads (+ 1)
+      Fail.fail err
+    run_execute = fun _q ->
+      Ref.update writes (+ 1)
+      Fail.fail err
+  }
+
+counting_write_failing_db : Ref Int -> Ref Int -> DbError -> Layer {State} none {Database}
+let counting_write_failing_db reads writes err =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      Ref.update reads (+ 1)
+      []
+    run_execute = fun _q ->
+      Ref.update writes (+ 1)
+      Fail.fail err
+  }
+
+no_hash_crypto : Ref Int -> Layer {State} none {Crypto.Crypto}
+let no_hash_crypto random_calls =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _n ->
+      Ref.update random_calls (+ 1)
+      Effect.die "unexpected password hashing"
+    digest = fun _alg _bytes -> Effect.die "unexpected crypto digest"
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _hi -> lo
+    random_int_between = fun lo _hi -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Effect.die "unexpected uuid v4"
+    random_uuid_v7 = fun () -> Effect.die "unexpected uuid v7"
+    random_ulid = fun () -> Effect.die "unexpected ulid"
+  }
+
+make_lookup :
+  Ref Int ->
+  Ref Int ->
+  (String -> Option BigInt) ->
+  (String -> Option BigInt) ->
+  AvailabilityLookup {State, Async, Database}
+let make_lookup u_calls e_calls u_owner e_owner = {
+  username_id = fun name ->
+    Ref.update u_calls (+ 1)
+    u_owner name
+  email_id = fun addr ->
+    Ref.update e_calls (+ 1)
+    e_owner addr
+}
+
+empty_update : UpdateUser
+let empty_update = { email = None; username = None; password = None; bio = None; image = None }
+
+make_json_request : Http.Method.Method -> String -> List (String, String) -> String -> ServerRequest
+let make_json_request method url headers json_body =
+  Http.ClientRequest.make method url Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ClientRequest.body_text json_body (Some "application/json")
+  |> Http.ServerRequest.from_client_request
+
+run_route :
+  Layer {State} none {Database} -> ServerRequest ->{IO, State, Host.Clock, Async} RouteOutcome
+let run_route db_layer req =
+  match Secret.from_redacted_string (Redacted.make "conduit-accounts-test-secret") with
+  | Err _ -> RouteNoResponse
+  | Ok key ->
+    let layers = Layer.merge db_layer (Layer.merge (ServerApp.keys key) Crypto.system)
+    provide layers {
+      let maybe_handler =
+        try Some (ServerApp.router None) with
+        | PlatformError.PlatformError _ -> None
+      match maybe_handler with
+      | None -> RouteNoResponse
+      | Some handler ->
+        let captured = Ref.make None
+        let handled =
+          Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+        let exit = Effect.exit (task { handled req })
+        match (Exit.is_success exit, Ref.get captured) with
+        | (true, Some resp) -> RouteResponded resp
+        | (false, Some resp) -> RouteFailedWithResponse resp
+        | _ -> RouteNoResponse
+    }
+
+response_text : ServerResponse -> String
+let response_text resp = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
+
+expect_narrow_id_sql : String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_narrow_id_sql column sql_text =
+  expect sql_text
+  |> to.equal
+    "SELECT \"u\".\"id\" AS \"id\" FROM \"users\" AS \"u\" WHERE (\"u\".\"\{column}\" = $1)"
+  expect (String.contains "bio" sql_text) |> to.equal false
+  expect (String.contains "image" sql_text) |> to.equal false
+  expect (String.contains "password_hash" sql_text) |> to.equal false
+  expect (String.contains "IS NULL" sql_text) |> to.equal false
+  expect (String.contains "COALESCE" sql_text) |> to.equal false
+
+suite "Conduit.Server narrow account availability queries (#164)" {
+  test "id_by_username_query and id_by_email_query project only u.id without profile text or catch-all SQL" {
+    expect_narrow_id_sql "username" (Sql.template_text (People.id_by_username_query "alice"))
+    expect_narrow_id_sql "email" (Sql.template_text (People.id_by_email_query "alice@example.com"))
+  }
+
+  test "People.taken executes only narrow ID queries and skips omitted fields" {
+    let queries = Ref.make []
+    let writes = Ref.make 0
+    provide (recording_db queries writes) {
+      expect (People.taken None (Some "alice") (Some "alice@example.com")) |> to.equal []
+      expect (Ref.get writes) |> to.equal 0
+      match Ref.get queries with
+      | [u_sql, e_sql] ->
+        expect_narrow_id_sql "username" u_sql
+        expect_narrow_id_sql "email" e_sql
+      | seen -> Test.check (Test.is_true "expected 2 narrow queries, got \{show seen}" false)
+
+      Ref.set queries []
+      expect (People.taken (Some 10n) (Some "alice") None) |> to.equal []
+      match Ref.get queries with
+      | [u_sql] -> expect_narrow_id_sql "username" u_sql
+      | seen -> Test.check (Test.is_true "expected 1 username query, got \{show seen}" false)
+
+      Ref.set queries []
+      expect (People.taken (Some 10n) None (Some "alice@example.com")) |> to.equal []
+      match Ref.get queries with
+      | [e_sql] -> expect_narrow_id_sql "email" e_sql
+      | seen -> Test.check (Test.is_true "expected 1 email query, got \{show seen}" false)
+
+      Ref.set queries []
+      expect (People.taken (Some 10n) None None) |> to.equal []
+      expect (Ref.get queries) |> to.equal []
+      expect (Ref.get writes) |> to.equal 0
+    }
+  }
+
+  test "People.taken_using covers free, single taken, both taken (same or different accounts), self-exclusion, and omitted fields" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let by_name = fun
+      | "bob" -> Some 20n
+      | "alice" -> Some 10n
+      | _ -> None
+    let by_mail = fun
+      | "bob@example.com" -> Some 20n
+      | "carol@example.com" -> Some 30n
+      | "alice@example.com" -> Some 10n
+      | _ -> None
+    let lookup = make_lookup u_calls e_calls by_name by_mail
+
+    provide no_db_layer {
+      expect (People.taken_using lookup None (Some "free") (Some "free@example.com"))
+        |> to.equal []
+      expect (Ref.get u_calls, Ref.get e_calls) |> to.equal (1, 1)
+
+      expect (People.taken_using lookup None (Some "bob") (Some "free@example.com"))
+        |> to.equal [UsernameTaken]
+      expect (People.taken_using lookup None (Some "free") (Some "carol@example.com"))
+        |> to.equal [EmailTaken]
+      expect (People.taken_using lookup None (Some "bob") (Some "bob@example.com"))
+        |> to.equal [UsernameTaken, EmailTaken]
+      expect (People.taken_using lookup None (Some "bob") (Some "carol@example.com"))
+        |> to.equal [UsernameTaken, EmailTaken]
+
+      expect (People.taken_using lookup (Some 10n) (Some "alice") (Some "alice@example.com"))
+        |> to.equal []
+      expect (People.taken_using lookup (Some 10n) (Some "alice") (Some "carol@example.com"))
+        |> to.equal [EmailTaken]
+      expect (People.taken_using lookup (Some 10n) (Some "bob") (Some "alice@example.com"))
+        |> to.equal [UsernameTaken]
+
+      Ref.set u_calls 0
+      Ref.set e_calls 0
+      expect (People.taken_using lookup (Some 10n) None (Some "carol@example.com"))
+        |> to.equal [EmailTaken]
+      expect (Ref.get u_calls, Ref.get e_calls) |> to.equal (0, 1)
+
+      Ref.set u_calls 0
+      Ref.set e_calls 0
+      expect (People.taken_using lookup (Some 10n) (Some "bob") None) |> to.equal [UsernameTaken]
+      expect (Ref.get u_calls, Ref.get e_calls) |> to.equal (1, 0)
+
+      Ref.set u_calls 0
+      Ref.set e_calls 0
+      expect (People.taken_using lookup (Some 10n) None None) |> to.equal []
+      expect (Ref.get u_calls, Ref.get e_calls) |> to.equal (0, 0)
+    }
+  }
+}
+
+register_request :
+  NewUser -> { headers : Unit; path : Unit; query : Unit; payload : { user : NewUser } }
+let register_request user = { headers = (); path = (); query = (); payload = { user } }
+
+run_register_outcome :
+  Layer r none {Database} ->
+  Layer r none {Crypto.Crypto} ->
+  AvailabilityLookup {State, Async, Database} ->
+  NewUser ->{State, Async, Host.Clock | r}
+  AccountOutcome UserBody
+let run_register_outcome db_layer crypto_layer lookup user =
+  match Secret.from_redacted_string (Redacted.make "conduit-register-test-secret") with
+  | Err _ -> GotDefect "secret construction failed"
+  | Ok key ->
+    let layers = Layer.merge db_layer (Layer.merge (ServerApp.keys key) crypto_layer)
+    provide layers {
+      catch_account_outcome (fun () -> Accounts.register_with lookup (register_request user))
+    }
+
+suite "Conduit.Server unified account conflict mapping (#167)" {
+  test "Accounts.unique and Accounts.written share one exhaustive AccountConflict mapping" {
+    expect (eval_unique []) |> to.equal UniqueOk
+    expect (eval_unique [UsernameTaken])
+      |> to.equal (UniqueConflict [("username", ["has already been taken"])])
+    expect (eval_unique [EmailTaken])
+      |> to.equal (UniqueConflict [("email", ["has already been taken"])])
+    expect (eval_unique [UsernameTaken, EmailTaken])
+      |> to.equal
+        (UniqueConflict [
+          ("username", ["has already been taken"]),
+          ("email", ["has already been taken"]),
+        ])
+    expect (eval_written (Ok 42n)) |> to.equal UniqueOk
+    expect (eval_written (Err UsernameTaken))
+      |> to.equal (UniqueConflict [("username", ["has already been taken"])])
+    expect (eval_written (Err EmailTaken))
+      |> to.equal (UniqueConflict [("email", ["has already been taken"])])
+  }
+
+  test "register preserves 422 precedence and rejects preliminary conflicts without hashing or writing" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let random_calls = Ref.make 0
+    let both_taken = make_lookup u_calls e_calls (fun _ -> Some 20n) (fun _ -> Some 30n)
+
+    let invalid_outcome =
+      run_register_outcome
+        no_db_layer
+        (no_hash_crypto random_calls)
+        both_taken
+        { username = Some " "; email = Some "not-an-email"; password = Some "short" }
+    expect invalid_outcome
+      |> to.equal
+        (GotUnprocessable [
+          ("username", ["can't be blank"]),
+          ("email", ["is invalid"]),
+          ("password", ["is too short (minimum is 8 characters)"]),
+        ])
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (0, 0, 0)
+
+    let conflict_outcome =
+      run_register_outcome
+        no_db_layer
+        (no_hash_crypto random_calls)
+        both_taken
+        { username = Some "bob"; email = Some "carol@example.com"; password = Some "validpass123" }
+    expect conflict_outcome
+      |> to.equal
+        (GotConflict [
+          ("username", ["has already been taken"]),
+          ("email", ["has already been taken"]),
+        ])
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (1, 1, 0)
+  }
+
+  test "register maps concurrent insert 23505 to 409 and keeps unknown DB failures as defects" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let free_lookup = make_lookup u_calls e_calls (fun _ -> None) (fun _ -> None)
+    let valid_user = {
+      username = Some "raceuser"
+      email = Some "race@example.com"
+      password = Some "validpass123"
+    }
+
+    let u_reads = Ref.make 0
+    let u_writes = Ref.make 0
+    let u_conflict_db =
+      counting_failing_db u_reads u_writes (db_err "23505" "dup" (Some "users_username_key"))
+    expect (run_register_outcome u_conflict_db Crypto.system free_lookup valid_user)
+      |> to.equal (GotConflict [("username", ["has already been taken"])])
+    expect (Ref.get u_reads) |> to.equal 1
+
+    let e_reads = Ref.make 0
+    let e_writes = Ref.make 0
+    let e_conflict_db =
+      counting_failing_db e_reads e_writes (db_err "23505" "dup" (Some "users_email_key"))
+    expect (run_register_outcome e_conflict_db Crypto.system free_lookup valid_user)
+      |> to.equal (GotConflict [("email", ["has already been taken"])])
+    expect (Ref.get e_reads) |> to.equal 1
+
+    let x_reads = Ref.make 0
+    let x_writes = Ref.make 0
+    let unknown_db =
+      counting_failing_db x_reads x_writes (db_err "23505" "secret-sql-marker" (Some "users_other_key"))
+    match run_register_outcome unknown_db Crypto.system free_lookup valid_user with
+    | GotDefect msg ->
+      expect (String.contains "secret-sql-marker" msg) |> to.equal false
+      expect (String.contains "users_other_key" msg) |> to.equal false
+    | other -> Test.check (Test.is_true "expected GotDefect, got \{show other}" false)
+  }
+}
+
+login_url : String
+let login_url = "http://127.0.0.1:8037/api/users/login"
+
+user_url : String
+let user_url = "http://127.0.0.1:8037/api/user"
+
+host_header : List (String, String)
+let host_header = [("host", "127.0.0.1:8037")]
+
+expect_response_status_and_body : Int -> String -> RouteOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_response_status_and_body expected_status expected_body outcome =
+  match outcome with
+  | RouteResponded resp ->
+    expect (Http.ServerResponse.status resp) |> to.equal expected_status
+    expect (response_text resp) |> to.equal expected_body
+  | other ->
+    Test.check
+      (Test.is_true "expected RouteResponded \{show expected_status}, got \{show other}" false)
+
+suite "Conduit.Server login validation order and refusal handling (#169, #172)" {
+  test "login validates blank password before account lookup (0 reads -> 422), while complete input reads once and fails generically (500, not 401)" {
+    let reads = Ref.make 0
+    let writes = Ref.make 0
+    let outage_db =
+      counting_failing_db reads writes (db_err "08006" "db-outage-marker-172" None)
+
+    let blank_req =
+      make_json_request
+        Http.Method.POST
+        login_url
+        host_header
+        "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"   \"}}"
+    expect_response_status_and_body
+      422
+      "{\"errors\":{\"password\":[\"can't be blank\"]}}"
+      (run_route outage_db blank_req)
+    expect (Ref.get reads, Ref.get writes) |> to.equal (0, 0)
+
+    let empty_req =
+      make_json_request
+        Http.Method.POST
+        login_url
+        host_header
+        "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"\"}}"
+    expect_response_status_and_body
+      422
+      "{\"errors\":{\"password\":[\"can't be blank\"]}}"
+      (run_route outage_db empty_req)
+    expect (Ref.get reads, Ref.get writes) |> to.equal (0, 0)
+
+    let complete_req =
+      make_json_request
+        Http.Method.POST
+        login_url
+        host_header
+        "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"secret-login-pw-172\"}}"
+    match run_route outage_db complete_req with
+    | RouteFailedWithResponse resp ->
+      let body = response_text resp
+      expect (Http.ServerResponse.status resp) |> to.equal 500
+      expect (Ref.get reads, Ref.get writes) |> to.equal (1, 0)
+      expect (String.contains "credentials" body) |> to.equal false
+      expect (String.contains "alice@example.com" body) |> to.equal false
+      expect (String.contains "secret-login-pw-172" body) |> to.equal false
+      expect (String.contains "db-outage-marker-172" body) |> to.equal false
+    | RouteResponded resp ->
+      let body = response_text resp
+      expect (Http.ServerResponse.status resp) |> to.equal 500
+      expect (Ref.get reads, Ref.get writes) |> to.equal (1, 0)
+      expect (String.contains "credentials" body) |> to.equal false
+      expect (String.contains "alice@example.com" body) |> to.equal false
+      expect (String.contains "secret-login-pw-172" body) |> to.equal false
+      expect (String.contains "db-outage-marker-172" body) |> to.equal false
+    | RouteNoResponse ->
+      Test.check (Test.is_true "expected 500 response on database outage during login" false)
+  }
+
+  test "login returns byte-identical 401 refusal on missing account and keeps verifier errors distinct from refusals (#169)" {
+    let reads = Ref.make 0
+    let writes = Ref.make 0
+    let req =
+      make_json_request
+        Http.Method.POST
+        login_url
+        host_header
+        "{\"user\":{\"email\":\"missing@example.com\",\"password\":\"some-password-169\"}}"
+    expect_response_status_and_body
+      401
+      "{\"errors\":{\"credentials\":[\"invalid\"]}}"
+      (run_route (counting_stub_db reads writes) req)
+    expect (Ref.get reads, Ref.get writes) |> to.equal (1, 0)
+
+    let crypto_outcome =
+      Effect.catch_defect
+        Err
+        (task {
+          ignore
+            (Effect.or_die
+              (Password.verify_password_login
+                "some-password-169"
+                (Some (alice_account, "not-a-valid-pbkdf2-hash"))))
+          Ok ()
+        })
+    match crypto_outcome with
+    | Err _ -> expect true |> to.be_true
+    | Ok () -> Test.check (Test.is_true "expected defect on malformed stored hash" false)
+  }
+}
+
+run_update_outcome :
+  Layer r none {Database} ->
+  Layer r none {Crypto.Crypto} ->
+  AvailabilityLookup {State, Async, Database} ->
+  UpdateUser ->{State, Async, Host.Clock | r}
+  AccountOutcome UserBody
+let run_update_outcome db_layer crypto_layer lookup input =
+  let layers = Layer.merge db_layer crypto_layer
+  provide layers {
+    catch_account_outcome (fun () ->
+      Accounts.apply_user_update_with lookup alice_account (Redacted.make "tok-178") input
+    )
+  }
+
+suite "Conduit.Server skip empty profile write (#178)" {
+  test "wholly omitted change skips availability lookups, hashing, and People.save while returning the current user" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let random_calls = Ref.make 0
+    let lookup = make_lookup u_calls e_calls (fun _ -> Some 99n) (fun _ -> Some 99n)
+
+    let outcome =
+      run_update_outcome no_db_layer (no_hash_crypto random_calls) lookup empty_update
+    expect outcome
+      |> to.equal
+        (GotOk {
+          user = {
+            email = "alice@example.com"
+            token = "tok-178"
+            username = "alice"
+            bio = Some "Existing bio"
+            image = Some "https://example.com/alice.png"
+          }
+        })
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (0, 0, 0)
+  }
+
+  test "PUT /api/user without Authorization yields 401 with zero reads/writes, and valid JWT performs one identity lookup with zero writes" {
+    let reads = Ref.make 0
+    let writes = Ref.make 0
+    let unauth_req =
+      make_json_request Http.Method.PUT user_url host_header "{\"user\":{}}"
+    expect_response_status_and_body
+      401
+      "{\"errors\":{\"token\":[\"is missing\"]}}"
+      (run_route (counting_stub_db reads writes) unauth_req)
+    expect (Ref.get reads, Ref.get writes) |> to.equal (0, 0)
+
+    match Secret.from_redacted_string (Redacted.make "conduit-accounts-test-secret") with
+    | Err _ -> Test.check (Test.is_true "expected valid signing key" false)
+    | Ok key ->
+      let token = provide (Layer.merge (ServerApp.keys key) Crypto.system) { AuthSession.issue alice_account }
+      let auth_headers = [("host", "127.0.0.1:8037"), ("authorization", "Token \{token}")]
+      let auth_req = make_json_request Http.Method.PUT user_url auth_headers "{\"user\":{}}"
+      expect_response_status_and_body
+        401
+        "{\"errors\":{\"token\":[\"is invalid\"]}}"
+        (run_route (counting_stub_db reads writes) auth_req)
+      expect (Ref.get reads, Ref.get writes) |> to.equal (1, 0)
+  }
+
+  test "explicit null on required fields yields 422 with zero lookups or writes" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let random_calls = Ref.make 0
+    let lookup = make_lookup u_calls e_calls (fun _ -> Some 99n) (fun _ -> Some 99n)
+
+    expect
+      (run_update_outcome
+        no_db_layer
+        (no_hash_crypto random_calls)
+        lookup
+        { ...empty_update; username = Some None })
+      |> to.equal (GotUnprocessable [("username", ["can't be blank"])])
+
+    expect
+      (run_update_outcome
+        no_db_layer
+        (no_hash_crypto random_calls)
+        lookup
+        { ...empty_update; email = Some None })
+      |> to.equal (GotUnprocessable [("email", ["can't be blank"])])
+
+    expect
+      (run_update_outcome
+        no_db_layer
+        (no_hash_crypto random_calls)
+        lookup
+        { ...empty_update; password = Some None })
+      |> to.equal (GotUnprocessable [("password", ["can't be blank"])])
+
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (0, 0, 0)
+  }
+
+  test "explicit bio/image clears and unchanged same-value fields still persist via People.save" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let random_calls = Ref.make 0
+    let self_lookup = make_lookup u_calls e_calls (fun _ -> Some alice_account.id) (fun _ -> Some alice_account.id)
+
+    let clear_reads = Ref.make 0
+    let clear_writes = Ref.make 0
+    expect
+      (run_update_outcome
+        (counting_stub_db clear_reads clear_writes)
+        (no_hash_crypto random_calls)
+        self_lookup
+        { ...empty_update; bio = Some None; image = Some (Some "   ") })
+      |> to.equal
+        (GotOk {
+          user = {
+            email = "alice@example.com"
+            token = "tok-178"
+            username = "alice"
+            bio = None
+            image = None
+          }
+        })
+    expect (Ref.get clear_reads, Ref.get clear_writes) |> to.equal (0, 1)
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (0, 0, 0)
+
+    let same_reads = Ref.make 0
+    let same_writes = Ref.make 0
+    expect
+      (run_update_outcome
+        (counting_stub_db same_reads same_writes)
+        (no_hash_crypto random_calls)
+        self_lookup
+        { ...empty_update; username = Some (Some "alice") })
+      |> to.equal
+        (GotOk {
+          user = {
+            email = "alice@example.com"
+            token = "tok-178"
+            username = "alice"
+            bio = Some "Existing bio"
+            image = Some "https://example.com/alice.png"
+          }
+        })
+    expect (Ref.get same_reads, Ref.get same_writes) |> to.equal (0, 1)
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (1, 0, 0)
+  }
+
+  test "profile update preserves preliminary conflicts without hashing, concurrent write conflicts, and non-conflict defects" {
+    let u_calls = Ref.make 0
+    let e_calls = Ref.make 0
+    let random_calls = Ref.make 0
+    let other_lookup = make_lookup u_calls e_calls (fun _ -> Some 20n) (fun _ -> Some 30n)
+
+    expect
+      (run_update_outcome
+        no_db_layer
+        (no_hash_crypto random_calls)
+        other_lookup
+        {
+          ...empty_update
+          username = Some (Some "bob")
+          email = Some (Some "carol@example.com")
+          password = Some (Some "newvalidpass123")
+        })
+      |> to.equal
+        (GotConflict [
+          ("username", ["has already been taken"]),
+          ("email", ["has already been taken"]),
+        ])
+    expect (Ref.get u_calls, Ref.get e_calls, Ref.get random_calls) |> to.equal (1, 1, 0)
+
+    let free_lookup = make_lookup u_calls e_calls (fun _ -> None) (fun _ -> None)
+    let race_reads = Ref.make 0
+    let race_writes = Ref.make 0
+    let race_db =
+      counting_write_failing_db race_reads race_writes (db_err "23505" "dup" (Some "users_email_key"))
+    expect
+      (run_update_outcome
+        race_db
+        (no_hash_crypto random_calls)
+        free_lookup
+        { ...empty_update; email = Some (Some "race@example.com") })
+      |> to.equal (GotConflict [("email", ["has already been taken"])])
+    expect (Ref.get race_writes) |> to.equal 1
+
+    let err_reads = Ref.make 0
+    let err_writes = Ref.make 0
+    let unknown_db =
+      counting_write_failing_db err_reads err_writes (db_err "23514" "secret-save-err" (Some "users_email_key"))
+    match
+      run_update_outcome
+        unknown_db
+        (no_hash_crypto random_calls)
+        free_lookup
+        { ...empty_update; bio = Some (Some "new bio") }
+    with
+    | GotDefect msg -> expect (String.contains "secret-save-err" msg) |> to.equal false
+    | other -> Test.check (Test.is_true "expected GotDefect on save error, got \{show other}" false)
+  }
+}
