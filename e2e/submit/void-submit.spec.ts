@@ -76,6 +76,22 @@ async function openArticle(page: Page, slug: string): Promise<void> {
   await expect(page.locator('textarea[placeholder="Write a comment..."]')).toBeVisible();
 }
 
+async function openAllowEditHarness(
+  page: Page,
+  slug: string,
+  user: CreatedUser,
+): Promise<void> {
+  await page.goto(`${HARNESS_URL}/submit-harness.html?slug=${slug}&user=${user.username}`, {
+    waitUntil: "load",
+  });
+  await page.evaluate((tok) => {
+    window.localStorage.setItem("jwtToken", tok);
+  }, user.token);
+  await page.reload({ waitUntil: "load" });
+  await expect(page.locator('textarea[name="comment"]')).toBeVisible();
+  await expect(page.locator(".void-comments-loading")).toHaveCount(0);
+}
+
 test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
   test("T01: blank and whitespace drafts show Body error without POST; direct server POST returns 422", async ({
     page,
@@ -433,17 +449,23 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
       "data-void-status",
       "awaiting-user-decision",
     );
-    await expect(page.locator('button:has-text("Keep editing draft")')).toBeVisible();
-    await expect(page.locator('button:has-text("Discard draft (already saved)")')).toBeVisible();
+    await expect(page.locator('.comment-form [role="status"]')).toContainText(
+      "Confirming the submitted version clears only unchanged input (newer edits stay)",
+    );
+    const keepBtn = page.getByRole("button", { name: "Keep editing draft" });
+    const confirmBtn = page.getByRole("button", { name: "Confirm submitted version saved" });
+    await expect(keepBtn).toBeVisible();
+    await expect(confirmBtn).toBeVisible();
     expect(postCount).toBe(1);
 
     // Explicit choice #1: Keep editing draft.
-    await page.click('button:has-text("Keep editing draft")');
+    await keepBtn.click();
     await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
     await expect(textarea).toHaveValue("Uncertain network draft");
     await expect(textarea).toBeEnabled();
+    expect(postCount).toBe(1);
 
-    // Now test 500 -> UncertainOutcome -> GET succeeds -> explicit choice #2: Discard draft.
+    // Now test 500 -> UncertainOutcome -> GET succeeds -> explicit choice #2: Confirm submitted version saved.
     mode = "500";
     await page.click('button:has-text("Post Comment")');
     await expect(page.locator(".comment-form")).toHaveAttribute(
@@ -452,10 +474,370 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
     );
     expect(postCount).toBe(2);
 
-    await page.click('button:has-text("Discard draft (already saved)")');
+    await confirmBtn.click();
     await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
     await expect(textarea).toHaveValue("");
     expect(postCount).toBe(2);
+  });
+
+  test("#157: AllowEditDuringSubmit awaiting-decision copy and actions preserve newer edits and clear only unchanged input without extra writes", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t157");
+    const slug = await createArticleApi(request, user.token, "Issue 157 Confirmation Wording");
+
+    await openAllowEditHarness(page, slug, user);
+
+    let postCount = 0;
+    let postSeen = deferred<void>();
+    let releasePost = deferred<void>();
+
+    await page.route(`**/api/articles/${slug}/comments`, async (route) => {
+      if (route.request().method() === "POST") {
+        postCount += 1;
+        postSeen.resolve();
+        await releasePost.promise;
+        await route.fulfill({ status: 500, contentType: "application/json", body: "" });
+        return;
+      }
+      await route.continue();
+    });
+
+    const textarea = page.locator('textarea[name="comment"]');
+    const submitBtn = page.getByRole("button", { name: "Post Comment" });
+    const statusBanner = page.locator('.comment-form [role="status"]');
+    const keepBtn = page.getByRole("button", { name: "Keep editing draft" });
+    const confirmBtn = page.getByRole("button", { name: "Confirm submitted version saved" });
+
+    // Case 1 (with newer edit): send "one", edit to "two", UncertainOutcome + reload -> Confirm keeps "two".
+    await textarea.fill("one");
+    await submitBtn.click();
+    await postSeen.promise;
+    await textarea.fill("two");
+    releasePost.resolve();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "awaiting-user-decision",
+    );
+    await expect(statusBanner).toContainText(
+      "Confirming the submitted version clears only unchanged input (newer edits stay)",
+    );
+    await expect(keepBtn).toBeVisible();
+    await expect(confirmBtn).toBeVisible();
+    expect(postCount).toBe(1);
+
+    await confirmBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue("two");
+    await expect(textarea).toBeEnabled();
+    expect(postCount).toBe(1);
+
+    // Case 2 (with newer edit): send "two", edit to "three", UncertainOutcome + reload -> Keep preserves "three".
+    postSeen = deferred<void>();
+    releasePost = deferred<void>();
+    await submitBtn.click();
+    await postSeen.promise;
+    await textarea.fill("three");
+    releasePost.resolve();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "awaiting-user-decision",
+    );
+    expect(postCount).toBe(2);
+
+    await keepBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue("three");
+    await expect(textarea).toBeEnabled();
+    expect(postCount).toBe(2);
+
+    // Case 3 (without newer edit): Keep preserves "three"; Confirm clears unchanged "three" to "".
+    postSeen = deferred<void>();
+    releasePost = deferred<void>();
+    await submitBtn.click();
+    await postSeen.promise;
+    releasePost.resolve();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "awaiting-user-decision",
+    );
+    expect(postCount).toBe(3);
+
+    await keepBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue("three");
+    expect(postCount).toBe(3);
+
+    postSeen = deferred<void>();
+    releasePost = deferred<void>();
+    await submitBtn.click();
+    await postSeen.promise;
+    releasePost.resolve();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "awaiting-user-decision",
+    );
+    expect(postCount).toBe(4);
+
+    await confirmBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue("");
+    expect(postCount).toBe(4);
+  });
+
+  test("#160 & #162: AllowEditDuringSubmit preserves mid-string caret and focus across render, exposes no private DOM attributes, and handles >64-edit bursts", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t160caret");
+    const slug = await createArticleApi(request, user.token, "Issue 160 Caret Preservation");
+
+    await openAllowEditHarness(page, slug, user);
+
+    const textarea = page.locator('textarea[name="comment"]');
+    const submitBtn = page.getByRole("button", { name: "Post Comment" });
+
+    // #162: private SyncTextarea props must never leak onto the live DOM textarea.
+    const attrNames = await textarea.evaluate((el) => el.getAttributeNames());
+    expect(attrNames).not.toContain("_voidQueueLimit");
+    expect(attrNames).not.toContain("_voidNormalize");
+    expect(attrNames).not.toContain("oncompositionstart");
+    expect(attrNames).not.toContain("oncompositionend");
+
+    let postCall = 0;
+    const post1Seen = deferred<void>();
+    const releasePost1 = deferred<void>();
+    const post2Seen = deferred<void>();
+    const releasePost2 = deferred<void>();
+
+    await page.route(`**/api/articles/${slug}/comments`, async (route) => {
+      if (route.request().method() === "POST") {
+        postCall += 1;
+        if (postCall === 1) {
+          post1Seen.resolve();
+          await releasePost1.promise;
+        } else if (postCall === 2) {
+          post2Seen.resolve();
+          await releasePost2.promise;
+        }
+      }
+      await route.continue();
+    });
+
+    // Submit "abcdef", gate completion, insert "X" after "abc" without unrelated blur.
+    await textarea.fill("abcdef");
+    await submitBtn.click();
+    await post1Seen.promise;
+
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "submitting");
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-locked", "false");
+    await expect(textarea).toBeEnabled();
+    await expect(submitBtn).toBeDisabled();
+
+    await textarea.focus();
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      el.setSelectionRange(3, 3);
+    });
+    await page.keyboard.type("X");
+
+    // Wait one animation frame for React layout commit of the mid-flight edit before releasing POST.
+    await page.evaluate(
+      () => new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve())),
+    );
+    const duringSubmit = await textarea.evaluate((el: HTMLTextAreaElement) => ({
+      focused: document.activeElement === el,
+      value: el.value,
+      selectionStart: el.selectionStart,
+      selectionEnd: el.selectionEnd,
+    }));
+    expect(duringSubmit).toEqual({
+      focused: true,
+      value: "abcXdef",
+      selectionStart: 4,
+      selectionEnd: 4,
+    });
+
+    // Deliver 201 success -> triggers re-render back to idle; caret must remain collapsed at 4 (not end 7).
+    releasePost1.resolve();
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("abcdef")'),
+    ).toBeVisible();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+
+    const afterSuccess = await textarea.evaluate((el: HTMLTextAreaElement) => ({
+      focused: document.activeElement === el,
+      value: el.value,
+      selectionStart: el.selectionStart,
+      selectionEnd: el.selectionEnd,
+    }));
+    expect(afterSuccess).toEqual({
+      focused: true,
+      value: "abcXdef",
+      selectionStart: 4,
+      selectionEnd: 4,
+    });
+
+    // #162 queue boundary (> input_queue_limit = 64): type 65 characters mid-flight without losing edits.
+    await submitBtn.click();
+    await post2Seen.promise;
+    await textarea.focus();
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+    const burst = "z".repeat(65);
+    await page.keyboard.type(burst);
+    releasePost2.resolve();
+
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("abcXdef")'),
+    ).toBeVisible();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue(`abcXdef${burst}`);
+    const burstFocus = await textarea.evaluate((el: HTMLTextAreaElement) => ({
+      focused: document.activeElement === el,
+      selectionStart: el.selectionStart,
+      selectionEnd: el.selectionEnd,
+    }));
+    expect(burstFocus).toEqual({
+      focused: true,
+      selectionStart: 72,
+      selectionEnd: 72,
+    });
+  });
+
+  // Browser-specific IME note (#160): headless Chromium has no OS-level IME candidate window,
+  // so part 1 drives native Blink composition via CDP `Input.imeSetComposition` / `Input.insertText`
+  // (which emits real `compositionstart`/`compositionupdate`/`input`/`compositionend`).
+  // Because Chromium fires `input` alongside `imeSetComposition` (advancing `draft_revision` before
+  // POST settles), part 2 additionally dispatches DOM `CompositionEvent`s before an external
+  // `ClearIfUnchanged` reset to prove `SyncTextarea` defers DOM replacement while composing and
+  // flushes the deferred sync only after `compositionend`.
+  test("#160 & #162: IME composition avoids premature replacement across renders and commits text after compositionend", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t160ime");
+    const slug = await createArticleApi(request, user.token, "Issue 160 IME Composition");
+
+    await openAllowEditHarness(page, slug, user);
+
+    const textarea = page.locator('textarea[name="comment"]');
+    const submitBtn = page.getByRole("button", { name: "Post Comment" });
+
+    let postCall = 0;
+    const post1Seen = deferred<void>();
+    const releasePost1 = deferred<void>();
+    const post2Seen = deferred<void>();
+    const releasePost2 = deferred<void>();
+
+    await page.route(`**/api/articles/${slug}/comments`, async (route) => {
+      if (route.request().method() === "POST") {
+        postCall += 1;
+        if (postCall === 1) {
+          post1Seen.resolve();
+          await releasePost1.promise;
+        } else if (postCall === 2) {
+          post2Seen.resolve();
+          await releasePost2.promise;
+        }
+      }
+      await route.continue();
+    });
+
+    // Track native composition events on the live textarea without interfering with React handlers.
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      const log: string[] = [];
+      (window as unknown as { __imeLog: string[] }).__imeLog = log;
+      el.addEventListener("compositionstart", () => log.push("start"));
+      el.addEventListener("compositionupdate", (e) => log.push(`update:${e.data}`));
+      el.addEventListener("compositionend", (e) => log.push(`end:${e.data}`));
+    });
+
+    // Part 1: Native Blink IME composition via CDP across an in-flight POST completion render.
+    await textarea.fill("seed ");
+    await submitBtn.click();
+    await post1Seen.promise;
+
+    await textarea.focus();
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.imeSetComposition", {
+      text: "にほ",
+      selectionStart: 2,
+      selectionEnd: 2,
+    });
+    await expect(textarea).toHaveValue("seed にほ");
+
+    // Deliver POST #1 success while composition is active -> forces React re-render back to idle.
+    releasePost1.resolve();
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("seed ")'),
+    ).toBeVisible();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+
+    // Preedit text and focus must survive the render without premature replacement.
+    const midComposition = await textarea.evaluate((el: HTMLTextAreaElement) => ({
+      focused: document.activeElement === el,
+      value: el.value,
+      log: (window as unknown as { __imeLog: string[] }).__imeLog.slice(),
+    }));
+    expect(midComposition.focused).toBe(true);
+    expect(midComposition.value).toBe("seed にほ");
+    expect(midComposition.log).toContain("start");
+    expect(midComposition.log).toContain("update:にほ");
+    expect(midComposition.log.some((entry) => entry.startsWith("end:"))).toBe(false);
+
+    // Update and commit IME text via CDP `Input.insertText`, firing `compositionend`.
+    await cdp.send("Input.imeSetComposition", {
+      text: "日本",
+      selectionStart: 2,
+      selectionEnd: 2,
+    });
+    await cdp.send("Input.insertText", { text: "日本" });
+
+    const afterCommit = await textarea.evaluate((el: HTMLTextAreaElement) => ({
+      focused: document.activeElement === el,
+      value: el.value,
+      log: (window as unknown as { __imeLog: string[] }).__imeLog.slice(),
+    }));
+    expect(afterCommit.focused).toBe(true);
+    expect(afterCommit.value).toBe("seed 日本");
+    expect(afterCommit.log).toContain("end:日本");
+
+    // Part 2: External `ClearIfUnchanged` reset arriving mid-composition is deferred until `compositionend`.
+    await submitBtn.click();
+    await post2Seen.promise;
+
+    await textarea.focus();
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+      el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "仮" }));
+    });
+
+    // POST #2 succeeds with unchanged draft -> `ClearIfUnchanged` sets prop `value` to "".
+    releasePost2.resolve();
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("seed 日本")'),
+    ).toBeVisible();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+
+    // While composing, SyncTextarea must NOT prematurely overwrite the live DOM value.
+    await expect(textarea).toHaveValue("seed 日本");
+
+    // Ending composition flushes the deferred external reset cleanly.
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "" }));
+    });
+    await expect(textarea).toHaveValue("");
+    await cdp.detach();
   });
 
   test("T08: CommittedWithoutPayload (201 with empty body) refreshes via GET without second POST and clears draft", async ({
