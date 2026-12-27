@@ -1,7 +1,9 @@
 """Offline examples for the Q6 review budget. No model or account access."""
 
+import io
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -11,12 +13,19 @@ from sych_budget import (
     BASE,
     DEEPSEEK,
     GLM,
+    MAX_METER_AGE_SECONDS,
+    MAX_WINDOW_USED_PERCENT,
     MILLION,
+    MONTHLY_CEILING_MICRO_USD,
+    TYPICAL_MONTHLY_RUNS,
+    WINDOW_RESERVE_PERCENT,
+    WINDOW_SHARE_PERCENTS,
     Guard,
     Meter,
     TenantUse,
     candidate,
     cost,
+    estimates,
     multiplier,
 )
 
@@ -63,6 +72,21 @@ class CostTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             candidate(120)
+
+    def test_estimates_clarifies_pilot_and_shares_typical_runs(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            estimates()
+        lines = buf.getvalue().splitlines()
+        self.assertIn("pilot-once is a single 20-run batch", lines[1])
+        self.assertIn("USD/scenario", lines[2])
+        self.assertNotIn("USD/month", lines[2])
+        rows = [line.split() for line in lines[3:]]
+        runs_by_scenario = {row[0]: int(row[2]) for row in rows}
+        self.assertEqual(runs_by_scenario["typical"], TYPICAL_MONTHLY_RUNS)
+        self.assertEqual(runs_by_scenario["pilot-once"], 20)
+        for size in (24, 48, 96):
+            self.assertEqual(runs_by_scenario[f"nominal-{size}k"], TYPICAL_MONTHLY_RUNS)
 
 
 class GuardTests(unittest.TestCase):
@@ -128,13 +152,28 @@ class GuardTests(unittest.TestCase):
         fresh = replace(crossed, observed=20_001)
         self.assertTrue(self.guard.reserve("b", TenantUse(1), fresh, 20_001))
 
+    def test_guard_threshold_constants_match_policy(self):
+        self.assertEqual(MAX_METER_AGE_SECONDS, 60)
+        self.assertEqual(WINDOW_RESERVE_PERCENT, 10)
+        self.assertEqual(MAX_WINDOW_USED_PERCENT, 90)
+        self.assertEqual(MONTHLY_CEILING_MICRO_USD, 200 * MILLION)
+        self.assertEqual(WINDOW_SHARE_PERCENTS, (20, 50, 100))
+        self.assertEqual(TYPICAL_MONTHLY_RUNS, 244)
+
     def test_missing_stale_or_exhausted_meter(self):
         for meter in [
             None,
-            replace(FRESH, observed=NOW - 61),
+            replace(FRESH, observed=NOW - MAX_METER_AGE_SECONDS - 1),
             replace(FRESH, observed=NOW + 1),
             replace(FRESH, ends=(NOW, 30_000, 40_000)),
-            *(replace(FRESH, used=u) for u in [(90, 0, 0), (0, 90, 0), (0, 0, 90)]),
+            *(
+                replace(FRESH, used=u)
+                for u in [
+                    (MAX_WINDOW_USED_PERCENT, 0, 0),
+                    (0, MAX_WINDOW_USED_PERCENT, 0),
+                    (0, 0, MAX_WINDOW_USED_PERCENT),
+                ]
+            ),
         ]:
             self.assertFalse(self.guard.reserve("a", TenantUse(1), meter, NOW))
 

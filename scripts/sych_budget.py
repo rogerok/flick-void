@@ -14,6 +14,12 @@ MILLION = 1_000_000
 BASE = Path(__file__).with_name("sych-ci.yaml")
 BASE_SHA = "db98af6de77a8aa9fb33c5fd571537cb9eb5397f892bb5e89f2ff1ac36d79bd4"
 OUTPUT_K = (24, 48, 96)
+MAX_METER_AGE_SECONDS = 60
+WINDOW_RESERVE_PERCENT = 10
+MAX_WINDOW_USED_PERCENT = 100 - WINDOW_RESERVE_PERCENT
+MONTHLY_CEILING_MICRO_USD = 200 * MILLION
+WINDOW_SHARE_PERCENTS = (20, 50, 100)
+TYPICAL_MONTHLY_RUNS = ceil(65 * 30 / 8)
 
 
 @dataclass(frozen=True)
@@ -127,7 +133,10 @@ class Guard:
         with self._lock:
             if key in self._entries or not amount.total or meter is None:
                 return False
-            if not 0 <= now - meter.observed <= 60 or min(meter.ends) <= now:
+            if (
+                not 0 <= now - meter.observed <= MAX_METER_AGE_SECONDS
+                or min(meter.ends) <= now
+            ):
                 return False
             if any(not 0 <= percent <= 100 for percent in meter.used):
                 return False
@@ -143,10 +152,12 @@ class Guard:
                 if any(meter.observed < end <= now for end in e.ends):
                     return False
             month = sum(e.counted.total for e in entries if e.ends[2] > now)
-            if month + amount.total > 200 * MILLION:
+            if month + amount.total > MONTHLY_CEILING_MICRO_USD:
                 return False
-            for i, size in enumerate((20, 50, 100)):
-                available = Fraction(size * (90 - meter.used[i]), 10_000)
+            for i, size in enumerate(WINDOW_SHARE_PERCENTS):
+                available = Fraction(
+                    size * (MAX_WINDOW_USED_PERCENT - meter.used[i]), 10_000
+                )
                 requested = amount.share(meter.plus)
                 for e in entries:
                     if e.ends[i] > now:
@@ -179,15 +190,21 @@ class Guard:
 def estimates() -> None:
     print("Planning only. Q8 live allowance: $0. No enforced output cap on this route.")
     print(
-        "scenario model runs input cached output reasoning factor USD/run USD/month Go-month%"
+        "Monthly scenarios are 30-day projections; pilot-once is a single 20-run batch."
+    )
+    print(
+        "scenario model runs input cached output reasoning factor USD/run USD/scenario Go-month%"
     )
     # Independent nearest-rank percentiles. Trials/retries add full runs.
     scenarios = [
         ("low", 60, 124_490, 48_715, 43_704, 50),
-        ("typical", ceil(65 * 30 / 8), 201_870, 105_914, 98_731, 0),
+        ("typical", TYPICAL_MONTHLY_RUNS, 201_870, 105_914, 98_731, 0),
         ("burst", 630, 666_527, 233_305, 210_944, 0),
-        ("pilot", 20, 201_870, 105_914, 98_731, 0),
-        *((f"nominal-{k}k", 244, 2_000_000, k * 1000, 0, 0) for k in OUTPUT_K),
+        ("pilot-once", 20, 201_870, 105_914, 98_731, 0),
+        *(
+            (f"nominal-{k}k", TYPICAL_MONTHLY_RUNS, 2_000_000, k * 1000, 0, 0)
+            for k in OUTPUT_K
+        ),
     ]
     weekday = datetime(2026, 12, 21, 2, tzinfo=UTC)
     for label, runs, inputs, outputs, reasoning, cache_pct in scenarios:
