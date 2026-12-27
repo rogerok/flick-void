@@ -21,6 +21,8 @@ def check_paths(root, rules):
         "examples/conduit/server/test/ServerTest.fl": {11},
         "examples/conduit/server/src/Server.test.fl": app | {11},
         "scripts/check-compile-fail.py": {11},
+        "scripts/test_sych_eval.py": {11},
+        "e2e/api/account_conflicts_test.py": {11},
         "e2e/submit/void-submit.spec.ts": {11},
         "tests/compile-fail/bad/src/Bad.fl": set(),
         "tests/sych-eval/pairs.toml": set(),
@@ -51,7 +53,7 @@ def check(tmp, arm):
     ref, tree = ev.candidate_policy(repo, env, arm)
     (repo / "scripts").mkdir()
     config = "scripts/sych-ci.yaml"
-    (repo / config).write_bytes(ev.git(ev.ROOT, "show", f"{ev.BASE}:{config}", env=env))
+    (repo / config).write_bytes((tmp / "config.yaml").read_bytes())
 
     def validate():
         raw = subprocess.check_output(
@@ -65,10 +67,15 @@ def check(tmp, arm):
     ev.git(repo, "restore", f"--source={ref}", "--worktree", ".sych", env=env)
     current = validate()
     require(current["config"] == base["config"], "fixture or review policy drift")
-    require(current["rules"][:7] == base["rules"], "baseline rules changed")
+    base_count = len(base["rules"])
+    require(current["rules"][:base_count] == base["rules"], "baseline rules changed")
     require(base["contracts"].items() <= current["contracts"].items(), "contract drift")
-    added = current["rules"][7:]
+    added = current["rules"][base_count:]
     numbers = range(8, 11 if arm == "q3" else 16)
+    require(
+        len(added) == len(numbers),
+        f"expected {len(numbers)} candidate rules, got {len(added)}",
+    )
     for number, rule in zip(numbers, added, strict=True):
         name = f"VOID-{number:02}"
         required = number <= 10

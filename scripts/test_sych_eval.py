@@ -212,6 +212,58 @@ class ScoringTests(unittest.TestCase):
                 wrong, ev.SOURCE_REF, heads[0], {}, ev.CONFIG, candidate["policy_ref"]
             )
 
+    def test_candidate_policy_restores_worktree_and_verify_uses_policy_ref(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tmp = Path(scratch)
+            env = ev.scratch_env(tmp)
+            ev.snapshot(tmp, env)
+            repo = tmp / "repo"
+            policy_ref, _ = ev.candidate_policy(repo, env, "q3")
+            status = ev.git(repo, "status", "--porcelain", "-uall", env=env).decode()
+            self.assertEqual(status, "")
+            contracts = sorted(p.name for p in (repo / ".sych/contracts").iterdir())
+            self.assertEqual(contracts, ["void-invariants.md"])
+
+        verify_calls = []
+
+        def fake_verify(sych, work, env, base, head, target, config, ref):
+            verify_calls.append((base, head, ref))
+            return {"coverage": "PARTIAL", "gaps": ["unknown"], "findings": []}
+
+        output = io.StringIO()
+        with (
+            patch.object(ev, "load_cases", return_value=[ev.load_cases()[0]]),
+            patch.object(ev.shutil, "which", return_value=str(Path(__file__))),
+            patch.object(ev, "verify", side_effect=fake_verify),
+            redirect_stdout(output),
+        ):
+            ev.run("development", None, "q3")
+        header = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(len(verify_calls), 2)
+        for base, _, ref in verify_calls:
+            self.assertEqual(base, header["base"])
+            self.assertEqual(ref, header["policy_ref"])
+            self.assertNotEqual(ref, base)
+
+        stub = {"coverage": "PARTIAL", "gaps": ["unknown"], "findings": []}
+        with (
+            patch.object(ev.subprocess, "check_output", return_value=b"{}") as run_cmd,
+            patch.object(ev, "checked_review", return_value=stub) as checked,
+        ):
+            ev.verify(
+                "sych",
+                Path("work"),
+                {},
+                ev.SOURCE_REF,
+                "b" * 40,
+                {},
+                ev.CONFIG,
+                policy_ref,
+            )
+        argv = run_cmd.call_args.args[0]
+        self.assertEqual(argv[argv.index("--policy-ref") + 1], policy_ref)
+        self.assertEqual(checked.call_args.args[5], policy_ref)
+
     def test_reject_incomplete_manual_label(self):
         with self.assertRaises(ValueError):
             ev.score(

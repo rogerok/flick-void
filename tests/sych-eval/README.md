@@ -25,7 +25,7 @@ The runner pins the public revision, sanitized base, policy tree, CI config dige
 
 ## Candidate policies for Q8
 
-`--policy baseline` (A, default) trusts the sanitized base. `q3` (B) and `q3-q4` (C) append only the named `candidates/<name>/rules.yaml` list fragments and their individual contracts to the frozen policy in scratch. Each contract must fit Sych 0.3.0's 4000-byte excerpt. The runner creates a separate policy commit, restores the baseline index and files **before** constructing either diff, and verifies the returned trusted ref independently of the diff base. Only the policy varies: source diffs, absence of CI evidence and model settings stay fixed.
+`--policy baseline` (A, default) trusts the sanitized base. `q3` (B) appends `candidates/q3/rules.yaml` and its contracts, and `q3-q4` (C) composes `candidates/q3/` then `candidates/q4/` onto the frozen policy in scratch. Each contract must fit Sych 0.3.0's 4000-byte excerpt. The runner creates a separate policy commit, restores the baseline index and files **before** constructing either diff, and verifies the returned trusted ref independently of the diff base. Only the policy varies: source diffs, absence of CI evidence and model settings stay fixed.
 
 Run from a trusted checkout. B needs the Q3 delta; C additionally needs the Q4 delta installed alongside it. A missing delta is an error, never a fallback to A.
 
@@ -38,9 +38,9 @@ for arm in baseline q3 q3-q4; do
 done
 ```
 
-The [candidate check](../../scripts/check-sych-candidates.py) runs `sych config validate --config scripts/sych-ci.yaml --repo .` and `sych doctor --config scripts/sych-ci.yaml --repo .` in scratch with the original pinned CI config. Credentials and database bindings are deliberately absent. It compares effective baseline rules, contracts and fixture configuration, and exercises the positive path selectors against source, tests, companions, compile-fail, generated, vendor, fixture and documentation paths. These are selector checks, not model judgments. The fake review exposes applicable invariants as UNKNOWN, **not** preferences as obligations.
+The [candidate check](../../scripts/check-sych-candidates.py) runs `sych config validate --config scripts/sych-ci.yaml --repo .` and `sych doctor --config scripts/sych-ci.yaml --repo .` in scratch with the scratch-isolated copy of the pinned CI config (artifact storage redirected into the temporary directory). Credentials and database bindings are deliberately absent. It compares effective baseline rules, contracts and fixture configuration, and exercises the positive path selectors against source, tests, companions, compile-fail, generated, vendor, fixture and documentation paths. These are selector checks, not model judgments. The fake review exposes applicable invariants as UNKNOWN, **not** preferences as obligations.
 
-Sych 0.3.0 has no negative path selector. A companion under `src` can match production globs as well as VOID-11; production rules explicitly exclude test-only code. Likewise nested fixtures, generated or vendored files under otherwise matched roots are not production evidence. Keep `fixture_paths` unchanged: it suppresses fixture-only discovery findings, not all obligations. Sych keeps matching obligations even when it hides the content: a marker already on the base is excluded as `GENERATED`, while one added by the change is an unreviewed `GENERATED_IN_CHANGE` claim. Neither establishes a clean result.
+Sych 0.3.0 has no negative path selector. A companion under `src` can match production globs as well as VOID-11; candidate production rules explicitly exclude test-only code. Likewise nested fixtures, generated or vendored files under otherwise matched roots are not production evidence. Keep `fixture_paths` unchanged: it suppresses fixture-only discovery findings, not all obligations. Sych keeps matching obligations even when it hides the content: a marker already on the base is excluded as `GENERATED`, while one added by the change is an unreviewed `GENERATED_IN_CHANGE` claim. Neither establishes a clean result.
 
 | Arm introduced | Rule v1 | Q2 pair IDs | One cause, one owner |
 | --- | --- | --- | --- |

@@ -27,6 +27,8 @@ ENGINE = "0.3.0+6a735b2ed0cfcc4d6301bc4186d8f05992abfb16"
 GAPS = {"unknown", "omitted", "failed", "timeout", "truncated", "partial"}
 # Bounds stalled isolated offline fake-review subprocesses; not live model latency.
 FAKE_REVIEW_TIMEOUT_SECONDS = 60
+# Sych 0.3.0 truncates contract excerpts beyond 4000 bytes.
+MAX_CONTRACT_BYTES = 4000
 REQUIRED_CASE_KEYS = (
     "id",
     "rule",
@@ -236,7 +238,11 @@ def candidate_policy(repo, env, arm):
         for number in numbers:
             filename = f"void-{number:02}.md"
             text = (delta / filename).read_bytes()
-            require(0 < len(text) <= 4000, f"empty or truncated contract: {filename}")
+            require(
+                0 < len(text) <= MAX_CONTRACT_BYTES,
+                f"contract must be 1..{MAX_CONTRACT_BYTES} bytes "
+                f"(Sych excerpt limit): {filename}",
+            )
             (policy / "contracts" / filename).write_bytes(text)
 
     git(repo, "add", "-f", ".sych", env=env)
