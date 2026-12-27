@@ -223,6 +223,14 @@ class EpicQueueTests(unittest.TestCase):
         self.assertIn("[multi-pkg:void-auth+void-auth-jwt]", rendered)
         self.assertIn("overlaps constituent packages", rendered)
 
+    def test_parse_args_default_and_override_epic(self) -> None:
+        default_args = eq.parse_args([])
+        self.assertEqual(default_args.epic, eq.DEFAULT_EPIC)
+        self.assertEqual(default_args.epic, 200)
+        override_args = eq.parse_args(["--epic", "204", "--only", "ready"])
+        self.assertEqual(override_args.epic, 204)
+        self.assertEqual(override_args.only, "ready")
+
 
 if __name__ == "__main__":
     unittest.main()
