@@ -235,10 +235,11 @@ import Codec
 import Codec.Derive
 import Crypto
 import Float
+import Int
 import Json
 import Jwt
 import Redacted
-import Std.Base exposing (field, ignore_extra_fields)
+import Std.Base exposing (field, ignore_extra_fields, optional_field)
 import Void.Auth.Secret as Secret exposing (SigningKey)
 import Void.Auth.Session as Session exposing (
   ExpiresAt,
@@ -252,10 +253,7 @@ import Void.Auth.Session as Session exposing (
 type alias HeaderWire = { alg : String }
   deriving Schema
 
-type alias StatelessWire = { sub : String; exp : Float }
-  deriving Schema
-
-type alias VersionedWire = { sub : String; exp : Float; ver : Int }
+type alias PayloadWire = { exp : Float; sub : String; ver : Option Int }
   deriving Schema
 
 header_codec : PureCodec Json HeaderWire
@@ -266,19 +264,28 @@ let header_codec = codec HeaderWire.schema {
 header_wire : PureCodec Json HeaderWire
 let header_wire = ignore_extra_fields header_codec
 
-stateless_wire : PureCodec Json StatelessWire
-let stateless_wire = Codec.json StatelessWire.schema
+payload_wire : PureCodec Json PayloadWire
+let payload_wire = codec PayloadWire.schema {
+  exp = field "exp" Float.json_finite
+  sub = field "sub" String.json
+  ver = optional_field "ver" Int.json
+}
 
-versioned_wire : PureCodec Json VersionedWire
-let versioned_wire = Codec.json VersionedWire.schema
+sign_payload_wire :
+  List Int -> PayloadWire ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
+let sign_payload_wire secret payload =
+  try Ok (Redacted.make (Jwt.sign payload_wire secret payload)) with
+  | Crypto.CryptoError _ -> Err CryptoFailure
+  | SchemaError _ -> Err NonFiniteTimestamp
 
 sign_stateless_wire :
   List Int -> String -> ExpiresAt ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
 let sign_stateless_wire secret sub exp =
-  let payload = { sub; exp = Session.expires_at_seconds exp }
-  try Ok (Redacted.make (Jwt.sign stateless_wire secret payload)) with
-  | Crypto.CryptoError _ -> Err CryptoFailure
-  | SchemaError _ -> Err NonFiniteTimestamp
+  sign_payload_wire secret {
+    exp = Session.expires_at_seconds exp
+    sub
+    ver = None
+  }
 
 sign_versioned_wire :
   List Int ->
@@ -287,14 +294,11 @@ sign_versioned_wire :
   TokenVersion ->{Async, Crypto.Crypto | r}
   Result IssueError (Redacted String)
 let sign_versioned_wire secret sub exp ver =
-  let payload = {
-    sub
+  sign_payload_wire secret {
     exp = Session.expires_at_seconds exp
-    ver = Session.token_version_value ver
+    sub
+    ver = Some (Session.token_version_value ver)
   }
-  try Ok (Redacted.make (Jwt.sign versioned_wire secret payload)) with
-  | Crypto.CryptoError _ -> Err CryptoFailure
-  | SchemaError _ -> Err NonFiniteTimestamp
 
 sign_with_secret :
   List Int -> TokenClaims ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
@@ -328,35 +332,38 @@ let verify_signature secret signing_input sig_segment =
     with
     | Crypto.CryptoError _ -> Err CryptoUnavailable
 
-parse_stateless_wire : StatelessWire -> Result SessionError TokenClaims
-let parse_stateless_wire wire =
-  match Session.parse_expires_at wire.exp with
+parse_stateless_claims : String -> ExpiresAt -> Result SessionError TokenClaims
+let parse_stateless_claims sub exp =
+  match Session.stateless_claims sub exp with
   | Err _ -> Err Malformed
-  | Ok exp ->
-    match Session.stateless_claims wire.sub exp with
+  | Ok claims -> Ok claims
+
+parse_versioned_claims : String -> ExpiresAt -> Int -> Result SessionError TokenClaims
+let parse_versioned_claims sub exp raw_ver =
+  match Session.parse_token_version raw_ver with
+  | Err _ -> Err Malformed
+  | Ok version ->
+    match Session.versioned_claims sub exp version with
     | Err _ -> Err Malformed
     | Ok claims -> Ok claims
 
-parse_versioned_wire : VersionedWire -> Result SessionError TokenClaims
-let parse_versioned_wire wire =
-  match (Session.parse_expires_at wire.exp, Session.parse_token_version wire.ver) with
-  | (Ok exp, Ok version) ->
-    match Session.versioned_claims wire.sub exp version with
-    | Err _ -> Err Malformed
-    | Ok claims -> Ok claims
-  | _ -> Err Malformed
+parse_payload_wire : PayloadWire -> Result SessionError TokenClaims
+let parse_payload_wire wire =
+  match Session.parse_expires_at wire.exp with
+  | Err _ -> Err Malformed
+  | Ok exp ->
+    match wire.ver with
+    | None -> parse_stateless_claims wire.sub exp
+    | Some raw_ver -> parse_versioned_claims wire.sub exp raw_ver
 
 decode_payload_claims : String -> Result SessionError TokenClaims
 let decode_payload_claims payload_segment =
   match decode_json_segment payload_segment with
   | None -> Err Malformed
   | Some payload_json ->
-    match Codec.decode_result stateless_wire payload_json with
-    | Ok wire -> parse_stateless_wire wire
-    | Err _ ->
-      match Codec.decode_result versioned_wire payload_json with
-      | Ok wire -> parse_versioned_wire wire
-      | Err _ -> Err Malformed
+    match Codec.decode_result payload_wire payload_json with
+    | Err _ -> Err Malformed
+    | Ok wire -> parse_payload_wire wire
 
 verify_claims_with_secret :
   List Int -> String ->{Async, Crypto.Crypto | r} Result SessionError TokenClaims
