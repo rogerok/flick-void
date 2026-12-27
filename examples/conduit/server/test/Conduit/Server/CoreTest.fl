@@ -1,7 +1,10 @@
 /// Pure validation, slug, and policy-adapter unit tests for `examples/conduit/server`.
 module Conduit.Server.CoreTest
 
+import Codec
+import Conduit.ApiModel exposing (UserBody)
 import Conduit.Input exposing (UpdateArticle)
+import Conduit.Model as ConduitModel
 import Conduit.Problem as Problem exposing (Conflict(..), Forbidden(..), NotFound(..), Problems)
 import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
@@ -18,20 +21,23 @@ import Conduit.Server.Validate as Validate exposing (
 import Crypto
 import Database exposing (Database)
 import Effect
+import Exit
 import Host
+import Http.Body
 import Http.ClientRequest
 import Http.Headers
 import Http.Method
 import Http.Middleware
 import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
+import Json
 import PlatformError
 import Redacted
 import Ref
 import Sql exposing (DbError(..))
 import Test exposing (expect, to)
 import Void.Auth.Password as Password exposing (PasswordError(..))
-import Void.Auth.Secret as Secret
+import Void.Auth.Secret as Secret exposing (SigningKey)
 import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
 
 type AdapterOutcome a = GotPermitted a | GotNotFound Problems | GotForbidden Problems
@@ -457,6 +463,225 @@ let expect_baseline_security_headers resp =
   expect (Http.Headers.get "referrer-policy" h)
   |> to.equal (Some "strict-origin-when-cross-origin")
 
+/// Test-only row coercion for controlled in-memory `Database` layers on Go,
+/// mirroring `Sql.Derive.erase` (`flick:rt` `identity`) so route tests can
+/// supply typed synthetic rows without requiring PostgreSQL.
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+type RouteOutcome = RouteOk ServerResponse | RouteFailed ServerResponse | RouteMissing
+
+type AccountLookupOutcome = LookupFound Account | LookupEmpty | LookupFailed DbError
+
+type ScriptedRow = RowAccount Account | RowId { id : BigInt } | RowComment Comments.Row
+
+session_test_account : Account
+let session_test_account = {
+  id = 77n
+  username = "session-tester-77"
+  email = "session-tester-77@example.com"
+  bio = Some "Synthetic session bio 77"
+  image = Some "https://example.com/session-77.png"
+  password_hash = "synthetic-password-hash-77"
+}
+
+created_comment_row : Comments.Row
+let created_comment_row = {
+  id = 200n
+  body = "Hello from SEC05"
+  created_at = "2023-11-14T22:13:20.000Z"
+  updated_at = "2023-11-14T22:13:20.000Z"
+  author_id = 10n
+  username = "alice"
+  bio = None
+  image = None
+  following = 0n
+}
+
+fixed_clock : Ref Float -> Layer {State} none {Host.Clock}
+let fixed_clock seconds_ref =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> Ref.get seconds_ref * 1000.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = fun () -> 0n
+  }
+
+account_lookup_db : Ref Int -> Ref Int -> AccountLookupOutcome -> Layer {State} none {Database}
+let account_lookup_db reads writes outcome =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      Ref.update reads (+ 1)
+      match outcome with
+      | LookupFound account -> [test_db_row account]
+      | LookupEmpty -> []
+      | LookupFailed err -> Fail.fail err
+    run_execute = fun _q ->
+      Ref.update writes (+ 1)
+      0
+  }
+
+scripted_db : Ref Int -> Ref Int -> Ref (List ScriptedRow) -> Layer {State} none {Database}
+let scripted_db reads writes queue =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      Ref.update reads (+ 1)
+      match Ref.get queue with
+      | [] -> []
+      | [head, ...rest] ->
+        Ref.set queue rest
+        match head with
+        | RowAccount row -> [test_db_row row]
+        | RowId row -> [test_db_row row]
+        | RowComment row -> [test_db_row row]
+    run_execute = fun _q ->
+      Ref.update writes (+ 1)
+      0
+  }
+
+make_json_server_request :
+  Http.Method.Method -> String -> List (String, String) -> String -> ServerRequest
+let make_json_server_request method url headers json_body =
+  Http.ClientRequest.make method url Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ClientRequest.body_text json_body (Some "application/json")
+  |> Http.ServerRequest.from_client_request
+
+run_conduit_with_layers :
+  Layer {State} none {Database} ->
+  Layer {State} none {Host.Clock} ->
+  SigningKey ->
+  ServerRequest ->{IO, State, Async}
+  RouteOutcome
+let run_conduit_with_layers db_layer clock_layer key req =
+  let layers =
+    Layer.merge (Layer.merge db_layer clock_layer) (Layer.merge (ServerApp.keys key) Crypto.system)
+  provide layers {
+    let maybe_handler =
+      try Some (ServerApp.router None) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_handler with
+    | None -> RouteMissing
+    | Some handler ->
+      let captured = Ref.make None
+      let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+      let exit = Effect.exit (task { handled req })
+      match (Exit.is_success exit, Ref.get captured) with
+      | (true, Some resp) -> RouteOk resp
+      | (false, Some resp) -> RouteFailed resp
+      | _ -> RouteMissing
+  }
+
+issue_test_token :
+  SigningKey -> Layer {State} none {Host.Clock} -> Account ->{IO, State, Async} Redacted String
+let issue_test_token key clock_layer account =
+  let layers = Layer.merge (Layer.merge (ServerApp.keys key) clock_layer) Crypto.system
+  provide layers { Redacted.make (AuthSession.issue account) }
+
+response_text : ServerResponse -> String
+let response_text resp = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
+
+parse_header_tokens : Option String -> List String
+let parse_header_tokens raw =
+  match raw with
+  | None -> []
+  | Some value ->
+    String.split "," value
+    |> List.map (fun item -> String.to_lower (String.trim item))
+    |> List.filter (!= "")
+
+decode_user_body : String -> Result SchemaError UserBody
+let decode_user_body text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result (Codec.json UserBody.schema) raw
+  | Err err -> Err err
+
+expect_no_text : String -> String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_no_text label needle haystack =
+  Test.check
+    (Test.is_true "response must not leak \{label}" (not (String.contains needle haystack)))
+
+expect_no_opt_text : String -> Option String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_no_opt_text label maybe_needle haystack =
+  match maybe_needle with
+  | None -> ()
+  | Some needle -> expect_no_text label needle haystack
+
+expect_no_account_leak : Account -> Redacted String -> String ->{Async; Test.AssertionFailed} Unit
+let expect_no_account_leak account token body =
+  expect_no_text "account email" account.email body
+  expect_no_text "account username" account.username body
+  expect_no_text "account password hash" account.password_hash body
+  expect_no_text "session token" (Redacted.reveal token) body
+  expect_no_opt_text "account bio" account.bio body
+  expect_no_opt_text "account image" account.image body
+
+expect_user_response :
+  Account -> Redacted String -> ServerResponse ->{Async; Test.AssertionFailed} Unit
+let expect_user_response account token resp =
+  expect (Http.ServerResponse.status resp) |> to.equal 200
+  match decode_user_body (response_text resp) with
+  | Err _ -> Test.check (Test.is_true "expected valid UserBody JSON response" false)
+  | Ok decoded ->
+    expect decoded.user.email |> to.equal account.email
+    expect decoded.user.username |> to.equal account.username
+    expect decoded.user.bio |> to.equal account.bio
+    expect decoded.user.image |> to.equal account.image
+    Test.check
+      (Test.is_true
+        "expected response user token to match issued session"
+        (decoded.user.token == Redacted.reveal token))
+
+expect_standard_invalid_token_401 : ServerResponse ->{Async; Test.AssertionFailed} Unit
+let expect_standard_invalid_token_401 resp =
+  expect (Http.ServerResponse.status resp) |> to.equal 401
+  Test.check
+    (Test.is_true
+      "expected standard 401 invalid-token response body"
+      (response_text resp == "{\"errors\":{\"token\":[\"is invalid\"]}}"))
+
+with_signing_key :
+  String ->
+  (SigningKey ->{IO, State, Async; Test.AssertionFailed} Unit) ->{IO, State, Async; Test.AssertionFailed}
+  Unit
+let with_signing_key raw run =
+  match Secret.from_redacted_string (Redacted.make raw) with
+  | Err _ -> Test.check (Test.is_true "expected valid test signing key" false)
+  | Ok key -> run key
+
+expect_comment_preflight : SigningKey -> String ->{IO, State, Async; Test.AssertionFailed} Unit
+let expect_comment_preflight key req_headers =
+  let clock_sec = Ref.make 1700000000.0
+  let req =
+    make_server_request
+      Http.Method.OPTIONS
+      "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      [
+        ("host", "127.0.0.1:8037"),
+        ("origin", "http://localhost:3000"),
+        ("access-control-request-method", "POST"),
+        ("access-control-request-headers", req_headers),
+      ]
+  let reads = Ref.make 0
+  let writes = Ref.make 0
+  match
+    run_conduit_with_layers
+      (account_lookup_db reads writes LookupEmpty)
+      (fixed_clock clock_sec)
+      key
+      req
+  with
+  | RouteOk resp ->
+    let h = Http.ServerResponse.headers resp
+    expect (Http.ServerResponse.status resp) |> to.equal 204
+    expect_baseline_security_headers resp
+    let methods = parse_header_tokens (Http.Headers.get "access-control-allow-methods" h)
+    let headers = parse_header_tokens (Http.Headers.get "access-control-allow-headers" h)
+    expect methods |> to.contain "post"
+    expect headers |> to.contain "authorization"
+    expect headers |> to.contain "content-type"
+    expect (Ref.get reads, Ref.get writes) |> to.equal (0, 0)
+  | _ -> Test.check (Test.is_true "expected 204 preflight response for comment POST" false)
+
 suite "Conduit.Server security response headers (SEC05)" {
   test "SEC05: GET /api/tags returns 200 with baseline security headers and CORS intact" {
     let req = make_server_request Http.Method.GET "http://127.0.0.1:8037/api/tags" [("host", "127.0.0.1:8037")]
@@ -494,6 +719,177 @@ suite "Conduit.Server security response headers (SEC05)" {
     | Some resp ->
       expect (Http.ServerResponse.status resp) |> to.equal 404
       expect_baseline_security_headers resp
+  }
+
+  test "SEC05/#188: POST /api/articles/:slug/comments carries baseline security headers and CORS on both 201 and 422" {
+    with_signing_key "conduit-comment-headers-secret" (fun key ->
+      let clock_sec = Ref.make 1700000000.0
+      let clock_layer = fixed_clock clock_sec
+      let token = issue_test_token key clock_layer author_account
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let headers = [
+        ("host", "127.0.0.1:8037"),
+        ("origin", "http://localhost:3000"),
+        ("authorization", "Token " ++ Redacted.reveal token),
+      ]
+
+      let ok_reads = Ref.make 0
+      let ok_writes = Ref.make 0
+      let ok_rows =
+        Ref.make [
+          RowAccount author_account,
+          RowId { id = 100n },
+          RowId { id = 200n },
+          RowComment created_comment_row,
+        ]
+      let ok_req =
+        make_json_server_request Http.Method.POST url headers "{\"comment\":{\"body\":\"Hello from SEC05\"}}"
+      match run_conduit_with_layers (scripted_db ok_reads ok_writes ok_rows) clock_layer key ok_req with
+      | RouteOk resp ->
+        expect (Http.ServerResponse.status resp) |> to.equal 201
+        expect_baseline_security_headers resp
+        expect (ConduitModel.decode_comment_body_json (response_text resp))
+          |> to.equal
+            (Ok {
+              comment = {
+                id = 200
+                createdAt = "2023-11-14T22:13:20.000Z"
+                updatedAt = "2023-11-14T22:13:20.000Z"
+                body = "Hello from SEC05"
+                author = { username = "alice"; bio = None; image = None; following = false }
+              }
+            })
+        expect (Ref.get ok_reads, Ref.get ok_writes) |> to.equal (4, 0)
+      | _ -> Test.check (Test.is_true "expected 201 response for valid comment POST" false)
+
+      let err_reads = Ref.make 0
+      let err_writes = Ref.make 0
+      let err_rows = Ref.make [RowAccount author_account, RowId { id = 100n }]
+      let blank_req =
+        make_json_server_request Http.Method.POST url headers "{\"comment\":{\"body\":\"   \"}}"
+      match run_conduit_with_layers (scripted_db err_reads err_writes err_rows) clock_layer key blank_req with
+      | RouteOk resp ->
+        expect (Http.ServerResponse.status resp) |> to.equal 422
+        expect_baseline_security_headers resp
+        expect (ConduitModel.decode_error_body_json (response_text resp))
+          |> to.equal (Ok { errors = [("body", ["can't be blank"])] })
+        expect (Ref.get err_reads, Ref.get err_writes) |> to.equal (2, 0)
+      | _ -> Test.check (Test.is_true "expected 422 response for blank comment POST" false)
+    )
+  }
+
+  test "SEC05/#188: OPTIONS preflight for POST /api/articles/:slug/comments checks 204, POST, and headers regardless of order or case" {
+    with_signing_key "conduit-comment-preflight-secret" (fun key ->
+      expect_comment_preflight key "Authorization, Content-Type"
+      expect_comment_preflight key "CONTENT-TYPE, authorization"
+    )
+  }
+}
+
+check_session_lifetime_from : Float ->{IO, State, Async; Test.AssertionFailed} Unit
+let check_session_lifetime_from start_sec =
+  with_signing_key "conduit-lifetime-test-secret" (fun key ->
+    let clock_sec = Ref.make start_sec
+    let clock_layer = fixed_clock clock_sec
+    let token = issue_test_token key clock_layer session_test_account
+    let req =
+      make_server_request Http.Method.GET "http://127.0.0.1:8037/api/user" [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal token),
+      ]
+
+    // Independent 30-day boundary (2592000s): 1s before expires returns 200 user.
+    Ref.set clock_sec (start_sec + 2591999.0)
+    let before_reads = Ref.make 0
+    let before_writes = Ref.make 0
+    let found_db = account_lookup_db before_reads before_writes (LookupFound session_test_account)
+    match run_conduit_with_layers found_db clock_layer key req with
+    | RouteOk resp ->
+      expect_user_response session_test_account token resp
+      expect (Ref.get before_reads, Ref.get before_writes) |> to.equal (1, 0)
+    | _ -> Test.check (Test.is_true "expected 200 current-user response before 30-day expiry" false)
+
+    // At exactly 30 days (2592000s), the same session yields the standard 401 with 0 DB reads.
+    Ref.set clock_sec (start_sec + 2592000.0)
+    let at_reads = Ref.make 0
+    let at_writes = Ref.make 0
+    let expired_db = account_lookup_db at_reads at_writes (LookupFound session_test_account)
+    match run_conduit_with_layers expired_db clock_layer key req with
+    | RouteOk resp ->
+      expect_standard_invalid_token_401 resp
+      expect_no_account_leak session_test_account token (response_text resp)
+      expect (Ref.get at_reads, Ref.get at_writes) |> to.equal (0, 0)
+    | _ -> Test.check (Test.is_true "expected 401 response at exact 30-day expiry" false)
+  )
+
+suite "Conduit.Server session lifetime with fixed clock (#174)" {
+  test "fixed whole-second clock accepts current-user 1s before 30 days and refuses at exact 30 days" {
+    check_session_lifetime_from 1700000000.0
+  }
+
+  test "test-local clock remains isolated across independent start instants" {
+    check_session_lifetime_from 1800000000.0
+  }
+}
+
+expect_failed_user_lookup_500 :
+  Account -> Redacted String -> RouteOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_failed_user_lookup_500 account token outcome =
+  let maybe_resp =
+    match outcome with
+    | RouteFailed resp -> Some resp
+    | RouteOk resp -> Some resp
+    | RouteMissing -> None
+  match maybe_resp with
+  | None -> Test.check (Test.is_true "expected 500 response on current-user DB read failure" false)
+  | Some resp ->
+    let body = response_text resp
+    expect (Http.ServerResponse.status resp) |> to.equal 500
+    expect_no_account_leak account token body
+    expect_no_text "401 refusal text" "is invalid" body
+    expect_no_text "database error detail" "db-read-outage-175" body
+
+suite "Conduit.Server current-user lookup outcomes (#175)" {
+  test "GET /api/user distinguishes found user (200), completed empty lookup (401), and DB failure (500)" {
+    with_signing_key "conduit-lookup-outcomes-secret" (fun key ->
+      let clock_sec = Ref.make 1700000000.0
+      let clock_layer = fixed_clock clock_sec
+      let token = issue_test_token key clock_layer session_test_account
+      let req =
+        make_server_request
+          Http.Method.GET
+          "http://127.0.0.1:8037/api/user"
+          [("host", "127.0.0.1:8037"), ("authorization", "Token " ++ Redacted.reveal token)]
+
+      let ok_reads = Ref.make 0
+      let ok_writes = Ref.make 0
+      let ok_db = account_lookup_db ok_reads ok_writes (LookupFound session_test_account)
+      match run_conduit_with_layers ok_db clock_layer key req with
+      | RouteOk resp ->
+        expect_user_response session_test_account token resp
+        expect (Ref.get ok_reads, Ref.get ok_writes) |> to.equal (1, 0)
+      | _ -> Test.check (Test.is_true "expected 200 control response for found current user" false)
+
+      let empty_reads = Ref.make 0
+      let empty_writes = Ref.make 0
+      let empty_db = account_lookup_db empty_reads empty_writes LookupEmpty
+      match run_conduit_with_layers empty_db clock_layer key req with
+      | RouteOk resp ->
+        expect_standard_invalid_token_401 resp
+        expect_no_account_leak session_test_account token (response_text resp)
+        expect (Ref.get empty_reads, Ref.get empty_writes) |> to.equal (1, 0)
+      | _ -> Test.check (Test.is_true "expected 401 response for completed empty lookup" false)
+
+      let err_reads = Ref.make 0
+      let err_writes = Ref.make 0
+      let outage = db_err "08006" "db-read-outage-175" None
+      let fail_db = account_lookup_db err_reads err_writes (LookupFailed outage)
+      expect_failed_user_lookup_500
+        session_test_account
+        token
+        (run_conduit_with_layers fail_db clock_layer key req)
+      expect (Ref.get err_reads, Ref.get err_writes) |> to.equal (1, 0)
+    )
   }
 }
 
