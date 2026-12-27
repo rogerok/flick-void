@@ -1,0 +1,9 @@
+# VOID-14 v1 — Try the API outside Conduit
+
+Maintainers · advisory. Only changed public Void package surfaces and their inline usage examples. Exclude private and app-only helpers, companion tests, other test code, generated output, vendor files and fixtures. Own consumer friction, not vocabulary (VOID-05), an actual unsafe domain boundary (VOID-03), a writer bypass (VOID-09) or internal duplication (VOID-15). Do not repeat the same finding.
+
+Cite the affected declaration or guidance. Give a minimal non-Conduit caller using public imports and concrete types. Point to where inference fails, what choice is hidden or which steps must be repeated at multiple call sites. Explain the consequence and show the smallest local remedy. Distinguish a type argument from an observed compiler result. No demand for a second app or a new convenience API.
+
+- **Report:** a booking client writes `let by_holder = Policy.owner .account .holder NotHolder` at module level. Neither accessor fixes the equality key there; typing the later cancellation function does not resolve ambiguous `Eq`. With `Booking.holder : Int`, show `by_holder : Policy { account : Int } Booking Reason` at that binding. The caller supplies the authenticated subject and scoped lookup; only `Granted` reaches cancellation.
+- **Report:** guidance promising that two `Binding` parameters alone prevent raw encoding fails for a note form choosing `String` for both. The encoder still accepts a rejected string. Show a distinct opaque validated type with a hidden constructor, encoding only on `Ok` and handling typed field errors on `Err`.
+- **Pass:** a small checked example already supplies the annotation, prerequisites and branches, leaving domain policy to the caller. Prefer a `flick doc --check-examples` example over changing signatures when that resolves the problem. More than one explicit policy choice is not by itself needless ceremony.
