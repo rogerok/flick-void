@@ -18,9 +18,17 @@ install-locked:
       flick install --locked --quiet --project "$dir"
     done
 
-# Run workspace formatting, typecheck, VM/Go/JS unit tests, and T12 compile-fail checks.
+# Run workspace formatting, typecheck, VM/Go/JS unit tests, doc-example checks, compile-fail checks, and SQL hygiene checks.
 verify:
     flick run verify
+
+# Check public `///` fenced Flick examples across Void packages on VM, Go, and JS.
+doc-check:
+    flick run doc-check
+
+# Inspect the live agent queue for refactoring Epic #87 (pass e.g. `--only ready`, `--format json`, `--check-triage`).
+epic-queue *args:
+    python3 scripts/epic-queue.py {{args}}
 
 # Build the Go Conduit server binary and the production Void.Submit-powered SPA.
 conduit-build:

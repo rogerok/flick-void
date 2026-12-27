@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07, Conduit AuthToken) against Flick 0.5.0 JSON diagnostics.
+"""Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07, Conduit AuthToken,
+and private-constructor guards) against Flick 0.5.0 JSON diagnostics.
 
 Each fixture must:
 - exit with code 1 from `flick check --diagnostics json --project <dir>`;
 - emit zero resolution (`FLICK-R*`), syntax (`FLICK-S*`), or project (`FLICK-P*`) errors;
-- emit the exact expected diagnostic code (`FLICK-T003`) at the expected source file
-  and message substring.
+- emit the exact per-case expected diagnostic code (e.g. `FLICK-T003` for raw-input type
+  mismatches, `FLICK-T001` for private-constructor access boundaries) at the expected
+  source file and message substring.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -170,35 +173,18 @@ def parse_diagnostics(output: str) -> list[dict[str, object]]:
     return diagnostics
 
 
-def check_case(repo_root: Path, case: CompileFailCase) -> list[str]:
+def evaluate_diagnostics(
+    case: CompileFailCase,
+    returncode: int,
+    combined_output: str,
+) -> list[str]:
+    """Validate process exit code and JSONL diagnostics against a fixture contract."""
     errors: list[str] = []
-    project_path = repo_root / case.project_dir
-    if not project_path.is_dir():
-        return [f"{case.name}: missing fixture directory {case.project_dir}"]
+    if returncode != 1:
+        errors.append(f"{case.name}: expected exit code 1, got {returncode}")
 
-    proc = subprocess.run(
-        [
-            "flick",
-            "check",
-            "--diagnostics",
-            "json",
-            "--project",
-            case.project_dir,
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    if proc.returncode != 1:
-        errors.append(
-            f"{case.name}: expected exit code 1, got {proc.returncode}"
-        )
-
-    combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
     try:
-        diagnostics = parse_diagnostics(combined)
+        diagnostics = parse_diagnostics(combined_output)
     except json.JSONDecodeError as exc:
         errors.append(f"{case.name}: invalid JSON diagnostic output: {exc}")
         return errors
@@ -208,9 +194,7 @@ def check_case(repo_root: Path, case: CompileFailCase) -> list[str]:
         return errors
 
     codes = [str(d.get("code", "")) for d in diagnostics]
-    forbidden = [
-        code for code in codes if code.startswith(FORBIDDEN_PREFIXES)
-    ]
+    forbidden = [code for code in codes if code.startswith(FORBIDDEN_PREFIXES)]
     if forbidden:
         errors.append(
             f"{case.name}: unexpected resolution/syntax/project diagnostics: {forbidden}"
@@ -238,11 +222,83 @@ def check_case(repo_root: Path, case: CompileFailCase) -> list[str]:
     return errors
 
 
-def main() -> int:
+def check_case(repo_root: Path, case: CompileFailCase) -> list[str]:
+    project_path = repo_root / case.project_dir
+    if not project_path.is_dir():
+        return [f"{case.name}: missing fixture directory {case.project_dir}"]
+
+    proc = subprocess.run(
+        [
+            "flick",
+            "check",
+            "--diagnostics",
+            "json",
+            "--project",
+            case.project_dir,
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
+    return evaluate_diagnostics(case, proc.returncode, combined)
+
+
+def select_cases(
+    cases: tuple[CompileFailCase, ...],
+    filters: list[str],
+) -> tuple[CompileFailCase, ...]:
+    if not filters:
+        return cases
+    lowered = [flt.lower() for flt in filters]
+    return tuple(
+        case
+        for case in cases
+        if any(
+            flt in case.name.lower() or flt in case.project_dir.lower()
+            for flt in lowered
+        )
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Verify Flick negative compile-fail fixtures against exact JSON diagnostics."
+    )
+    parser.add_argument(
+        "--filter",
+        action="append",
+        default=[],
+        help="Run only fixtures whose name or directory contains this substring (repeatable).",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List selected compile-fail fixtures and their expected diagnostic codes.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    selected = select_cases(CASES, args.filter)
+    if not selected:
+        sys.stderr.write(
+            f"No compile-fail fixtures matched filter(s): {', '.join(args.filter)}\n"
+        )
+        return 2
+
+    if args.list:
+        for case in selected:
+            print(f"{case.name} ({case.expected_code}) -> {case.expected_path}")
+        return 0
+
     repo_root = Path(__file__).resolve().parent.parent
     all_errors: list[str] = []
 
-    for case in CASES:
+    for case in selected:
         case_errors = check_case(repo_root, case)
         if case_errors:
             all_errors.extend(case_errors)
@@ -257,7 +313,7 @@ def main() -> int:
     if all_errors:
         return 1
 
-    print(f"All {len(CASES)} compile-fail checks passed.")
+    print(f"All {len(selected)} compile-fail checks passed.")
     return 0
 
 
