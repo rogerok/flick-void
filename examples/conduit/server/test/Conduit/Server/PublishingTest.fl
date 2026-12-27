@@ -9,6 +9,7 @@ import Conduit.Route as Route
 import Conduit.Server.App as ServerApp
 import Conduit.Server.Articles as Articles exposing (CountOverflow(..))
 import Conduit.Server.Comments as Comments
+import Conduit.Server.Diagnostics as Diagnostics
 import Conduit.Server.People exposing (Account)
 import Conduit.Server.Present as Present
 import Conduit.Server.Publishing as Publishing exposing (DenyReason(..), Resource(..))
@@ -225,7 +226,7 @@ suite "Conduit.Server comment bigint range and single-read scope (#181, #187)" {
       payload = ()
     }
     let outcome =
-      provide (Layer.merge (recording_db log) guest_session) {
+      provide (Layer.merge (recording_db log) (Layer.merge guest_session Diagnostics.noop_layer)) {
         try
           Publishing.delete_comment req
           AuthOk ()
@@ -239,6 +240,30 @@ suite "Conduit.Server comment bigint range and single-read scope (#181, #187)" {
     expect (List.length (Ref.get log.executes)) |> to.equal 0
   }
 }
+
+obtain_article_target : BigInt -> BigInt ->{Async} Articles.DeleteTarget
+let obtain_article_target id author_id =
+  let db =
+    Layer.succeed Database {
+      run_query = fun _q -> [test_db_row { id; author_id }]
+      run_execute = fun _q -> 0
+    }
+  match provide db { Articles.find_delete_target "hello-world" } with
+  | Some target -> target
+  | None -> Effect.die "expected test article delete target"
+
+obtain_comment_target : BigInt -> BigInt ->{Async} Comments.DeleteTarget
+let obtain_comment_target id author_id =
+  let db =
+    Layer.succeed Database {
+      run_query = fun _q -> [
+        test_db_row { article_id = 100n; comment_id = Some id; comment_author_id = Some author_id },
+      ]
+      run_execute = fun _q -> 0
+    }
+  match provide db { Comments.find_scoped_delete_target "hello-world" id } with
+  | ScopedFound target -> target
+  | _ -> Effect.die "expected test comment delete target"
 
 suite "Conduit.Server narrow delete targets and centralized error keys (#183, #186)" {
   test "find_delete_target selects only id and author_id without body, profile, or aggregates" {
@@ -262,8 +287,8 @@ suite "Conduit.Server narrow delete targets and centralized error keys (#183, #1
   }
 
   test "article and comment delete policies authorize owners on distinct nominal targets and run exact DELETE SQL" {
-    let article_target = Articles.ArticleDeleteTarget { id = 100n; author_id = 10n }
-    let comment_target = Comments.CommentDeleteTarget { id = 200n; author_id = 10n }
+    let article_target = obtain_article_target 100n 10n
+    let comment_target = obtain_comment_target 200n 10n
 
     expect (Policy.authorize Publishing.article_delete_policy other_account (Some article_target))
       |> to.equal (Denied ArticleForbidden)
@@ -275,7 +300,7 @@ suite "Conduit.Server narrow delete targets and centralized error keys (#183, #1
       |> to.equal (Denied CommentForbidden)
 
     let log = make_recorder ()
-    provide (recording_db log) {
+    provide (Layer.merge (recording_db log) Diagnostics.noop_layer) {
       match Policy.authorize Publishing.article_delete_policy author_account (Some article_target) with
       | Granted permit -> Articles.delete permit
       | _ -> Effect.die "expected article delete permit"
@@ -298,8 +323,8 @@ suite "Conduit.Server narrow delete targets and centralized error keys (#183, #1
   }
 
   test "centralized publishing error keys produce exact literal 403 and 404 fields across policies and ordinary reads" {
-    let article_target = Articles.ArticleDeleteTarget { id = 100n; author_id = 10n }
-    let comment_target = Comments.CommentDeleteTarget { id = 200n; author_id = 10n }
+    let article_target = obtain_article_target 100n 10n
+    let comment_target = obtain_comment_target 200n 10n
 
     expect
       (eval_access
@@ -673,7 +698,7 @@ run_http :
 let run_http db_layer key req =
   let layers =
     Layer.merge
-      (Layer.merge db_layer (fixed_clock 1700000000.0))
+      (Layer.merge db_layer (Layer.merge (fixed_clock 1700000000.0) Diagnostics.noop_layer))
       (Layer.merge (ServerApp.keys key) Crypto.system)
   provide layers {
     let maybe_handler =
@@ -923,6 +948,11 @@ suite "Conduit.Server checked article and favorite counts (#190)" {
       let queue = Ref.make [ResPreviews rows, ResCount total_n]
       provide (scripted_db log queue) { Articles.checked_page None Articles.everything bounds }
 
+    let run_page_window = fun bounds rows total_n ->
+      let log = make_recorder ()
+      let queue = Ref.make [ResPreviews rows, ResCount total_n]
+      provide (scripted_db log queue) { Articles.page None Articles.everything bounds }
+
     let full_window = { limit = 1; offset = 0 }
     let empty_window = { limit = 20; offset = 20 }
 
@@ -930,6 +960,10 @@ suite "Conduit.Server checked article and favorite counts (#190)" {
       |> to.equal (Ok ([sample_preview], 2147483647))
     expect (run_window empty_window [] 0n) |> to.equal (Ok ([], 0))
     expect (run_window empty_window [] 2147483647n) |> to.equal (Ok ([], 2147483647))
+    expect (run_page_window full_window [sample_preview] 2147483647n)
+      |> to.equal ([sample_preview], 2147483647)
+    expect (run_page_window empty_window [] 0n) |> to.equal ([], 0)
+    expect (run_page_window empty_window [] 2147483647n) |> to.equal ([], 2147483647)
 
     List.each
       (fun (bounds, rows) ->
@@ -981,6 +1015,23 @@ suite "Conduit.Server checked article and favorite counts (#190)" {
           expect item.author.following |> to.be_true
         | None -> Test.check (Test.is_true "expected one article preview" false)
       | Err err -> Test.check (Test.is_true "expected valid ArticlesBody, got \{show err}" false)
+
+      // Feed route at exact 2147483647 for both favoritesCount and articlesCount.
+      let log_feed_ok = make_recorder ()
+      let q_feed_ok =
+        Ref.make [ResAccount author_account, ResPreviews [max_preview], ResCount 2147483647n, ResEmpty]
+      let req_feed_ok = make_get "http://127.0.0.1:8037/api/articles/feed?limit=1&offset=0" authed
+      let resp_feed_ok = expect_http_status 200 (run_http (scripted_db log_feed_ok q_feed_ok) key req_feed_ok)
+      match decode_articles_body (resp_body resp_feed_ok) with
+      | Ok body ->
+        expect body.articlesCount |> to.equal 2147483647
+        match List.head body.articles with
+        | Some item ->
+          expect item.favoritesCount |> to.equal 2147483647
+          expect item.favorited |> to.be_true
+          expect item.author.following |> to.be_true
+        | None -> Test.check (Test.is_true "expected one feed article preview" false)
+      | Err err -> Test.check (Test.is_true "expected valid feed ArticlesBody, got \{show err}" false)
 
       // Detail route at exact 2147483647 favoritesCount.
       let log_det_ok = make_recorder ()

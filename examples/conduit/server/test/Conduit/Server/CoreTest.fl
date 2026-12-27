@@ -10,6 +10,7 @@ import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
 import Conduit.Server.Articles as Articles exposing (EditOutcome(..))
 import Conduit.Server.Comments as Comments
+import Conduit.Server.Diagnostics as Diagnostics exposing (Diagnostics)
 import Conduit.Server.People as People exposing (Account, AccountConflict(..))
 import Conduit.Server.Publishing as Publishing exposing (DenyReason(..), Resource(..))
 import Conduit.Server.Session as AuthSession
@@ -346,11 +347,22 @@ let sample_article = {
   following = 0n
 }
 
-sample_comment_target : Comments.DeleteTarget
-let sample_comment_target = Comments.CommentDeleteTarget { id = 200n; author_id = 10n }
+obtain_comment_target : BigInt -> BigInt ->{Async} Comments.DeleteTarget
+let obtain_comment_target id author_id =
+  let db =
+    Layer.succeed Database {
+      run_query = fun _q -> [
+        test_db_row { article_id = 100n; comment_id = Some id; comment_author_id = Some author_id },
+      ]
+      run_execute = fun _q -> 0
+    }
+  match provide db { Comments.find_scoped_delete_target "hello-world" id } with
+  | ScopedFound target -> target
+  | _ -> Effect.die "expected ScopedFound test comment target"
 
 suite "Conduit.Server policy adapter" {
   test "article and comment policies authorize owners and deny non-owners" {
+    let sample_comment_target = obtain_comment_target 200n 10n
     match Policy.authorize Publishing.article_owner_policy author_account (Some sample_article) with
     | Granted permit -> expect (Policy.permitted permit).id |> to.equal 100n
     | Denied _ -> Test.check (Test.is_true "expected Granted for article owner" false)
@@ -368,6 +380,7 @@ suite "Conduit.Server policy adapter" {
   }
 
   test "require_access maps missing parent/resource to NotFound, denied to Forbidden, and granted to resource" {
+    let sample_comment_target = obtain_comment_target 200n 10n
     let parent_missing =
       Policy.authorize_scoped Publishing.comment_owner_policy other_account ParentMissing
     expect (eval_require_access CommentResource parent_missing)
@@ -437,7 +450,10 @@ let run_conduit_request req =
   match Secret.from_redacted_string (Redacted.make "conduit-header-test-secret") with
   | Err _ -> None
   | Ok key ->
-    let layers = Layer.merge stub_database (Layer.merge (ServerApp.keys key) Crypto.system)
+    let layers =
+      Layer.merge
+        (Layer.merge stub_database Diagnostics.noop_layer)
+        (Layer.merge (ServerApp.keys key) Crypto.system)
     provide layers {
       let maybe_handler =
         try Some (ServerApp.router None) with
@@ -554,7 +570,9 @@ run_conduit_with_layers :
   RouteOutcome
 let run_conduit_with_layers db_layer clock_layer key req =
   let layers =
-    Layer.merge (Layer.merge db_layer clock_layer) (Layer.merge (ServerApp.keys key) Crypto.system)
+    Layer.merge
+      (Layer.merge db_layer (Layer.merge clock_layer Diagnostics.noop_layer))
+      (Layer.merge (ServerApp.keys key) Crypto.system)
   provide layers {
     let maybe_handler =
       try Some (ServerApp.router None) with
@@ -952,9 +970,11 @@ let failing_database db_err =
 
 probe_account_write :
   Layer none none {Database} ->
-  (Unit ->{Async, Database} Result AccountConflict a) ->{Async}
+  (Unit ->{Async, Database, Diagnostics} Result AccountConflict a) ->{Async}
   WriteProbe a
-let probe_account_write db_layer write_action = provide db_layer {
+let probe_account_write db_layer write_action = provide (Layer.merge
+  db_layer
+  Diagnostics.noop_layer) {
   Effect.catch_defect
     WriteDefect
     (task {
@@ -1081,7 +1101,9 @@ suite "Conduit.Server atomic article edit plan and tagList validation (#46)" {
       match Policy.authorize Publishing.article_owner_policy author_account (Some sample_article) with
       | Granted permit ->
         let outcome =
-          provide no_db_calls { Articles.apply_edit permit parsed "2026-01-02T00:00:00Z" }
+          provide (Layer.merge no_db_calls Diagnostics.noop_layer) {
+            Articles.apply_edit permit parsed "2026-01-02T00:00:00Z"
+          }
         expect outcome |> to.equal Unchanged
       | other -> Test.check (Test.is_true "expected Granted permit, got \{show other}" false)
   }

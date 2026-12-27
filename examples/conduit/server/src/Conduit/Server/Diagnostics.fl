@@ -1,0 +1,155 @@
+/// Bounded operator failure diagnostics for Conduit Server (`#168`, `#177`, `#182`).
+/// Every diagnostic event is a closed ADT with zero `String` fields so SQL text,
+/// constraint names, request payloads, identifiers, credentials, and raw errors
+/// cannot leak into operator output by construction.
+module Conduit.Server.Diagnostics exposing (
+  LoginFailureStage(..),
+  AccountWriteOutcome(..),
+  PublishingOp(..),
+  PublishingFailureOutcome(..),
+  FailureEvent(..),
+  Diagnostics,
+  record,
+  event_tag,
+  is_established_db_rejection,
+  account_write_outcome,
+  publishing_write_outcome,
+  record_and_die,
+  from_console,
+  stderr_layer,
+  noop_layer,
+  collector_layer,
+)
+
+import Context
+import Effect
+import Host
+import Layer
+import Ref
+import Sql exposing (DbError(..))
+
+/// Failed stage during Conduit sign-in (`#168`).
+type LoginFailureStage =
+  | LoginAccountReadFailed
+  | LoginPasswordVerifyFailed
+  | LoginSessionIssueFailed
+  deriving Eq, Show
+
+/// Operator-facing classification of an unexpected account write failure (`#177`).
+type AccountWriteOutcome = AccountWriteRejected | AccountWriteOutcomeUncertain
+  deriving Eq, Show
+
+/// Mutating Conduit publishing operations tracked by failure diagnostics (`#182`).
+type PublishingOp = ArticleEdit | ArticleDelete | CommentDelete
+  deriving Eq, Show
+
+/// Operator-facing phase/outcome of a publishing technical failure (`#182`).
+type PublishingFailureOutcome =
+  | BeforeMutationFailed
+  | WriteRejected
+  | WriteOutcomeUncertain
+  | PostCommitReadFailed
+  deriving Eq, Show
+
+/// Closed Conduit-local technical failure event carrying zero `String` fields.
+type FailureEvent =
+  | LoginFailure LoginFailureStage
+  | AccountWriteFailure AccountWriteOutcome
+  | PublishingFailure { op : PublishingOp; outcome : PublishingFailureOutcome }
+  deriving Eq, Show
+
+/// Conduit-local diagnostic sink for bounded technical failure events.
+service Diagnostics =
+  record : FailureEvent -> Unit
+
+/// Records one bounded `FailureEvent` into the active `Diagnostics` service.
+record : FailureEvent ->{Diagnostics} Unit
+let record event = Diagnostics.record event
+
+login_stage_tag : LoginFailureStage -> String
+let login_stage_tag = fun
+  | LoginAccountReadFailed -> "login.account_read"
+  | LoginPasswordVerifyFailed -> "login.password_verify"
+  | LoginSessionIssueFailed -> "login.session_issue"
+
+account_write_tag : AccountWriteOutcome -> String
+let account_write_tag = fun
+  | AccountWriteRejected -> "account_write.rejected"
+  | AccountWriteOutcomeUncertain -> "account_write.outcome_uncertain"
+
+publishing_op_tag : PublishingOp -> String
+let publishing_op_tag = fun
+  | ArticleEdit -> "article_edit"
+  | ArticleDelete -> "article_delete"
+  | CommentDelete -> "comment_delete"
+
+publishing_outcome_tag : PublishingFailureOutcome -> String
+let publishing_outcome_tag = fun
+  | BeforeMutationFailed -> "before_mutation"
+  | WriteRejected -> "write_rejected"
+  | WriteOutcomeUncertain -> "outcome_uncertain"
+  | PostCommitReadFailed -> "post_commit_read"
+
+/// Maps every closed `FailureEvent` variant to a fixed, static ASCII operator tag.
+event_tag : FailureEvent -> String
+let event_tag = fun
+  | LoginFailure stage -> login_stage_tag stage
+  | AccountWriteFailure outcome -> account_write_tag outcome
+  | PublishingFailure { op; outcome } ->
+    "publishing." ++ publishing_op_tag op ++ "." ++ publishing_outcome_tag outcome
+
+/// Returns `true` only when PostgreSQL returned a structured 5-character server-side
+/// rejection SQLSTATE (`22xxx` data exception, `23xxx` integrity constraint violation,
+/// `42xxx` syntax/access rule violation, `44xxx` WITH CHECK OPTION violation) where
+/// the write definitely did not commit. Never parses error text; preserves uncertainty
+/// for empty driver codes, `commit_unknown`, `08xxx` connection errors, `57xxx`
+/// cancellation/timeout errors, and any other unestablished code.
+is_established_db_rejection : DbError -> Bool
+let is_established_db_rejection (DbError err) =
+  String.length err.code == 5
+    && (String.starts_with "22" err.code
+      || String.starts_with "23" err.code
+      || String.starts_with "42" err.code
+      || String.starts_with "44" err.code)
+
+/// Classifies an unexpected account-write `DbError` conservatively from SQLSTATE only.
+account_write_outcome : DbError -> AccountWriteOutcome
+let account_write_outcome err =
+  if is_established_db_rejection err then AccountWriteRejected else AccountWriteOutcomeUncertain
+
+/// Classifies a publishing-write `DbError` conservatively from SQLSTATE only.
+publishing_write_outcome : DbError -> PublishingFailureOutcome
+let publishing_write_outcome err =
+  if is_established_db_rejection err then WriteRejected else WriteOutcomeUncertain
+
+/// Records one bounded `FailureEvent` and turns the failure into a generic defect.
+record_and_die : FailureEvent -> String ->{Diagnostics} a
+let record_and_die event message =
+  Diagnostics.record event
+  Effect.die message
+
+/// Adapts a `Host.Console` layer into a `Diagnostics` layer writing one
+/// fixed-tag operator line to stderr per failure event.
+from_console : Layer r e {Host.Console} -> Layer r e {Diagnostics}
+let from_console layer =
+  Layer.flat_map
+    (fun ctx ->
+      let console = Context.get Host.Console ctx
+      Layer.succeed Diagnostics {
+        record = fun event -> console.stderr_line ("[conduit.failure] " ++ event_tag event)
+      }
+    )
+    layer
+
+/// Production layer writing one fixed-tag operator line to stderr per failure event.
+stderr_layer : Layer {IO} none {Diagnostics}
+let stderr_layer = from_console Host.console
+
+/// Silent layer discarding events when a test does not assert on diagnostics.
+noop_layer : Layer none none {Diagnostics}
+let noop_layer = Layer.succeed Diagnostics { record = fun _event -> () }
+
+/// Isolated per-test collector layer appending every emitted `FailureEvent` in order.
+collector_layer : Ref (List FailureEvent) -> Layer {State} none {Diagnostics}
+let collector_layer events =
+  Layer.succeed Diagnostics { record = fun event -> Ref.update events (++ [event]) }

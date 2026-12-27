@@ -3,9 +3,9 @@ module Conduit.Server.Articles exposing (
   Filter,
   PreviewRow,
   Row,
-  ArticleKey(..),
+  ArticleKey,
   article_key_id,
-  DeleteTarget(..),
+  DeleteTarget,
   delete_target_id,
   delete_target_author_id,
   EditOutcome(..),
@@ -18,20 +18,31 @@ module Conduit.Server.Articles exposing (
   checked_page,
   page,
   find,
+  find_checked,
   find_key,
+  find_key_checked,
   find_delete_target,
+  find_delete_target_checked,
   tags_of,
+  tags_of_checked,
   all_tags,
   create,
   save,
   apply_edit,
+  apply_edit_with,
   delete,
   favorite,
   unfavorite,
 )
 
 import BigInt
-import Conduit.Server.Db as Db
+import Conduit.Server.Db as Db exposing (DbFailure(..), DbFailureKind(..), TxAdapter)
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  Diagnostics,
+  FailureEvent(..),
+  PublishingFailureOutcome(..),
+  PublishingOp(..),
+)
 import Conduit.Server.Schema exposing (ArticleTags, Articles, Favorites, Follows, Tags, Users)
 import Conduit.Server.Validate as Validate exposing (
   ArticleChanges,
@@ -87,16 +98,17 @@ type alias Row = {
   following : BigInt
 }
 
-/// Narrow article key carrying only the primary key (`#181`, `#199`).
-type ArticleKey = ArticleKey { id : BigInt }
+/// Narrow opaque article key carrying only the primary key (`#181`, `#199`, `VOID-03`).
+opaque type ArticleKey = ArticleKey { id : BigInt }
   deriving Eq, Show
 
 article_key_id : ArticleKey -> BigInt
 let article_key_id (ArticleKey key) = key.id
 
-/// Narrow nominal article deletion target (`#183`).
-/// Distinct from `Comments.DeleteTarget` so `Permit` capabilities cannot be swapped.
-type DeleteTarget = ArticleDeleteTarget { id : BigInt; author_id : BigInt }
+/// Narrow opaque nominal article deletion target (`#183`, `VOID-03`).
+/// Distinct from `Comments.DeleteTarget` so `Permit` capabilities cannot be swapped
+/// and callers cannot forge targets outside `find_delete_target`.
+opaque type DeleteTarget = ArticleDeleteTarget { id : BigInt; author_id : BigInt }
   deriving Eq, Show
 
 delete_target_id : DeleteTarget -> BigInt
@@ -336,36 +348,56 @@ let find reader slug =
   | Some viewer -> Option.map to_full_row (Db.first (find_for_reader viewer slug))
   | None -> Option.map to_full_row (Db.first (find_for_guest slug))
 
+find_checked : Option BigInt -> String ->{Async, Database; DbFailure} Option Row
+let find_checked reader slug =
+  match reader with
+  | Some viewer -> Option.map to_full_row (Db.first_checked (find_for_reader viewer slug))
+  | None -> Option.map to_full_row (Db.first_checked (find_for_guest slug))
+
+find_key_query : String -> Sql.Template Pg {} { id : BigInt }
+let find_key_query slug = sql {
+  from a in Articles
+  where a.slug == $slug
+  select { id = a.id }
+}
+
 /// Looks up only the article primary key by unique slug (`#181`, `#199`).
 find_key : String ->{Async, Database} Option ArticleKey
-let find_key slug =
-  let q = sql {
-    from a in Articles
-    where a.slug == $slug
-    select { id = a.id }
-  }
-  Option.map ArticleKey (Db.first q)
+let find_key slug = Option.map ArticleKey (Db.first (find_key_query slug))
+
+find_key_checked : String ->{Async, Database; DbFailure} Option ArticleKey
+let find_key_checked slug = Option.map ArticleKey (Db.first_checked (find_key_query slug))
+
+find_delete_target_query : String -> Sql.Template Pg {} { id : BigInt; author_id : BigInt }
+let find_delete_target_query slug = sql {
+  from a in Articles
+  where a.slug == $slug
+  select { id = a.id; author_id = a.author_id }
+}
 
 /// Looks up only the keys needed to authorize and delete an article (`#183`).
 find_delete_target : String ->{Async, Database} Option DeleteTarget
 let find_delete_target slug =
-  let q = sql {
-    from a in Articles
-    where a.slug == $slug
-    select { id = a.id; author_id = a.author_id }
-  }
-  Option.map ArticleDeleteTarget (Db.first q)
+  Option.map ArticleDeleteTarget (Db.first (find_delete_target_query slug))
+
+find_delete_target_checked : String ->{Async, Database; DbFailure} Option DeleteTarget
+let find_delete_target_checked slug =
+  Option.map ArticleDeleteTarget (Db.first_checked (find_delete_target_query slug))
+
+tags_of_query : BigInt -> Sql.Template Pg {} { name : String }
+let tags_of_query id = sql {
+  from at in ArticleTags
+  join t in Tags on t.id == at.tag_id
+  where at.article_id == $id
+  order_by at.position
+  select t.name
+}
 
 tags_of : BigInt ->{Async, Database} List String
-let tags_of id =
-  let q = sql {
-    from at in ArticleTags
-    join t in Tags on t.id == at.tag_id
-    where at.article_id == $id
-    order_by at.position
-    select t.name
-  }
-  List.map .name (Db.rows q)
+let tags_of id = List.map .name (Db.rows (tags_of_query id))
+
+tags_of_checked : BigInt ->{Async, Database; DbFailure} List String
+let tags_of_checked id = List.map .name (Db.rows_checked (tags_of_query id))
 
 all_tags : Unit ->{Async, Database} List String
 let all_tags () =
@@ -381,31 +413,49 @@ let all_tags () =
 tags_name_unique_constraint : String
 let tags_name_unique_constraint = "tags_name_key"
 
+lookup_tag_id_query : String -> Sql.Template Pg {} { id : BigInt }
+let lookup_tag_id_query name = sql {
+  from t in Tags
+  where t.name == $name
+  select t.id
+}
+
 lookup_tag_id : String ->{Async, Database} Option BigInt
-let lookup_tag_id name =
-  let lookup = sql {
-    from t in Tags
-    where t.name == $name
-    select t.id
-  }
-  Option.map .id (Db.first lookup)
+let lookup_tag_id name = Option.map .id (Db.first (lookup_tag_id_query name))
+
+lookup_tag_id_checked : String ->{Async, Database; DbFailure} Option BigInt
+let lookup_tag_id_checked name = Option.map .id (Db.first_checked (lookup_tag_id_query name))
+
+create_tag_query : String -> Sql.Template Pg {} { id : BigInt }
+let create_tag_query name = sql {
+  insert_into Tags
+  values { name = $name }
+  returning { id = Tags.id }
+}
 
 tag_id : String ->{Async, Database} BigInt
 let tag_id name =
   match lookup_tag_id name with
   | Some id -> id
   | None ->
-    let create_tag = sql {
-      insert_into Tags
-      values { name = $name }
-      returning { id = Tags.id }
-    }
-    match Db.try_insert_id tags_name_unique_constraint create_tag with
+    match Db.try_insert_id tags_name_unique_constraint (create_tag_query name) with
     | Some id -> id
     | None ->
       match lookup_tag_id name with
       | Some id -> id
       | None -> Effect.die "tag missing after unique conflict"
+
+tag_id_checked : TxAdapter r -> String ->{Async, Database | r; DbFailure} BigInt
+let tag_id_checked tx name =
+  match lookup_tag_id_checked name with
+  | Some id -> id
+  | None ->
+    match Db.try_insert_id_in tx tags_name_unique_constraint (create_tag_query name) with
+    | Some id -> id
+    | None ->
+      match lookup_tag_id_checked name with
+      | Some id -> id
+      | None -> Fail.fail (DbFailure DbUnexpectedRowCount)
 
 insert_tags : BigInt -> List String ->{Async, Database} Unit
 let insert_tags article names =
@@ -420,14 +470,27 @@ let insert_tags article names =
     )
     (List.map_indexed (fun i name -> (i, name)) names)
 
-replace_tags : BigInt -> List String ->{Async, Database} Unit
-let replace_tags article names =
+insert_tags_checked : TxAdapter r -> BigInt -> List String ->{Async, Database | r; DbFailure} Unit
+let insert_tags_checked tx article names =
+  List.each
+    (fun (position, name) ->
+      let tag = tag_id_checked tx name
+      let link = sql {
+        insert_into ArticleTags
+        values { article_id = $article; tag_id = $tag; position = $position }
+      }
+      Db.run_checked link
+    )
+    (List.map_indexed (fun i name -> (i, name)) names)
+
+replace_tags_checked : TxAdapter r -> BigInt -> List String ->{Async, Database | r; DbFailure} Unit
+let replace_tags_checked tx article names =
   let clear = sql {
     delete_from ArticleTags
     where ArticleTags.article_id == $article
   }
-  Db.run clear
-  insert_tags article names
+  Db.run_checked clear
+  insert_tags_checked tx article names
 
 insert : BigInt -> String -> DraftFields -> String ->{Async, Database} BigInt
 let insert author slug fields now =
@@ -446,61 +509,67 @@ let insert author slug fields now =
   }
   Db.insert_id q
 
-save_with_title : BigInt -> String -> ArticleChanges -> String ->{Async, Database} Unit
-let save_with_title id title changes now =
+save_with_title_query : BigInt -> String -> ArticleChanges -> String -> Sql.Template Pg {} {}
+let save_with_title_query id title changes now =
   match (Validate.change_description changes, Validate.change_body changes) with
-  | (Some description, Some body) -> Db.run (sql {
-      update Articles
-      set { title = $title; description = $description; body = $body; updated_at = $now }
-      where Articles.id == $id
-    })
-  | (Some description, None) -> Db.run (sql {
-      update Articles
-      set { title = $title; description = $description; updated_at = $now }
-      where Articles.id == $id
-    })
-  | (None, Some body) -> Db.run (sql {
-      update Articles
-      set { title = $title; body = $body; updated_at = $now }
-      where Articles.id == $id
-    })
-  | (None, None) -> Db.run (sql {
-      update Articles
-      set { title = $title; updated_at = $now }
-      where Articles.id == $id
-    })
+  | (Some description, Some body) -> sql {
+    update Articles
+    set { title = $title; description = $description; body = $body; updated_at = $now }
+    where Articles.id == $id
+  }
+  | (Some description, None) -> sql {
+    update Articles
+    set { title = $title; description = $description; updated_at = $now }
+    where Articles.id == $id
+  }
+  | (None, Some body) -> sql {
+    update Articles
+    set { title = $title; body = $body; updated_at = $now }
+    where Articles.id == $id
+  }
+  | (None, None) -> sql {
+    update Articles
+    set { title = $title; updated_at = $now }
+    where Articles.id == $id
+  }
 
-save_without_title : BigInt -> ArticleChanges -> String ->{Async, Database} Unit
-let save_without_title id changes now =
+save_without_title_query : BigInt -> ArticleChanges -> String -> Sql.Template Pg {} {}
+let save_without_title_query id changes now =
   match (Validate.change_description changes, Validate.change_body changes) with
-  | (Some description, Some body) -> Db.run (sql {
-      update Articles
-      set { description = $description; body = $body; updated_at = $now }
-      where Articles.id == $id
-    })
-  | (Some description, None) -> Db.run (sql {
-      update Articles
-      set { description = $description; updated_at = $now }
-      where Articles.id == $id
-    })
-  | (None, Some body) -> Db.run (sql {
-      update Articles
-      set { body = $body; updated_at = $now }
-      where Articles.id == $id
-    })
-  | (None, None) -> Db.run (sql {
-      update Articles
-      set { updated_at = $now }
-      where Articles.id == $id
-    })
+  | (Some description, Some body) -> sql {
+    update Articles
+    set { description = $description; body = $body; updated_at = $now }
+    where Articles.id == $id
+  }
+  | (Some description, None) -> sql {
+    update Articles
+    set { description = $description; updated_at = $now }
+    where Articles.id == $id
+  }
+  | (None, Some body) -> sql {
+    update Articles
+    set { body = $body; updated_at = $now }
+    where Articles.id == $id
+  }
+  | (None, None) -> sql {
+    update Articles
+    set { updated_at = $now }
+    where Articles.id == $id
+  }
+
+save_query : Permit Row -> ArticleChanges -> String -> Sql.Template Pg {} {}
+let save_query permit changes now =
+  let id = (Policy.permitted permit).id
+  match Validate.change_title changes with
+  | Some title -> save_with_title_query id title changes now
+  | None -> save_without_title_query id changes now
 
 /// Updates only the explicitly supplied article columns and `updated_at` at SQL UPDATE time (`#194`).
 save : Permit Row -> ArticleChanges -> String ->{Async, Database} Unit
-let save permit changes now =
-  let id = (Policy.permitted permit).id
-  match Validate.change_title changes with
-  | Some title -> save_with_title id title changes now
-  | None -> save_without_title id changes now
+let save permit changes now = Db.run (save_query permit changes now)
+
+save_checked : Permit Row -> ArticleChanges -> String ->{Async, Database; DbFailure} Unit
+let save_checked permit changes now = Db.run_checked (save_query permit changes now)
 
 /// Atomically creates an article and its ordered tag links in one PostgreSQL transaction.
 create : BigInt -> String -> Draft -> String ->{Async, Database} BigInt
@@ -517,32 +586,56 @@ let create author slug parsed_draft now =
 type EditOutcome = Unchanged | Updated
   deriving Eq, Show
 
-/// Applies a validated `Edit` to a `Permit`-protected article.
+record_publishing_write_failure : PublishingOp -> DbFailureKind ->{Diagnostics} a
+let record_publishing_write_failure op failure =
+  let outcome =
+    match failure with
+    | DbCommandError err -> Diagnostics.publishing_write_outcome err
+    | DbEncodeFailed -> WriteOutcomeUncertain
+    | DbDecodeFailed -> WriteOutcomeUncertain
+    | DbUnexpectedRowCount -> WriteOutcomeUncertain
+  Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing write failed"
+
+/// Applies a validated `Edit` to a `Permit`-protected article using `tx`.
 /// An empty `{}` edit issues zero database writes (`Unchanged`); a non-empty edit
-/// updates `articles` and any requested tag replacement inside one PostgreSQL transaction.
-apply_edit : Permit Row -> Edit -> String ->{Async, Database} EditOutcome
-let apply_edit permit parsed_edit now =
+/// updates `articles` and any requested tag replacement inside one transaction,
+/// recording one bounded `PublishingFailure` before dying on technical failure (`#182`).
+apply_edit_with :
+  TxAdapter r -> Permit Row -> Edit -> String ->{Async, Database, Diagnostics | r} EditOutcome
+let apply_edit_with tx permit parsed_edit now =
   Validate.fold_edit
     Unchanged
     (fun changes ->
       let article_id = (Policy.permitted permit).id
-      Db.transaction
-        (task {
-          save permit changes now
-          Validate.fold_tag_plan () (replace_tags article_id) (Validate.change_tags changes)
-        })
-      Updated
+      try
+        tx.run_tx (fun () ->
+          save_checked permit changes now
+          Validate.fold_tag_plan
+            ()
+            (replace_tags_checked tx article_id)
+            (Validate.change_tags changes)
+        )
+        Updated
+      with
+      | DbFailure failure -> record_publishing_write_failure ArticleEdit failure
     )
     parsed_edit
 
-delete : Permit DeleteTarget ->{Async, Database} Unit
+/// Applies a validated `Edit` to a `Permit`-protected article.
+/// An empty `{}` edit issues zero database writes (`Unchanged`); a non-empty edit
+/// updates `articles` and any requested tag replacement inside one PostgreSQL transaction.
+apply_edit : Permit Row -> Edit -> String ->{Async, Database, Diagnostics} EditOutcome
+let apply_edit permit parsed_edit now = apply_edit_with Db.pg_tx permit parsed_edit now
+
+delete : Permit DeleteTarget ->{Async, Database, Diagnostics} Unit
 let delete permit =
   let id = delete_target_id (Policy.permitted permit)
   let q = sql {
     delete_from Articles
     where Articles.id == $id
   }
-  Db.run q
+  try Db.run_checked q with
+  | DbFailure failure -> record_publishing_write_failure ArticleDelete failure
 
 favorite : BigInt -> BigInt ->{Async, Database} Unit
 let favorite user article =
