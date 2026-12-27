@@ -840,6 +840,113 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
     await cdp.detach();
   });
 
+  test("#158: AllowEditDuringSubmit surfaces batched input saturation, blocks stale submit, and recovers via Sync draft or subsequent edit without extra writes", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t158sat");
+    const slug = await createArticleApi(request, user.token, "Issue 158 Input Saturation");
+
+    await openAllowEditHarness(page, slug, user);
+
+    let postCount = 0;
+    const post1Seen = deferred<void>();
+    const releasePost1 = deferred<void>();
+
+    await page.route(`**/api/articles/${slug}/comments`, async (route) => {
+      if (route.request().method() === "POST") {
+        postCount += 1;
+        if (postCount === 1) {
+          post1Seen.resolve();
+          await releasePost1.promise;
+        }
+      }
+      await route.continue();
+    });
+
+    const textarea = page.locator('textarea[name="comment"]');
+    const submitBtn = page.getByRole("button", { name: "Post Comment" });
+    const satAlert = page.locator('[data-void-role="input-saturation"]');
+
+    // Start POST #1 ("seed") and hold it in flight (T06 concurrent editing).
+    await textarea.fill("seed");
+    await submitBtn.click();
+    await post1Seen.promise;
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "submitting");
+    expect(postCount).toBe(1);
+
+    // Fire 66 distinct synchronous onChange events mid-flight in one JS turn.
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      if (!setter) throw new Error("Missing textarea value setter");
+      for (let i = 1; i <= 66; i += 1) {
+        setter.call(el, `m${i}`);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+
+    // Release POST #1: "seed" persists, status returns to idle, yet saturation stays visible and submit stays blocked.
+    releasePost1.resolve();
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("seed")'),
+    ).toBeVisible();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(satAlert).toBeVisible();
+    await expect(satAlert).toHaveAttribute("role", "alert");
+    await expect(submitBtn).toBeDisabled();
+    await expect(textarea).toHaveValue("m66");
+
+    // Programmatic submit while saturated must never send stale "m65".
+    await page.locator(".comment-form form").evaluate((form: HTMLFormElement) => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(postCount).toBe(1);
+
+    // Recovery (a): Sync draft restores DOM to committed "m65" with zero extra writes, then submit persists "m65".
+    await page.getByRole("button", { name: "Sync draft" }).click();
+    await expect(satAlert).toHaveCount(0);
+    await expect(textarea).toHaveValue("m65");
+    await expect(submitBtn).toBeEnabled();
+    expect(postCount).toBe(1);
+
+    await submitBtn.click();
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("m65")'),
+    ).toBeVisible();
+    await expect(textarea).toHaveValue("");
+    expect(postCount).toBe(2);
+
+    // Recovery (b): Saturate in idle state (n1..n66), then edit to "n66!" -> clears saturation and submits exact "n66!".
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      if (!setter) throw new Error("Missing textarea value setter");
+      for (let i = 1; i <= 66; i += 1) {
+        setter.call(el, `n${i}`);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await expect(satAlert).toBeVisible();
+    await expect(submitBtn).toBeDisabled();
+    await expect(textarea).toHaveValue("n66");
+    expect(postCount).toBe(2);
+
+    await textarea.focus();
+    await textarea.evaluate((el: HTMLTextAreaElement) => {
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+    await page.keyboard.type("!");
+    await expect(satAlert).toHaveCount(0);
+    await expect(submitBtn).toBeEnabled();
+    await expect(textarea).toHaveValue("n66!");
+    expect(postCount).toBe(2);
+
+    await submitBtn.click();
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("n66!")'),
+    ).toBeVisible();
+    expect(postCount).toBe(3);
+  });
+
   test("T08: CommittedWithoutPayload (201 with empty body) refreshes via GET without second POST and clears draft", async ({
     page,
     request,
