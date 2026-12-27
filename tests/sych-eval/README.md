@@ -19,11 +19,41 @@ Expect 24 and 8 **incomplete** reviews respectively. Exit 0 verifies plumbing. T
 
 ## What Sych receives
 
-Each comparison starts with a new disposable Git repository. The source consists of the pinned public `packages` and `examples` Flick files with issue references removed, plus the original trusted `.sych` tree. Only this tree and one change are reachable. The neutral commit subjects are `Source` and `Change`. The checkout, history, case labels, expected findings, fixture paths and credentials stay outside. Each `old` fragment must occur exactly once. Optional `also_old`/`also_new` substitutions apply identically to both arms.
+Each comparison starts with a new disposable Git repository. The source consists of the pinned public `packages` and `examples` Flick files with issue references removed, plus the original trusted `.sych` tree. Only this tree and one change are reachable from the reviewed head. The neutral commit subjects are `Source` and `Change`. The checkout, history, case labels, expected findings, fixture paths and credentials stay outside. Each `old` fragment must occur exactly once. Optional `also_old`/`also_new` substitutions apply identically to both arms.
 
-The runner pins the public revision, sanitized base, policy tree, CI config digest and Sych engine revision. The CI archive digest is in the [pinned workflow](https://github.com/rogerok/flick-void/blob/3ce116b6fa3cc193d75c122c1646a8b1ed3244e7/.github/workflows/sych-pr-review.yml). The local executable digest is recorded separately. The config copy redirects artifact storage to the scratch directory and SQLite gets a fresh scratch path. Sych runs with explicit `--base`, `--head`, `--policy-ref` (the sanitized base), `--config`, `--models fake`, `--semantic off` and `--schema-lint off`. Each isolated fake-review subprocess is bounded by `FAKE_REVIEW_TIMEOUT_SECONDS` (60 s) to catch stalled runs rather than live model latency. A successful comparison requires the intended revision, trusted policy and config, affected hunk and a matching HEAD context fragment.
+The runner pins the public revision, sanitized base, policy tree, CI config digest and Sych engine revision. The CI archive digest is in the [pinned workflow](https://github.com/rogerok/flick-void/blob/3ce116b6fa3cc193d75c122c1646a8b1ed3244e7/.github/workflows/sych-pr-review.yml). The local executable digest is recorded separately. The config copy redirects artifact storage to the scratch directory and SQLite gets a fresh scratch path. Sych runs with explicit `--base`, `--head`, `--policy-ref` (the selected trusted commit), `--config`, `--models fake`, `--semantic off` and `--schema-lint off`. Each isolated fake-review subprocess is bounded by `FAKE_REVIEW_TIMEOUT_SECONDS` (60 s) to catch stalled runs rather than live model latency. A successful comparison requires the intended revision, trusted policy and config, affected hunk and a matching HEAD context fragment.
 
-For Q3/Q4, create a separate trusted policy ref in scratch containing the proposed rules and contracts. Keep source base and head IDs fixed and verify provenance against the selected policy ref. Q2 accepts only the baseline. A future live comparison requires explicit authorization and a budget guard.
+## Candidate policies for Q8
+
+`--policy baseline` (A, default) trusts the sanitized base. `q3` (B) appends `candidates/q3/rules.yaml` and its contracts, and `q3-q4` (C) composes `candidates/q3/` then `candidates/q4/` onto the frozen policy in scratch. Each contract must fit Sych 0.3.0's 4000-byte excerpt. The runner creates a separate policy commit, restores the baseline index and files **before** constructing either diff, and verifies the returned trusted ref independently of the diff base. Only the policy varies: source diffs, absence of CI evidence and model settings stay fixed.
+
+Run from a trusted checkout. B needs the Q3 delta; C additionally needs the Q4 delta installed alongside it. A missing delta is an error, never a fallback to A.
+
+```sh
+python3 scripts/check-sych-candidates.py q3
+python3 scripts/check-sych-candidates.py q3-q4
+for arm in baseline q3 q3-q4; do
+  python3 scripts/sych_eval.py --verify --policy "$arm"
+  python3 scripts/sych_eval.py --verify --policy "$arm" --split holdout
+done
+```
+
+The [candidate check](../../scripts/check-sych-candidates.py) runs `sych config validate --config scripts/sych-ci.yaml --repo .` and `sych doctor --config scripts/sych-ci.yaml --repo .` in scratch with the scratch-isolated copy of the pinned CI config (artifact storage redirected into the temporary directory). Credentials and database bindings are deliberately absent. It compares effective baseline rules, contracts and fixture configuration, and exercises the positive path selectors against source, tests, companions, compile-fail, generated, vendor, fixture and documentation paths. These are selector checks, not model judgments. The fake review exposes applicable invariants as UNKNOWN, **not** preferences as obligations.
+
+Sych 0.3.0 has no negative path selector. A companion under `src` can match production globs as well as VOID-11; candidate production rules explicitly exclude test-only code. Likewise nested fixtures, generated or vendored files under otherwise matched roots are not production evidence. Keep `fixture_paths` unchanged: it suppresses fixture-only discovery findings, not all obligations. Sych keeps matching obligations even when it hides the content: a marker already on the base is excluded as `GENERATED`, while one added by the change is an unreviewed `GENERATED_IN_CHANGE` claim. Neither establishes a clean result.
+
+| Arm introduced | Rule v1 | Q2 pair IDs | One cause, one owner |
+| --- | --- | --- | --- |
+| B | VOID-08 | N1, N2 | Numeric loss, including generation aliasing |
+| B | VOID-09 | W1, W2 | Sink bypass, not construction (03) or parsing (06) |
+| B | VOID-10 | R1, R2 | Bad interleaving, not automatic retry (04) |
+| C | VOID-11 | T1, T2 | Surviving wrong implementation, not a second report of its defect |
+| C | VOID-12 | P1, P2 | Counted work or retention, not prohibited SQL (07) |
+| C | VOID-13 | D1, D2 | Lost operational distinction, not credential exposure (04) |
+| C | VOID-14 | A1, A2 | Public caller friction, not naming (05) |
+| C | VOID-15 | M1, M2 | Redundant authority, not a second report of runtime cost |
+
+Keep this mapping outside policy. Several checks may apply to one path; attribute a single counterexample to its cause and count duplicate findings in adjudication. Required means a review obligation, not a merge gate. Use the same `--policy` when scoring labels; it identifies the intended arm, not proof of their origin. Compare `policy_ref`, `policy_tree` and effective hashes against the preregistered arm, and require identical base, heads, targets and config across arms. No rule is approved on fake results. A live comparison requires explicit authorization and a budget guard.
 
 ## Score adjudicated reviews
 
