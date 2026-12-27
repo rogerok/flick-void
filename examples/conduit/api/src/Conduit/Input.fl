@@ -14,11 +14,16 @@
 ///      `FLICK-D011` because `None` and `Some None` would collapse to `null`.
 ///   3. `Record.AllFields` is a higher-kinded record constraint and does not
 ///      replace missing-key, tri-state `null`, or query-string numeric decoding.
-///   4. Query codecs (`list_query`, `page`) use a strict `query_number` codec
-///      instead of `Codec.number_from_string` or `Codec.finite_from_string`:
+///   4. Query codecs (`list_query`, `page`) use strict finite numeric codecs
+///      (`query_number` for `limit`, `query_offset` for `offset`) instead of
+///      `Codec.number_from_string` or `Codec.finite_from_string`:
 ///      on Flick `0.5.0`, `Codec.number_from_string` follows JS `Number`
 ///      semantics (`"abc"` -> `Ok NaN`, `""` -> `Ok 0`) across VM, Go, and JS,
 ///      and `Codec.finite_from_string` still decodes `""`/`"  "` to `Ok 0`.
+///      `query_offset` additionally enforces the supported normalized `offset`
+///      range `[0, 2147483647]` (Flick signed 32-bit `Int` max, `#189`),
+///      rejecting values `>= 2147483648` at the shared codec boundary while
+///      preserving negative normalization (`< 0` -> `0`) and fractional truncation.
 ///      JSON body codecs keep strict `String.json` / `Codec.list` decoding with
 ///      no unintended `Float`-from-string coercion or password trimming.
 module Conduit.Input exposing (..)
@@ -194,8 +199,7 @@ let new_comment_body = new_comment_body_codec
 /// `Infinity` inputs consistently across VM, Go, and JS.
 parse_query_number : String -> Result SchemaError Float
 let parse_query_number raw =
-  let invalid =
-    Err (SchemaError [{ path = "(root)"; message = "expected a finite numeric string" }])
+  let invalid = Err (SchemaError [{ path = ""; message = "expected a finite numeric string" }])
   if String.length raw == 0 || String.trim raw != raw then
     invalid
   else
@@ -203,9 +207,35 @@ let parse_query_number raw =
     | Some n when Float.is_finite n -> Ok n
     | _ -> invalid
 
-/// Strict numeric query-string codec for `limit` and `offset`.
+/// Strict numeric query-string codec for `limit`.
 query_number : PureCodec Json Float
 let query_number = Codec.transform_result parse_query_number Float.to_string String.json
+
+/// Exclusive upper bound for query `offset` values before truncation to Flick's
+/// signed 32-bit `Int` (`[0, 2147483647]`). Any finite `Float` strictly less than
+/// `2147483648.0` truncates to at most `2147483647` (after negative clamping to `0`).
+max_offset_exclusive : Float
+let max_offset_exclusive = 2147483648.0
+
+/// Parses a finite numeric `offset` query string whose normalized integer offset
+/// fits within `[0, 2147483647]` (signed 32-bit `Int` max across VM, Go, and JS;
+/// `#189`). Negative numbers (normalized to `0` by `Conduit.Server.Slug.page`)
+/// and fractional numbers `< 2147483648` (truncated toward zero) remain accepted;
+/// values `>= 2147483648` are rejected so `HttpApi` returns `400 Bad Request`
+/// referencing the `offset` field before any database query.
+parse_query_offset : String -> Result SchemaError Float
+let parse_query_offset raw =
+  match parse_query_number raw with
+  | Err err -> Err err
+  | Ok n ->
+    if n < max_offset_exclusive then
+      Ok n
+    else
+      Err (SchemaError [{ path = ""; message = "offset must be at most 2147483647" }])
+
+/// Strict numeric query-string codec for `offset` (`[0, 2147483647]` normalized).
+query_offset : PureCodec Json Float
+let query_offset = Codec.transform_result parse_query_offset Float.to_string String.json
 
 list_query : PureCodec Json ListQuery
 let list_query = codec ListQuery.schema {
@@ -213,13 +243,13 @@ let list_query = codec ListQuery.schema {
   author = optional_field "author" String.json
   favorited = optional_field "favorited" String.json
   limit = optional_field "limit" query_number
-  offset = optional_field "offset" query_number
+  offset = optional_field "offset" query_offset
 }
 
 page : PureCodec Json Page
 let page = codec Page.schema {
   limit = optional_field "limit" query_number
-  offset = optional_field "offset" query_number
+  offset = optional_field "offset" query_offset
 }
 
 credentials : PureCodec Json Credentials

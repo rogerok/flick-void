@@ -1,12 +1,16 @@
 /// Pure row-to-wire projections shared with `Conduit.Model` and `Conduit.ApiModel`.
+/// `favoritesCount` stays on the RealWorld 32-bit `Int` wire contract `[0, 2147483647]`
+/// and uses checked narrowing (`Articles.checked_count`, `#190`) so out-of-range
+/// aggregates fail explicitly instead of silently clamping or wrapping.
 module Conduit.Server.Present exposing (..)
 
 import BigInt
 import Conduit.ApiModel exposing (Article, ArticlePreview, User)
 import Conduit.Model exposing (Comment, Profile)
-import Conduit.Server.Articles as Articles
+import Conduit.Server.Articles as Articles exposing (CountOverflow)
 import Conduit.Server.Comments as Comments
 import Conduit.Server.People exposing (Account)
+import Effect
 
 user : Account -> String -> User
 let user account token = {
@@ -28,7 +32,7 @@ let profile account following = {
 whole : BigInt -> Int
 let whole n = Int.truncate (BigInt.to_number n)
 
-preview_of :
+checked_preview_of :
   {
     slug : String
     title : String
@@ -44,43 +48,66 @@ preview_of :
     | r
   } ->
   List String ->
-  ArticlePreview
-let preview_of row tags = {
-  slug = row.slug
-  title = row.title
-  description = row.description
-  tagList = tags
-  createdAt = row.created_at
-  updatedAt = row.updated_at
-  favorited = row.favorited > 0n
-  favoritesCount = whole row.favorites
-  author = {
-    username = row.username
-    bio = row.bio
-    image = row.image
-    following = row.following > 0n
-  }
-}
+  Result CountOverflow ArticlePreview
+let checked_preview_of row tags =
+  Result.map
+    (fun favoritesCount -> {
+      slug = row.slug
+      title = row.title
+      description = row.description
+      tagList = tags
+      createdAt = row.created_at
+      updatedAt = row.updated_at
+      favorited = row.favorited > 0n
+      favoritesCount
+      author = {
+        username = row.username
+        bio = row.bio
+        image = row.image
+        following = row.following > 0n
+      }
+    })
+    (Articles.checked_count row.favorites)
+
+/// Projects a body-free `Articles.PreviewRow` into `ArticlePreview`, returning
+/// `Err CountOverflow` if `favorites` falls outside `[0, 2147483647]` (`#190`, `#191`).
+checked_article_preview : Articles.PreviewRow -> List String -> Result CountOverflow ArticlePreview
+let checked_article_preview row tags = checked_preview_of row tags
+
+/// Projects a full `Articles.Row` into `Article`, returning `Err CountOverflow`
+/// if `favorites` falls outside `[0, 2147483647]` (`#190`).
+checked_article : Articles.Row -> List String -> Result CountOverflow Article
+let checked_article row tags =
+  Result.map
+    (fun head -> {
+      slug = head.slug
+      title = head.title
+      description = head.description
+      body = row.body
+      tagList = head.tagList
+      createdAt = head.createdAt
+      updatedAt = head.updatedAt
+      favorited = head.favorited
+      favoritesCount = head.favoritesCount
+      author = head.author
+    })
+    (checked_preview_of row tags)
 
 /// Projects a body-free `Articles.PreviewRow` directly into `ArticlePreview` (`#191`).
+/// Dies explicitly if `favorites` falls outside `[0, 2147483647]` (`#190`).
 article_preview : Articles.PreviewRow -> List String -> ArticlePreview
-let article_preview row tags = preview_of row tags
+let article_preview row tags =
+  match checked_article_preview row tags with
+  | Ok preview -> preview
+  | Err err -> Effect.die (Articles.count_overflow_message "favoritesCount" err)
 
+/// Projects a full `Articles.Row` into `Article`.
+/// Dies explicitly if `favorites` falls outside `[0, 2147483647]` (`#190`).
 article : Articles.Row -> List String -> Article
 let article row tags =
-  let head = preview_of row tags
-  {
-    slug = head.slug
-    title = head.title
-    description = head.description
-    body = row.body
-    tagList = head.tagList
-    createdAt = head.createdAt
-    updatedAt = head.updatedAt
-    favorited = head.favorited
-    favoritesCount = head.favoritesCount
-    author = head.author
-  }
+  match checked_article row tags with
+  | Ok item -> item
+  | Err err -> Effect.die (Articles.count_overflow_message "favoritesCount" err)
 
 comment : Comments.Row -> Comment
 let comment row = {

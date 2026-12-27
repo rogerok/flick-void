@@ -476,6 +476,92 @@ class ArticleListAndFeedMembershipTest(unittest.TestCase):
             f"unexpected 401 body: {_safe_response_summary(anon_feed)}",
         )
 
+    def test_pagination_offset_bounds_prevent_wrapping_on_list_and_feed(self) -> None:
+        writer, writer_tok = self._register("off_writer")
+        _reader, reader_tok = self._register("off_reader")
+        tag = f"tag189_{self.run_uid}"
+
+        follow_res = self.client.follow(reader_tok, writer)
+        self.assertEqual(
+            follow_res[0], 200, f"follow failed: {_safe_response_summary(follow_res)}"
+        )
+
+        slug_first = self._create_article(writer_tok, "offset-first", [tag])
+        slug_second = self._create_article(writer_tok, "offset-second", [tag])
+
+        # Non-empty first page control + negative normalization + fractional truncation.
+        self._assert_articles_response(
+            self.client.list_articles({"tag": tag, "offset": 0}, token=reader_tok),
+            expected_slugs=[slug_second, slug_first],
+            expected_count=2,
+        )
+        self._assert_articles_response(
+            self.client.list_articles({"tag": tag, "offset": -5}, token=reader_tok),
+            expected_slugs=[slug_second, slug_first],
+            expected_count=2,
+        )
+        self._assert_articles_response(
+            self.client.list_articles({"tag": tag, "offset": "1.9"}, token=reader_tok),
+            expected_slugs=[slug_first],
+            expected_count=2,
+        )
+        self._assert_articles_response(
+            self.client.feed({"offset": 0}, token=reader_tok),
+            expected_slugs=[slug_second, slug_first],
+            expected_count=2,
+        )
+        self._assert_articles_response(
+            self.client.feed({"offset": -5}, token=reader_tok),
+            expected_slugs=[slug_second, slug_first],
+            expected_count=2,
+        )
+        self._assert_articles_response(
+            self.client.feed({"offset": "1.9"}, token=reader_tok),
+            expected_slugs=[slug_first],
+            expected_count=2,
+        )
+
+        # Max signed 32-bit Int offset (2147483647) is accepted on both routes with
+        # an empty slice and exact articlesCount (never negative SQL offset or page 1 replay).
+        self._assert_articles_response(
+            self.client.list_articles({"tag": tag, "offset": 2147483647}, token=reader_tok),
+            expected_slugs=[],
+            expected_count=2,
+        )
+        self._assert_articles_response(
+            self.client.feed({"offset": 2147483647}, token=reader_tok),
+            expected_slugs=[],
+            expected_count=2,
+        )
+
+        # Offsets >= 2147483648 are rejected with 400 mentioning "offset" on both routes.
+        for bad_offset in ("2147483648", "4294967296", "1e20"):
+            list_res = self.client.list_articles(
+                {"tag": tag, "offset": bad_offset}, token=reader_tok
+            )
+            self.assertEqual(
+                list_res[0],
+                400,
+                f"expected 400 for list offset={bad_offset}: {_safe_response_summary(list_res)} raw={list_res[2]!r}",
+            )
+            self.assertIn(
+                "offset",
+                list_res[2].lower(),
+                f"expected 'offset' in list 400 body for {bad_offset}: {list_res[2]!r}",
+            )
+
+            feed_res = self.client.feed({"offset": bad_offset}, token=reader_tok)
+            self.assertEqual(
+                feed_res[0],
+                400,
+                f"expected 400 for feed offset={bad_offset}: {_safe_response_summary(feed_res)} raw={feed_res[2]!r}",
+            )
+            self.assertIn(
+                "offset",
+                feed_res[2].lower(),
+                f"expected 'offset' in feed 400 body for {bad_offset}: {feed_res[2]!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

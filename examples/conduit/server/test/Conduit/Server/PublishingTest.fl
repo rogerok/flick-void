@@ -1,23 +1,39 @@
 /// Targeted unit and SQL-shape tests for Conduit publishing hardening
-/// (`#181`, `#183`, `#186`, `#187`, `#191`, `#193`, `#194`, `#199`).
+/// (`#181`, `#183`, `#186`, `#187`, `#189`, `#190`, `#191`, `#193`, `#194`, `#199`).
 module Conduit.Server.PublishingTest
 
-import Conduit.ApiModel as ApiModel
+import Codec
+import Conduit.ApiModel as ApiModel exposing (ArticleBody, ArticlesBody)
 import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems, Unauthorized(..))
 import Conduit.Route as Route
-import Conduit.Server.Articles as Articles
+import Conduit.Server.App as ServerApp
+import Conduit.Server.Articles as Articles exposing (CountOverflow(..))
 import Conduit.Server.Comments as Comments
 import Conduit.Server.People exposing (Account)
 import Conduit.Server.Present as Present
 import Conduit.Server.Publishing as Publishing exposing (DenyReason(..), Resource(..))
 import Conduit.Server.Session as AuthSession
+import Conduit.Server.Slug as Slug exposing (OffsetError(..))
 import Conduit.Server.Validate as Validate
+import Crypto
 import Database exposing (Database)
 import Effect
+import Exit
+import Host
+import Http.Body
+import Http.ClientRequest
+import Http.Method
+import Http.Middleware
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Json
+import PlatformError
+import Redacted
 import Ref
 import Sql exposing (DbError(..))
 import Test exposing (expect, to)
 import Void.Auth exposing (Viewer(..))
+import Void.Auth.Secret as Secret exposing (SigningKey)
 import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
 
 type alias RecordedSql = { queries : Ref (List String); executes : Ref (List String) }
@@ -570,5 +586,445 @@ suite "Conduit.Server narrow key lookup before favorite/unfavorite (#199)" {
     expect unfav_out |> to.equal (Got401 (Problem.problem "token" "is missing"))
     expect (List.length (Ref.get rec_unfav.queries)) |> to.equal 0
     expect (List.length (Ref.get rec_unfav.executes)) |> to.equal 0
+  }
+}
+
+/// Test-only row coercion for controlled in-memory `Database` layers on Go,
+/// mirroring `Sql.Derive.erase` (`flick:rt` `identity`).
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+type alias SyntheticFindRow = {
+  id : BigInt
+  slug : String
+  title : String
+  description : String
+  body : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  favorites : BigInt
+  favorited : Bool
+  following : Bool
+}
+
+type ScriptedResult =
+  | ResEmpty
+  | ResAccount Account
+  | ResPreviews (List Articles.PreviewRow)
+  | ResCount BigInt
+  | ResFind SyntheticFindRow
+
+type HttpOutcome = HttpOk ServerResponse | HttpFailed ServerResponse | HttpMissing
+
+scripted_db : RecordedSql -> Ref (List ScriptedResult) -> Layer {State} none {Database}
+let scripted_db log queue =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.set log.queries (Ref.get log.queries ++ [Sql.text q])
+      match Ref.get queue with
+      | [] -> []
+      | [head, ...rest] ->
+        Ref.set queue rest
+        match head with
+        | ResEmpty -> []
+        | ResAccount acc -> [test_db_row acc]
+        | ResPreviews rows -> List.map test_db_row rows
+        | ResCount n -> [test_db_row { n }]
+        | ResFind row -> [test_db_row row]
+    run_execute = fun q ->
+      Ref.set log.executes (Ref.get log.executes ++ [Sql.text q])
+      0
+  }
+
+fixed_clock : Float -> Layer none none {Host.Clock}
+let fixed_clock seconds =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> seconds * 1000.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = fun () -> 0n
+  }
+
+with_test_key :
+  (SigningKey ->{IO, State, Async; Test.AssertionFailed} Unit) ->{IO, State, Async; Test.AssertionFailed}
+  Unit
+let with_test_key run =
+  match Secret.from_redacted_string (Redacted.make "conduit-publishing-test-secret") with
+  | Err _ -> Test.check (Test.is_true "expected valid test signing key" false)
+  | Ok key -> run key
+
+issue_token : SigningKey -> Account ->{IO, State, Async} Redacted String
+let issue_token key account =
+  let layers =
+    Layer.merge (Layer.merge (ServerApp.keys key) (fixed_clock 1700000000.0)) Crypto.system
+  provide layers { Redacted.make (AuthSession.issue account) }
+
+make_get : String -> List (String, String) -> ServerRequest
+let make_get url headers =
+  Http.ClientRequest.make Http.Method.GET url Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+run_http :
+  Layer {State} none {Database} -> SigningKey -> ServerRequest ->{IO, State, Async} HttpOutcome
+let run_http db_layer key req =
+  let layers =
+    Layer.merge
+      (Layer.merge db_layer (fixed_clock 1700000000.0))
+      (Layer.merge (ServerApp.keys key) Crypto.system)
+  provide layers {
+    let maybe_handler =
+      try Some (ServerApp.router None) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_handler with
+    | None -> HttpMissing
+    | Some handler ->
+      let captured = Ref.make None
+      let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+      let exit = Effect.exit (task { handled req })
+      match (Exit.is_success exit, Ref.get captured) with
+      | (true, Some resp) -> HttpOk resp
+      | (false, Some resp) -> HttpFailed resp
+      | _ -> HttpMissing
+  }
+
+resp_body : ServerResponse -> String
+let resp_body resp = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
+
+decode_articles_body : String -> Result SchemaError ArticlesBody
+let decode_articles_body text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result (Codec.json ArticlesBody.schema) raw
+  | Err err -> Err err
+
+decode_article_body : String -> Result SchemaError ArticleBody
+let decode_article_body text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result (Codec.json ArticleBody.schema) raw
+  | Err err -> Err err
+
+expect_http_status : Int -> HttpOutcome ->{Async; Test.AssertionFailed} ServerResponse
+let expect_http_status expected outcome =
+  let maybe_resp =
+    match outcome with
+    | HttpOk resp -> Some resp
+    | HttpFailed resp -> Some resp
+    | HttpMissing -> None
+  match maybe_resp with
+  | Some resp ->
+    expect (Http.ServerResponse.status resp) |> to.equal expected
+    resp
+  | None ->
+    Test.check (Test.is_true "expected HTTP \{show expected} response" false)
+    Effect.die "unreachable"
+
+has_article_query : List String -> Bool
+let has_article_query = List.any (String.contains "FROM \"articles\"") _
+
+sample_find_row : BigInt -> Bool -> Bool -> SyntheticFindRow
+let sample_find_row favorites favorited following = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  body = "Body"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = 10n
+  username = "alice"
+  bio = Some "Author bio"
+  image = Some "https://example.com/alice.png"
+  favorites
+  favorited
+  following
+}
+
+suite "Conduit.Server pagination offset bounds and route guards (#189)" {
+  test "Slug.checked_page and Slug.page preserve negative normalization, fractional truncation, and limit clamping while rejecting >= 2147483648" {
+    expect (Slug.checked_page None None) |> to.equal (Ok { limit = 20; offset = 0 })
+    expect (Slug.checked_page (Some (-5.0)) (Some (-1.0))) |> to.equal (Ok { limit = 1; offset = 0 })
+    expect (Slug.checked_page (Some 4294967296.0) (Some (-1e20)))
+      |> to.equal (Ok { limit = 100; offset = 0 })
+    expect (Slug.checked_page (Some 5.9) (Some 1.9)) |> to.equal (Ok { limit = 5; offset = 1 })
+    expect (Slug.checked_page (Some 20.0) (Some 2147483647.0))
+      |> to.equal (Ok { limit = 20; offset = 2147483647 })
+    expect (Slug.checked_page (Some 20.0) (Some 2147483647.9))
+      |> to.equal (Ok { limit = 20; offset = 2147483647 })
+
+    List.each
+      (fun bad ->
+        expect (Slug.checked_page (Some 20.0) (Some bad)) |> to.equal (Err OffsetExceedsIntMax)
+        let defect = Effect.catch_defect Err (task { Ok (Slug.page (Some 20.0) (Some bad)) })
+        match defect with
+        | Err _ -> expect true |> to.be_true
+        | Ok bounds ->
+          Test.check (Test.is_true "expected defect for overflowing offset, got \{show bounds}" false)
+      )
+      [2147483648.0, 4294967296.0, 1e20]
+  }
+
+  test "GET /api/articles accepts offset=2147483647 and rejects 2147483648/4294967296 with 400 and zero DB reads" {
+    with_test_key (fun key ->
+      let headers = [("host", "127.0.0.1:8037")]
+
+      // Non-empty first page control.
+      let log0 = make_recorder ()
+      let q0 = Ref.make [ResPreviews [sample_preview], ResEmpty]
+      let req0 = make_get "http://127.0.0.1:8037/api/articles?offset=0" headers
+      let resp0 = expect_http_status 200 (run_http (scripted_db log0 q0) key req0)
+      match decode_articles_body (resp_body resp0) with
+      | Ok body ->
+        expect (List.map .slug body.articles) |> to.equal ["hello-world"]
+        expect body.articlesCount |> to.equal 1
+      | Err err -> Test.check (Test.is_true "expected valid ArticlesBody, got \{show err}" false)
+
+      // Offset 2147483647 is accepted (200, empty slice, exact count 1, no replay of page 1).
+      let log_max = make_recorder ()
+      let q_max = Ref.make [ResEmpty, ResCount 1n]
+      let req_max = make_get "http://127.0.0.1:8037/api/articles?offset=2147483647" headers
+      let resp_max = expect_http_status 200 (run_http (scripted_db log_max q_max) key req_max)
+      match decode_articles_body (resp_body resp_max) with
+      | Ok body ->
+        expect body.articles |> to.equal []
+        expect body.articlesCount |> to.equal 1
+      | Err err -> Test.check (Test.is_true "expected valid ArticlesBody, got \{show err}" false)
+      expect (List.length (Ref.get log_max.queries)) |> to.equal 2
+
+      // Offsets >= 2147483648 fail with 400 naming `offset` and zero DB queries.
+      List.each
+        (fun bad ->
+          let log = make_recorder ()
+          let queue = Ref.make [ResPreviews [sample_preview], ResEmpty]
+          let req = make_get "http://127.0.0.1:8037/api/articles?offset=\{bad}" headers
+          let resp = expect_http_status 400 (run_http (scripted_db log queue) key req)
+          let body = resp_body resp
+          expect (String.contains "offset" (String.to_lower body)) |> to.be_true
+          expect (has_article_query (Ref.get log.queries)) |> to.equal false
+          expect (List.length (Ref.get log.queries)) |> to.equal 0
+        )
+        ["2147483648", "4294967296", "1e20"]
+    )
+  }
+
+  test "GET /api/articles/feed preserves 401 auth, accepts offset=2147483647, and rejects 2147483648/4294967296 with 400 and zero page reads" {
+    with_test_key (fun key ->
+      let token = issue_token key author_account
+      let authed = [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal token),
+      ]
+      let anon = [("host", "127.0.0.1:8037")]
+
+      // Unauthenticated feed stays 401 with zero DB reads.
+      let log_anon = make_recorder ()
+      let req_anon = make_get "http://127.0.0.1:8037/api/articles/feed" anon
+      let resp_anon = expect_http_status 401 (run_http (scripted_db log_anon (Ref.make [])) key req_anon)
+      expect (resp_body resp_anon) |> to.equal "{\"errors\":{\"token\":[\"is missing\"]}}"
+      expect (List.length (Ref.get log_anon.queries)) |> to.equal 0
+
+      // Non-empty first page control for authenticated feed.
+      let log0 = make_recorder ()
+      let q0 = Ref.make [ResAccount author_account, ResPreviews [sample_preview], ResEmpty]
+      let req0 = make_get "http://127.0.0.1:8037/api/articles/feed?offset=0" authed
+      let resp0 = expect_http_status 200 (run_http (scripted_db log0 q0) key req0)
+      match decode_articles_body (resp_body resp0) with
+      | Ok body ->
+        expect (List.map .slug body.articles) |> to.equal ["hello-world"]
+        expect body.articlesCount |> to.equal 1
+      | Err err -> Test.check (Test.is_true "expected valid feed ArticlesBody, got \{show err}" false)
+
+      // Offset 2147483647 is accepted (200, empty slice, exact count 1).
+      let log_max = make_recorder ()
+      let q_max = Ref.make [ResAccount author_account, ResEmpty, ResCount 1n]
+      let req_max = make_get "http://127.0.0.1:8037/api/articles/feed?offset=2147483647" authed
+      let resp_max = expect_http_status 200 (run_http (scripted_db log_max q_max) key req_max)
+      match decode_articles_body (resp_body resp_max) with
+      | Ok body ->
+        expect body.articles |> to.equal []
+        expect body.articlesCount |> to.equal 1
+      | Err err -> Test.check (Test.is_true "expected valid feed ArticlesBody, got \{show err}" false)
+
+      // Offsets >= 2147483648 return 400 mentioning `offset` and run zero article page reads.
+      List.each
+        (fun bad ->
+          let log = make_recorder ()
+          let queue = Ref.make [ResAccount author_account, ResPreviews [sample_preview], ResEmpty]
+          let req = make_get "http://127.0.0.1:8037/api/articles/feed?offset=\{bad}" authed
+          let resp = expect_http_status 400 (run_http (scripted_db log queue) key req)
+          let body = resp_body resp
+          expect (String.contains "offset" (String.to_lower body)) |> to.be_true
+          expect (has_article_query (Ref.get log.queries)) |> to.equal false
+        )
+        ["2147483648", "4294967296", "1e20"]
+    )
+  }
+}
+
+suite "Conduit.Server checked article and favorite counts (#190)" {
+  test "checked_count accepts [0, 2147483647] exactly and rejects negative or >= 2147483648 values" {
+    expect (Articles.checked_count 0n) |> to.equal (Ok 0)
+    expect (Articles.checked_count 1n) |> to.equal (Ok 1)
+    expect (Articles.checked_count 2147483647n) |> to.equal (Ok 2147483647)
+    expect (Articles.checked_count 2147483648n) |> to.equal (Err CountExceedsIntMax)
+    expect (Articles.checked_count 4294967296n) |> to.equal (Err CountExceedsIntMax)
+    expect (Articles.checked_count (-1n)) |> to.equal (Err NegativeCount)
+  }
+
+  test "Present projections preserve exact favoritesCount up to 2147483647 and reader flags, and fail explicitly on overflow" {
+    let max_preview_row = { ...sample_preview; favorites = 2147483647n; favorited = 2147483648n; following = 4294967296n }
+    let max_article_row = { ...sample_article; favorites = 2147483647n; favorited = 0n; following = 2147483648n }
+
+    match Present.checked_article_preview max_preview_row ["flick"] with
+    | Ok p ->
+      expect p.favoritesCount |> to.equal 2147483647
+      expect p.favorited |> to.be_true
+      expect p.author.following |> to.be_true
+    | Err err -> Test.check (Test.is_true "expected Ok preview at 2147483647, got \{show err}" false)
+
+    match Present.checked_article max_article_row ["flick"] with
+    | Ok a ->
+      expect a.favoritesCount |> to.equal 2147483647
+      expect a.favorited |> to.equal false
+      expect a.author.following |> to.be_true
+    | Err err -> Test.check (Test.is_true "expected Ok article at 2147483647, got \{show err}" false)
+
+    List.each
+      (fun (bad_count, expected_err) ->
+        let bad_preview = { ...sample_preview; favorites = bad_count }
+        let bad_article = { ...sample_article; favorites = bad_count }
+        expect (Present.checked_article_preview bad_preview []) |> to.equal (Err expected_err)
+        expect (Present.checked_article bad_article []) |> to.equal (Err expected_err)
+
+        let preview_defect =
+          Effect.catch_defect Err (task { Ok (Present.article_preview bad_preview []) })
+        match preview_defect with
+        | Err _ -> expect true |> to.be_true
+        | Ok p -> Test.check (Test.is_true "expected defect for preview favoritesCount, got \{show p.favoritesCount}" false)
+
+        let article_defect =
+          Effect.catch_defect Err (task { Ok (Present.article bad_article []) })
+        match article_defect with
+        | Err _ -> expect true |> to.be_true
+        | Ok a -> Test.check (Test.is_true "expected defect for article favoritesCount, got \{show a.favoritesCount}" false)
+      )
+      [
+        (2147483648n, CountExceedsIntMax),
+        (4294967296n, CountExceedsIntMax),
+        (-1n, NegativeCount),
+      ]
+  }
+
+  test "Articles.checked_page and Articles.page handle 2147483647n, 2147483648n, and 4294967296n on both nonempty and empty windows" {
+    let run_window = fun bounds rows total_n ->
+      let log = make_recorder ()
+      let queue = Ref.make [ResPreviews rows, ResCount total_n]
+      provide (scripted_db log queue) { Articles.checked_page None Articles.everything bounds }
+
+    let full_window = { limit = 1; offset = 0 }
+    let empty_window = { limit = 20; offset = 20 }
+
+    expect (run_window full_window [sample_preview] 2147483647n)
+      |> to.equal (Ok ([sample_preview], 2147483647))
+    expect (run_window empty_window [] 0n) |> to.equal (Ok ([], 0))
+    expect (run_window empty_window [] 2147483647n) |> to.equal (Ok ([], 2147483647))
+
+    List.each
+      (fun (bounds, rows) ->
+        List.each
+          (fun (bad_total, expected_err) ->
+            expect (run_window bounds rows bad_total) |> to.equal (Err expected_err)
+            let log = make_recorder ()
+            let queue = Ref.make [ResPreviews rows, ResCount bad_total]
+            let outcome =
+              provide (scripted_db log queue) {
+                Effect.catch_defect Err (task { Ok (Articles.page None Articles.everything bounds) })
+              }
+            match outcome with
+            | Err _ -> expect true |> to.be_true
+            | Ok (_, wrapped) ->
+              Test.check (Test.is_true "expected defect on overflowing articlesCount, got \{show wrapped}" false)
+          )
+          [
+            (2147483648n, CountExceedsIntMax),
+            (4294967296n, CountExceedsIntMax),
+            (-1n, NegativeCount),
+          ]
+      )
+      [(full_window, [sample_preview]), (empty_window, [])]
+  }
+
+  test "HTTP list, feed, and detail routes return exact 2147483647 counts and fail with 500 on 2147483648/4294967296" {
+    with_test_key (fun key ->
+      let token = issue_token key author_account
+      let anon = [("host", "127.0.0.1:8037")]
+      let authed = [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal token),
+      ]
+      let max_preview = { ...sample_preview; favorites = 2147483647n; favorited = 1n; following = 1n }
+
+      // List route at exact 2147483647 for both favoritesCount and articlesCount.
+      let log_ok = make_recorder ()
+      let q_ok = Ref.make [ResPreviews [max_preview], ResCount 2147483647n, ResEmpty]
+      let req_ok = make_get "http://127.0.0.1:8037/api/articles?limit=1&offset=0" anon
+      let resp_ok = expect_http_status 200 (run_http (scripted_db log_ok q_ok) key req_ok)
+      match decode_articles_body (resp_body resp_ok) with
+      | Ok body ->
+        expect body.articlesCount |> to.equal 2147483647
+        match List.head body.articles with
+        | Some item ->
+          expect item.favoritesCount |> to.equal 2147483647
+          expect item.favorited |> to.be_true
+          expect item.author.following |> to.be_true
+        | None -> Test.check (Test.is_true "expected one article preview" false)
+      | Err err -> Test.check (Test.is_true "expected valid ArticlesBody, got \{show err}" false)
+
+      // Detail route at exact 2147483647 favoritesCount.
+      let log_det_ok = make_recorder ()
+      let q_det_ok = Ref.make [ResFind (sample_find_row 2147483647n true false), ResEmpty]
+      let req_det_ok = make_get "http://127.0.0.1:8037/api/articles/hello-world" anon
+      let resp_det_ok = expect_http_status 200 (run_http (scripted_db log_det_ok q_det_ok) key req_det_ok)
+      match decode_article_body (resp_body resp_det_ok) with
+      | Ok body ->
+        expect body.article.favoritesCount |> to.equal 2147483647
+        expect body.article.favorited |> to.be_true
+        expect body.article.author.following |> to.equal false
+      | Err err -> Test.check (Test.is_true "expected valid ArticleBody, got \{show err}" false)
+
+      // Overflowing articlesCount on list (empty window) and feed (non-empty window) -> HTTP 500.
+      List.each
+        (fun bad_n ->
+          let log_list = make_recorder ()
+          let q_list = Ref.make [ResEmpty, ResCount bad_n]
+          let req_list = make_get "http://127.0.0.1:8037/api/articles?offset=20" anon
+          let _ = expect_http_status 500 (run_http (scripted_db log_list q_list) key req_list)
+
+          let log_feed = make_recorder ()
+          let q_feed = Ref.make [ResAccount author_account, ResPreviews [sample_preview], ResCount bad_n, ResEmpty]
+          let req_feed = make_get "http://127.0.0.1:8037/api/articles/feed?limit=1&offset=0" authed
+          let _ = expect_http_status 500 (run_http (scripted_db log_feed q_feed) key req_feed)
+
+          // Overflowing favoritesCount on list, feed, and detail -> HTTP 500.
+          let bad_prev = { ...sample_preview; favorites = bad_n }
+          let log_lfav = make_recorder ()
+          let q_lfav = Ref.make [ResPreviews [bad_prev], ResEmpty]
+          let req_lfav = make_get "http://127.0.0.1:8037/api/articles?offset=0" anon
+          let _ = expect_http_status 500 (run_http (scripted_db log_lfav q_lfav) key req_lfav)
+
+          let log_ffav = make_recorder ()
+          let q_ffav = Ref.make [ResAccount author_account, ResPreviews [bad_prev], ResEmpty]
+          let req_ffav = make_get "http://127.0.0.1:8037/api/articles/feed?offset=0" authed
+          let _ = expect_http_status 500 (run_http (scripted_db log_ffav q_ffav) key req_ffav)
+
+          let log_dfav = make_recorder ()
+          let q_dfav = Ref.make [ResFind (sample_find_row bad_n true true), ResEmpty]
+          let req_dfav = make_get "http://127.0.0.1:8037/api/articles/hello-world" anon
+          ignore (expect_http_status 500 (run_http (scripted_db log_dfav q_dfav) key req_dfav))
+        )
+        [2147483648n, 4294967296n]
+    )
   }
 }

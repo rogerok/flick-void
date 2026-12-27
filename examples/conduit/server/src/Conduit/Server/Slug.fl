@@ -1,5 +1,30 @@
 /// Article slug generation and pagination bounds.
-module Conduit.Server.Slug exposing (base, is_word, slug, page)
+/// Supported normalized `offset` range is `[0, 2147483647]` (signed 32-bit
+/// `Int` max across VM, Go, and JS; `#189`).
+module Conduit.Server.Slug exposing (
+  OffsetError(..),
+  max_offset,
+  base,
+  is_word,
+  slug,
+  normalize_offset,
+  checked_page,
+  page,
+)
+
+import Effect
+import Float
+
+/// Explicit rejection reason when narrowing a pagination offset to signed 32-bit `Int`.
+type OffsetError = NonFiniteOffset | OffsetExceedsIntMax
+  deriving Eq, Show
+
+/// Maximum normalized pagination offset representable as signed 32-bit `Int`.
+max_offset : Int
+let max_offset = 2147483647
+
+max_offset_exclusive : Float
+let max_offset_exclusive = 2147483648.0
 
 is_word : String -> Bool
 let is_word c = (c >= "a" && c <= "z") || (c >= "0" && c <= "9")
@@ -13,8 +38,40 @@ let base title =
 slug : String -> String -> String
 let slug title suffix = "\{base title}-\{suffix}"
 
+/// Normalizes an optional query offset into `[0, 2147483647]` (`#189`).
+/// Negative finite values clamp to `0` and fractional values `< 2147483648`
+/// truncate toward zero; non-finite values and values `>= 2147483648` fail
+/// explicitly instead of wrapping when narrowed to signed 32-bit `Int`.
+normalize_offset : Option Float -> Result OffsetError Int
+let normalize_offset maybe_offset =
+  let raw = Option.with_default 0.0 maybe_offset
+  if not (Float.is_finite raw) then
+    Err NonFiniteOffset
+  else if raw >= max_offset_exclusive then
+    Err OffsetExceedsIntMax
+  else
+    Ok (Int.truncate (Float.max 0.0 raw))
+
+/// Normalizes pagination bounds into `limit` (`[1, 100]`, default `20`) and
+/// checked `offset` (`[0, 2147483647]`, default `0`).
+checked_page : Option Float -> Option Float -> Result OffsetError { limit : Int; offset : Int }
+let checked_page limit offset =
+  let normalized_limit =
+    match limit with
+    | Some n when Float.is_finite n ->
+      Int.truncate (Float.clamp { minimum = 1.0; maximum = 100.0 } n)
+    | _ -> 20
+  Result.map
+    (fun normalized_offset -> { limit = normalized_limit; offset = normalized_offset })
+    (normalize_offset offset)
+
+/// Normalizes pagination bounds for HTTP handlers whose query parameters were
+/// already decoded by `Conduit.Input.query_offset`. Direct calls with an
+/// unrepresentable offset die explicitly instead of silently wrapping (`#189`).
 page : Option Float -> Option Float -> { limit : Int; offset : Int }
-let page limit offset = {
-  limit = Int.truncate (Float.clamp { minimum = 1; maximum = 100 } (Option.with_default 20 limit))
-  offset = Int.truncate (Float.max 0 (Option.with_default 0 offset))
-}
+let page limit offset =
+  match checked_page limit offset with
+  | Ok bounds -> bounds
+  | Err NonFiniteOffset -> Effect.die "pagination offset must be finite"
+  | Err OffsetExceedsIntMax ->
+    Effect.die "pagination offset exceeds signed 32-bit Int max (2147483647)"
