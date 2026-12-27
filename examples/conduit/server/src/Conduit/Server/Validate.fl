@@ -50,6 +50,7 @@ module Conduit.Server.Validate exposing (
 
 import Conduit.Input exposing (Login, NewArticle, NewUser, UpdateArticle, UpdateUser)
 import Conduit.Problem exposing (Problems)
+import HashSet
 import Redacted
 
 /// Opaque validated password for sign-up and password changes (`VOID-03`, `VOID-04`).
@@ -182,21 +183,21 @@ type EditView = NoOpEditView | MutateEditView EditChangesView
   deriving Eq, Show
 
 tag_plan_view : TagPlan -> TagPlanView
-let tag_plan_view = fun
-  | KeepTags -> KeepingTags
-  | ReplaceTags names -> ReplacingTags names
+let tag_plan_view = fold_tag_plan KeepingTags ReplacingTags _
 
 view_edit : Edit -> EditView
-let view_edit (Edit intent) =
-  match intent with
-  | NoOpEdit -> NoOpEditView
-  | MutateEdit (ArticleChanges c) ->
-    MutateEditView {
-      title = c.title
-      description = c.description
-      body = c.body
-      tags = tag_plan_view c.tags
-    }
+let view_edit parsed =
+  fold_edit
+    NoOpEditView
+    (fun changes ->
+      MutateEditView {
+        title = change_title changes
+        description = change_description changes
+        body = change_body changes
+        tags = tag_plan_view (change_tags changes)
+      }
+    )
+    parsed
 
 /// Opaque validated non-blank comment text constructed only via `comment`.
 opaque unboxed type ValidatedCommentText = ValidatedCommentText String
@@ -226,57 +227,79 @@ let optional field text =
   | None -> Ok None
   | Some _ -> Result.map Some (required field text)
 
-updated : String -> Option (Option String) -> Result Problems (Option String)
-let updated = fun
-  | _, None -> Ok None
-  | field, Some text -> Result.map Some (required field text)
+updated_field : (Option a -> Result Problems b) -> Option (Option a) -> Result Problems (Option b)
+let updated_field parse = fun
+  | None -> Ok None
+  | Some input ->
+    match parse input with
+    | Ok value -> Ok (Some value)
+    | Err problems -> Err problems
 
 shortest : Int
 let shortest = 8
 
-nonblank_exact : String -> Option String -> Result Problems String
-let nonblank_exact field = fun
-  | Some raw -> if String.trim raw == "" then Err [(field, [blank_message])] else Ok raw
-  | None -> Err [(field, [blank_message])]
+username_field : String
+let username_field = "username"
+
+email_field : String
+let email_field = "email"
+
+password_field : String
+let password_field = "password"
+
+required_username : Option String -> Result Problems String
+let required_username = required username_field
+
+required_password : Option String -> Result Problems String
+let required_password = fun
+  | Some raw -> if String.trim raw == "" then Err [(password_field, [blank_message])] else Ok raw
+  | None -> Err [(password_field, [blank_message])]
 
 new_password : Option String -> Result Problems NewPassword
 let new_password input =
-  match nonblank_exact "password" input with
+  match required_password input with
   | Ok raw ->
     if String.length raw >= shortest then
       Ok (NewPassword (Redacted.make raw))
     else
-      Err [("password", ["is too short (minimum is 8 characters)"])]
+      Err [(password_field, ["is too short (minimum is 8 characters)"])]
   | Err problems -> Err problems
 
 login_password : Option String -> Result Problems LoginPassword
 let login_password input =
-  match nonblank_exact "password" input with
+  match required_password input with
   | Ok raw -> Ok (LoginPassword (Redacted.make raw))
   | Err problems -> Err problems
 
-updated_password : Option (Option String) -> Result Problems (Option NewPassword)
-let updated_password = fun
-  | None -> Ok None
-  | Some text ->
-    match new_password text with
-    | Ok pw -> Ok (Some pw)
-    | Err problems -> Err problems
+last_at_matches : Int -> String -> Option Int
+let last_at_matches at text =
+  match String.last_index_of "@" text with
+  | Some last -> if last == at then Some at else None
+  | None -> None
+
+single_at : String -> Option Int
+let single_at text =
+  match String.index_of "@" text with
+  | Some at -> if at > 0 then last_at_matches at text else None
+  | None -> None
 
 is_email : String -> Bool
 let is_email text =
-  match String.split "@" text with
-  | [name, host] ->
-    name != ""
-      && not (String.contains " " text)
-      && String.contains "." host
-      && not (String.starts_with "." host)
-      && not (String.ends_with "." host)
-  | _ -> false
+  match single_at text with
+  | None -> false
+  | Some at ->
+    if String.contains " " text then
+      false
+    else
+      let host = String.slice (at + 1) (String.length text) text
+      String.contains "." host
+        && not (String.starts_with "." host)
+        && not (String.ends_with "." host)
 
-email : Result Problems String -> Result Problems String
-let email = fun
-  | Ok text -> if is_email text then Ok text else Err [("email", ["is invalid"])]
+required_email : Option String -> Result Problems String
+let required_email input =
+  match required email_field input with
+  | Ok text -> if is_email text then Ok text else Err [(email_field, ["is invalid"])]
   | Err problems -> Err problems
 
 problems_of : List (Result Problems Unit) -> Problems
@@ -293,8 +316,8 @@ let check = Result.map (fun _ -> ()) _
 
 registration : NewUser -> Result Problems Registration
 let registration input =
-  let username = required "username" input.username
-  let address = email (required "email" input.email)
+  let username = required_username input.username
+  let address = required_email input.email
   let password = new_password input.password
   match (username, address, password) with
   | (Ok u, Ok e, Ok p) -> Ok (Registration { username = u; email = e; password = p })
@@ -302,7 +325,7 @@ let registration input =
 
 credentials : Login -> Result Problems Credentials
 let credentials input =
-  let address = email (required "email" input.email)
+  let address = required_email input.email
   let password = login_password input.password
   match (address, password) with
   | (Ok e, Ok p) -> Ok (Credentials { email = e; password = p })
@@ -313,12 +336,9 @@ let cleared = Option.map present _
 
 change : UpdateUser -> Result Problems Change
 let change input =
-  let username = updated "username" input.username
-  let address =
-    match updated "email" input.email with
-    | Ok (Some text) -> Result.map Some (email (Ok text))
-    | other -> other
-  let password = updated_password input.password
+  let username = updated_field required_username input.username
+  let address = updated_field required_email input.email
+  let password = updated_field new_password input.password
   match (username, address, password) with
   | (Ok u, Ok e, Ok p) ->
     Ok
@@ -333,13 +353,24 @@ let change input =
 
 tags : List String -> List String
 let tags given =
-  List.fold_left
-    (fun kept tag ->
-      let t = String.trim tag
-      if t == "" || List.contains t kept then kept else kept ++ [t]
-    )
-    []
-    given
+  match given with
+  | [] -> []
+  | [only] ->
+    let t = String.trim only
+    if t == "" then [] else [t]
+  | _ ->
+    let (_, kept) =
+      List.fold_left
+        (fun (seen, kept) tag ->
+          let t = String.trim tag
+          if t == "" || HashSet.member t seen then
+            (seen, kept)
+          else
+            (HashSet.insert t seen, kept ++ [t])
+        )
+        (HashSet.empty, [])
+        given
+    kept
 
 draft : NewArticle -> Result Problems Draft
 let draft input =
