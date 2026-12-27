@@ -1,5 +1,64 @@
 /// Pure, typed access policies, parent-scoped authorization (№33, №36), and
 /// opaque `Permit` capabilities portable across Flick VM, Go, and JS.
+///
+/// `Void.Policy` evaluates pure authorization rules only — it does not perform
+/// authentication, session verification, or database queries. The caller
+/// supplies both the authenticated subject and the `ScopedLookup` result from
+/// its own parent-scoped lookup. Because `Permit` is opaque and constructible
+/// only inside `Void.Policy`, a protected operation accepting `Permit resource`
+/// can only be reached from the `Granted` branch.
+///
+/// When defining a `Policy.owner` value at module level with record field
+/// accessors, annotate the policy with its concrete subject and resource types
+/// (for example `Policy { account : Int } Booking Reason`) so Flick fixes the
+/// key type for the `Eq` constraint instead of reporting an ambiguous `Eq`
+/// (`FLICK-C002`).
+///
+/// ```flick
+/// import Void.Policy as Policy exposing (
+///   Access(..),
+///   MissingTarget(..),
+///   Permit,
+///   Policy,
+///   ScopedLookup(..),
+/// )
+///
+/// type alias Booking = { id : Int; holder : Int }
+///
+/// type Reason = NotHolder
+///   deriving Eq, Show
+///
+/// type Outcome = Queue Int | Refused Reason | NoRoom | NoBooking
+///   deriving Eq, Show
+///
+/// by_holder : Policy { account : Int } Booking Reason
+/// let by_holder = Policy.owner .account .holder NotHolder
+///
+/// queue_cancel : Permit Booking -> Outcome
+/// let queue_cancel permit =
+///   let booking = Policy.permitted permit
+///   Queue booking.id
+///
+/// cancel_booking : { account : Int } -> ScopedLookup Booking -> Outcome
+/// let cancel_booking actor lookup =
+///   match Policy.authorize_scoped by_holder actor lookup with
+///   | Granted permit -> queue_cancel permit
+///   | Denied reason -> Refused reason
+///   | Missing MissingParent -> NoRoom
+///   | Missing MissingResource -> NoBooking
+///
+/// let booking = { id = 41; holder = 7 }
+///
+/// // Only `Granted` reaches `queue_cancel`:
+/// let outcomes = [
+///   cancel_booking { account = 7 } (ScopedFound booking),
+///   cancel_booking { account = 9 } (ScopedFound booking),
+///   cancel_booking { account = 9 } ParentMissing,
+///   cancel_booking { account = 9 } ResourceMissing,
+/// ]
+/// let expected = [Queue 41, Refused NotHolder, NoRoom, NoBooking]
+/// let matches : Bool = outcomes == expected
+/// ```
 module Void.Policy exposing (
   Decision(..),
   MissingTarget(..),
@@ -47,6 +106,10 @@ policy : (subject -> resource -> Decision reason) -> Policy subject resource rea
 let policy check = Policy { check }
 
 /// Short form for ownership policies comparing subject and resource owner IDs (№33).
+///
+/// When binding an `owner` policy at module level with record field accessors,
+/// give the binding an explicit `Policy` type annotation so the key type for
+/// `Eq` is fixed (see the module example above).
 owner : Eq id => (subject -> id) -> (resource -> id) -> reason -> Policy subject resource reason
 let owner subject_id resource_owner denied =
   Policy {
@@ -71,8 +134,9 @@ let authorize active_policy subject lookup =
   | None -> Missing MissingResource
   | Some resource -> grant_or_deny active_policy subject resource
 
-/// Authorizes a parent-scoped lookup so missing parent or resource always yields
-/// `Missing` before any policy decision can produce `Denied` (№36).
+/// Authorizes a caller-supplied parent-scoped lookup against an authenticated
+/// subject so a missing parent or resource always yields `Missing` before any
+/// policy decision can produce `Denied` (№36).
 authorize_scoped :
   Policy subject resource reason -> subject -> ScopedLookup resource -> Access resource reason
 let authorize_scoped active_policy subject lookup =
