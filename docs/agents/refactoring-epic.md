@@ -1,6 +1,6 @@
-# Refactoring Epic (`#87`) Agent Execution Playbook
+# Refactoring Epic Agent Execution Playbook
 
-How autonomous agents pick, batch, verify, and close sub-issues of [Epic #87](https://github.com/rogerok/flick-void/issues/87) (both R1 items `#88`–`#121` and new sub-issues added as the R2–R7 audit progresses).
+How autonomous agents pick, batch, verify, and close sub-issues of Void and Conduit refactoring epics (currently [Epic #200](https://github.com/rogerok/flick-void/issues/200) — Part 2 for ongoing `#67` audit findings; [Epic #87](https://github.com/rogerok/flick-void/issues/87) is complete, and the same workflow applies to future numbered parts or other tracking epics via `--epic <number>`).
 
 Read [AGENTS.md](../../AGENTS.md), [workflow.md](workflow.md), [flick-testing.md](flick-testing.md), and [validation.md](validation.md) alongside this playbook.
 
@@ -9,12 +9,14 @@ Read [AGENTS.md](../../AGENTS.md), [workflow.md](workflow.md), [flick-testing.md
 Run the queue helper first so you never guess issue readiness or collide with open PRs:
 
 ```sh
-just epic-queue
-just epic-queue --only ready
-just epic-queue --format json
+just epic-queue --epic 200
+just epic-queue --epic 200 --only ready
+just epic-queue --epic 200 --format json
 ```
 
-Every open sub-issue of `#87` falls into one mutually exclusive bucket:
+(`just epic-queue` defaults to `--epic 200`; pass `--epic <number>` for any other tracking epic.)
+
+Every open sub-issue of the target epic falls into one mutually exclusive bucket:
 
 | Bucket | Meaning | Agent action |
 |---|---|---|
@@ -28,7 +30,7 @@ Always read the canonical **English specification** (`<!-- lang:en:start -->` �
 
 ## 2. Batch by exclusive write scope
 
-To prevent merge conflicts and keep PR reviews coherent, group related `READY` issues that share a file or package into **one PR** that closes all included issues (`Closes #88`, `Closes #89`, …).
+To prevent merge conflicts and keep PR reviews coherent, group related `READY` issues that share a file or package into **one PR** that closes all included issues (`Closes #<n1>`, `Closes #<n2>`, …).
 
 | Batch key (from `epic-queue`) | Exclusive write scope | Parallelism rule |
 |---|---|---|
@@ -43,7 +45,7 @@ Within a single batch PR, keep commits small and logical (Conventional Commits, 
 
 - Always work in a **clean branch and worktree off fresh `origin/main`** (e.g., `git worktree add -b <type>/<batch-slug> ../flick-void-<slug> origin/main`).
 - **Never** edit inside an active audit branch/worktree (such as `docs/audit-quality-restart`), and never touch, stage, or publish files under `docs/audit/<sha>/` or `docs/research/`.
-- **Never** close `#67` audit-check issues from `#87` PRs — `#67` tracks reviews, `#87` tracks fixes and improvements.
+- **Never** close `#67` audit-check issues or the parent tracking epic from sub-issue PRs — `#67` tracks reviews, while refactoring epics (`#200`, future parts) track fixes and improvements.
 - **Never** copy private audit notes or unapproved private security details into public issues, PR descriptions, or commit messages.
 
 ## 4. Verification checklist by issue category
@@ -63,7 +65,7 @@ Use the [author checklist](quality.md) for the affected guarantees. The category
 ### `[testing]` — Compile-fail privacy & type-boundary guards
 - Add an external fixture under `tests/compile-fail/<case-name>/` and register it in `scripts/check-compile-fail.py` with its exact `expected_code`:
   - `FLICK-T003` for raw-input / opaque type-boundary mismatches;
-  - `FLICK-T001` for private-constructor access boundaries (`Identity`, `SigningKey`, `AcceptedSchemes`, `HeaderCredential`, `TokenClaims`).
+  - `FLICK-T001` for private-constructor access boundaries (e.g., `Void.Auth`, `Void.Auth.Jwt`, `Conduit.Server` opaque types).
 - Fast iteration:
   ```sh
   python3 scripts/check-compile-fail.py --filter <case-name>
@@ -90,9 +92,9 @@ Use the [author checklist](quality.md) for the affected guarantees. The category
 - Start only after owner decisions are settled via `/grill-me`, recorded in both EN and RU sections of the issue (and `GLOSSARY.md` / ADR if warranted), and the label is switched from `needs-decision` to `ready-for-agent`.
 - Add a failing regression test first (Step 2 of `workflow.md`), migrate all workspace callers (including `examples/conduit/server/` if affected), and run every matching row of [validation.md](validation.md) (including `just conduit-api` if server code changes).
 
-## 5. Triaging new sub-issues from ongoing R2–R7 audits
+## 5. Triaging new sub-issues from ongoing audits
 
-As audit reviews continue, new sub-issues will appear under `#87` in the `UNTRIAGED` bucket (`just epic-queue --check-triage` flags them with exit code `1`):
+As audit reviews continue, new sub-issues will appear under the active refactoring epic (currently `#200`, or the next numbered part once it reaches 100 direct children) in the `UNTRIAGED` bucket (`just epic-queue --epic <number> --check-triage` flags them with exit code `1`):
 
 1. Read the English spec (`<!-- lang:en:start -->` … `<!-- lang:en:end -->`).
 2. If the change is unambiguous, preserves public contracts/APIs, and has concrete DoD:
@@ -108,4 +110,4 @@ Before opening a PR or finishing a turn:
 1. Run `just verify` (covers `fmt`, `check`, VM/Go/JS/effect unit tests, `doc-check`, `check-compile-fail` + unit tests, `test_epic_queue`, and SQL hygiene).
 2. Run `git diff --check` and inspect the full diff for stray probes, `test.only`, or unintended files.
 3. Run local Sych review when available (`sych review --models cheap_go`) and address all findings / `UNKNOWN` obligations after PR Sych review.
-4. Include `Closes #<n>` for every completed sub-issue of `#87` in the PR description (never `Closes #67` or `Closes #87`), and hand off using the exact report template in [workflow.md](workflow.md).
+4. Include `Closes #<n>` for every completed sub-issue in the PR description (never `Closes #67` or `Closes <epic>`), and hand off using the exact report template in [workflow.md](workflow.md).

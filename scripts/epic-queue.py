@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect the live agent work queue for a GitHub refactoring epic (default: #87).
+"""Inspect the live agent work queue for a GitHub refactoring/tracking epic (default: #200).
 
 Fetches native sub-issues, open native `blocked_by` dependencies, and open PRs
 for the epic, classifies every open sub-issue into mutually exclusive buckets
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO = "rogerok/flick-void"
-DEFAULT_EPIC = 87
+DEFAULT_EPIC = 200
 
 LABEL_READY = "ready-for-agent"
 LABEL_NEEDS_DECISION = "needs-decision"
