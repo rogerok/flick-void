@@ -63,10 +63,8 @@ let register_with lookup request =
   let parsed = valid (Validate.registration request.payload.user)
   let given = Validate.registration_fields parsed
   unique (People.taken_using lookup None (Some given.username) (Some given.email))
-  let id = written (People.insert parsed (hash given.password))
-  match People.by_id id with
-  | Some account -> signed account
-  | None -> Effect.die "a new user is not there"
+  let account = written (People.insert parsed (hash given.password))
+  signed account
 
 register : PublicRequest Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable} UserBody
 let register request = register_with People.availability_lookup request
@@ -87,21 +85,6 @@ current_user : Request Unit Unit Unit ->{Session | r; Unauthorized} UserBody
 let current_user _ =
   let me = Auth.signed_in ()
   { user = Present.user (Auth.signed_account me) (Redacted.reveal (Auth.signed_token me)) }
-
-changed : Account -> Validate.Change ->{Async, Crypto.Crypto} Account
-let changed account parsed_change =
-  let fields = Validate.change_fields parsed_change
-  {
-    id = account.id
-    username = Option.with_default account.username fields.username
-    email = Option.with_default account.email fields.email
-    password_hash =
-      match fields.password with
-      | Some password -> hash password
-      | None -> account.password_hash
-    bio = Option.with_default account.bio fields.bio
-    image = Option.with_default account.image fields.image
-  }
 
 /// Explicit update plan derived from an opaque `Validate.Change` (`VOID-06`, #178).
 /// Distinguishes a wholly omitted payload (`{"user":{}}`) from any supplied field,
@@ -128,8 +111,7 @@ let apply_user_update_with lookup current token input =
   | PersistUserChange change ->
     let fields = Validate.change_fields change
     unique (People.taken_using lookup (Some current.id) fields.username fields.email)
-    let account = changed current change
-    written (People.save account)
+    let account = written (People.save hash current change)
     { user = Present.user account (Redacted.reveal token) }
 
 update_user :

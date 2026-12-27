@@ -3,7 +3,7 @@ module Conduit.Server.People exposing (..)
 
 import Conduit.Server.Db as Db
 import Conduit.Server.Schema exposing (Follows, Users)
-import Conduit.Server.Validate as Validate exposing (Registration)
+import Conduit.Server.Validate as Validate exposing (Change, NewPassword, Registration)
 import Database exposing (Database)
 import Effect
 import Sql exposing (DbError(..), Pg)
@@ -133,34 +133,63 @@ let taken_using lookup except username email =
 taken : Option BigInt -> Option String -> Option String ->{Async, Database} List AccountConflict
 let taken except username email = taken_using availability_lookup except username email
 
-insert : Registration -> String ->{Async, Database} Result AccountConflict BigInt
-let insert registration password_hash =
+/// Typed `INSERT ... RETURNING` query returning the full stored `Account` row (#163).
+insert_query : Registration -> String -> Sql.Template Pg {} Account
+let insert_query registration password_hash =
   let fields = Validate.registration_fields registration
-  let q = sql {
+  sql {
     insert_into Users
     values {
       username = $fields.username;
       email = $fields.email;
       password_hash = $password_hash;
     }
-    returning { id = Users.id }
+    returning {
+      id = Users.id;
+      username = Users.username;
+      email = Users.email;
+      password_hash = Users.password_hash;
+      bio = Users.bio;
+      image = Users.image;
+    }
   }
-  capture_conflict (fun () -> Db.insert_id_checked q)
 
-save : Account ->{Async, Database} Result AccountConflict Unit
-let save account =
+insert : Registration -> String ->{Async, Database} Result AccountConflict Account
+let insert registration password_hash =
+  capture_conflict (fun () -> Db.insert_row_checked (insert_query registration password_hash))
+
+/// Persists a validated profile update derived strictly from `current` and an opaque
+/// `Validate.Change`, invoking `hash_password` only when a new password was supplied (#179).
+save :
+  (NewPassword ->{r} String) ->
+  Account ->
+  Change ->{Async, Database | r}
+  Result AccountConflict Account
+let save hash_password current parsed_change =
+  let fields = Validate.change_fields parsed_change
+  let updated = {
+    id = current.id
+    username = Option.with_default current.username fields.username
+    email = Option.with_default current.email fields.email
+    password_hash =
+      match fields.password with
+      | Some password -> hash_password password
+      | None -> current.password_hash
+    bio = Option.with_default current.bio fields.bio
+    image = Option.with_default current.image fields.image
+  }
   let q = sql {
     update Users
     set {
-      username = $account.username;
-      email = $account.email;
-      password_hash = $account.password_hash;
-      bio = $account.bio;
-      image = $account.image;
+      username = $updated.username;
+      email = $updated.email;
+      password_hash = $updated.password_hash;
+      bio = $updated.bio;
+      image = $updated.image;
     }
-    where Users.id == $account.id
+    where Users.id == $current.id
   }
-  capture_conflict (fun () -> Db.run_checked q)
+  Result.map (fun () -> updated) (capture_conflict (fun () -> Db.run_checked q))
 
 follows : Option BigInt -> BigInt ->{Async, Database} Bool
 let follows reader author =
