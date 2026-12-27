@@ -221,13 +221,39 @@ def snapshot(tmp, env):
     return base, digest(config)
 
 
-def checked_review(data, base, head, target, config):
+def candidate_policy(repo, env, arm):
+    """Build a sibling commit in the disposable seed, never in the reviewed tree."""
+    if arm == "baseline":
+        return SOURCE_REF, POLICY_TREE
+
+    policy = repo / ".sych"
+    for name in arm.split("-"):
+        numbers = {"q3": range(8, 11), "q4": range(11, 16)}[name]
+        delta = PAIRS.parent / "candidates" / name
+        require(delta.is_dir(), f"missing {name} candidate; install its delta first")
+        with (policy / "rules.yaml").open("ab") as rules:
+            rules.write(b"\n" + (delta / "rules.yaml").read_bytes())
+        for number in numbers:
+            filename = f"void-{number:02}.md"
+            text = (delta / filename).read_bytes()
+            require(0 < len(text) <= 4000, f"empty or truncated contract: {filename}")
+            (policy / "contracts" / filename).write_bytes(text)
+
+    git(repo, "add", "-f", ".sych", env=env)
+    tree = git(repo, "write-tree", env=env).decode().strip()
+    ref = git(repo, "commit-tree", tree, "-p", SOURCE_REF, "-m", "Policy", env=env)
+    git(repo, "restore", "--source=HEAD", "--staged", "--worktree", ".sych", env=env)
+    policy_tree = git(repo, "rev-parse", tree + ":.sych", env=env)
+    return ref.decode().strip(), policy_tree.decode().strip()
+
+
+def checked_review(data, base, head, target, config, policy_ref=SOURCE_REF):
     """Verify that Sych actually reviewed this comparison under the trusted policy."""
     result = data["review_result"]
     policy = data["policy"]
     require(
         policy["source"]["kind"] == "trusted_ref"
-        and policy["source"]["commit"] == "sha1:" + base,
+        and policy["source"]["commit"] == "sha1:" + policy_ref,
         "wrong policy ref",
     )
     layers = data["policy_review"]["provenance"]
@@ -318,7 +344,7 @@ def checked_review(data, base, head, target, config):
     }
 
 
-def verify(sych, tmp, env, base, head, target, config):
+def verify(sych, tmp, env, base, head, target, config, policy_ref):
     started = time.monotonic()
     try:
         raw = subprocess.check_output(
@@ -332,7 +358,7 @@ def verify(sych, tmp, env, base, head, target, config):
                 "--head",
                 head,
                 "--policy-ref",
-                base,
+                policy_ref,
                 "--config",
                 "../config.yaml",
                 "--models",
@@ -349,7 +375,7 @@ def verify(sych, tmp, env, base, head, target, config):
             stderr=subprocess.PIPE,
             timeout=FAKE_REVIEW_TIMEOUT_SECONDS,
         )
-        report = checked_review(json.loads(raw), base, head, target, config)
+        report = checked_review(json.loads(raw), base, head, target, config, policy_ref)
     except subprocess.TimeoutExpired:
         report = {"coverage": "NONE", "gaps": ["timeout"], "findings": []}
     except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
@@ -357,7 +383,23 @@ def verify(sych, tmp, env, base, head, target, config):
     return {**report, "latency_ms": round(1000 * (time.monotonic() - started))}
 
 
-def run(split, labels):
+def scratch_env(tmp):
+    return {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Review",
+        "GIT_COMMITTER_NAME": "Review",
+        "GIT_AUTHOR_EMAIL": "review@example.invalid",
+        "GIT_COMMITTER_EMAIL": "review@example.invalid",
+        "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+
+
+def run(split, labels, policy="baseline"):
     sych = shutil.which("sych") if labels is None else None
     if labels is None:
         require(sych is not None, "Sych 0.3.0 required")
@@ -368,26 +410,17 @@ def run(split, labels):
         tmp = Path(scratch)
         seed = tmp / "seed"
         seed.mkdir()
-        env = {
-            "PATH": os.environ["PATH"],
-            "HOME": str(tmp),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "Review",
-            "GIT_COMMITTER_NAME": "Review",
-            "GIT_AUTHOR_EMAIL": "review@example.invalid",
-            "GIT_COMMITTER_EMAIL": "review@example.invalid",
-            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
-            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
-            "GIT_NO_LAZY_FETCH": "1",
-            "GIT_ALLOW_PROTOCOL": "",
-        }
+        env = scratch_env(tmp)
         base, config = snapshot(seed, env)
+        policy_ref, policy_tree = candidate_policy(seed / "repo", env, policy)
         print(
             json.dumps(
                 {
                     "source": BASE,
                     "corpus": digest(PAIRS.read_bytes()),
-                    "policy_tree": POLICY_TREE,
+                    "policy": policy,
+                    "policy_ref": policy_ref,
+                    "policy_tree": policy_tree,
                     "base": base,
                     "config": config,
                     "original_config": CONFIG,
@@ -431,7 +464,9 @@ def run(split, labels):
                     seen.add(head)
                     git(repo, "update-ref", "HEAD", head, env=env)
                     if labels is None:
-                        report = verify(sych, work, env, base, head, target, config)
+                        report = verify(
+                            sych, work, env, base, head, target, config, policy_ref
+                        )
                     else:
                         report = labels.pop(head, None)
                     result = score(target, variant, report)
@@ -464,6 +499,12 @@ def main():
     parser.add_argument(
         "--split", choices=("development", "holdout"), default="development"
     )
+    parser.add_argument(
+        "--policy",
+        choices=("baseline", "q3", "q3-q4"),
+        default="baseline",
+        help="Select the trusted scratch policy for this comparison arm.",
+    )
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument(
         "--verify",
@@ -482,7 +523,7 @@ def main():
             head = item.pop("head")
             require(head not in labels, "duplicate head")
             labels[head] = item
-    return run(args.split, labels)
+    return run(args.split, labels, args.policy)
 
 
 if __name__ == "__main__":

@@ -181,6 +181,37 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(first[1][-1]["counts"], {"hit": 1, "clean": 1})
         self.assertEqual(first, run(labels.copy()))
 
+    def test_candidate_changes_policy_not_reviewed_history(self):
+        def arm(policy):
+            output = io.StringIO()
+            with (
+                patch.object(ev, "load_cases", return_value=[ev.load_cases()[0]]),
+                redirect_stdout(output),
+            ):
+                ev.run("development", {}, policy)
+            header, fault, control, _ = map(json.loads, output.getvalue().splitlines())
+            return header, (fault["head"], control["head"])
+
+        baseline, heads = arm("baseline")
+        candidate, other_heads = arm("q3")
+        self.assertEqual(heads, other_heads)
+        self.assertEqual(baseline["base"], candidate["base"])
+        self.assertEqual(baseline["policy_ref"], baseline["base"])
+        self.assertNotEqual(candidate["policy_ref"], baseline["base"])
+        self.assertNotEqual(candidate["policy_tree"], baseline["policy_tree"])
+        self.assertEqual((candidate, other_heads), arm("q3"))
+
+        wrong = {
+            "review_result": {},
+            "policy": {
+                "source": {"kind": "trusted_ref", "commit": "sha1:" + ev.SOURCE_REF}
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "wrong policy ref"):
+            ev.checked_review(
+                wrong, ev.SOURCE_REF, heads[0], {}, ev.CONFIG, candidate["policy_ref"]
+            )
+
     def test_reject_incomplete_manual_label(self):
         with self.assertRaises(ValueError):
             ev.score(
