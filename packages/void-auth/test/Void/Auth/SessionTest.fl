@@ -4,6 +4,7 @@ module Void.Auth.SessionTest
 
 import Bytes
 import Crypto
+import Fail
 import Float
 import Int
 import Redacted
@@ -21,6 +22,7 @@ import Void.Auth.Session as Session exposing (
   TokenClaims,
   TokenCodec,
   TokenVersion,
+  TokenVersionAdvanceError(..),
   TokenVersionError(..),
   Ttl,
   TtlError(..),
@@ -49,26 +51,33 @@ let with_expiry seconds run =
   | Err err -> Test.check (Test.is_true "expected valid ExpiresAt, got \{show err}" false)
 
 /// Pure in-memory `TokenCodec` recording signed claims by sequential fake tokens,
-/// with deterministic tampering and malformed token simulation (zero JWT dependency).
+/// with deterministic tampering, malformed token simulation, and call counters (zero JWT dependency).
 make_fake_codec :
   Unit ->{Alloc}
   {
     codec : TokenCodec {State}
     inject_claims : String -> TokenClaims ->{State} Unit
+    sign_calls : Unit ->{State} Int
+    verify_calls : Unit ->{State} Int
+    reset_counts : Unit ->{State} Unit
   }
 let make_fake_codec () =
   let entries : Ref (List (String, TokenClaims)) = Ref.make []
   let seq_num = Ref.make 0
+  let sign_count = Ref.make 0
+  let verify_count = Ref.make 0
   let lookup raw =
     match List.find (fun (k, _) -> k == raw) (Ref.get entries) with
     | Some (_, claims) -> Some claims
     | None -> None
   let sign claims =
+    Ref.update sign_count (+ 1)
     let n = Ref.increment_and_get seq_num
     let raw = "tok-\{show n}"
     Ref.update entries (++ [(raw, claims)])
     Ok (Redacted.make raw)
   let verify token =
+    Ref.update verify_count (+ 1)
     let raw = Redacted.reveal token
     if String.starts_with "tampered:" raw then
       Err Tampered
@@ -77,24 +86,38 @@ let make_fake_codec () =
       | Some claims -> Ok claims
       | None -> Err Malformed
   let inject_claims raw claims = Ref.update entries (++ [(raw, claims)])
+  let sign_calls () = Ref.get sign_count
+  let verify_calls () = Ref.get verify_count
+  let reset_counts () =
+    Ref.set sign_count 0
+    Ref.set verify_count 0
   {
     codec = { sign; verify }
     inject_claims
+    sign_calls
+    verify_calls
+    reset_counts
   }
 
-/// Pure in-memory `SessionStore` capturing stored keys as text so tests can prove
-/// raw handles never enter the store port (`SESS03`).
+/// Pure in-memory `SessionStore` capturing stored keys and operation counts so tests
+/// can prove raw handles never enter the store port (`SESS03`) and track store calls.
 make_memory_store :
   Unit ->{Alloc}
   {
     store : Session.SessionStore Int {State}
     stored_keys : Unit ->{State} List String
+    insert_calls : Unit ->{State} Int
+    find_calls : Unit ->{State} Int
   }
 let make_memory_store () =
   let rows : Ref (List (SessionKey, StoredSession Int)) = Ref.make []
+  let insert_count = Ref.make 0
+  let find_count = Ref.make 0
   let insert key record =
+    Ref.update insert_count (+ 1)
     Ref.update rows (fun items -> List.filter (fun (k, _) -> k != key) items ++ [(key, record)])
   let find key =
+    Ref.update find_count (+ 1)
     match List.find (fun (k, _) -> k == key) (Ref.get rows) with
     | Some (_, record) -> Some record
     | None -> None
@@ -103,11 +126,29 @@ let make_memory_store () =
   {
     store = { insert; find; revoke }
     stored_keys
+    insert_calls = fun () -> Ref.get insert_count
+    find_calls = fun () -> Ref.get find_count
   }
 
 repeat_byte : Int -> Int -> List Int
 let rec repeat_byte value count =
   if count <= 0 then [] else [value] ++ repeat_byte value (count - 1)
+
+failing_crypto : Layer none none {Crypto.Crypto}
+let failing_crypto =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "simulated random outage")
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "simulated digest outage")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _ -> lo
+    random_int_between = fun lo _ -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "simulated uuid outage")
+    random_uuid_v7 = fun () -> Fail.fail (Crypto.CryptoError "simulated uuid outage")
+    random_ulid = fun () -> Fail.fail (Crypto.CryptoError "simulated ulid outage")
+  }
 
 expect_sha256_present : String -> List String ->{Async, Crypto.Crypto; Test.AssertionFailed} Unit
 let expect_sha256_present raw_handle keys =
@@ -164,6 +205,19 @@ let check_stored_lifecycle ttl =
     |> to.equal (Err Expired)
   | _ -> Test.check (Test.is_true "expected both stored handles to issue" false)
 
+expect_advance_ok : TokenVersion -> Int ->{; Test.AssertionFailed} TokenVersion
+let expect_advance_ok prev expected_int =
+  match Session.next_version prev with
+  | Ok next ->
+    let val_int = Session.token_version_value next
+    expect val_int |> to.equal expected_int
+    expect (val_int > Session.token_version_value prev) |> to.be_true
+    expect (Session.parse_token_version val_int) |> to.equal (Ok next)
+    next
+  | Err err ->
+    Test.check (Test.is_true "expected Ok next TokenVersion, got \{show err}" false)
+    prev
+
 suite "Void.Auth.Session SESS06 config & value parsers" {
   test "SESS06: Ttl rejects zero, negative, NaN, and Infinity; accepts positive finite seconds" {
     expect (Session.ttl_seconds 0.0) |> to.equal (Err NonPositiveTtl)
@@ -215,13 +269,28 @@ suite "Void.Auth.Session SESS06 config & value parsers" {
     )
   }
 
-  test "TokenVersion starts at 1, advances monotonically, and rejects non-positive ints" {
+  test "TokenVersion starts at 1, advances monotonically to Int.max_value, and rejects overflow or non-positive ints" {
     expect (Session.token_version_value Session.initial_version) |> to.equal 1
-    let v2 = Session.next_version Session.initial_version
-    expect (Session.token_version_value v2) |> to.equal 2
+    let v2 = expect_advance_ok Session.initial_version 2
     expect (Session.parse_token_version 0) |> to.equal (Err InvalidTokenVersion)
     expect (Session.parse_token_version (-5)) |> to.equal (Err InvalidTokenVersion)
     expect (Session.parse_token_version 2) |> to.equal (Ok v2)
+
+    match Session.parse_token_version 41 with
+    | Ok v41 ->
+      let _ = expect_advance_ok v41 42
+      ()
+    | Err err -> Test.check (Test.is_true "expected Ok 41, got \{show err}" false)
+
+    match Session.parse_token_version (Int.max_value - 1) with
+    | Ok v_penultimate ->
+      let v_max = expect_advance_ok v_penultimate Int.max_value
+      expect (Session.next_version v_max) |> to.equal (Err TokenVersionExhausted)
+    | Err err -> Test.check (Test.is_true "expected Ok Int.max_value - 1, got \{show err}" false)
+
+    match Session.parse_token_version Int.max_value with
+    | Ok v_max -> expect (Session.next_version v_max) |> to.equal (Err TokenVersionExhausted)
+    | Err err -> Test.check (Test.is_true "expected Ok Int.max_value, got \{show err}" false)
   }
 }
 
@@ -328,7 +397,7 @@ suite "Void.Auth.Session SESS02 versioned strategy (mass revocation)" {
         expect (strat.verify 1050.0 tok_v1) |> to.equal (Ok 9)
         expect (drain_subject_lookups lookups) |> to.equal [9]
 
-        let v2 = Session.next_version Session.initial_version
+        let v2 = expect_advance_ok Session.initial_version 2
         Ref.set active_version (Some v2)
         expect (strat.verify 1050.0 tok_v1) |> to.equal (Err Superseded)
         expect (drain_subject_lookups lookups) |> to.equal [9]
@@ -460,6 +529,224 @@ suite "Void.Auth.Session SESS03 stored strategy (selective revocation)" {
           expect (strat.verify_handle 1010.0 handle) |> to.equal (Ok 123)
         | Err err -> Test.check (Test.is_true "expected Ok handle, got \{show err}" false)
       }
+    )
+  }
+
+  test "SESS03/#107: parse_session_handle enforces exact 43-char canonical base64url (lengths 42, 43, 44, 128, 1024)" {
+    let canonical_zeros = Bytes.to_base64url (repeat_byte 0 32)
+    expect (String.length canonical_zeros) |> to.equal 43
+    expect (Result.is_ok (Session.parse_session_handle (Redacted.make canonical_zeros)))
+      |> to.be_true
+
+    let valid_handle = Bytes.to_base64url (repeat_byte 7 32)
+    expect (String.length valid_handle) |> to.equal 43
+    expect (Result.is_ok (Session.parse_session_handle (Redacted.make valid_handle)))
+      |> to.be_true
+
+    // Length 42 (truncated by 1) and length 44 (extra char or padding) fail as Malformed.
+    let len_42 = String.slice 0 42 canonical_zeros
+    expect (String.length len_42) |> to.equal 42
+    expect (Result.is_err (Session.parse_session_handle (Redacted.make len_42))) |> to.be_true
+    expect (Session.parse_session_handle (Redacted.make len_42) |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+
+    let len_44_char = canonical_zeros ++ "A"
+    let len_44_pad = canonical_zeros ++ "="
+    expect (String.length len_44_char) |> to.equal 44
+    expect (Session.parse_session_handle (Redacted.make len_44_char) |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+    expect (Session.parse_session_handle (Redacted.make len_44_pad) |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+
+    // Length 43 non-canonical (non-zero unused trailing bits) and invalid alphabet fail as Malformed.
+    let noncanonical_43 = String.slice 0 42 canonical_zeros ++ "B"
+    let invalid_alphabet_43 = String.slice 0 42 canonical_zeros ++ "!"
+    expect (String.length noncanonical_43) |> to.equal 43
+    expect
+      (Session.parse_session_handle (Redacted.make noncanonical_43) |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+    expect
+      (Session.parse_session_handle (Redacted.make invalid_alphabet_43) |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+
+    // Oversized ASCII inputs (128 and 1024 chars) fail immediately as Malformed.
+    expect
+      (Session.parse_session_handle (Redacted.make (String.repeat 128 "A"))
+        |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+    expect
+      (Session.parse_session_handle (Redacted.make (String.repeat 1024 "A"))
+        |> Result.map (fun _ -> ()))
+      |> to.equal (Err Malformed)
+  }
+
+  test "SESS03/#103: maps digest CryptoError to SessionError.CryptoUnavailable without calling store.find" {
+    with_ttl 300.0 (fun ttl ->
+      let mem = make_memory_store ()
+      let strat =
+        Session.stored {
+          store = mem.store
+          ttl
+          random_bytes = fun n -> Ok (repeat_byte 3 n)
+        }
+      let issued = provide Crypto.system { strat.issue 1000.0 55 }
+      match issued with
+      | Err err -> Test.check (Test.is_true "expected Ok handle, got \{show err}" false)
+      | Ok handle ->
+        let unknown_raw = Redacted.make (Bytes.to_base64url (repeat_byte 8 32))
+        provide Crypto.system {
+          expect (strat.verify_handle 1010.0 handle) |> to.equal (Ok 55)
+          expect (strat.verify 1010.0 unknown_raw) |> to.equal (Err Revoked)
+        }
+        let finds_before_outage = mem.find_calls ()
+        let inserts_before_outage = mem.insert_calls ()
+        expect finds_before_outage |> to.equal 2
+
+        provide failing_crypto {
+          expect (strat.verify_handle 1010.0 handle) |> to.equal (Err CryptoUnavailable)
+          expect (strat.verify 1010.0 (Session.session_handle_redacted handle))
+            |> to.equal (Err CryptoUnavailable)
+          expect (strat.issue 1010.0 55 |> Result.map (fun _ -> ())) |> to.equal (Err CryptoFailure)
+          expect (strat.revoke handle) |> to.equal (Err CryptoFailure)
+        }
+        expect (mem.find_calls ()) |> to.equal finds_before_outage
+        expect (mem.insert_calls ()) |> to.equal inserts_before_outage
+
+        provide Crypto.system {
+          expect (strat.verify_handle 1010.0 handle) |> to.equal (Ok 55)
+        }
+    )
+  }
+}
+
+check_non_advancing_stateless_and_versioned :
+  Float -> Ttl -> Ttl ->{State; Test.AssertionFailed} Unit
+let check_non_advancing_stateless_and_versioned now tiny_ttl advancing_ttl =
+  let fake = make_fake_codec ()
+  let tiny_st = Session.stateless { codec = fake.codec; ttl = tiny_ttl; subject = int_subject }
+  let tiny_ver =
+    Session.versioned {
+      codec = fake.codec
+      ttl = tiny_ttl
+      subject = int_subject
+      current_version = fun _ -> Some Session.initial_version
+    }
+
+  expect (tiny_st.issue now 42 |> Result.map (fun _ -> ())) |> to.equal (Err NonAdvancingExpiry)
+  expect (tiny_ver.issue now 42 Session.initial_version |> Result.map (fun _ -> ()))
+  |> to.equal (Err NonAdvancingExpiry)
+  expect (tiny_st.issue Float.nan 42 |> Result.map (fun _ -> ()))
+  |> to.equal (Err NonFiniteTimestamp)
+  expect (tiny_ver.issue Float.infinity 42 Session.initial_version |> Result.map (fun _ -> ()))
+  |> to.equal (Err NonFiniteTimestamp)
+  expect (fake.sign_calls ()) |> to.equal 0
+
+  let ok_st = Session.stateless { codec = fake.codec; ttl = advancing_ttl; subject = int_subject }
+  let ok_ver =
+    Session.versioned {
+      codec = fake.codec
+      ttl = advancing_ttl
+      subject = int_subject
+      current_version = fun _ -> Some Session.initial_version
+    }
+
+  match (ok_st.issue now 42, ok_ver.issue now 42 Session.initial_version) with
+  | (Ok st_tok, Ok ver_tok) ->
+    expect (fake.sign_calls ()) |> to.equal 2
+    expect (ok_st.verify now st_tok) |> to.equal (Ok 42)
+    expect (ok_st.verify (now + 0.125) st_tok) |> to.equal (Err Expired)
+    expect (ok_ver.verify now ver_tok) |> to.equal (Ok 42)
+    expect (ok_ver.verify (now + 0.125) ver_tok) |> to.equal (Err Expired)
+  | _ -> Test.check (Test.is_true "expected advancing 0.125s TTL to issue in both strategies" false)
+
+check_non_advancing_stored :
+  Float -> Ttl -> Ttl ->{State, Async, Crypto.Crypto; Test.AssertionFailed} Unit
+let check_non_advancing_stored now tiny_ttl advancing_ttl =
+  let mem = make_memory_store ()
+  let entropy_calls = Ref.make 0
+  let counting_random n =
+    Ref.update entropy_calls (+ 1)
+    Ok (repeat_byte 5 n)
+
+  let tiny_stored =
+    Session.stored { store = mem.store; ttl = tiny_ttl; random_bytes = counting_random }
+  expect (tiny_stored.issue now 42 |> Result.map (fun _ -> ()))
+  |> to.equal (Err NonAdvancingExpiry)
+  expect (tiny_stored.issue Float.nan 42 |> Result.map (fun _ -> ()))
+  |> to.equal (Err NonFiniteTimestamp)
+  expect (Ref.get entropy_calls) |> to.equal 0
+  expect (mem.insert_calls ()) |> to.equal 0
+  expect (mem.stored_keys ()) |> to.equal []
+
+  let ok_stored =
+    Session.stored { store = mem.store; ttl = advancing_ttl; random_bytes = counting_random }
+  match ok_stored.issue now 42 with
+  | Ok handle ->
+    expect (Ref.get entropy_calls) |> to.equal 1
+    expect (mem.insert_calls ()) |> to.equal 1
+    expect (ok_stored.verify_handle now handle) |> to.equal (Ok 42)
+    expect (ok_stored.verify_handle (now + 0.125) handle) |> to.equal (Err Expired)
+  | Err err -> Test.check (Test.is_true "expected Ok stored handle, got \{show err}" false)
+
+suite "Void.Auth.Session #104 non-advancing expiry and #110 verification prelude" {
+  test "#104: rejects Float-rounded non-advancing expiry before side effects across all 3 strategies" {
+    let now = 1700000000.0
+    with_ttl 0.00000001 (fun tiny_ttl ->
+      with_ttl 0.125 (fun advancing_ttl ->
+        check_non_advancing_stateless_and_versioned now tiny_ttl advancing_ttl
+        provide Crypto.system { check_non_advancing_stored now tiny_ttl advancing_ttl }
+      )
+    )
+  }
+
+  test "#110: stateless and versioned skip codec.verify on non-finite now and call it once on finite now" {
+    with_ttl 60.0 (fun ttl ->
+      let fake = make_fake_codec ()
+      let lookups : Ref (List Int) = Ref.make []
+      let stateless_strat = Session.stateless { codec = fake.codec; ttl; subject = int_subject }
+      let versioned_strat =
+        Session.versioned {
+          codec = fake.codec
+          ttl
+          subject = int_subject
+          current_version = fun subj ->
+            Ref.update lookups (++ [subj])
+            Some Session.initial_version
+        }
+
+      match
+        (stateless_strat.issue 1000.0 7, versioned_strat.issue 1000.0 7 Session.initial_version)
+      with
+      | (Ok st_tok, Ok ver_tok) ->
+        fake.reset_counts ()
+        List.each
+          (fun bad_now ->
+            expect (stateless_strat.verify bad_now st_tok) |> to.equal (Err Malformed)
+            expect (versioned_strat.verify bad_now ver_tok) |> to.equal (Err Malformed)
+          )
+          [Float.nan, Float.infinity, 0.0 - Float.infinity]
+        expect (fake.verify_calls ()) |> to.equal 0
+        expect (drain_subject_lookups lookups) |> to.equal []
+
+        expect (stateless_strat.verify 1010.0 st_tok) |> to.equal (Ok 7)
+        expect (fake.verify_calls ()) |> to.equal 1
+
+        fake.reset_counts ()
+        expect (versioned_strat.verify 1010.0 ver_tok) |> to.equal (Ok 7)
+        expect (fake.verify_calls ()) |> to.equal 1
+        expect (drain_subject_lookups lookups) |> to.equal [7]
+
+        fake.reset_counts ()
+        expect (stateless_strat.verify 1010.0 (Redacted.make "tampered:x"))
+          |> to.equal (Err Tampered)
+        expect (fake.verify_calls ()) |> to.equal 1
+
+        fake.reset_counts ()
+        expect (versioned_strat.verify 1010.0 (Redacted.make "tampered:x"))
+          |> to.equal (Err Tampered)
+        expect (fake.verify_calls ()) |> to.equal 1
+        expect (drain_subject_lookups lookups) |> to.equal []
+      | _ -> Test.check (Test.is_true "expected both tokens to issue" false)
     )
   }
 }

@@ -24,7 +24,7 @@
 ///
 /// `strategy.verify now token` returns a typed `Result SessionError subject`, distinguishing
 /// acceptance (`Ok subject`) from typed refusals (`Malformed`, `Tampered`, `Expired`,
-/// `Revoked`, and `Superseded`).
+/// `Revoked`, `Superseded`, and `CryptoUnavailable`).
 ///
 /// ```flick
 /// import Crypto
@@ -44,6 +44,7 @@
 ///   | RevokedSession
 ///   | ExpiredSession
 ///   | InvalidToken
+///   | ServiceUnavailable
 ///   deriving Eq, Show
 ///
 /// account_subject : Session.SubjectCodec Int
@@ -58,6 +59,7 @@
 ///   | Err Expired -> ExpiredSession
 ///   | Err Tampered -> InvalidToken
 ///   | Err Malformed -> InvalidToken
+///   | Err CryptoUnavailable -> ServiceUnavailable
 ///
 /// build_session :
 ///   SigningKey ->
@@ -83,11 +85,10 @@
 /// let run_ordinary_check () =
 ///   let now = 1700000000.0
 ///   let v1 = Session.initial_version
-///   let v2 = Session.next_version v1
 ///   let key_result = Secret.from_redacted_string (Redacted.make "synthetic-doc-signing-key")
 ///   let ttl_result = Session.ttl_seconds 300.0
-///   match (key_result, ttl_result) with
-///   | (Ok key, Ok ttl) ->
+///   match (key_result, ttl_result, Session.next_version v1) with
+///   | (Ok key, Ok ttl, Ok v2) ->
 ///     provide Crypto.system {
 ///       let strategy_v1 = build_session key ttl (fun id -> if id == 42 then Some v1 else None)
 ///       let strategy_v2 = build_session key ttl (fun id -> if id == 42 then Some v2 else None)
@@ -178,25 +179,28 @@
 ///     let accepted = strategy.verify now token
 ///
 ///     // Advance the subject's active TokenVersion (e.g. password change or sign-out everywhere).
-///     Ref.set active_version (Some (Session.next_version v1))
-///     let strategy_after_version_change = strategy.verify now token
-///     let strategy_after_expiry = strategy.verify (now + 300.0) token
+///     match Session.next_version v1 with
+///     | Err _ -> Err "version exhausted"
+///     | Ok v2 ->
+///       Ref.set active_version (Some v2)
+///       let strategy_after_version_change = strategy.verify now token
+///       let strategy_after_expiry = strategy.verify (now + 300.0) token
 ///
-///     // 2. Explicit-time claims check: enforces signature and `now`, NOT `current_version`.
-///     let direct_after_version_change = AuthJwt.verify_hs256 key now token
-///     let direct_after_expiry = AuthJwt.verify_hs256 key (now + 300.0) token
+///       // 2. Explicit-time claims check: enforces signature and `now`, NOT `current_version`.
+///       let direct_after_version_change = AuthJwt.verify_hs256 key now token
+///       let direct_after_expiry = AuthJwt.verify_hs256 key (now + 300.0) token
 ///
-///     // 3. TokenCodec port: authenticates header, signature, and claims only (no clock or version).
-///     let codec_after_expiry = codec.verify token
+///       // 3. TokenCodec port: authenticates header, signature, and claims only (no clock or version).
+///       let codec_after_expiry = codec.verify token
 ///
-///     Ok {
-///       accepted
-///       strategy_after_version_change
-///       strategy_after_expiry
-///       direct_after_version_change
-///       direct_after_expiry
-///       codec_after_expiry
-///     }
+///       Ok {
+///         accepted
+///         strategy_after_version_change
+///         strategy_after_expiry
+///         direct_after_version_change
+///         direct_after_expiry
+///         codec_after_expiry
+///       }
 ///
 /// verify_comparison : Unit ->{IO, State, Async} Bool
 /// let verify_comparison () =
@@ -322,7 +326,7 @@ let verify_signature secret signing_input sig_segment =
       let expected = Crypto.hmac Crypto.Sha256 secret (Bytes.from_string signing_input)
       if Bytes.equal given expected then Ok () else Err Tampered
     with
-    | Crypto.CryptoError _ -> Err Tampered
+    | Crypto.CryptoError _ -> Err CryptoUnavailable
 
 parse_stateless_wire : StatelessWire -> Result SessionError TokenClaims
 let parse_stateless_wire wire =
