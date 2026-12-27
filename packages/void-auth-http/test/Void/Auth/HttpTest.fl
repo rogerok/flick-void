@@ -51,12 +51,39 @@ let counting_session_verifier calls token =
   Ref.update calls (+ 1)
   if Redacted.reveal token == "synthetic-session-ok" then Ok 702 else Err Expired
 
-expect_malformed : String -> Option String ->{Async; Test.AssertionFailed} Unit
-let expect_malformed label raw =
-  match AuthHttp.extract_authorization AuthHttp.token_only raw with
+expect_malformed_with :
+  AuthHttp.AcceptedSchemes -> String -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_malformed_with schemes label raw =
+  match AuthHttp.extract_authorization schemes raw with
   | HeaderMalformed -> expect true |> to.be_true
   | other ->
     Test.check (Test.is_true "expected HeaderMalformed for \{label}, got \{show other}" false)
+
+expect_malformed : String -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_malformed = expect_malformed_with AuthHttp.token_only
+
+type alias AcceptedExpectation = {
+  schemes : AuthHttp.AcceptedSchemes
+  scheme : AuthScheme
+  token : String
+  label : String
+}
+
+expect_accepted_credential :
+  AcceptedExpectation -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_accepted_credential expected raw =
+  match AuthHttp.extract_authorization expected.schemes raw with
+  | HeaderAccepted cred ->
+    expect (AuthHttp.credential_scheme cred) |> to.equal expected.scheme
+    expect (show (AuthHttp.credential_token cred)) |> to.equal "<redacted>"
+    expect (String.contains expected.token (show cred)) |> to.equal false
+    Test.check
+      (Test.is_true
+        "expected unmodified token for \{expected.label}"
+        (Redacted.reveal (AuthHttp.credential_token cred) == expected.token))
+  | other ->
+    Test.check
+      (Test.is_true "expected HeaderAccepted for \{expected.label}, got \{show other}" false)
 
 suite "Void.Auth.Http SESS06 scheme config parser" {
   test "SESS06: accepted_schemes rejects empty list and deduplicates valid scheme lists" {
@@ -146,11 +173,87 @@ suite "Void.Auth.Http SESS05 Authorization extraction & fail-fast composition" {
 
     expect_malformed "DEL byte 127" (Some "Token a\u{007f}b")
     expect_malformed "non-ASCII character" (Some "Token a\u{00e9}b")
+    expect_malformed "NUL byte 0" (Some "Token a\u{0000}b")
+    expect_malformed "astral non-ASCII character" (Some "Token a\u{1f600}b")
+  }
+
+  test "SESS05: scheme matching is ASCII case-insensitive only (RFC 9110 §11.1 / §5.6.2)" {
+    expect_malformed_with AuthHttp.token_or_bearer "Kelvin sign in Token scheme" (Some "To\u{212A}en X")
+    expect_accepted_credential
+      {
+        schemes = AuthHttp.token_or_bearer
+        scheme = Token
+        token = "X"
+        label = "ASCII mixed-case Token"
+      }
+      (Some "ToKeN X")
+    expect_accepted_credential
+      {
+        schemes = AuthHttp.token_or_bearer
+        scheme = Bearer
+        token = "X"
+        label = "ASCII mixed-case Bearer"
+      }
+      (Some "bEaReR X")
+
+    let custom_calls = Ref.make 0
+    let custom_method =
+      AuthHttp.with_authorization
+        {
+          schemes = AuthHttp.token_or_bearer
+          tag = AuthHeader
+          header = fun (req : FakeHttpRequest) -> req.authorization
+          on_malformed = CustomMalformed
+        }
+        (counting_custom_verifier custom_calls)
+    let kelvin_req : FakeHttpRequest = { authorization = Some "To\u{212A}en X"; api_key = None }
+    expect (custom_method kelvin_req) |> to.equal (Rejected CustomMalformed)
+    expect (Ref.get custom_calls) |> to.equal 0
+
+    let session_calls = Ref.make 0
+    let session_method =
+      AuthHttp.with_session_header
+        {
+          schemes = AuthHttp.token_or_bearer
+          tag = AuthHeader
+          header = fun (req : FakeHttpRequest) -> req.authorization
+        }
+        (counting_session_verifier session_calls)
+    expect (session_method kelvin_req) |> to.equal (Rejected Malformed)
+    expect (Ref.get session_calls) |> to.equal 0
+  }
+
+  test "SESS05: scans long valid and early/late-invalid tokens without stack growth or leaking value" {
+    let token_32 = String.repeat 32 "a"
+    let token_4096 = String.repeat 4096 "a"
+    expect_accepted_credential
+      {
+        schemes = AuthHttp.token_only
+        scheme = Token
+        token = token_32
+        label = "valid 32B token"
+      }
+      (Some ("Token " ++ token_32))
+    expect_accepted_credential
+      {
+        schemes = AuthHttp.token_only
+        scheme = Token
+        token = token_4096
+        label = "valid 4096B token"
+      }
+      (Some ("Token " ++ token_4096))
+
+    expect_malformed "early-invalid non-ASCII 4096B token" (Some ("Token \u{00e9}" ++ String.repeat 4095 "a"))
+    expect_malformed "early-invalid space 4096B token" (Some ("Token  " ++ String.repeat 4095 "a"))
+    expect_malformed "late-invalid DEL 4096B token" (Some ("Token " ++ String.repeat 4095 "a" ++ "\u{007f}"))
+    expect_malformed "foreign scheme with long payload" (Some ("Other " ++ token_4096))
+    expect_malformed "unselected Bearer scheme with long payload" (Some ("Bearer " ++ token_4096))
   }
 
   test.each [
     ("missing header", None, Absent, 0),
     ("malformed token", Some "Token ", Rejected CustomMalformed, 0),
+    ("foreign scheme", Some "Other synthetic-accept", Rejected CustomMalformed, 0),
     ("unselected scheme", Some "Bearer synthetic-accept", Rejected CustomMalformed, 0),
     ("accepted credential", Some "Token synthetic-accept", Accepted AuthHeader 701, 1),
     ("refused credential", Some "Token synthetic-refuse", Rejected CustomDenied, 1),
@@ -173,6 +276,7 @@ suite "Void.Auth.Http SESS05 Authorization extraction & fail-fast composition" {
   test.each [
     ("missing header", None, Absent, 0),
     ("malformed token", Some "Token ", Rejected Malformed, 0),
+    ("foreign scheme", Some "Other synthetic-session-ok", Rejected Malformed, 0),
     ("unselected scheme", Some "Bearer synthetic-session-ok", Rejected Malformed, 0),
     ("accepted credential", Some "Token synthetic-session-ok", Accepted AuthHeader 702, 1),
     ("refused credential", Some "Token synthetic-session-refuse", Rejected Expired, 1),
