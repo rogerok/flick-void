@@ -41,8 +41,28 @@ type SampleField = Body | Title | Summary
 type SampleOpError = Offline | ReadFailed | Unauthorized | NotFound
   deriving Eq, Show
 
+/// Field key with `Eq` only (no `Ord`, `Hash`, or `Show`) to verify Eq-only bounds in `Core`.
+type RowKey = RowKey Int
+
+instance Eq RowKey =
+  let eq (RowKey a) (RowKey b) = a == b
+
 opaque type ValidText = ValidText String
   deriving Eq, Show
+
+row_binding : Binding String ValidText String String String RowKey
+let row_binding = {
+  initial = ""
+  validate = fun text ->
+    let trimmed = String.trim text
+    if String.length trimmed == 0 then
+      Err [field_error (RowKey 0) "cannot be blank"]
+    else
+      Ok (ValidText trimmed)
+  encode = fun (ValidText text) -> "wire:" ++ text
+  extract = ("out:" ++)
+  after_success = ClearIfUnchanged
+}
 
 sample_binding : Binding String ValidText String String String SampleField
 let sample_binding = {
@@ -327,6 +347,7 @@ suite "Void.Submit.Core: confirmed failures and field freshness (T04, T05, T06)"
       ...m0
       draft = "bad"
       draft_revision = r1
+      field_revisions = [{ field = Title; revision = r1 }]
       field_errors = [{ issue = field_error Title "missing title"; submitted_revision = r1 }]
       operation_error = Some Unauthorized
     }
@@ -336,9 +357,158 @@ suite "Void.Submit.Core: confirmed failures and field freshness (T04, T05, T06)"
         (DraftChanged { changed = WholeDraft; draft = "replaced" })
         with_errors
     let view = to_view tr.model
+    expect tr.effects |> to.equal []
     expect tr.model.whole_draft_revision |> to.equal (next_draft_revision r1)
+    expect tr.model.field_revisions |> to.equal []
+    expect tr.model.field_errors |> to.equal []
     expect view.field_errors |> to.equal []
     expect view.operation_error |> to.equal (Some Unauthorized)
+  }
+
+  test "WholeDraft retires 128 prior field revisions and stale errors for Eq-only keys" {
+    let m0 : SubmitModel String String RowKey SampleOpError =
+      init "rows-1" default_edit_policy row_binding
+    let m128 =
+      List.fold_left
+        (fun m i ->
+          (update
+            row_binding
+            (DraftChanged { changed = SpecificFields [RowKey i]; draft = "" })
+            m).model
+        )
+        m0
+        (List.range 0 128)
+    let m_err = (update row_binding SubmitRequested m128).model
+    expect (List.length m_err.field_revisions) |> to.equal 128
+    expect (List.length m_err.field_errors) |> to.equal 1
+
+    let tr_whole =
+      update row_binding (DraftChanged { changed = WholeDraft; draft = "" }) m_err
+    expect tr_whole.effects |> to.equal []
+    expect (List.length tr_whole.model.field_revisions) |> to.equal 0
+    expect (List.length tr_whole.model.field_errors) |> to.equal 0
+    expect tr_whole.model.whole_draft_revision |> to.equal tr_whole.model.draft_revision
+
+    // Local validation immediately after WholeDraft (draft_revision == whole_draft_revision) stays visible.
+    let tr_local_err = update row_binding SubmitRequested tr_whole.model
+    expect tr_local_err.effects |> to.equal []
+    expect (List.length (to_view tr_local_err.model).field_errors) |> to.equal 1
+
+    let tr_e1 =
+      update
+        row_binding
+        (DraftChanged { changed = SpecificFields [RowKey 200]; draft = "a" })
+        tr_whole.model
+    let tr_e2 =
+      update
+        row_binding
+        (DraftChanged { changed = SpecificFields [RowKey 201]; draft = "b" })
+        tr_e1.model
+    expect tr_e2.effects |> to.equal []
+    expect (List.length tr_e2.model.field_revisions) |> to.equal 2
+    expect
+      (tr_e2.model.field_revisions == [
+        { field = RowKey 201; revision = tr_e2.model.draft_revision },
+        { field = RowKey 200; revision = tr_e1.model.draft_revision },
+      ])
+      |> to.be_true
+  }
+
+  test "WholeDraft barrier hides late pre-WholeDraft ValidationRejected while allowing post-WholeDraft errors and edits" {
+    let m1 = edit_body "v1" (init_sample AllowEditDuringSubmit)
+    let tr_send1 = submit_model m1
+    expect tr_send1.effects |> to.equal [
+      SendWrite { attempt = first_attempt; scope_key = "article-1"; payload = "wire:v1" }
+    ]
+
+    let tr_whole =
+      update
+        sample_binding
+        (DraftChanged { changed = WholeDraft; draft = "replaced" })
+        tr_send1.model
+    expect tr_whole.effects |> to.equal []
+    expect tr_whole.model.field_revisions |> to.equal []
+    expect tr_whole.model.field_errors |> to.equal []
+    expect (tr_whole.model.whole_draft_revision > first_attempt.revision) |> to.be_true
+
+    // 1. Late ValidationRejected from pre-WholeDraft attempt is still hidden by whole_draft_revision.
+    let tr_late =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome =
+            ConfirmedFailure (
+              ValidationRejected {
+                field_errors = [
+                  field_error Title "stale title",
+                  cross_field_error Summary [Title, Body] "stale cross",
+                ]
+                operation_error = Some Offline
+              }
+            )
+        })
+        tr_whole.model
+    expect tr_late.effects |> to.equal []
+    expect tr_late.model.phase |> to.equal Editing
+    expect (to_view tr_late.model).field_errors |> to.equal []
+    expect (to_view tr_late.model).operation_error |> to.equal (Some Offline)
+
+    // 2. New submission after WholeDraft surfaces validation errors at the new revision.
+    let tr_send2 = submit_model tr_late.model
+    let attempt2 = {
+      form_instance = initial_form_instance
+      generation = next_command_generation first_attempt.generation
+      revision = tr_late.model.draft_revision
+    }
+    expect tr_send2.effects |> to.equal [
+      SendWrite { attempt = attempt2; scope_key = "article-1"; payload = "wire:replaced" }
+    ]
+    let new_errs = [
+      field_error Title "new title",
+      field_error Body "new body",
+      cross_field_error Summary [Title, Body] "new cross",
+    ]
+    let tr_rej2 =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = attempt2
+          outcome =
+            ConfirmedFailure (
+              ValidationRejected { field_errors = new_errs; operation_error = Some Unauthorized }
+            )
+        })
+        tr_send2.model
+    expect tr_rej2.effects |> to.equal []
+    expect (to_view tr_rej2.model).field_errors |> to.equal new_errs
+    expect (to_view tr_rej2.model).operation_error |> to.equal (Some Unauthorized)
+
+    // 3. Subsequent specific-field edit retains only that key and invalidates only dependent errors.
+    let tr_edit =
+      update
+        sample_binding
+        (DraftChanged { changed = SpecificFields [Body]; draft = "edited" })
+        tr_rej2.model
+    expect tr_edit.effects |> to.equal []
+    expect tr_edit.model.field_revisions |> to.equal [
+      { field = Body; revision = tr_edit.model.draft_revision }
+    ]
+    expect (to_view tr_edit.model).field_errors |> to.equal [field_error Title "new title"]
+    expect (to_view tr_edit.model).operation_error |> to.equal (Some Unauthorized)
+  }
+
+  test "WholeDraft does not retire history when input is locked during Submitting" {
+    let m1 = edit_body "locked" (init_sample LockDuringSubmit)
+    let tr_send = submit_model m1
+    let tr_blocked =
+      update
+        sample_binding
+        (DraftChanged { changed = WholeDraft; draft = "ignored" })
+        tr_send.model
+    expect tr_blocked.effects |> to.equal []
+    expect tr_blocked.model |> to.equal tr_send.model
+    expect (List.length tr_blocked.model.field_revisions) |> to.equal 1
   }
 }
 

@@ -39,7 +39,7 @@ import Void.Submit.Contract exposing (
   map_field_error_message,
 )
 
-type SampleField = Title | Body | Summary | Tag
+type SampleField = Title | Body | Summary | Tag | Start | End
   deriving Eq, Show
 
 /// Field key with `Eq` only (no `Ord`, `Hash`, or `Show`) to verify Eq-only bounds.
@@ -228,7 +228,7 @@ suite "Void.Submit.Contract" {
     let r1 = next_draft_revision initial_draft_revision
     let r2 = next_draft_revision r1
     let recorded = stale_probe_records r1
-    let field_revs = forbid_probe_revisions r1
+    let field_revs = forbid_probe_revisions r2
 
     match List.head recorded with
     | Some first ->
@@ -285,6 +285,108 @@ suite "Void.Submit.Contract" {
 
     expect (fresh_field_errors r2 field_revs recorded)
       |> to.equal [e_eq_kept, e_eq_dup, e_newer_unrelated]
+  }
+
+  test "is_field_error_fresh and fresh_field_errors are independent of repeated revision order" {
+    let r0 = initial_draft_revision
+    let r1 = next_draft_revision r0
+    let r2 = next_draft_revision r1
+    let r3 = next_draft_revision r2
+    let range_issue = cross_field_error End [Start] "end must follow start"
+    let rec_r1 = { issue = range_issue; submitted_revision = r1 }
+    let rec_r2 = { issue = range_issue; submitted_revision = r2 }
+    let rec_r3 = { issue = range_issue; submitted_revision = r3 }
+
+    let asc = [{ field = Start; revision = r1 }, { field = Start; revision = r2 }]
+    let desc = [{ field = Start; revision = r2 }, { field = Start; revision = r1 }]
+    let non_mono = [
+      { field = Start; revision = r1 },
+      { field = Start; revision = r3 },
+      { field = Start; revision = r2 },
+    ]
+
+    expect (is_field_error_fresh r0 asc rec_r1) |> to.equal false
+    expect (is_field_error_fresh r0 desc rec_r1) |> to.equal false
+    expect (fresh_field_errors r0 asc [rec_r1]) |> to.equal []
+    expect (fresh_field_errors r0 desc [rec_r1]) |> to.equal []
+
+    expect (is_field_error_fresh r0 non_mono rec_r2) |> to.equal false
+    expect (fresh_field_errors r0 non_mono [rec_r2]) |> to.equal []
+    expect (is_field_error_fresh r0 non_mono rec_r3) |> to.be_true
+    expect (fresh_field_errors r0 non_mono [rec_r3]) |> to.equal [range_issue]
+
+    // Single-field error on Start also invalidates regardless of repeated revision order,
+    // and whole_rev > submitted_revision short-circuits even when repeated revisions are <= submitted_revision.
+    let single_start = { issue = field_error Start "bad start"; submitted_revision = r1 }
+    expect (is_field_error_fresh r0 asc single_start) |> to.equal false
+    expect (is_field_error_fresh r0 desc single_start) |> to.equal false
+    expect (fresh_field_errors r0 asc [single_start]) |> to.equal []
+    expect (fresh_field_errors r0 desc [single_start]) |> to.equal []
+    expect (is_field_error_fresh r2 [{ field = Start; revision = r0 }, { field = Start; revision = r1 }] single_start)
+      |> to.equal false
+    expect (fresh_field_errors r2 [{ field = Start; revision = r0 }, { field = Start; revision = r1 }] [single_start])
+      |> to.equal []
+  }
+
+  test "repeated revisions cover primary vs extra dependency, equal/absent revisions, and stable order" {
+    let r0 = initial_draft_revision
+    let r1 = next_draft_revision r0
+    let r2 = next_draft_revision r1
+    let range_issue = cross_field_error End [Start] "end must follow start"
+    let title_issue = field_error Title "missing title"
+    let tag_issue = field_error Tag "invalid tag"
+    let recorded = [
+      { issue = title_issue; submitted_revision = r1 },
+      { issue = range_issue; submitted_revision = r1 },
+      { issue = tag_issue; submitted_revision = r1 },
+    ]
+
+    // Primary field (`End`) alone with repeated revisions in both orders invalidates `range_issue`.
+    let end_asc = [{ field = End; revision = r1 }, { field = End; revision = r2 }]
+    let end_desc = [{ field = End; revision = r2 }, { field = End; revision = r1 }]
+    expect (is_field_error_fresh r0 end_asc { issue = range_issue; submitted_revision = r1 })
+      |> to.equal false
+    expect (is_field_error_fresh r0 end_desc { issue = range_issue; submitted_revision = r1 })
+      |> to.equal false
+    expect (fresh_field_errors r0 end_asc recorded) |> to.equal [title_issue, tag_issue]
+    expect (fresh_field_errors r0 end_desc recorded) |> to.equal [title_issue, tag_issue]
+
+    // Equal and older repeated revisions keep error fresh, as do absent revisions.
+    let eq_revs = [
+      { field = Start; revision = r0 },
+      { field = Start; revision = r1 },
+      { field = End; revision = r1 },
+    ]
+    expect (is_field_error_fresh r0 eq_revs { issue = range_issue; submitted_revision = r1 })
+      |> to.be_true
+    expect (fresh_field_errors r0 eq_revs recorded) |> to.equal [title_issue, range_issue, tag_issue]
+    expect (is_field_error_fresh r0 [] { issue = range_issue; submitted_revision = r0 })
+      |> to.be_true
+    expect (fresh_field_errors r0 [] recorded) |> to.equal [title_issue, range_issue, tag_issue]
+  }
+
+  test "repeated-revision freshness works for Eq-only field keys without Ord or Hash" {
+    let r0 = initial_draft_revision
+    let r1 = next_draft_revision r0
+    let r2 = next_draft_revision r1
+    let k1 = EqOnlyField 1
+    let k2 = EqOnlyField 2
+    let k3 = EqOnlyField 3
+    let dep_err = cross_field_error k1 [k2] "eq-only cross"
+    let other_err = field_error k3 "eq-only other"
+    let recorded = [
+      { issue = dep_err; submitted_revision = r1 },
+      { issue = other_err; submitted_revision = r1 },
+    ]
+    let asc = [{ field = k2; revision = r1 }, { field = k2; revision = r2 }]
+    let desc = [{ field = k2; revision = r2 }, { field = k2; revision = r1 }]
+
+    expect (is_field_error_fresh r0 asc { issue = dep_err; submitted_revision = r1 })
+      |> to.equal false
+    expect (is_field_error_fresh r0 desc { issue = dep_err; submitted_revision = r1 })
+      |> to.equal false
+    expect (fresh_field_errors r0 asc recorded == [other_err]) |> to.be_true
+    expect (fresh_field_errors r0 desc recorded == [other_err]) |> to.be_true
   }
 
   test "models reconciliation states and correlated effects with Eq and Show" {

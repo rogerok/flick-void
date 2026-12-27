@@ -39,7 +39,6 @@ import Void.Submit.Identity exposing (
   CommandGeneration,
   DraftRevision,
   FormInstanceId,
-  initial_draft_revision,
 )
 
 /// Pinned S0 contract version shared by `S1`–`S6`.
@@ -107,7 +106,11 @@ let map_field_error_message transform (FieldError inner) =
 type ChangedFields field = SpecificFields (List field) | WholeDraft
   deriving Eq, Show
 
-/// Latest draft revision at which a specific field was edited.
+/// Recorded draft revision at which a specific field was edited.
+///
+/// `Void.Submit.Core` retains at most one latest entry per edited field, while
+/// standalone callers may pass chronological or unordered histories with
+/// repeated keys directly to `is_field_error_fresh` and `fresh_field_errors`.
 type alias FieldRevision field = { field : field; revision : DraftRevision }
 
 /// Field validation error tagged with the draft revision of the submission
@@ -285,28 +288,47 @@ type alias SubmitView draft field op_err = {
   recovery_actions : List RecoveryAction
 }
 
-/// Looks up the latest recorded edit revision for `target`, defaulting to
-/// `initial_draft_revision` when the field has not been edited separately.
-lookup_field_revision : Eq field => field -> List (FieldRevision field) -> DraftRevision
-let lookup_field_revision target revisions =
-  match List.find (_.field == target) revisions with
-  | Some entry -> entry.revision
-  | None -> initial_draft_revision
+/// Returns `true` when any recorded revision for a field in `deps` is strictly
+/// later than `submitted_rev`. Checking `entry.revision > submitted_rev` before
+/// comparing `entry.field` avoids `Eq` work on older or equal entries while
+/// scanning past earlier records for repeated keys.
+has_later_dependency_edit :
+  Eq field => DraftRevision -> List field -> List (FieldRevision field) -> Bool
+let has_later_dependency_edit submitted_rev deps field_revs =
+  List.any
+    (fun entry -> entry.revision > submitted_rev && List.any (entry.field ==) deps)
+    field_revs
 
-/// Returns `true` when neither a whole-draft edit nor any field in
-/// `depends_on` has advanced past the error's `submitted_revision`.
+/// Returns `true` when neither a whole-draft edit (`whole_rev > recorded.submitted_revision`)
+/// nor any recorded revision for a field in `field_error_depends_on recorded.issue`
+/// has advanced past `recorded.submitted_revision`.
+///
+/// **Repeated-key semantics (order-independent):** Callers do not need to sort,
+/// deduplicate, or compact `field_revs`. When a field key appears multiple times
+/// (for example chronological `[1, 2]`, reverse `[2, 1]`, or non-monotonic
+/// `[1, 3, 2]`), **any** entry with `entry.revision > recorded.submitted_revision`
+/// invalidates the error. When `whole_rev <= recorded.submitted_revision`, this
+/// scans past older or equal entries rather than stopping at the first matching
+/// key, trading extra scanning for order independence.
 is_field_error_fresh :
   Eq field => DraftRevision -> List (FieldRevision field) -> RecordedFieldError field -> Bool
 let is_field_error_fresh whole_rev field_revs recorded =
   if whole_rev > recorded.submitted_revision then
     false
   else
-    List.all
-      (fun dep -> lookup_field_revision dep field_revs <= recorded.submitted_revision)
+    not (has_later_dependency_edit
+      recorded.submitted_revision
       (field_error_depends_on recorded.issue)
+      field_revs)
 
-/// Filters recorded field errors down to those still fresh for the current
-/// draft and per-field revisions.
+/// Filters recorded field errors down to those still fresh according to
+/// `is_field_error_fresh`, preserving the input order (and any duplicate
+/// errors) of surviving entries.
+///
+/// Like `is_field_error_fresh`, repeated keys in `field_revs` are evaluated
+/// order-independently: any entry for a dependency with
+/// `entry.revision > recorded.submitted_revision` hides the error without
+/// requiring callers to sort or compact `field_revs`.
 fresh_field_errors :
   Eq field =>
   DraftRevision ->
