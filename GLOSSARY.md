@@ -81,7 +81,7 @@ A transparent type alias (such as `Credential String`) that documents secret int
 _Avoid_: Encrypted token, protected secret
 
 **Signing Key**:
-An opaque non-empty cryptographic key backed by a redacted secret boundary so raw configuration strings or byte lists cannot reach signing operations or leak into diagnostics.
+An opaque, validated non-empty cryptographic key that prevents unvalidated inputs from reaching signing operations, masks the key itself in display and diagnostics, and allows deliberate access to its underlying material only at a cryptographic boundary; anything derived after disclosure remains the caller's responsibility.
 _Avoid_: Secret string, raw key bytes, env token
 
 ## Authentication
