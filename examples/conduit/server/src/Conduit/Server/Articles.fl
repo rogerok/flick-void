@@ -1,14 +1,24 @@
 /// Articles, tags, and favorites persistence queries.
 module Conduit.Server.Articles exposing (
   Filter,
+  PreviewRow,
   Row,
+  ArticleKey(..),
+  article_key_id,
+  DeleteTarget(..),
+  delete_target_id,
+  delete_target_author_id,
   EditOutcome(..),
   everything,
+  is_complete_first_page,
   page,
   find,
+  find_key,
+  find_delete_target,
   tags_of,
   all_tags,
   create,
+  save,
   apply_edit,
   delete,
   favorite,
@@ -37,6 +47,24 @@ type alias Filter = {
   feed : Option BigInt
 }
 
+/// Article projection for list and feed previews without fetching `body` (`#191`).
+type alias PreviewRow = {
+  id : BigInt
+  slug : String
+  title : String
+  description : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  favorites : BigInt
+  favorited : BigInt
+  following : BigInt
+}
+
+/// Full article projection including `body` for detail and edit flows.
 type alias Row = {
   id : BigInt
   slug : String
@@ -53,6 +81,24 @@ type alias Row = {
   favorited : BigInt
   following : BigInt
 }
+
+/// Narrow article key carrying only the primary key (`#181`, `#199`).
+type ArticleKey = ArticleKey { id : BigInt }
+  deriving Eq, Show
+
+article_key_id : ArticleKey -> BigInt
+let article_key_id (ArticleKey key) = key.id
+
+/// Narrow nominal article deletion target (`#183`).
+/// Distinct from `Comments.DeleteTarget` so `Permit` capabilities cannot be swapped.
+type DeleteTarget = ArticleDeleteTarget { id : BigInt; author_id : BigInt }
+  deriving Eq, Show
+
+delete_target_id : DeleteTarget -> BigInt
+let delete_target_id (ArticleDeleteTarget target) = target.id
+
+delete_target_author_id : DeleteTarget -> BigInt
+let delete_target_author_id (ArticleDeleteTarget target) = target.author_id
 
 everything : Filter
 let everything = { slug = None; tag = None; author = None; favorited = None; feed = None }
@@ -92,18 +138,77 @@ let matching f = sql {
   select a.id
 }
 
-rows : Option BigInt -> Filter -> Int -> Int -> Sql.Template Pg {} Row
-let rows reader f limit offset = sql {
+preview_rows : Option BigInt -> Filter -> Int -> Int -> Sql.Template Pg {} PreviewRow
+let preview_rows reader f limit offset = sql {
   from a in Articles
   join u in Users on u.id == a.author_id
   left_join fav in Favorites on fav.article_id == a.id
   left_join mine in Favorites on mine.article_id == a.id && mine.user_id == $reader
   left_join fol in Follows on fol.followed_id == u.id && fol.follower_id == $reader
   where is_in a.id $(matching f)
-  group_by a.id, a.slug, a.title, a.description, a.body, a.created_at, a.updated_at, a.author_id, u.username, u.bio, u.image
+  group_by a.id, a.slug, a.title, a.description, a.created_at, a.updated_at, a.author_id, u.username, u.bio, u.image
   order_by desc a.created_at, desc a.id
   limit $limit
   offset $offset
+  select {
+    id = a.id;
+    slug = a.slug;
+    title = a.title;
+    description = a.description;
+    created_at = a.created_at;
+    updated_at = a.updated_at;
+    author_id = a.author_id;
+    username = u.username;
+    bio = u.bio;
+    image = u.image;
+    favorites = count fav.user_id;
+    favorited = count mine.user_id;
+    following = count fol.follower_id;
+  }
+}
+
+type alias FindRow = {
+  id : BigInt
+  slug : String
+  title : String
+  description : String
+  body : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  favorites : BigInt
+  favorited : Bool
+  following : Bool
+}
+
+to_full_row : FindRow -> Row
+let to_full_row row = {
+  id = row.id
+  slug = row.slug
+  title = row.title
+  description = row.description
+  body = row.body
+  created_at = row.created_at
+  updated_at = row.updated_at
+  author_id = row.author_id
+  username = row.username
+  bio = row.bio
+  image = row.image
+  favorites = row.favorites
+  favorited = if row.favorited then 1n else 0n
+  following = if row.following then 1n else 0n
+}
+
+find_for_reader : BigInt -> String -> Sql.Template Pg {} FindRow
+let find_for_reader reader slug = sql {
+  from a in Articles
+  join u in Users on u.id == a.author_id
+  left_join fav in Favorites on fav.article_id == a.id
+  where a.slug == $slug
+  group_by a.id, a.slug, a.title, a.description, a.body, a.created_at, a.updated_at, a.author_id, u.username, u.bio, u.image
   select {
     id = a.id;
     slug = a.slug;
@@ -117,8 +222,41 @@ let rows reader f limit offset = sql {
     bio = u.bio;
     image = u.image;
     favorites = count fav.user_id;
-    favorited = count mine.user_id;
-    following = count fol.follower_id;
+    favorited = exists (sql {
+      from mine in Favorites
+      where mine.article_id == a.id && mine.user_id == $reader
+      select mine.user_id
+    });
+    following = exists (sql {
+      from fol in Follows
+      where fol.followed_id == a.author_id && fol.follower_id == $reader
+      select fol.follower_id
+    });
+  }
+}
+
+find_for_guest : String -> Sql.Template Pg {} FindRow
+let find_for_guest slug = sql {
+  from a in Articles
+  join u in Users on u.id == a.author_id
+  left_join fav in Favorites on fav.article_id == a.id
+  where a.slug == $slug
+  group_by a.id, a.slug, a.title, a.description, a.body, a.created_at, a.updated_at, a.author_id, u.username, u.bio, u.image
+  select {
+    id = a.id;
+    slug = a.slug;
+    title = a.title;
+    description = a.description;
+    body = a.body;
+    created_at = a.created_at;
+    updated_at = a.updated_at;
+    author_id = a.author_id;
+    username = u.username;
+    bio = u.bio;
+    image = u.image;
+    favorites = count fav.user_id;
+    favorited = false;
+    following = false;
   }
 }
 
@@ -129,14 +267,50 @@ let total f = sql {
   select { n = count_all }
 }
 
-page : Option BigInt -> Filter -> { limit : Int; offset : Int } ->{Async, Database} (List Row, Int)
+/// Returns true when a normalized first page returned strictly fewer rows than `limit`,
+/// meaning those rows are already the complete result set (`#193`).
+is_complete_first_page : { limit : Int; offset : Int } -> Int -> Bool
+let is_complete_first_page at row_count = at.offset == 0 && at.limit > 0 && row_count < at.limit
+
+page :
+  Option BigInt ->
+  Filter ->
+  { limit : Int; offset : Int } ->{Async, Database}
+  (List PreviewRow, Int)
 let page reader f at =
-  let found = Db.rows (rows reader f at.limit at.offset)
-  let n = Option.map .n (Db.first (total f)) |> Option.with_default 0n
-  (found, Int.truncate (BigInt.to_number n))
+  let found = Db.rows (preview_rows reader f at.limit at.offset)
+  let count = List.length found
+  if is_complete_first_page at count then
+    (found, count)
+  else
+    let n = Option.map .n (Db.first (total f)) |> Option.with_default 0n
+    (found, Int.truncate (BigInt.to_number n))
 
 find : Option BigInt -> String ->{Async, Database} Option Row
-let find reader slug = Db.first (rows reader { ...everything; slug = Some slug } 1 0)
+let find reader slug =
+  match reader with
+  | Some viewer -> Option.map to_full_row (Db.first (find_for_reader viewer slug))
+  | None -> Option.map to_full_row (Db.first (find_for_guest slug))
+
+/// Looks up only the article primary key by unique slug (`#181`, `#199`).
+find_key : String ->{Async, Database} Option ArticleKey
+let find_key slug =
+  let q = sql {
+    from a in Articles
+    where a.slug == $slug
+    select { id = a.id }
+  }
+  Option.map ArticleKey (Db.first q)
+
+/// Looks up only the keys needed to authorize and delete an article (`#183`).
+find_delete_target : String ->{Async, Database} Option DeleteTarget
+let find_delete_target slug =
+  let q = sql {
+    from a in Articles
+    where a.slug == $slug
+    select { id = a.id; author_id = a.author_id }
+  }
+  Option.map ArticleDeleteTarget (Db.first q)
 
 tags_of : BigInt ->{Async, Database} List String
 let tags_of id =
@@ -228,24 +402,61 @@ let insert author slug fields now =
   }
   Db.insert_id q
 
+save_with_title : BigInt -> String -> ArticleChanges -> String ->{Async, Database} Unit
+let save_with_title id title changes now =
+  match (Validate.change_description changes, Validate.change_body changes) with
+  | (Some description, Some body) -> Db.run (sql {
+      update Articles
+      set { title = $title; description = $description; body = $body; updated_at = $now }
+      where Articles.id == $id
+    })
+  | (Some description, None) -> Db.run (sql {
+      update Articles
+      set { title = $title; description = $description; updated_at = $now }
+      where Articles.id == $id
+    })
+  | (None, Some body) -> Db.run (sql {
+      update Articles
+      set { title = $title; body = $body; updated_at = $now }
+      where Articles.id == $id
+    })
+  | (None, None) -> Db.run (sql {
+      update Articles
+      set { title = $title; updated_at = $now }
+      where Articles.id == $id
+    })
+
+save_without_title : BigInt -> ArticleChanges -> String ->{Async, Database} Unit
+let save_without_title id changes now =
+  match (Validate.change_description changes, Validate.change_body changes) with
+  | (Some description, Some body) -> Db.run (sql {
+      update Articles
+      set { description = $description; body = $body; updated_at = $now }
+      where Articles.id == $id
+    })
+  | (Some description, None) -> Db.run (sql {
+      update Articles
+      set { description = $description; updated_at = $now }
+      where Articles.id == $id
+    })
+  | (None, Some body) -> Db.run (sql {
+      update Articles
+      set { body = $body; updated_at = $now }
+      where Articles.id == $id
+    })
+  | (None, None) -> Db.run (sql {
+      update Articles
+      set { updated_at = $now }
+      where Articles.id == $id
+    })
+
+/// Updates only the explicitly supplied article columns and `updated_at` at SQL UPDATE time (`#194`).
 save : Permit Row -> ArticleChanges -> String ->{Async, Database} Unit
 let save permit changes now =
-  let row = Policy.permitted permit
-  let id = row.id
-  let title = Option.with_default row.title (Validate.change_title changes)
-  let description = Option.with_default row.description (Validate.change_description changes)
-  let body = Option.with_default row.body (Validate.change_body changes)
-  let q = sql {
-    update Articles
-    set {
-      title = $title;
-      description = $description;
-      body = $body;
-      updated_at = $now;
-    }
-    where Articles.id == $id
-  }
-  Db.run q
+  let id = (Policy.permitted permit).id
+  match Validate.change_title changes with
+  | Some title -> save_with_title id title changes now
+  | None -> save_without_title id changes now
 
 /// Atomically creates an article and its ordered tag links in one PostgreSQL transaction.
 create : BigInt -> String -> Draft -> String ->{Async, Database} BigInt
@@ -280,9 +491,9 @@ let apply_edit permit parsed_edit now =
     )
     parsed_edit
 
-delete : Permit Row ->{Async, Database} Unit
+delete : Permit DeleteTarget ->{Async, Database} Unit
 let delete permit =
-  let id = (Policy.permitted permit).id
+  let id = delete_target_id (Policy.permitted permit)
   let q = sql {
     delete_from Articles
     where Articles.id == $id

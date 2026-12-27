@@ -2,11 +2,11 @@
 module Conduit.Server.Comments exposing (..)
 
 import Conduit.Server.Db as Db
-import Conduit.Server.Schema exposing (Comments, Follows, Users)
+import Conduit.Server.Schema exposing (Articles, Comments, Follows, Users)
 import Conduit.Server.Validate as Validate exposing (ValidatedCommentText)
 import Database exposing (Database)
 import Sql exposing (Pg)
-import Void.Policy as Policy exposing (Permit)
+import Void.Policy as Policy exposing (Permit, ScopedLookup(..))
 
 type alias Row = {
   id : BigInt
@@ -19,6 +19,17 @@ type alias Row = {
   image : Option String
   following : BigInt
 }
+
+/// Narrow nominal comment deletion target (`#183`).
+/// Distinct from `Articles.DeleteTarget` so `Permit` capabilities cannot be swapped.
+type DeleteTarget = CommentDeleteTarget { id : BigInt; author_id : BigInt }
+  deriving Eq, Show
+
+delete_target_id : DeleteTarget -> BigInt
+let delete_target_id (CommentDeleteTarget target) = target.id
+
+delete_target_author_id : DeleteTarget -> BigInt
+let delete_target_author_id (CommentDeleteTarget target) = target.author_id
 
 rows : Option BigInt -> Option BigInt -> Option BigInt -> Sql.Template Pg {} Row
 let rows reader article id = sql {
@@ -47,6 +58,26 @@ let of_article reader article = Db.rows (rows reader (Some article) None)
 find : Option BigInt -> BigInt -> BigInt ->{Async, Database} Option Row
 let find reader article id = Db.first (rows reader (Some article) (Some id))
 
+/// Resolves the parent article by unique slug and the scoped comment deletion target in one read (`#183`, `#187`).
+find_scoped_delete_target : String -> BigInt ->{Async, Database} ScopedLookup DeleteTarget
+let find_scoped_delete_target slug comment_id =
+  let q = sql {
+    from a in Articles
+    left_join c in Comments on c.article_id == a.id && c.id == $comment_id
+    where a.slug == $slug
+    select {
+      article_id = a.id;
+      comment_id = c.id;
+      comment_author_id = c.author_id;
+    }
+  }
+  match Db.first q with
+  | None -> ParentMissing
+  | Some row ->
+    match (row.comment_id, row.comment_author_id) with
+    | (Some id, Some author_id) -> ScopedFound (CommentDeleteTarget { id; author_id })
+    | _ -> ResourceMissing
+
 insert : BigInt -> BigInt -> ValidatedCommentText -> String ->{Async, Database} BigInt
 let insert article author body now =
   let text = Validate.validated_comment_text body
@@ -63,9 +94,9 @@ let insert article author body now =
   }
   Db.insert_id q
 
-delete : Permit Row ->{Async, Database} Unit
+delete : Permit DeleteTarget ->{Async, Database} Unit
 let delete permit =
-  let id = (Policy.permitted permit).id
+  let id = delete_target_id (Policy.permitted permit)
   let q = sql {
     delete_from Comments
     where Comments.id == $id

@@ -1,0 +1,574 @@
+/// Targeted unit and SQL-shape tests for Conduit publishing hardening
+/// (`#181`, `#183`, `#186`, `#187`, `#191`, `#193`, `#194`, `#199`).
+module Conduit.Server.PublishingTest
+
+import Conduit.ApiModel as ApiModel
+import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems, Unauthorized(..))
+import Conduit.Route as Route
+import Conduit.Server.Articles as Articles
+import Conduit.Server.Comments as Comments
+import Conduit.Server.People exposing (Account)
+import Conduit.Server.Present as Present
+import Conduit.Server.Publishing as Publishing exposing (DenyReason(..), Resource(..))
+import Conduit.Server.Session as AuthSession
+import Conduit.Server.Validate as Validate
+import Database exposing (Database)
+import Effect
+import Ref
+import Sql exposing (DbError(..))
+import Test exposing (expect, to)
+import Void.Auth exposing (Viewer(..))
+import Void.Policy as Policy exposing (Access(..), ScopedLookup(..))
+
+type alias RecordedSql = { queries : Ref (List String); executes : Ref (List String) }
+
+make_recorder : Unit ->{Alloc} RecordedSql
+let make_recorder () = { queries = Ref.make []; executes = Ref.make [] }
+
+recording_db : RecordedSql -> Layer {State} none {Database}
+let recording_db log =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.set log.queries (Ref.get log.queries ++ [Sql.text q])
+      []
+    run_execute = fun q ->
+      Ref.set log.executes (Ref.get log.executes ++ [Sql.text q])
+      0
+  }
+
+failing_db : RecordedSql -> DbError -> Layer {State} none {Database}
+let failing_db log err =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.set log.queries (Ref.get log.queries ++ [Sql.text q])
+      Fail.fail err
+    run_execute = fun q ->
+      Ref.set log.executes (Ref.get log.executes ++ [Sql.text q])
+      Fail.fail err
+  }
+
+guest_session : Layer none none {AuthSession.Session}
+let guest_session = Layer.succeed AuthSession.Session { current = fun () -> Guest }
+
+author_account : Account
+let author_account = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = Some "Author bio"
+  image = Some "https://example.com/alice.png"
+  password_hash = ""
+}
+
+other_account : Account
+let other_account = {
+  id = 20n
+  username = "bob"
+  email = "bob@example.com"
+  bio = None
+  image = None
+  password_hash = ""
+}
+
+sample_article : Articles.Row
+let sample_article = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  body = "Very long article body"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = 10n
+  username = "alice"
+  bio = Some "Author bio"
+  image = Some "https://example.com/alice.png"
+  favorites = 3n
+  favorited = 1n
+  following = 1n
+}
+
+sample_preview : Articles.PreviewRow
+let sample_preview = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = 10n
+  username = "alice"
+  bio = Some "Author bio"
+  image = Some "https://example.com/alice.png"
+  favorites = 3n
+  favorited = 1n
+  following = 1n
+}
+
+type AccessOutcome a = Allowed a | Got404 Problems | Got403 Problems
+  deriving Eq, Show
+
+eval_access : Resource -> Access a DenyReason -> AccessOutcome a
+let eval_access resource access =
+  try Allowed (Policy.permitted (Publishing.require_access resource access)) with
+  | NotFound p -> Got404 p
+  | Forbidden p -> Got403 p
+
+type AuthOutcome a = AuthOk a | Got401 Problems | GotAuth404 Problems | GotAuth403 Problems
+  deriving Eq, Show
+
+make_slug : String -> Route.Slug
+let make_slug raw =
+  match Route.Slug.parse raw with
+  | Ok slug -> slug
+  | Err _ -> Effect.die "invalid test slug"
+
+make_comment_id : String -> Route.CommentId
+let make_comment_id raw =
+  match Route.CommentId.parse raw with
+  | Ok id -> id
+  | Err _ -> Effect.die "invalid test comment id"
+
+suite "Conduit.Server comment bigint range and single-read scope (#181, #187)" {
+  test "parse_comment_id accepts signed 64-bit PostgreSQL bigint endpoints and rejects adjacent out-of-range values" {
+    let min_i64 = -9223372036854775807n - 1n
+    let max_i64 = 9223372036854775807n
+
+    expect (Publishing.parse_comment_id "-9223372036854775808") |> to.equal (Some min_i64)
+    expect (Publishing.parse_comment_id "9223372036854775807") |> to.equal (Some max_i64)
+    expect (Publishing.parse_comment_id "1") |> to.equal (Some 1n)
+    expect (Publishing.parse_comment_id "0") |> to.equal (Some 0n)
+    expect (Publishing.parse_comment_id "-1") |> to.equal (Some (-1n))
+
+    expect (Publishing.parse_comment_id "-9223372036854775809") |> to.equal None
+    expect (Publishing.parse_comment_id "9223372036854775808") |> to.equal None
+    expect (Publishing.parse_comment_id "9999999999999999999999999999") |> to.equal None
+    expect (Publishing.parse_comment_id "not-a-number") |> to.equal None
+  }
+
+  test "valid endpoints run a single LEFT JOIN scope read without body/profile columns" {
+    List.each
+      (fun raw_id ->
+        let log = make_recorder ()
+        let lookup = provide (recording_db log) { Publishing.find_scoped_comment "hello-world" raw_id }
+        expect lookup |> to.equal ParentMissing
+        let queries = Ref.get log.queries
+        expect (List.length queries) |> to.equal 1
+        expect (List.length (Ref.get log.executes)) |> to.equal 0
+        match List.head queries with
+        | Some sql_text ->
+          expect (String.contains "FROM \"articles\"" sql_text) |> to.be_true
+          expect (String.contains "LEFT JOIN \"comments\"" sql_text) |> to.be_true
+          expect (String.contains "\"body\"" sql_text) |> to.equal false
+          expect (String.contains "\"users\"" sql_text) |> to.equal false
+          expect (String.contains "\"follows\"" sql_text) |> to.equal false
+        | None -> Test.check (Test.is_true "expected one scoped lookup query" false)
+      )
+      ["-9223372036854775808", "42", "9223372036854775807"]
+  }
+
+  test "out-of-range comment ids check only article key without querying comments or mutating" {
+    List.each
+      (fun raw_id ->
+        let log = make_recorder ()
+        let lookup = provide (recording_db log) { Publishing.find_scoped_comment "hello-world" raw_id }
+        expect lookup |> to.equal ParentMissing
+        let queries = Ref.get log.queries
+        expect (List.length queries) |> to.equal 1
+        expect (List.length (Ref.get log.executes)) |> to.equal 0
+        match List.head queries with
+        | Some sql_text ->
+          expect (String.contains "FROM \"articles\"" sql_text) |> to.be_true
+          expect (String.contains "\"comments\"" sql_text) |> to.equal false
+          expect (String.contains "\"body\"" sql_text) |> to.equal false
+        | None -> Test.check (Test.is_true "expected parent article key query" false)
+      )
+      ["-9223372036854775809", "9223372036854775808", "abc"]
+  }
+
+  test "database failure during scoped comment lookup stays a defect instead of 404" {
+    let log = make_recorder ()
+    let err = DbError { code = "57P01"; message = "admin shutdown"; constraint = None }
+    let outcome =
+      provide (failing_db log err) {
+        Effect.catch_defect
+          Err
+          (task { Ok (Publishing.find_scoped_comment "hello-world" "9223372036854775808") })
+      }
+    match outcome with
+    | Err _ -> expect (List.length (Ref.get log.executes)) |> to.equal 0
+    | Ok other -> Test.check (Test.is_true "expected defect on DB error, got \{show other}" false)
+  }
+
+  test "unauthenticated delete_comment returns 401 before any DB query even for overflow comment id" {
+    let log = make_recorder ()
+    let req = {
+      path = { slug = make_slug "hello-world"; comment_id = make_comment_id "9223372036854775808" }
+      query = ()
+      headers = { authorization = None }
+      payload = ()
+    }
+    let outcome =
+      provide (Layer.merge (recording_db log) guest_session) {
+        try
+          Publishing.delete_comment req
+          AuthOk ()
+        with
+        | Unauthorized p -> Got401 p
+        | NotFound p -> GotAuth404 p
+        | Forbidden p -> GotAuth403 p
+      }
+    expect outcome |> to.equal (Got401 (Problem.problem "token" "is missing"))
+    expect (List.length (Ref.get log.queries)) |> to.equal 0
+    expect (List.length (Ref.get log.executes)) |> to.equal 0
+  }
+}
+
+suite "Conduit.Server narrow delete targets and centralized error keys (#183, #186)" {
+  test "find_delete_target selects only id and author_id without body, profile, or aggregates" {
+    let log = make_recorder ()
+    let found = provide (recording_db log) { Articles.find_delete_target "hello-world" }
+    expect found |> to.equal None
+    let queries = Ref.get log.queries
+    expect (List.length queries) |> to.equal 1
+    match List.head queries with
+    | Some sql_text ->
+      expect (String.contains "\"a\".\"id\"" sql_text) |> to.be_true
+      expect (String.contains "\"a\".\"author_id\"" sql_text) |> to.be_true
+      expect (String.contains "\"body\"" sql_text) |> to.equal false
+      expect (String.contains "\"title\"" sql_text) |> to.equal false
+      expect (String.contains "\"description\"" sql_text) |> to.equal false
+      expect (String.contains "\"users\"" sql_text) |> to.equal false
+      expect (String.contains "\"favorites\"" sql_text) |> to.equal false
+      expect (String.contains "\"follows\"" sql_text) |> to.equal false
+      expect (String.contains "GROUP BY" sql_text) |> to.equal false
+    | None -> Test.check (Test.is_true "expected one narrow delete target query" false)
+  }
+
+  test "article and comment delete policies authorize owners on distinct nominal targets and run exact DELETE SQL" {
+    let article_target = Articles.ArticleDeleteTarget { id = 100n; author_id = 10n }
+    let comment_target = Comments.CommentDeleteTarget { id = 200n; author_id = 10n }
+
+    expect (Policy.authorize Publishing.article_delete_policy other_account (Some article_target))
+      |> to.equal (Denied ArticleForbidden)
+    expect
+      (Policy.authorize_scoped
+        Publishing.comment_owner_policy
+        other_account
+        (ScopedFound comment_target))
+      |> to.equal (Denied CommentForbidden)
+
+    let log = make_recorder ()
+    provide (recording_db log) {
+      match Policy.authorize Publishing.article_delete_policy author_account (Some article_target) with
+      | Granted permit -> Articles.delete permit
+      | _ -> Effect.die "expected article delete permit"
+      match
+        Policy.authorize_scoped
+          Publishing.comment_owner_policy
+          author_account
+          (ScopedFound comment_target)
+      with
+      | Granted permit -> Comments.delete permit
+      | _ -> Effect.die "expected comment delete permit"
+    }
+    let execs = Ref.get log.executes
+    expect (List.length execs) |> to.equal 2
+    match execs with
+    | [art_sql, cmt_sql] ->
+      expect (String.contains "DELETE FROM \"articles\"" art_sql) |> to.be_true
+      expect (String.contains "DELETE FROM \"comments\"" cmt_sql) |> to.be_true
+    | _ -> Test.check (Test.is_true "expected two delete statements" false)
+  }
+
+  test "centralized publishing error keys produce exact literal 403 and 404 fields across policies and ordinary reads" {
+    let article_target = Articles.ArticleDeleteTarget { id = 100n; author_id = 10n }
+    let comment_target = Comments.CommentDeleteTarget { id = 200n; author_id = 10n }
+
+    expect
+      (eval_access
+        ArticleResource
+        (Policy.authorize Publishing.article_delete_policy other_account (Some article_target)))
+      |> to.equal (Got403 (Problem.problem "article" "forbidden"))
+
+    expect
+      (eval_access
+        CommentResource
+        (Policy.authorize_scoped
+          Publishing.comment_owner_policy
+          other_account
+          (ScopedFound comment_target)))
+      |> to.equal (Got403 (Problem.problem "comment" "forbidden"))
+
+    expect
+      (eval_access
+        ArticleResource
+        (Policy.authorize Publishing.article_delete_policy other_account None))
+      |> to.equal (Got404 (Problem.problem "article" "not found"))
+
+    expect
+      (eval_access
+        CommentResource
+        (Policy.authorize_scoped Publishing.comment_owner_policy other_account ParentMissing))
+      |> to.equal (Got404 (Problem.problem "article" "not found"))
+
+    expect
+      (eval_access
+        CommentResource
+        (Policy.authorize_scoped Publishing.comment_owner_policy other_account ResourceMissing))
+      |> to.equal (Got404 (Problem.problem "comment" "not found"))
+
+    let log = make_recorder ()
+    let read_missing : AuthOutcome Unit =
+      provide (Layer.merge (recording_db log) guest_session) {
+        try
+          let _ = Publishing.found "missing-slug"
+          AuthOk ()
+        with
+        | NotFound p -> GotAuth404 p
+      }
+    expect read_missing |> to.equal (GotAuth404 (Problem.problem "article" "not found"))
+
+    let key_missing : AuthOutcome Unit =
+      provide (Layer.merge (recording_db log) guest_session) {
+        try
+          let _ = Publishing.found_key "missing-slug"
+          AuthOk ()
+        with
+        | NotFound p -> GotAuth404 p
+      }
+    expect key_missing |> to.equal (GotAuth404 (Problem.problem "article" "not found"))
+  }
+}
+
+suite "Conduit.Server preview projection and short first-page count skip (#191, #193)" {
+  test "list and feed preview SQL never selects or groups by body while detail find keeps body" {
+    let rec_list = make_recorder ()
+    let _ =
+      provide (recording_db rec_list) {
+        Articles.page None Articles.everything { limit = 20; offset = 0 }
+      }
+    match List.head (Ref.get rec_list.queries) with
+    | Some sql_text ->
+      expect (String.contains "\"body\"" sql_text) |> to.equal false
+      expect (String.contains "\"a\".\"slug\"" sql_text) |> to.be_true
+    | None -> Test.check (Test.is_true "expected preview query for list" false)
+
+    let rec_feed = make_recorder ()
+    let _ =
+      provide (recording_db rec_feed) {
+        Articles.page (Some 10n) { ...Articles.everything; feed = Some 10n } { limit = 20; offset = 0 }
+      }
+    match List.head (Ref.get rec_feed.queries) with
+    | Some sql_text -> expect (String.contains "\"body\"" sql_text) |> to.equal false
+    | None -> Test.check (Test.is_true "expected preview query for feed" false)
+
+    let rec_find_guest = make_recorder ()
+    let _ = provide (recording_db rec_find_guest) { Articles.find None "hello-world" }
+    match List.head (Ref.get rec_find_guest.queries) with
+    | Some sql_text ->
+      expect (String.contains "\"a\".\"body\"" sql_text) |> to.be_true
+      expect (String.contains "EXISTS" sql_text) |> to.equal false
+    | None -> Test.check (Test.is_true "expected detail query for guest" false)
+
+    let rec_find_reader = make_recorder ()
+    let _ = provide (recording_db rec_find_reader) { Articles.find (Some 10n) "hello-world" }
+    match List.head (Ref.get rec_find_reader.queries) with
+    | Some sql_text ->
+      expect (String.contains "\"a\".\"body\"" sql_text) |> to.be_true
+      expect (String.contains "EXISTS" sql_text) |> to.be_true
+    | None -> Test.check (Test.is_true "expected detail query for reader" false)
+  }
+
+  test "Present.article_preview matches ApiModel.preview (Present.article ...) without placeholder body" {
+    let tags = ["zeta", "alpha", "beta"]
+    let from_preview = Present.article_preview sample_preview tags
+    let from_full = ApiModel.preview (Present.article sample_article tags)
+    expect from_preview |> to.equal from_full
+    expect from_preview.tagList |> to.equal tags
+    expect from_preview.favorited |> to.be_true
+    expect from_preview.favoritesCount |> to.equal 3
+    expect from_preview.author.following |> to.be_true
+  }
+
+  test "is_complete_first_page holds only for normalized offset 0 pages strictly shorter than limit" {
+    expect (Articles.is_complete_first_page { limit = 20; offset = 0 } 0) |> to.be_true
+    expect (Articles.is_complete_first_page { limit = 20; offset = 0 } 2) |> to.be_true
+    expect (Articles.is_complete_first_page { limit = 2; offset = 0 } 2) |> to.equal false
+    expect (Articles.is_complete_first_page { limit = 2; offset = 2 } 1) |> to.equal false
+    expect (Articles.is_complete_first_page { limit = 2; offset = 4 } 0) |> to.equal false
+    expect (Articles.is_complete_first_page { limit = 0; offset = 0 } 0) |> to.equal false
+    expect (Articles.is_complete_first_page { limit = 20; offset = -1 } 0) |> to.equal false
+  }
+
+  test "empty first page skips COUNT query while empty later page still runs exact COUNT query" {
+    let rec_first = make_recorder ()
+    let (rows1, total1) =
+      provide (recording_db rec_first) {
+        Articles.page None Articles.everything { limit = 20; offset = 0 }
+      }
+    expect rows1 |> to.equal []
+    expect total1 |> to.equal 0
+    expect (List.length (Ref.get rec_first.queries)) |> to.equal 1
+
+    let rec_feed_first = make_recorder ()
+    let (rows_f, total_f) =
+      provide (recording_db rec_feed_first) {
+        Articles.page (Some 10n) { ...Articles.everything; feed = Some 10n } { limit = 20; offset = 0 }
+      }
+    expect rows_f |> to.equal []
+    expect total_f |> to.equal 0
+    expect (List.length (Ref.get rec_feed_first.queries)) |> to.equal 1
+
+    let rec_later = make_recorder ()
+    let (rows2, total2) =
+      provide (recording_db rec_later) {
+        Articles.page None Articles.everything { limit = 20; offset = 20 }
+      }
+    expect rows2 |> to.equal []
+    expect total2 |> to.equal 0
+    expect (List.length (Ref.get rec_later.queries)) |> to.equal 2
+  }
+}
+
+run_save_sql :
+  {
+    title : Option String
+    description : Option String
+    body : Option String
+    tagList : Option (Option (List String))
+  } ->{Alloc, State, Async}
+  String
+let run_save_sql input =
+  match
+    (
+      Policy.authorize Publishing.article_owner_policy author_account (Some sample_article),
+      Validate.edit input,
+    )
+  with
+  | (Granted permit, Ok parsed) ->
+    let log = make_recorder ()
+    provide (recording_db log) {
+      Validate.fold_edit () (Articles.save permit _ "2026-01-02T00:00:00Z") parsed
+    }
+    Option.with_default "" (List.head (Ref.get log.executes))
+  | _ -> Effect.die "expected Granted permit and Ok edit"
+
+suite "Conduit.Server partial article UPDATE SQL preserves omitted fields (#194)" {
+  test "body-only, title-only, description-only, and tag-only edits update only their supplied columns" {
+    let body_sql =
+      run_save_sql { title = None; description = None; body = Some "New body"; tagList = None }
+    expect (String.contains "\"body\" =" body_sql) |> to.be_true
+    expect (String.contains "\"updated_at\" =" body_sql) |> to.be_true
+    expect (String.contains "\"title\"" body_sql) |> to.equal false
+    expect (String.contains "\"description\"" body_sql) |> to.equal false
+
+    let title_sql =
+      run_save_sql { title = Some "New title"; description = None; body = None; tagList = None }
+    expect (String.contains "\"title\" =" title_sql) |> to.be_true
+    expect (String.contains "\"updated_at\" =" title_sql) |> to.be_true
+    expect (String.contains "\"description\"" title_sql) |> to.equal false
+    expect (String.contains "\"body\"" title_sql) |> to.equal false
+
+    let desc_sql =
+      run_save_sql { title = None; description = Some "New desc"; body = None; tagList = None }
+    expect (String.contains "\"description\" =" desc_sql) |> to.be_true
+    expect (String.contains "\"updated_at\" =" desc_sql) |> to.be_true
+    expect (String.contains "\"title\"" desc_sql) |> to.equal false
+    expect (String.contains "\"body\"" desc_sql) |> to.equal false
+
+    let tag_only_sql =
+      run_save_sql { title = None; description = None; body = None; tagList = Some (Some ["tag1"]) }
+    expect (String.contains "\"updated_at\" =" tag_only_sql) |> to.be_true
+    expect (String.contains "\"title\"" tag_only_sql) |> to.equal false
+    expect (String.contains "\"description\"" tag_only_sql) |> to.equal false
+    expect (String.contains "\"body\"" tag_only_sql) |> to.equal false
+  }
+
+  test "multi-field edits update only the supplied subset of columns plus updated_at" {
+    let td_sql =
+      run_save_sql { title = Some "T"; description = Some "D"; body = None; tagList = None }
+    expect (String.contains "\"title\" =" td_sql) |> to.be_true
+    expect (String.contains "\"description\" =" td_sql) |> to.be_true
+    expect (String.contains "\"body\"" td_sql) |> to.equal false
+    expect (String.contains "\"updated_at\" =" td_sql) |> to.be_true
+
+    let tb_sql =
+      run_save_sql { title = Some "T"; description = None; body = Some "B"; tagList = None }
+    expect (String.contains "\"title\" =" tb_sql) |> to.be_true
+    expect (String.contains "\"description\"" tb_sql) |> to.equal false
+    expect (String.contains "\"body\" =" tb_sql) |> to.be_true
+    expect (String.contains "\"updated_at\" =" tb_sql) |> to.be_true
+
+    let db_sql =
+      run_save_sql { title = None; description = Some "D"; body = Some "B"; tagList = None }
+    expect (String.contains "\"title\"" db_sql) |> to.equal false
+    expect (String.contains "\"description\" =" db_sql) |> to.be_true
+    expect (String.contains "\"body\" =" db_sql) |> to.be_true
+    expect (String.contains "\"updated_at\" =" db_sql) |> to.be_true
+
+    let full_sql =
+      run_save_sql { title = Some "T"; description = Some "D"; body = Some "B"; tagList = None }
+    expect (String.contains "\"title\" =" full_sql) |> to.be_true
+    expect (String.contains "\"description\" =" full_sql) |> to.be_true
+    expect (String.contains "\"body\" =" full_sql) |> to.be_true
+    expect (String.contains "\"updated_at\" =" full_sql) |> to.be_true
+  }
+}
+
+suite "Conduit.Server narrow key lookup before favorite/unfavorite (#199)" {
+  test "find_key selects only article id with no body, profile, or aggregates" {
+    let log = make_recorder ()
+    let found = provide (recording_db log) { Articles.find_key "hello-world" }
+    expect found |> to.equal None
+    let queries = Ref.get log.queries
+    expect (List.length queries) |> to.equal 1
+    match List.head queries with
+    | Some sql_text ->
+      expect (String.contains "\"a\".\"id\"" sql_text) |> to.be_true
+      expect (String.contains "\"body\"" sql_text) |> to.equal false
+      expect (String.contains "\"title\"" sql_text) |> to.equal false
+      expect (String.contains "\"users\"" sql_text) |> to.equal false
+      expect (String.contains "\"favorites\"" sql_text) |> to.equal false
+      expect (String.contains "\"follows\"" sql_text) |> to.equal false
+      expect (String.contains "COUNT" sql_text) |> to.equal false
+      expect (String.contains "GROUP BY" sql_text) |> to.equal false
+    | None -> Test.check (Test.is_true "expected one narrow key query" false)
+  }
+
+  test "unauthenticated favorite and unfavorite fail with 401 and zero DB calls" {
+    let req = {
+      path = { slug = make_slug "hello-world" }
+      query = ()
+      headers = { authorization = None }
+      payload = ()
+    }
+    let rec_fav = make_recorder ()
+    let fav_out =
+      provide (Layer.merge (recording_db rec_fav) guest_session) {
+        try
+          let _ = Publishing.favorite req
+          AuthOk ()
+        with
+        | Unauthorized p -> Got401 p
+        | NotFound p -> GotAuth404 p
+      }
+    expect fav_out |> to.equal (Got401 (Problem.problem "token" "is missing"))
+    expect (List.length (Ref.get rec_fav.queries)) |> to.equal 0
+    expect (List.length (Ref.get rec_fav.executes)) |> to.equal 0
+
+    let rec_unfav = make_recorder ()
+    let unfav_out =
+      provide (Layer.merge (recording_db rec_unfav) guest_session) {
+        try
+          let _ = Publishing.unfavorite req
+          AuthOk ()
+        with
+        | Unauthorized p -> Got401 p
+        | NotFound p -> GotAuth404 p
+      }
+    expect unfav_out |> to.equal (Got401 (Problem.problem "token" "is missing"))
+    expect (List.length (Ref.get rec_unfav.queries)) |> to.equal 0
+    expect (List.length (Ref.get rec_unfav.executes)) |> to.equal 0
+  }
+}
