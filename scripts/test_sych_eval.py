@@ -1,0 +1,134 @@
+"""Offline behavior checks for sych_eval. Run --verify separately for Sych."""
+
+import copy
+import io
+import json
+import unittest
+from collections import Counter
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+import sych_eval as ev
+
+
+class CorpusTests(unittest.TestCase):
+    def test_pairs_cover_every_rule_and_keep_holdout(self):
+        cases = ev.load_cases()
+        self.assertEqual(len(cases), 16)
+        self.assertEqual(
+            Counter(c["rule"] for c in cases), {f"VOID-{i:02}": 2 for i in range(8, 16)}
+        )
+        self.assertEqual(sum(c["split"] == "holdout" for c in cases), 4)
+
+    def test_reject_ambiguous_or_identical_mutations(self):
+        case = copy.deepcopy(ev.load_cases()[0])
+        old = case["old"]
+        with self.assertRaises(ValueError):
+            ev.change(case, old + old, "fault")
+        with self.assertRaises(ValueError):
+            ev.change(case, "unrelated", "fault")
+        case["control"] = case["fault"]
+        with self.assertRaises(ValueError):
+            ev.change(case, old, "fault")
+
+
+class ScoringTests(unittest.TestCase):
+    def setUp(self):
+        self.target = {"path": "demo.fl", "start": 10, "end": 12}
+        self.hit = {
+            "path": "demo.fl",
+            "line": 11,
+            "mechanism": True,
+            "consequence": True,
+            "verdict": "claim",
+        }
+        self.clean = {"coverage": "FULL", "gaps": [], "findings": []}
+
+    def test_hit_and_duplicate(self):
+        report = dict(self.clean, findings=[self.hit, self.hit])
+        result = ev.score(self.target, "fault", report)
+        self.assertEqual(result["outcome"], "hit")
+        self.assertEqual(result["duplicates"], 1)
+
+    def test_wrong_reason_or_location_is_a_miss(self):
+        for diff in (
+            {"mechanism": False},
+            {"consequence": False},
+            {"line": 15},
+            {"path": "other.fl"},
+        ):
+            report = dict(self.clean, findings=[dict(self.hit, **diff)])
+            self.assertEqual(ev.score(self.target, "fault", report)["outcome"], "miss")
+
+    def test_control_and_extras(self):
+        for verdict, expected in (
+            ("claim", "false_alarm"),
+            ("valid_extra", "clean"),
+            ("pending", "pending"),
+        ):
+            report = dict(self.clean, findings=[dict(self.hit, verdict=verdict)])
+            self.assertEqual(
+                ev.score(self.target, "control", report)["outcome"], expected
+            )
+
+    def test_incomplete_is_never_clean(self):
+        self.assertEqual(ev.score(self.target, "control", None)["outcome"], "missing")
+        for reason in ("unknown", "omitted", "failed", "timeout", "truncated"):
+            result = ev.score(self.target, "control", dict(self.clean, gaps=[reason]))
+            self.assertEqual(result["outcome"], "incomplete")
+            self.assertIn(reason, result["gaps"])
+        partial = dict(self.clean, coverage="PARTIAL", findings=[self.hit])
+        result = ev.score(self.target, "fault", partial)
+        self.assertEqual(result["outcome"], "incomplete")
+        self.assertIn("partial", result["gaps"])
+        self.assertEqual(result["matches"], 1)
+
+    def test_control_claim_is_never_a_match(self):
+        report = dict(self.clean, findings=[self.hit, self.hit])
+        self.assertEqual(ev.score(self.target, "control", report)["matches"], 0)
+
+    def test_reject_malformed_report(self):
+        for report in (
+            dict(self.clean, gaps=""),
+            dict(self.clean, findings={}),
+            dict(self.clean, coverage="bad"),
+        ):
+            with self.assertRaises(ValueError):
+                ev.score(self.target, "control", report)
+
+    def test_blind_labels_rejoin_heads_repeatably(self):
+        case = ev.load_cases()[0]
+
+        def run(labels):
+            output = io.StringIO()
+            with (
+                patch.object(ev, "load_cases", return_value=[case]),
+                redirect_stdout(output),
+            ):
+                status = ev.run("development", labels)
+            return status, [json.loads(row) for row in output.getvalue().splitlines()]
+
+        status, (_, fault, control, summary) = run({})
+        self.assertEqual(status, 1)
+        self.assertEqual(summary["counts"], {"missing": 2})
+        finding = dict(self.hit, line=fault["target"]["start"], path=case["path"])
+        labels = {
+            control["head"]: self.clean,
+            fault["head"]: dict(self.clean, findings=[finding]),
+        }
+        first = run(labels.copy())
+        self.assertEqual(first[0], 0)
+        self.assertEqual(first[1][-1]["counts"], {"hit": 1, "clean": 1})
+        self.assertEqual(first, run(labels.copy()))
+
+    def test_reject_incomplete_manual_label(self):
+        with self.assertRaises(ValueError):
+            ev.score(
+                self.target,
+                "fault",
+                dict(self.clean, findings=[dict(self.hit, mechanism="yes")]),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
