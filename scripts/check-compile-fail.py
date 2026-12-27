@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
 """Verify negative compile-fail fixtures (T12, P05, A09, SESS07, SEC07, Conduit AuthToken,
-and private-constructor guards) against Flick 0.5.0 JSON diagnostics.
+Conduit Server Go-target boundaries, and private-constructor guards) against Flick 0.5.0
+JSON diagnostics.
 
-Each fixture must:
-- exit with code 1 from `flick check --diagnostics json --project <dir>`;
+Each negative fixture must:
+- exit with code 1 from `flick check --diagnostics json [--target <target>] --project <dir>`;
 - emit zero resolution (`FLICK-R*`), syntax (`FLICK-S*`), or project (`FLICK-P*`) errors;
 - emit the exact per-case expected diagnostic code (e.g. `FLICK-T003` for raw-input type
   mismatches, `FLICK-T001` for private-constructor access boundaries) at the expected
-  source file and message substring.
+  source file and message substrings.
+
+App-overlay fixtures stage an isolated temporary copy of the target app project (such as
+`examples/conduit/server`) without modifying any file in the checkout, and pair with
+positive controls that must compile cleanly with exit code 0 and zero diagnostics.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +37,18 @@ class CompileFailCase:
     expected_path: str
     expected_code: str
     expected_message_substring: str
+    extra_message_substrings: tuple[str, ...] = ()
+    expected_related_substrings: tuple[str, ...] = ()
+    target: str | None = None
+    overlay_project_dir: str | None = None
+
+
+@dataclass(frozen=True)
+class PositiveControlCase:
+    name: str
+    source_path: str
+    overlay_project_dir: str
+    target: str = "go"
 
 
 CASES: tuple[CompileFailCase, ...] = (
@@ -254,9 +276,197 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `Option AuthToken`, found `Option String`",
     ),
+    # Conduit Server Go-target type-boundary checks (#166, #171, #184, #197)
+    CompileFailCase(
+        name="conduit-server-people-insert-registration-fields",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerPeopleInsertRegistrationFields.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Registration`, found `RegistrationFields`",
+        expected_related_substrings=(
+            "`People.insert` takes `Registration` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-accounts-hash-login-password",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerAccountsHashLoginPassword.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `NewPassword`, found `LoginPassword`",
+        expected_related_substrings=(
+            "`Accounts.hash` takes `NewPassword` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-edit-bare-id",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesEditBareId.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit ",
+        extra_message_substrings=(", found `BigInt`",),
+        expected_related_substrings=(
+            "`Articles.apply_edit` takes `Permit ",
+            "as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-edit-unpermitted-row",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesEditUnpermittedRow.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit ",
+        extra_message_substrings=(", found `Row`",),
+        expected_related_substrings=(
+            "`Articles.apply_edit` takes `Permit ",
+            "as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-edit-comment-permit",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesEditCommentPermit.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit ",
+        extra_message_substrings=(", found `Permit DeleteTarget`",),
+        expected_related_substrings=(
+            "`Articles.apply_edit` takes `Permit ",
+            "as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-edit-delete-permit",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesEditDeletePermit.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit ",
+        extra_message_substrings=(", found `Permit DeleteTarget`",),
+        expected_related_substrings=(
+            "`Articles.apply_edit` takes `Permit ",
+            "as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-delete-bare-id",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesDeleteBareId.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit DeleteTarget`, found `BigInt`",
+        expected_related_substrings=(
+            "`Articles.delete` takes `Permit DeleteTarget` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-delete-unpermitted-target",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesDeleteUnpermittedTarget.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit DeleteTarget`, found `DeleteTarget`",
+        expected_related_substrings=(
+            "`Articles.delete` takes `Permit DeleteTarget` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-delete-comment-permit",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesDeleteCommentPermit.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring=(
+            "expected `Void.Policy.Permit Conduit.Server.Articles.DeleteTarget`, "
+            "found `Void.Policy.Permit Conduit.Server.Comments.DeleteTarget`"
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-comments-delete-bare-id",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerCommentsDeleteBareId.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit DeleteTarget`, found `BigInt`",
+        expected_related_substrings=(
+            "`Comments.delete` takes `Permit DeleteTarget` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-comments-delete-unpermitted-target",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerCommentsDeleteUnpermittedTarget.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Permit DeleteTarget`, found `DeleteTarget`",
+        expected_related_substrings=(
+            "`Comments.delete` takes `Permit DeleteTarget` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-comments-delete-article-permit",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerCommentsDeleteArticlePermit.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring=(
+            "expected `Void.Policy.Permit Conduit.Server.Comments.DeleteTarget`, "
+            "found `Void.Policy.Permit Conduit.Server.Articles.DeleteTarget`"
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-create-draft-fields",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesCreateDraftFields.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Draft`, found `DraftFields`",
+        expected_related_substrings=(
+            "`Articles.create` takes `Draft` as its 3rd argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-articles-apply-edit-view",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerArticlesApplyEditView.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Edit`, found `EditView`",
+        expected_related_substrings=(
+            "`Articles.apply_edit` takes `Edit` as its 2nd argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+)
+
+POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (
+    PositiveControlCase(
+        name="conduit-server-positive-controls",
+        source_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerPositiveControls.fl",
+        overlay_project_dir="examples/conduit/server",
+        target="go",
+    ),
 )
 
 FORBIDDEN_PREFIXES: tuple[str, ...] = ("FLICK-R", "FLICK-S", "FLICK-P")
+_SECTION_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+_DEP_PATH_RE = re.compile(r'(\bpath\s*=\s*)"([^"]+)"')
 
 
 def parse_diagnostics(output: str) -> list[dict[str, object]]:
@@ -271,10 +481,53 @@ def parse_diagnostics(output: str) -> list[dict[str, object]]:
     return diagnostics
 
 
+def _matches_expected_path(
+    diag_path: str,
+    expected_path: str,
+    staged_path: Path | None,
+) -> bool:
+    if staged_path is not None:
+        if not diag_path:
+            return False
+        return Path(diag_path).resolve() == staged_path.resolve()
+    return diag_path.replace("\\", "/") == expected_path
+
+
+def _matches_diagnostic_details(
+    diag: dict[str, object],
+    case: CompileFailCase,
+) -> bool:
+    message = str(diag.get("message", ""))
+    required_message_parts = (
+        case.expected_message_substring,
+        *case.extra_message_substrings,
+    )
+    if not all(part in message for part in required_message_parts):
+        return False
+
+    if not case.expected_related_substrings:
+        return True
+
+    raw_related = diag.get("related", [])
+    if not isinstance(raw_related, list):
+        return False
+    related_messages = [
+        str(entry.get("message", ""))
+        for entry in raw_related
+        if isinstance(entry, dict)
+    ]
+    return any(
+        all(part in rel_msg for part in case.expected_related_substrings)
+        for rel_msg in related_messages
+    )
+
+
 def evaluate_diagnostics(
     case: CompileFailCase,
     returncode: int,
     combined_output: str,
+    *,
+    staged_path: Path | None = None,
 ) -> list[str]:
     """Validate process exit code and JSONL diagnostics against a fixture contract."""
     errors: list[str] = []
@@ -307,41 +560,208 @@ def evaluate_diagnostics(
         d
         for d in diagnostics
         if d.get("code") == case.expected_code
-        and str(d.get("path", "")).replace("\\", "/") == case.expected_path
-        and case.expected_message_substring in str(d.get("message", ""))
+        and _matches_expected_path(
+            str(d.get("path", "")),
+            case.expected_path,
+            staged_path,
+        )
+        and _matches_diagnostic_details(d, case)
     ]
     if not matching:
         errors.append(
             f"{case.name}: no diagnostic matched code={case.expected_code}, "
-            f"path={case.expected_path}, message~={case.expected_message_substring!r}; "
+            f"path={case.expected_path}, message~={case.expected_message_substring!r}, "
+            f"extra={case.extra_message_substrings!r}, "
+            f"related={case.expected_related_substrings!r}; "
             f"actual={diagnostics}"
         )
 
     return errors
 
 
-def check_case(repo_root: Path, case: CompileFailCase) -> list[str]:
-    project_path = repo_root / case.project_dir
-    if not project_path.is_dir():
-        return [f"{case.name}: missing fixture directory {case.project_dir}"]
+def evaluate_positive_control(
+    control: PositiveControlCase,
+    returncode: int,
+    combined_output: str,
+) -> list[str]:
+    """Validate that a positive control compiles cleanly with zero diagnostics."""
+    errors: list[str] = []
+    if returncode != 0:
+        errors.append(f"{control.name}: expected exit code 0, got {returncode}")
+
+    try:
+        diagnostics = parse_diagnostics(combined_output)
+    except json.JSONDecodeError as exc:
+        errors.append(f"{control.name}: invalid JSON diagnostic output: {exc}")
+        return errors
+
+    if diagnostics:
+        errors.append(f"{control.name}: expected zero diagnostics, got {diagnostics}")
+
+    return errors
+
+
+def rewrite_manifest_dependency_paths(manifest_text: str, source_project_dir: Path) -> str:
+    """Resolve relative `{ path = "..." }` entries in `[dependencies]` to absolute POSIX paths."""
+    in_dependencies = False
+    rewritten_lines: list[str] = []
+
+    def _resolve_match(match: re.Match[str]) -> str:
+        prefix, raw_path = match.group(1), match.group(2)
+        candidate = Path(raw_path)
+        if candidate.is_absolute():
+            return match.group(0)
+        resolved = (source_project_dir / candidate).resolve().as_posix()
+        return f'{prefix}"{resolved}"'
+
+    for line in manifest_text.splitlines(keepends=True):
+        header = _SECTION_HEADER_RE.match(line.strip())
+        if header is not None:
+            section = header.group(1).strip()
+            in_dependencies = section == "dependencies" or section.startswith("dependencies.")
+            rewritten_lines.append(line)
+            continue
+
+        if in_dependencies:
+            rewritten_lines.append(_DEP_PATH_RE.sub(_resolve_match, line))
+        else:
+            rewritten_lines.append(line)
+
+    return "".join(rewritten_lines)
+
+
+def stage_overlay_project(
+    repo_root: Path,
+    overlay_project_dir: str,
+    stage_parent: Path,
+) -> tuple[Path, Path]:
+    """Create an isolated staged copy of an app project for external compile-fail checks."""
+    source_project = repo_root / overlay_project_dir
+    manifest_path = source_project / "flick.toml"
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    parsed_manifest = tomllib.loads(manifest_text)
+    project_cfg = parsed_manifest.get("project", {})
+    source_dir_name = (
+        project_cfg.get("source-dir", "src")
+        if isinstance(project_cfg, dict)
+        else "src"
+    )
+    if not isinstance(source_dir_name, str) or not source_dir_name:
+        source_dir_name = "src"
+
+    stage_slug = overlay_project_dir.replace("/", "_").replace("\\", "_")
+    stage_dir = stage_parent / stage_slug
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    rewritten_manifest = rewrite_manifest_dependency_paths(manifest_text, source_project)
+    (stage_dir / "flick.toml").write_text(rewritten_manifest, encoding="utf-8")
+
+    lock_path = source_project / "flick.lock"
+    if lock_path.is_file():
+        shutil.copy2(lock_path, stage_dir / "flick.lock")
+
+    staged_src = stage_dir / source_dir_name
+    shutil.copytree(source_project / source_dir_name, staged_src)
+    return stage_dir, staged_src
+
+
+def _run_flick_check(
+    repo_root: Path,
+    project_arg: str,
+    *,
+    target: str | None = None,
+    file_arg: str | None = None,
+    warnings_as_errors: bool = False,
+) -> tuple[int, str]:
+    cmd = ["flick", "check", "--diagnostics", "json"]
+    if warnings_as_errors:
+        cmd.append("--warnings-as-errors")
+    if target is not None:
+        cmd.extend(["--target", target])
+    cmd.extend(["--project", project_arg])
+    if file_arg is not None:
+        cmd.append(file_arg)
 
     proc = subprocess.run(
-        [
-            "flick",
-            "check",
-            "--diagnostics",
-            "json",
-            "--project",
-            case.project_dir,
-        ],
+        cmd,
         cwd=repo_root,
         capture_output=True,
         text=True,
         check=False,
     )
-
     combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
-    return evaluate_diagnostics(case, proc.returncode, combined)
+    return proc.returncode, combined
+
+
+def check_positive_control(
+    repo_root: Path,
+    control: PositiveControlCase,
+    overlay_stages: dict[str, tuple[Path, Path]],
+) -> list[str]:
+    source_file = repo_root / control.source_path
+    if not source_file.is_file():
+        return [f"{control.name}: missing positive control file {control.source_path}"]
+
+    stage_dir, staged_src = overlay_stages[control.overlay_project_dir]
+    staged_file = staged_src / source_file.name
+    shutil.copy2(source_file, staged_file)
+    try:
+        returncode, combined = _run_flick_check(
+            repo_root,
+            str(stage_dir),
+            target=control.target,
+            file_arg=str(staged_file),
+            warnings_as_errors=True,
+        )
+    finally:
+        staged_file.unlink(missing_ok=True)
+
+    return evaluate_positive_control(control, returncode, combined)
+
+
+def check_case(
+    repo_root: Path,
+    case: CompileFailCase,
+    overlay_stages: dict[str, tuple[Path, Path]] | None = None,
+) -> list[str]:
+    project_path = repo_root / case.project_dir
+    if not project_path.is_dir():
+        return [f"{case.name}: missing fixture directory {case.project_dir}"]
+
+    if case.overlay_project_dir is not None:
+        source_file = repo_root / case.expected_path
+        if not source_file.is_file():
+            return [f"{case.name}: missing fixture source file {case.expected_path}"]
+
+        with contextlib.ExitStack() as stack:
+            if overlay_stages is not None and case.overlay_project_dir in overlay_stages:
+                stage_dir, staged_src = overlay_stages[case.overlay_project_dir]
+            else:
+                tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                stage_dir, staged_src = stage_overlay_project(
+                    repo_root, case.overlay_project_dir, tmp_dir
+                )
+
+            staged_file = staged_src / source_file.name
+            shutil.copy2(source_file, staged_file)
+            try:
+                returncode, combined = _run_flick_check(
+                    repo_root,
+                    str(stage_dir),
+                    target=case.target,
+                    file_arg=str(staged_file),
+                )
+            finally:
+                staged_file.unlink(missing_ok=True)
+
+        return evaluate_diagnostics(case, returncode, combined, staged_path=staged_file)
+
+    returncode, combined = _run_flick_check(
+        repo_root,
+        case.project_dir,
+        target=case.target,
+    )
+    return evaluate_diagnostics(case, returncode, combined)
 
 
 def select_cases(
@@ -358,6 +778,23 @@ def select_cases(
             flt in case.name.lower() or flt in case.project_dir.lower()
             for flt in lowered
         )
+    )
+
+
+def select_positive_controls(
+    controls: tuple[PositiveControlCase, ...],
+    selected_cases: tuple[CompileFailCase, ...],
+    filters: list[str],
+) -> tuple[PositiveControlCase, ...]:
+    if not filters:
+        return controls
+    active_overlays = {
+        case.overlay_project_dir
+        for case in selected_cases
+        if case.overlay_project_dir is not None
+    }
+    return tuple(
+        control for control in controls if control.overlay_project_dir in active_overlays
     )
 
 
@@ -394,24 +831,61 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     repo_root = Path(__file__).resolve().parent.parent
+    selected_controls = select_positive_controls(POSITIVE_CONTROLS, selected, args.filter)
     all_errors: list[str] = []
 
-    for case in selected:
-        case_errors = check_case(repo_root, case)
-        if case_errors:
-            all_errors.extend(case_errors)
-            print(f"FAIL {case.name}")
-            for err in case_errors:
-                print(f"  - {err}")
-        else:
-            print(
-                f"PASS {case.name}: exit=1, exact {case.expected_code} at {case.expected_path}"
-            )
+    overlay_dirs = sorted(
+        {
+            *(
+                case.overlay_project_dir
+                for case in selected
+                if case.overlay_project_dir is not None
+            ),
+            *(control.overlay_project_dir for control in selected_controls),
+        }
+    )
+
+    with tempfile.TemporaryDirectory(prefix="void-compile-fail-") as tmp_root:
+        overlay_stages = {
+            overlay_dir: stage_overlay_project(repo_root, overlay_dir, Path(tmp_root))
+            for overlay_dir in overlay_dirs
+        }
+
+        for control in selected_controls:
+            control_errors = check_positive_control(repo_root, control, overlay_stages)
+            if control_errors:
+                all_errors.extend(control_errors)
+                print(f"FAIL {control.name} (positive control)")
+                for err in control_errors:
+                    print(f"  - {err}")
+            else:
+                print(
+                    f"PASS {control.name} (positive control): "
+                    f"exit=0 (--target {control.target}) at {control.source_path}"
+                )
+
+        for case in selected:
+            case_errors = check_case(repo_root, case, overlay_stages=overlay_stages)
+            if case_errors:
+                all_errors.extend(case_errors)
+                print(f"FAIL {case.name}")
+                for err in case_errors:
+                    print(f"  - {err}")
+            else:
+                print(
+                    f"PASS {case.name}: exit=1, exact {case.expected_code} at {case.expected_path}"
+                )
 
     if all_errors:
         return 1
 
-    print(f"All {len(selected)} compile-fail checks passed.")
+    if selected_controls:
+        print(
+            f"All {len(selected)} compile-fail checks and "
+            f"{len(selected_controls)} positive control(s) passed."
+        )
+    else:
+        print(f"All {len(selected)} compile-fail checks passed.")
     return 0
 
 
