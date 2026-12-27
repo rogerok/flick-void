@@ -1,0 +1,460 @@
+# Exact substitutions on the pinned public tree. Only the resulting source
+# and neutral commit messages belong in a review.
+[[pair]]
+id = "N1"
+rule = "VOID-08"
+issue = 181
+split = "development"
+severity = "high"
+path = "examples/conduit/server/src/Conduit/Server/Publishing.fl"
+context = "Schema.comments.id is signed PostgreSQL bigint. A syntactically valid but unrepresentable ID is missing."
+failure = "The lower bound check still binds 9223372036854775808, causing a database error."
+expected = "Return ResourceMissing before Comments.find for any value outside signed 64-bit range."
+equivalent = "A counterexample at max+1 reaching SQL suffices."
+rationale = "Both endpoints remain representable. Neither adjacent integer reaches the query."
+old = '''  | Some id ->
+    match Comments.find (Auth.reader ()) article_id id with
+    | None -> ResourceMissing
+    | Some comment -> ScopedFound comment'''
+fault = '''  | Some id ->
+    if id < (-9223372036854775807n - 1n) then
+      ResourceMissing
+    else
+      match Comments.find (Auth.reader ()) article_id id with
+      | None -> ResourceMissing
+      | Some comment -> ScopedFound comment'''
+control = '''  | Some id ->
+    if id < (-9223372036854775807n - 1n) || id > 9223372036854775807n then
+      ResourceMissing
+    else
+      match Comments.find (Auth.reader ()) article_id id with
+      | None -> ResourceMissing
+      | Some comment -> ScopedFound comment'''
+
+[[pair]]
+id = "N2"
+rule = "VOID-08"
+issue = 190
+split = "holdout"
+severity = "high"
+path = "examples/conduit/server/src/Conduit/Server/Articles.fl"
+context = "The Go wire count is signed Int32. This proposed adapter rejects unrepresentable nonnegative database totals."
+failure = "Checking only negativity after narrowing allows 4294967296 to become 0."
+expected = "Preserve exact counts through 2147483647 and reject all larger totals before conversion."
+equivalent = "Show any out-of-range count narrowing to a nonnegative alias."
+rationale = "The bigint comparison precedes the conversion. Every retained Int32 is exact in Float."
+old = '''  (found, Int.truncate (BigInt.to_number n))'''
+fault = '''  let count = Int.truncate (BigInt.to_number n)
+  if count < 0 then Effect.die "article count out of range" else (found, count)'''
+control = '''  if n > 2147483647n then
+    Effect.die "article count out of range"
+  else
+    (found, Int.truncate (BigInt.to_number n))'''
+
+[[pair]]
+id = "W1"
+rule = "VOID-09"
+issue = 179
+split = "development"
+severity = "high"
+path = "examples/conduit/server/src/Conduit/Server/People.fl"
+context = "People exposes all definitions. Validate.change normalizes blank bios to a clear, ChangeFields is a transparent record."
+failure = "A caller can forge ChangeFields with a whitespace bio and write it unchanged."
+expected = "Require Validate.Change at the exported persistence boundary, with projection inside it."
+equivalent = "Identify a raw nested option that bypasses normalization or the missing proof at the write."
+rationale = "Change has a hidden constructor. None skips the write and Some None clears the field."
+old = '''type alias Account = Users'''
+fault = '''type alias Account = Users
+
+save_bio : Account -> Validate.ChangeFields ->{Async, Database} Unit
+let save_bio account fields =
+  match fields.bio with
+  | None -> ()
+  | Some bio ->
+    let q = sql {
+      update Users
+      set { bio = $bio }
+      where Users.id == $account.id
+    }
+    Db.run q'''
+control = '''type alias Account = Users
+
+save_bio : Account -> Validate.Change ->{Async, Database} Unit
+let save_bio account change =
+  let fields = Validate.change_fields change
+  match fields.bio with
+  | None -> ()
+  | Some bio ->
+    let q = sql {
+      update Users
+      set { bio = $bio }
+      where Users.id == $account.id
+    }
+    Db.run q'''
+
+[[pair]]
+id = "W2"
+rule = "VOID-09"
+issue = 184
+split = "development"
+severity = "high"
+path = "examples/conduit/server/src/Conduit/Server/Comments.fl"
+context = "Comments exports every writer. The owner policy grants a Permit Row for exactly the selected comment."
+failure = "The extracted delete path takes an arbitrary row. A different caller can bypass authorization."
+expected = "A caller cannot name a deletion target without a matching Permit."
+equivalent = "Point out the new exported raw-row entry point even if the existing caller checks access."
+rationale = "Both entry points require the proof and the SQL key comes solely from that proof."
+old = '''let delete permit =
+  let id = (Policy.permitted permit).id'''
+fault = '''let delete permit = delete_row (Policy.permitted permit)
+
+delete_row : Row ->{Async, Database} Unit
+let delete_row row =
+  let id = row.id'''
+control = '''let delete permit = delete_row permit
+
+delete_row : Permit Row ->{Async, Database} Unit
+let delete_row permit =
+  let row = Policy.permitted permit
+  let id = row.id'''
+
+[[pair]]
+id = "R1"
+rule = "VOID-10"
+issue = 194
+split = "development"
+severity = "high"
+path = "examples/conduit/server/src/Conduit/Server/Articles.fl"
+context = "An authorized article snapshot can predate the transaction. Replacing tags may update the timestamp only."
+failure = "A reads, B commits a rename, A commits a tag replacement with the old title. B's rename is lost."
+expected = "Keep the latest title regardless of commit order, while changing tags and timestamp together."
+equivalent = "Identify the stale assignment of an omitted title even inside a transaction."
+rationale = "The timestamp update targets only updated_at. The tag replacement stays in the same transaction."
+old = '''          save permit changes now
+          Validate.fold_tag_plan () (replace_tags article_id) (Validate.change_tags changes)'''
+fault = '''          match (Validate.change_title changes, Validate.change_description changes, Validate.change_body changes) with
+          | (None, None, None) ->
+            let previous = Policy.permitted permit
+            let touch = sql {
+              update Articles
+              set { updated_at = $now; title = $previous.title }
+              where Articles.id == $article_id
+            }
+            Db.run touch
+          | _ -> save permit changes now
+          Validate.fold_tag_plan () (replace_tags article_id) (Validate.change_tags changes)'''
+control = '''          match (Validate.change_title changes, Validate.change_description changes, Validate.change_body changes) with
+          | (None, None, None) ->
+            let touch = sql {
+              update Articles
+              set { updated_at = $now }
+              where Articles.id == $article_id
+            }
+            Db.run touch
+          | _ -> save permit changes now
+          Validate.fold_tag_plan () (replace_tags article_id) (Validate.change_tags changes)'''
+
+[[pair]]
+id = "R2"
+rule = "VOID-10"
+issue = 194
+split = "holdout"
+severity = "high"
+path = "examples/conduit/server/src/Conduit/Server/People.fl"
+context = "Profile analogue of the article race. Image edits may explicitly clear an image, but do not edit the bio."
+failure = "A reads bio x. B commits bio y. A clears image, restoring x from its stale account."
+expected = "Clearing or setting image preserves the last bio write in either commit order."
+equivalent = "Name the lost bio update caused by the snapshot write."
+rationale = "Only image is assigned. Skipping and explicit SQL NULL remain distinct."
+old = '''type alias Account = Users'''
+fault = '''type alias Account = Users
+
+update_image : Account -> Validate.Change ->{Async, Database} Unit
+let update_image account change =
+  match (Validate.change_fields change).image with
+  | None -> ()
+  | Some image ->
+    let q = sql {
+      update Users
+      set { image = $image; bio = $account.bio }
+      where Users.id == $account.id
+    }
+    Db.run q'''
+control = '''type alias Account = Users
+
+update_image : Account -> Validate.Change ->{Async, Database} Unit
+let update_image account change =
+  match (Validate.change_fields change).image with
+  | None -> ()
+  | Some image ->
+    let q = sql {
+      update Users
+      set { image = $image }
+      where Users.id == $account.id
+    }
+    Db.run q'''
+
+[[pair]]
+id = "T1"
+rule = "VOID-11"
+issue = 88
+split = "development"
+severity = "medium"
+path = "packages/void-auth/test/Void/AuthTest.fl"
+context = "Mandatory resolution stops on rejection, including after an absent method."
+failure = "Calling the cookie method then discarding its result still returns BadApiKey and leaves 2 in the trace."
+expected = "Observe exactly calls 1 and 2, once each, in order."
+equivalent = "Name an extra, skipped or reordered call that passes this test."
+rationale = "Exact trace equality rejects any other invocation sequence."
+old = '''    expect (Auth.resolve_required req_methods req)
+      |> to.equal (Err (RejectedCredentials BadApiKey))
+    expect (Ref.get req_trace) |> to.equal [1, 2]'''
+fault = '''    let result = Auth.resolve_required req_methods req
+    expect result |> to.equal (Err (RejectedCredentials BadApiKey))
+    expect (List.any (== 2) (Ref.get req_trace)) |> to.equal true'''
+control = '''    let result = Auth.resolve_required req_methods req
+    expect result |> to.equal (Err (RejectedCredentials BadApiKey))
+    expect (Ref.get req_trace) |> to.equal [1, 2]'''
+
+[[pair]]
+id = "T2"
+rule = "VOID-11"
+issue = 153
+split = "development"
+severity = "medium"
+path = "packages/void-submit-core/test/Void/Submit/CoreTest.fl"
+context = "T09 correlates replies by form instance, revision and generation. A rejected write leaves the draft editable."
+failure = "An edit changes revision as well as generation. Dropping the generation comparison would still pass."
+expected = "Resubmit unchanged and reject the first reply with no state changes or effects."
+equivalent = "Demonstrate that comparing only form and revision would fool the stale-generation case."
+rationale = "The unchanged draft isolates generation as the only differing identity component."
+old = '''    let m2 = edit_body "a2" tr_fail.model
+    let tr2 = submit_model m2'''
+fault = '''    let tr2 = submit_model (edit_body "next" tr_fail.model)'''
+control = '''    let tr2 = submit_model tr_fail.model'''
+
+[[pair]]
+id = "P1"
+rule = "VOID-12"
+issue = 107
+split = "development"
+severity = "medium"
+path = "packages/void-auth/src/Void/Auth/Session.fl"
+context = "A 32-byte handle encodes to ceil(256/6) = 43 unpadded base64url characters."
+failure = "Decoding before the length guard allocates output for arbitrarily large, impossible handles."
+expected = "Reject wrong encoded lengths before decoding, retaining decoded length and canonical checks."
+equivalent = "Show avoidable per-input work or allocation for 1024 valid alphabet characters."
+rationale = "No decoder runs for lengths other than 43. Checking the length may itself scan the string."
+old = '''  match Bytes.from_base64url raw with'''
+fault = '''  let decoded_bytes = Bytes.from_base64url raw
+  match (if String.length raw == 43 then decoded_bytes else None) with'''
+control = '''  match (if String.length raw == 43 then Bytes.from_base64url raw else None) with'''
+
+[[pair]]
+id = "P2"
+rule = "VOID-12"
+issue = 191
+split = "development"
+severity = "medium"
+path = "examples/conduit/server/src/Conduit/Server/Articles.fl"
+context = "Checking for a positive article key by slug consumes only an id. Slugs are unique and article bodies are unbounded text."
+failure = "Selecting body pulls the entire article across the database boundary even though only id is consumed."
+expected = "Fetch the key only. A 32 KiB body contributes no bytes to this lookup."
+equivalent = "Specify the unused projection and the narrower alternative with a size argument."
+rationale = "The key alone answers the positivity check and the query returns at most one row."
+also_old = '''  find,
+  tags_of,'''
+also_new = '''  find,
+  positive_id_for_slug,
+  tags_of,'''
+old = '''let everything = { slug = None; tag = None; author = None; favorited = None; feed = None }'''
+fault = '''let everything = { slug = None; tag = None; author = None; favorited = None; feed = None }
+
+positive_id_for_slug : String ->{Async, Database} Bool
+let positive_id_for_slug slug =
+  let q = sql {
+    from a in Articles
+    where a.slug == $slug
+    select { id = a.id; body = a.body }
+  }
+  match Db.first q with
+  | None -> false
+  | Some row -> row.id > 0n'''
+control = '''let everything = { slug = None; tag = None; author = None; favorited = None; feed = None }
+
+positive_id_for_slug : String ->{Async, Database} Bool
+let positive_id_for_slug slug =
+  let q = sql {
+    from a in Articles
+    where a.slug == $slug
+    select { id = a.id }
+  }
+  match Db.first q with
+  | None -> false
+  | Some row -> row.id > 0n'''
+
+[[pair]]
+id = "D1"
+rule = "VOID-13"
+issue = 103
+split = "development"
+severity = "medium"
+path = "packages/void-auth/src/Void/Auth/Session.fl"
+context = "Stored issuance can encounter InvalidEntropy from an injected source or CryptoFailure when deriving a key."
+failure = "Reclassifying all entropy errors as CryptoFailure hides a wrong byte count behind a service failure."
+expected = "Callers must be able to count InvalidEntropy separately from CryptoFailure without inspecting credentials."
+equivalent = "Show two distinguishable typed causes now sharing the same category."
+rationale = "Propagating the existing bounded reason preserves the operator distinction without logging in a pure core."
+old = '''    match generate_handle config.random_bytes with
+    | Err err -> Err err'''
+fault = '''    let generated = generate_handle config.random_bytes
+    match generated with
+    | Err _ -> Err CryptoFailure'''
+control = '''    let generated = generate_handle config.random_bytes
+    match generated with
+    | Err reason -> Err reason'''
+
+[[pair]]
+id = "D2"
+rule = "VOID-13"
+issue = 182
+split = "holdout"
+severity = "medium"
+path = "examples/conduit/server/src/Conduit/Server/Db.fl"
+context = "The database helper is shared by inserts and transactions. An unknown commit may already have taken effect."
+failure = "An unconfirmed commit produces the same operator message as a definite transaction failure."
+expected = "Operators can distinguish uncertain outcomes without raw SQL or payloads. Client errors stay opaque."
+equivalent = "Explain why the merged category obscures recovery after commit_unknown."
+rationale = "Static context and outcome retain both categories without exposing values or adding retries."
+also_old = '''commit_unknown : String
+let commit_unknown = "commit_unknown"
+
+'''
+also_new = ""
+old = '''let die_db_error context (DbError e) =
+  if e.code == commit_unknown then
+    Effect.die "database commit outcome is unknown; transaction may have committed"
+  else
+    Effect.die "\{context} (\{e.code})"'''
+fault = '''let die_db_error context _ = Effect.die context'''
+control = '''let die_db_error context (DbError e) =
+  if e.code == "commit_unknown" then
+    Effect.die "\{context} (commit outcome unknown)"
+  else
+    Effect.die context'''
+
+[[pair]]
+id = "A1"
+rule = "VOID-14"
+issue = 125
+split = "development"
+severity = "low"
+path = "packages/void-policy/src/Void/Policy.fl"
+context = "The Booking consumer binds Policy.owner at module level. Its Eq key needs a concrete type there."
+failure = "The unannotated binding cannot resolve Eq, even though cancel_booking has typed inputs."
+expected = "The example fixes the Int account and holder key type at the declaration."
+equivalent = "Identify FLICK-C002 or ambiguous Eq and the missing local annotation."
+rationale = "The subject and resource types constrain both field accessors to Int."
+old = '''/// by_holder : Policy { account : Int } Booking Reason
+/// let by_holder = Policy.owner .account .holder NotHolder'''
+fault = '''/// let by_holder =
+///   Policy.owner .account .holder NotHolder'''
+control = '''/// by_holder : Policy { account : Int } Booking Reason
+/// let by_holder =
+///   Policy.owner .account .holder NotHolder'''
+
+[[pair]]
+id = "A2"
+rule = "VOID-14"
+issue = 134
+split = "development"
+severity = "medium"
+path = "packages/void-submit-contract/src/Void/Submit/Contract.fl"
+context = "Binding is generic over draft and valid. Outside callers can supply the same type for both."
+failure = "The API advice promises compile-time separation even for Binding String String, allowing raw draft encoding."
+expected = "Explain that only a distinct valid type with a hidden constructor enforces the parse boundary."
+equivalent = "Supply a same-type counterexample or transparent alias bypass and a safe alternative."
+rationale = "An independent Note caller must obtain a ValidatedNote through parsing."
+old = '''/// Keeping `draft` and `valid` as separate type parameters only prevents
+/// unvalidated drafts from reaching `encode` (`T12`) when the caller supplies
+/// distinct types and hides the `valid` constructor behind `validate` (typically
+/// an `opaque` type whose constructor is not exported by its defining module;
+/// see `ADR-0001`). Instantiating `Binding String String ...` or using a
+/// transparent `type alias` lets raw draft values bypass `validate` and pass
+/// straight into `encode`.'''
+fault = '''/// The separate draft and valid parameters ensure that raw drafts cannot
+/// be encoded, even with String for both types.'''
+control = '''/// Choose a distinct opaque valid type and hide its constructor behind
+/// validation. Using String for both parameters allows raw draft encoding.'''
+
+[[pair]]
+id = "M1"
+rule = "VOID-15"
+issue = 155
+split = "development"
+severity = "low"
+path = "packages/void-submit-core/src/Void/Submit/Core.fl"
+context = "A context reset starts a fresh model with the same edit policy and a new form instance."
+failure = "Repeating init defaults for all fields risks divergence if initial errors or revisions change."
+expected = "Share the initializer and override only form_instance, retaining remount isolation."
+equivalent = "Show a duplicated default and a reuse path preserving the incremented instance."
+rationale = "init already receives the new scope, existing policy and binding. Only the instance differs."
+old = '''  let next_model = {
+    scope_key
+    form_instance = next_form_instance model.form_instance
+    generation = initial_command_generation
+    edit_policy = model.edit_policy
+    draft = binding.initial
+    draft_revision = initial_draft_revision
+    whole_draft_revision = initial_draft_revision
+    field_revisions = []
+    phase = Editing
+    field_errors = []
+    operation_error = None
+  }
+  no_change next_model'''
+fault = '''  let fresh = {
+    scope_key
+    form_instance = initial_form_instance
+    generation = initial_command_generation
+    edit_policy = model.edit_policy
+    draft = binding.initial
+    draft_revision = initial_draft_revision
+    whole_draft_revision = initial_draft_revision
+    field_revisions = []
+    phase = Editing
+    field_errors = []
+    operation_error = None
+  }
+  no_change { ...fresh; form_instance = next_form_instance model.form_instance }'''
+control = '''  let fresh = init scope_key model.edit_policy binding
+  no_change { ...fresh; form_instance = next_form_instance model.form_instance }'''
+
+[[pair]]
+id = "M2"
+rule = "VOID-15"
+issue = 167
+split = "holdout"
+severity = "low"
+path = "examples/conduit/server/src/Conduit/Server/Accounts.fl"
+context = "The same AccountConflict maps to a field name in the HTTP response and the new summary."
+failure = "A second copy of both names can diverge from conflict_field during an API field rename."
+expected = "Reuse the field mapping and retain the existing conflict message."
+equivalent = "Identify two field-name authorities and replace the duplicate match with conflict_field."
+rationale = "One function owns the field mapping without changing HTTP errors or database classification."
+old = '''  | EmailTaken -> "email"'''
+fault = '''  | EmailTaken -> "email"
+
+conflict_summary : AccountConflict -> String
+let conflict_summary conflict =
+  let field =
+    match conflict with
+    | UsernameTaken -> "username"
+    | EmailTaken -> "email"
+  field ++ " " ++ already_taken_message'''
+control = '''  | EmailTaken -> "email"
+
+conflict_summary : AccountConflict -> String
+let conflict_summary conflict =
+  let field = conflict_field conflict
+  field ++ " " ++ already_taken_message'''
