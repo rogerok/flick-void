@@ -1,0 +1,10 @@
+# VOID-12 v1 — Count work and identify the last owner
+
+Maintainers · advisory. Review changed Void and Conduit production Flick paths, not tests or companions, generated output, vendor code or fixtures. Own avoidable work and retention, not prohibited SQL shapes (VOID-07), range bugs (VOID-08) or maintenance duplication (VOID-15). Report one cause once.
+
+Anchor the line that incurs cost and trace it to a caller. Give a realistic size or repetition count, compare before and after the smaller alternative, and state what stays equivalent. A projection, call count or growth argument suffices. Separate estimates from measurements; for observations name the target, workload and metric. Do not infer latency, heap use or leaks from bytes transferred. No missing-benchmark findings.
+
+- **Report:** a preview drops `body` only after fetching it. For 10 rows of 8 KiB bodies that is an estimated 80 KiB of unused result text per page, before framing. Project only preview columns; preserve detail reads and grouping semantics. Likewise, one related query per item adds N calls on an N-item page; suggest batching only if it preserves membership, order and errors.
+- **Report:** decoding input of length N before testing a fixed encoded width does input-sized work even on impossible lengths. Guard width first, retain canonical and decoded-size checks, and account for a possible extra scan on valid input. Temporary decoding space is not retained storage.
+- **Trace lifetime:** name the retaining object, acquisition frequency, maximum live entries and release or transfer on success, error and cancellation. If a long-lived registry removes entries only on success, K cancelled requests can leave K entries; use the existing scope cleanup on every exit. Check enclosing cleanup before claiming growth.
+- **Pass:** a copy detaches a result from a buffer reused by the next read, or scope teardown already releases resources and the live set is bounded. Do not trade safety or required ownership for fewer copies.
