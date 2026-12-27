@@ -81,10 +81,7 @@ let field_error field message = FieldError { field; message; depends_on = [field
 cross_field_error : Eq field => field -> List field -> String -> FieldError field
 let cross_field_error field extra_deps message =
   let deps =
-    List.fold_left
-      (fun acc dep -> if List.any (== dep) acc then acc else List.concat [acc, [dep]])
-      [field]
-      extra_deps
+    if List.is_empty extra_deps then [field] else List.dedupe (List.concat [[field], extra_deps])
   FieldError { field; message; depends_on = deps }
 
 /// Returns the primary field key attached to a `FieldError`.
@@ -121,8 +118,65 @@ type alias RecordedFieldError field = {
 }
 
 /// Explicit binding between a domain form and `Void.Submit`.
-/// Keeps `draft` and `valid` as distinct polymorphic type parameters so
-/// unvalidated drafts cannot be passed to `encode` (`T12`).
+///
+/// Keeping `draft` and `valid` as separate type parameters only prevents
+/// unvalidated drafts from reaching `encode` (`T12`) when the caller supplies
+/// distinct types and hides the `valid` constructor behind `validate` (typically
+/// an `opaque` type whose constructor is not exported by its defining module;
+/// see `ADR-0001`). Instantiating `Binding String String ...` or using a
+/// transparent `type alias` lets raw draft values bypass `validate` and pass
+/// straight into `encode`.
+///
+/// The example below defines an independent form binding where `ValidatedNote`
+/// hides its constructor so callers can only reach `encode` through the `Ok`
+/// branch of `validate`, while the `Err` branch carries typed `FieldError`
+/// values (each form chooses its own parsing and normalization rules):
+///
+/// ```flick
+/// import Void.Submit.Contract exposing (
+///   AfterSuccess(..),
+///   Binding,
+///   FieldError,
+///   field_error,
+/// )
+///
+/// type NoteField = NoteText
+///   deriving Eq, Show
+///
+/// type alias NoteDraft = { text : String }
+/// type alias NoteWireIn = { text : String }
+/// type alias NoteWireOut = { id : Int }
+///
+/// // Export `ValidatedNote` (not `ValidatedNote(..)`) from the binding module so
+/// // external callers cannot construct it without going through `parse_note`.
+/// opaque unboxed type ValidatedNote = ValidatedNote String
+///   deriving Eq, Show
+///
+/// parse_note : NoteDraft -> Result (List (FieldError NoteField)) ValidatedNote
+/// let parse_note draft =
+///   if String.is_empty draft.text then
+///     Err [field_error NoteText "required"]
+///   else
+///     Ok (ValidatedNote draft.text)
+///
+/// encode_note : ValidatedNote -> NoteWireIn
+/// let encode_note (ValidatedNote text) = { text }
+///
+/// note_binding : Binding NoteDraft ValidatedNote NoteWireIn NoteWireOut Int NoteField
+/// let note_binding = {
+///   initial = { text = "" }
+///   validate = parse_note
+///   encode = encode_note
+///   extract = .id
+///   after_success = ClearIfUnchanged
+/// }
+///
+/// submit_payload : NoteDraft -> Result (List (FieldError NoteField)) NoteWireIn
+/// let submit_payload draft =
+///   match note_binding.validate draft with
+///   | Ok valid -> Ok (note_binding.encode valid)
+///   | Err errors -> Err errors
+/// ```
 type alias Binding draft valid wire_in wire_out output field = {
   initial : draft
   validate : draft -> Result (List (FieldError field)) valid
@@ -244,12 +298,12 @@ let lookup_field_revision target revisions =
 is_field_error_fresh :
   Eq field => DraftRevision -> List (FieldRevision field) -> RecordedFieldError field -> Bool
 let is_field_error_fresh whole_rev field_revs recorded =
-  let whole_unchanged = whole_rev <= recorded.submitted_revision
-  let deps_unchanged =
+  if whole_rev > recorded.submitted_revision then
+    false
+  else
     List.all
       (fun dep -> lookup_field_revision dep field_revs <= recorded.submitted_revision)
       (field_error_depends_on recorded.issue)
-  whole_unchanged && deps_unchanged
 
 /// Filters recorded field errors down to those still fresh for the current
 /// draft and per-field revisions.
@@ -260,6 +314,8 @@ fresh_field_errors :
   List (RecordedFieldError field) ->
   List (FieldError field)
 let fresh_field_errors whole_rev field_revs recorded_errors =
-  recorded_errors
-  |> List.filter (is_field_error_fresh whole_rev field_revs)
-  |> List.map .issue
+  List.filter_map
+    (fun recorded ->
+      if is_field_error_fresh whole_rev field_revs recorded then Some recorded.issue else None
+    )
+    recorded_errors

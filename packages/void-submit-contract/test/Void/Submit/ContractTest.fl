@@ -1,8 +1,11 @@
 /// Contract unit tests for `Void.Submit.Identity` and `Void.Submit.Contract`.
 module Void.Submit.ContractTest
 
+import Effect
+import Exit
 import Test exposing (expect, to)
 import Void.Submit.Identity exposing (
+  DraftRevision,
   IdentityError(..),
   command_generation_value,
   draft_revision_value,
@@ -18,6 +21,8 @@ import Void.Submit.Identity exposing (
 )
 import Void.Submit.Contract exposing (
   EditPolicy(..),
+  FieldRevision,
+  RecordedFieldError,
   ReloadState(..),
   SubmitEffect(..),
   SubmitOutcome(..),
@@ -30,11 +35,56 @@ import Void.Submit.Contract exposing (
   field_error_field,
   field_error_message,
   fresh_field_errors,
+  is_field_error_fresh,
   map_field_error_message,
 )
 
-type SampleField = Title | Body | Summary
+type SampleField = Title | Body | Summary | Tag
   deriving Eq, Show
+
+/// Field key with `Eq` only (no `Ord`, `Hash`, or `Show`) to verify Eq-only bounds.
+type EqOnlyField = EqOnlyField Int
+
+instance Eq EqOnlyField =
+  let eq (EqOnlyField a) (EqOnlyField b) = a == b
+
+/// Field key comparing only by `id` while retaining `tag` to verify first-seen
+/// element preservation (primary field first, then first occurrence in `extra_deps`).
+type TaggedField = TaggedField { id : Int; tag : String }
+
+instance Eq TaggedField =
+  let eq (TaggedField a) (TaggedField b) = a.id == b.id
+
+/// Sentinel field key whose `Eq` instance dies immediately whenever either side
+/// has `forbid_eq = true`, proving zero dependency comparisons occur on stale
+/// whole-draft records without relying on timing thresholds.
+type ProbeField = ProbeField { id : Int; forbid_eq : Bool }
+
+instance Eq ProbeField =
+  let eq (ProbeField a) (ProbeField b) =
+    if a.forbid_eq || b.forbid_eq then
+      Effect.die "unexpected field comparison on stale whole-draft record"
+    else
+      a.id == b.id
+
+safe_probe : Int -> ProbeField
+let safe_probe id = ProbeField { id; forbid_eq = false }
+
+forbid_probe : Int -> ProbeField
+let forbid_probe id = ProbeField { id; forbid_eq = true }
+
+tagged_tags : List TaggedField -> List String
+let tagged_tags = List.map (fun (TaggedField inner) -> inner.tag) _
+
+stale_probe_records : DraftRevision -> List (RecordedFieldError ProbeField)
+let stale_probe_records submitted_revision =
+  let deps = List.initialize 64 (fun i -> safe_probe (i + 1))
+  let issue = cross_field_error (safe_probe 0) deps "wide error"
+  List.repeat 4 { issue; submitted_revision }
+
+forbid_probe_revisions : DraftRevision -> List (FieldRevision ProbeField)
+let forbid_probe_revisions revision =
+  List.initialize 64 (fun i -> { field = forbid_probe (100 + i); revision })
 
 suite "Void.Submit.Identity" {
   test "rejects blank or whitespace-only viewer key" {
@@ -127,6 +177,114 @@ suite "Void.Submit.Contract" {
     let r2 = next_draft_revision r1
     let recorded = [{ issue = field_error Title "required"; submitted_revision = r1 }]
     expect (fresh_field_errors r2 [] recorded) |> to.equal []
+  }
+
+  test "cross_field_error preserves stable first-seen order across wide and duplicate-heavy inputs" {
+    let wide_extra = List.initialize 64 (+ 1)
+    let wide_err = cross_field_error 0 wide_extra "wide unique"
+    expect (field_error_depends_on wide_err) |> to.equal (List.initialize 65 (fun i -> i))
+
+    let wide_with_self = List.initialize 64 (fun i -> if i == 31 then 0 else i + 1)
+    let wide_self_err = cross_field_error 0 wide_with_self "wide with middle self"
+    let expected_mid_self =
+      [0] ++ List.filter_map (fun i -> if i == 31 then None else Some (i + 1)) (List.range 0 64)
+    expect (field_error_depends_on wide_self_err) |> to.equal expected_mid_self
+
+    let repeated_self = cross_field_error Body (List.repeat 64 Body) "self copies"
+    expect (field_error_depends_on repeated_self) |> to.equal [Body]
+    expect repeated_self |> to.equal (field_error Body "self copies")
+
+    let repeated_other = cross_field_error Body (List.repeat 64 Title) "other copies"
+    expect (field_error_depends_on repeated_other) |> to.equal [Body, Title]
+
+    let cycling = cross_field_error 2 (List.initialize 64 (% 4)) "non-adjacent dups"
+    expect (field_error_depends_on cycling) |> to.equal [2, 0, 1, 3]
+
+    let lead_self = cross_field_error Body [Body, Summary, Title, Summary, Body] "leading self"
+    expect (field_error_depends_on lead_self) |> to.equal [Body, Summary, Title]
+  }
+
+  test "cross_field_error works for Eq-only keys and keeps primary and first-seen entries" {
+    let k1 = EqOnlyField 1
+    let k2 = EqOnlyField 2
+    let k3 = EqOnlyField 3
+    let err = cross_field_error k1 [k3, k2, k1, k3] "eq only"
+    expect (field_error_depends_on err == [k1, k3, k2]) |> to.be_true
+
+    let primary = TaggedField { id = 1; tag = "primary" }
+    let self_dup = TaggedField { id = 1; tag = "dup-self" }
+    let first_other = TaggedField { id = 2; tag = "first-2" }
+    let second_other = TaggedField { id = 2; tag = "second-2" }
+    let leading_err = cross_field_error primary [self_dup, first_other, second_other] "lead"
+    expect (tagged_tags (field_error_depends_on leading_err))
+      |> to.equal ["primary", "first-2"]
+
+    let trailing_err = cross_field_error primary [first_other, self_dup, second_other] "trail"
+    expect (tagged_tags (field_error_depends_on trailing_err))
+      |> to.equal ["primary", "first-2"]
+  }
+
+  test "stale whole-draft records perform zero dependency comparisons" {
+    let r1 = next_draft_revision initial_draft_revision
+    let r2 = next_draft_revision r1
+    let recorded = stale_probe_records r1
+    let field_revs = forbid_probe_revisions r1
+
+    match List.head recorded with
+    | Some first ->
+      expect (is_field_error_fresh r2 field_revs first) |> to.equal false
+    | None -> expect false |> to.be_true
+    expect (List.is_empty (fresh_field_errors r2 field_revs recorded)) |> to.be_true
+
+    // Positive control: at equal revision (`r1 == r1`), dependency traversal IS reached
+    // and triggers the sentinel defect.
+    let equal_rev_exit = Effect.exit (task { fresh_field_errors r1 field_revs recorded })
+    expect (Exit.is_failure equal_rev_exit) |> to.be_true
+  }
+
+  test "fresh_field_errors short-circuits stale records without discarding fresh records" {
+    let r1 = next_draft_revision initial_draft_revision
+    let r2 = next_draft_revision r1
+    let stale_a = { issue = field_error (forbid_probe 1) "stale a"; submitted_revision = r1 }
+    let fresh_b = { issue = field_error (safe_probe 2) "fresh b"; submitted_revision = r2 }
+    let stale_c = { issue = field_error (forbid_probe 3) "stale c"; submitted_revision = r1 }
+    let field_revs = [{ field = safe_probe 99; revision = r2 }]
+    let visible = fresh_field_errors r2 field_revs [stale_a, fresh_b, stale_c]
+    expect (List.length visible) |> to.equal 1
+    match List.head visible with
+    | Some kept -> expect (field_error_message kept) |> to.equal "fresh b"
+    | None -> expect false |> to.be_true
+  }
+
+  test "fresh_field_errors keeps equal revisions eligible and preserves order and duplicates" {
+    let r1 = next_draft_revision initial_draft_revision
+    let r2 = next_draft_revision r1
+    let r3 = next_draft_revision r2
+    let e_stale = field_error Title "stale r1"
+    let e_eq_kept = field_error Title "equal r2 kept"
+    let e_eq_dup = field_error Title "equal r2 kept"
+    let e_eq_dep_hit = cross_field_error Summary [Body] "equal r2 dep edited"
+    let e_newer_unrelated = cross_field_error Tag [Title] "newer r3 unrelated"
+    let recorded = [
+      { issue = e_stale; submitted_revision = r1 },
+      { issue = e_eq_kept; submitted_revision = r2 },
+      { issue = e_eq_dep_hit; submitted_revision = r2 },
+      { issue = e_eq_dup; submitted_revision = r2 },
+      { issue = e_newer_unrelated; submitted_revision = r3 },
+    ]
+    let field_revs = [{ field = Body; revision = r3 }]
+
+    expect (is_field_error_fresh r2 field_revs { issue = e_stale; submitted_revision = r1 })
+      |> to.equal false
+    expect (is_field_error_fresh r2 field_revs { issue = e_eq_kept; submitted_revision = r2 })
+      |> to.be_true
+    expect (is_field_error_fresh r2 field_revs { issue = e_eq_dep_hit; submitted_revision = r2 })
+      |> to.equal false
+    expect (is_field_error_fresh r2 field_revs { issue = e_newer_unrelated; submitted_revision = r3 })
+      |> to.be_true
+
+    expect (fresh_field_errors r2 field_revs recorded)
+      |> to.equal [e_eq_kept, e_eq_dup, e_newer_unrelated]
   }
 
   test "models reconciliation states and correlated effects with Eq and Show" {
