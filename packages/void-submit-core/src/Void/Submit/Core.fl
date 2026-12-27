@@ -1,7 +1,112 @@
 /// Pure MVU core for `Void.Submit` (`S1`).
+///
 /// Provides deterministic `init`, `update`, and `to_view` transitions against
 /// the pinned `s0-v3` contract with zero network, DOM, DB, timer, or `foreign`
 /// coupling.
+///
+/// ## Portable deferred delivery (`SendWrite` -> `WriteCompleted`)
+///
+/// Keep your `Binding` stable across `init` and every `update` call so
+/// `initial`, `validate`, `encode`, `extract`, and `after_success` remain
+/// consistent over the lifetime of the form.
+///
+/// Because `SubmitModel` and `Transition` are record type aliases, naming
+/// concrete aliases (`Model`, `Msg`, `Tr`) and annotating deferred handoff
+/// helpers such as `enqueue : Tr -> Option (Model -> Tr)` keeps consumer code
+/// portable across Flick VM, Go, and JS (avoiding unannotated polymorphic
+/// record inference across backends). Always invoke the deferred continuation
+/// against the **current** model when the write settles — never against a
+/// pre-flight snapshot captured before `SendWrite` left the reducer — so a
+/// `ContextReset` or concurrent edit is preserved instead of overwritten.
+///
+/// ```flick
+/// import String
+/// import Void.Submit.Contract exposing (
+///   AfterSuccess(..),
+///   Binding,
+///   ChangedFields(..),
+///   FailureKind(..),
+///   SubmitEffect(..),
+///   SubmitModel,
+///   SubmitMsg(..),
+///   SubmitOutcome(..),
+///   Transition,
+///   default_edit_policy,
+///   field_error,
+/// )
+/// import Void.Submit.Core as Core
+/// import Void.Submit.Identity exposing (AttemptRef)
+///
+/// type NoteField = NoteBody
+///   deriving Eq, Show
+///
+/// type NoteOpError = Forbidden
+///   deriving Eq, Show
+///
+/// opaque unboxed type ValidNote = ValidNote String
+///   deriving Eq, Show
+///
+/// type alias Model = SubmitModel String String NoteField NoteOpError
+/// type alias Msg = SubmitMsg String String String NoteField NoteOpError
+/// type alias Tr = Transition String String String String NoteField NoteOpError
+///
+/// note_binding : Binding String ValidNote String String String NoteField
+/// let note_binding = {
+///   initial = ""
+///   validate = fun text ->
+///     let trimmed = String.trim text
+///     if String.is_empty trimmed then
+///       Err [field_error NoteBody "cannot be blank"]
+///     else
+///       Ok (ValidNote trimmed)
+///   encode = fun (ValidNote text) -> text
+///   extract = identity
+///   after_success = ClearIfUnchanged
+/// }
+///
+/// step : Msg -> Model -> Tr
+/// let step = Core.update note_binding
+///
+/// deliver : AttemptRef -> String -> String -> Msg
+/// let deliver attempt _scope payload =
+///   if payload == "forbidden" then
+///     WriteCompleted { attempt; outcome = ConfirmedFailure (OperationRejected Forbidden) }
+///   else
+///     WriteCompleted { attempt; outcome = Accepted ("saved:" ++ payload) }
+///
+/// enqueue : Tr -> Option (Model -> Tr)
+/// let enqueue tr =
+///   match tr.effects with
+///   | [SendWrite w] -> Some (step (deliver w.attempt w.scope_key w.payload))
+///   | _ -> None
+///
+/// apply_deferred : Option (Model -> Tr) -> Model -> Option Tr
+/// let apply_deferred pending current_model =
+///   match pending with
+///   | Some finish -> Some (finish current_model)
+///   | None -> None
+///
+/// let m0 : Model = Core.init "note-1" default_edit_policy note_binding
+///
+/// // 1. Success: deferred reply applies to the current model and clears untouched draft.
+/// let m_ok = (step (DraftChanged { changed = SpecificFields [NoteBody]; draft = "hello" }) m0).model
+/// let tr_ok_send = step SubmitRequested m_ok
+/// let tr_ok_done = apply_deferred (enqueue tr_ok_send) tr_ok_send.model
+///
+/// // 2. Typed refusal: keeps draft and exposes OperationRejected without re-emitting commands.
+/// let m_bad =
+///   (step (DraftChanged { changed = SpecificFields [NoteBody]; draft = "forbidden" }) m0).model
+/// let tr_bad_send = step SubmitRequested m_bad
+/// let tr_bad_done = apply_deferred (enqueue tr_bad_send) tr_bad_send.model
+///
+/// // 3. ContextReset before delivery: applying to the current post-reset model discards the stale reply.
+/// let m_reset_draft =
+///   (step (DraftChanged { changed = SpecificFields [NoteBody]; draft = "old" }) m0).model
+/// let tr_reset_send = step SubmitRequested m_reset_draft
+/// let pending_old = enqueue tr_reset_send
+/// let m_after_reset = (step (ContextReset { scope_key = "note-2" }) tr_reset_send.model).model
+/// let tr_late = apply_deferred pending_old m_after_reset
+/// ```
 module Void.Submit.Core exposing (
   pinned_contract_version,
   init,
@@ -36,6 +141,7 @@ import Void.Submit.Contract exposing (
 import Void.Submit.Identity exposing (
   AttemptRef,
   DraftRevision,
+  FormInstanceId,
   initial_command_generation,
   initial_draft_revision,
   initial_form_instance,
@@ -48,15 +154,15 @@ import Void.Submit.Identity exposing (
 pinned_contract_version : String
 let pinned_contract_version = contract_version
 
-/// Builds the initial pure submission model for a newly mounted form instance.
-init :
+fresh_model :
+  FormInstanceId ->
   scope_key ->
   EditPolicy ->
   Binding draft valid wire_in wire_out output field ->
   SubmitModel scope_key draft field op_err
-let init scope_key edit_policy binding = {
+let fresh_model form_instance scope_key edit_policy binding = {
   scope_key
-  form_instance = initial_form_instance
+  form_instance
   generation = initial_command_generation
   edit_policy
   draft = binding.initial
@@ -67,6 +173,15 @@ let init scope_key edit_policy binding = {
   field_errors = []
   operation_error = None
 }
+
+/// Builds the initial pure submission model for a newly mounted form instance.
+init :
+  scope_key ->
+  EditPolicy ->
+  Binding draft valid wire_in wire_out output field ->
+  SubmitModel scope_key draft field op_err
+let init scope_key edit_policy binding =
+  fresh_model initial_form_instance scope_key edit_policy binding
 
 no_change :
   SubmitModel scope_key draft field op_err -> Transition scope_key draft wire_in output field op_err
@@ -331,34 +446,28 @@ let handle_reload_completed binding incoming outcome model =
     | ReloadAwaitingRetry _ -> no_change model
   | _ -> no_change model
 
-copy_attempt : AttemptRef -> AttemptRef
-let copy_attempt attempt = {
-  form_instance = attempt.form_instance
-  generation = attempt.generation
-  revision = attempt.revision
-}
+/// Passes the stored `AttemptRef` directly into `ReloadScope` without
+/// reconstructing its fields; a monomorphic `AttemptRef` parameter keeps
+/// `op_err` captures from `SubmitPhase op_err` out of `SubmitEffect` (`FLICK-G001`).
+reload_effect : AttemptRef -> scope_key -> SubmitEffect scope_key wire_in output
+let reload_effect attempt scope_key = ReloadScope { attempt; scope_key }
 
 handle_retry_reload :
   SubmitModel scope_key draft field op_err -> Transition scope_key draft wire_in output field op_err
 let handle_retry_reload model =
   match model.phase with
-  | ReconcilingUncertain state ->
-    match state.reload with
+  | ReconcilingUncertain { attempt; reason; reload } ->
+    match reload with
     | ReloadAwaitingRetry _ ->
-      let next_phase =
-        ReconcilingUncertain {
-          attempt = state.attempt
-          reason = state.reason
-          reload = ReloadInFlight
-        }
-      let effect = ReloadScope { attempt = copy_attempt state.attempt; scope_key = model.scope_key }
+      let next_phase = ReconcilingUncertain { attempt; reason; reload = ReloadInFlight }
+      let effect = reload_effect attempt model.scope_key
       { model = { ...model; phase = next_phase }; effects = [effect] }
     | ReloadInFlight -> no_change model
-  | RefreshingCommitted state ->
-    match state.reload with
+  | RefreshingCommitted { attempt; reload } ->
+    match reload with
     | ReloadAwaitingRetry _ ->
-      let next_phase = RefreshingCommitted { attempt = state.attempt; reload = ReloadInFlight }
-      let effect = ReloadScope { attempt = copy_attempt state.attempt; scope_key = model.scope_key }
+      let next_phase = RefreshingCommitted { attempt; reload = ReloadInFlight }
+      let effect = reload_effect attempt model.scope_key
       { model = { ...model; phase = next_phase }; effects = [effect] }
     | ReloadInFlight -> no_change model
   | _ -> no_change model
@@ -401,23 +510,156 @@ handle_context_reset :
   SubmitModel scope_key draft field op_err ->
   Transition scope_key draft wire_in output field op_err
 let handle_context_reset binding scope_key model =
-  let next_model = {
-    scope_key
-    form_instance = next_form_instance model.form_instance
-    generation = initial_command_generation
-    edit_policy = model.edit_policy
-    draft = binding.initial
-    draft_revision = initial_draft_revision
-    whole_draft_revision = initial_draft_revision
-    field_revisions = []
-    phase = Editing
-    field_errors = []
-    operation_error = None
-  }
-  no_change next_model
+  no_change
+    (fresh_model (next_form_instance model.form_instance) scope_key model.edit_policy binding)
 
 /// Applies one event deterministically and returns the next model together with
 /// the exact list of pure effect descriptions.
+///
+/// ## Delivering retried read outcomes (`RetryReload`)
+///
+/// `RetryReload` re-emits `ReloadScope` with the same `AttemptRef` because
+/// `AttemptRef` identifies the write attempt, not each read execution. If read
+/// 1 times out or fails and the user starts read 2 via `RetryReload`, a late or
+/// duplicate completion of read 1 carrying the same `AttemptRef` would match
+/// `ReloadInFlight`, revert the reducer to `ReloadAwaitingRetry`, and cause
+/// read 2's genuine `ReloadSucceeded` to be ignored.
+///
+/// Hosts executing `ReloadScope` must therefore deliver **at most one**
+/// terminal `ReloadCompleted` per active read execution — for example by
+/// tagging each dispatched read with a host-local monotonic read number and
+/// ignoring late or duplicate completions once that read has settled or been
+/// superseded. Never retry `SendWrite` automatically.
+///
+/// ```flick
+/// import String
+/// import Void.Submit.Contract exposing (
+///   AfterSuccess(..),
+///   Binding,
+///   ChangedFields(..),
+///   ReloadOutcome(..),
+///   SubmitEffect(..),
+///   SubmitModel,
+///   SubmitMsg(..),
+///   SubmitOutcome(..),
+///   default_edit_policy,
+///   field_error,
+/// )
+/// import Void.Submit.Core as Core
+/// import Void.Submit.Identity exposing (AttemptRef)
+///
+/// type NoteField = NoteBody
+///   deriving Eq, Show
+///
+/// type NoteOpError = WriteUncertain | ReadTimedOut | ReadFailed
+///   deriving Eq, Show
+///
+/// opaque unboxed type ValidNote = ValidNote String
+///   deriving Eq, Show
+///
+/// type ActiveRead = NoActiveRead | ActiveRead { read_id : Int; attempt : AttemptRef }
+///   deriving Eq, Show
+///
+/// type alias Model = SubmitModel String String NoteField NoteOpError
+///
+/// type alias Host = {
+///   model : Model
+///   next_read_id : Int
+///   active_read : ActiveRead
+/// }
+///
+/// note_binding : Binding String ValidNote String String String NoteField
+/// let note_binding = {
+///   initial = ""
+///   validate = fun text ->
+///     let trimmed = String.trim text
+///     if String.is_empty trimmed then
+///       Err [field_error NoteBody "cannot be blank"]
+///     else
+///       Ok (ValidNote trimmed)
+///   encode = fun (ValidNote text) -> text
+///   extract = identity
+///   after_success = ClearIfUnchanged
+/// }
+///
+/// start_host : String -> Host
+/// let start_host scope_key = {
+///   model = Core.init scope_key default_edit_policy note_binding
+///   next_read_id = 1
+///   active_read = NoActiveRead
+/// }
+///
+/// dispatch : SubmitMsg String String String NoteField NoteOpError -> Host -> (Host, Option Int)
+/// let dispatch msg host =
+///   let tr = Core.update note_binding msg host.model
+///   match tr.effects with
+///   | [ReloadScope req] ->
+///     let read_id = host.next_read_id
+///     let next_host = {
+///       model = tr.model
+///       next_read_id = read_id + 1
+///       active_read = ActiveRead { read_id; attempt = req.attempt }
+///     }
+///     (next_host, Some read_id)
+///   | _ ->
+///     let cleared =
+///       match msg with
+///       | ContextReset _ -> NoActiveRead
+///       | _ -> host.active_read
+///     ({ ...host; model = tr.model; active_read = cleared }, None)
+///
+/// settle_read : Int -> ReloadOutcome NoteOpError -> Host -> Host
+/// let settle_read read_id outcome host =
+///   match host.active_read with
+///   | ActiveRead active ->
+///     if active.read_id == read_id then
+///       let tr =
+///         Core.update
+///           note_binding
+///           (ReloadCompleted { attempt = active.attempt; outcome })
+///           host.model
+///       { ...host; model = tr.model; active_read = NoActiveRead }
+///     else
+///       host
+///   | NoActiveRead -> host
+///
+/// // Read 1 times out, RetryReload starts read 2, a late failure from read 1 is
+/// // dropped, and read 2's success advances to AwaitingUserDecision (uncertain)
+/// // or Editing with cleared draft (committed without payload).
+/// let (h1, _) =
+///   dispatch
+///     (DraftChanged { changed = SpecificFields [NoteBody]; draft = "note" })
+///     (start_host "note-1")
+/// let tr_write = Core.update note_binding SubmitRequested h1.model
+/// let write_attempt =
+///   match tr_write.effects with
+///   | [SendWrite w] -> Some w.attempt
+///   | _ -> None
+/// let h_uncertain_review =
+///   match write_attempt with
+///   | Some attempt ->
+///     let (h_r1, _) =
+///       dispatch
+///         (WriteCompleted { attempt; outcome = UncertainOutcome WriteUncertain })
+///         { ...h1; model = tr_write.model }
+///     let h_timed_out = settle_read 1 (ReloadFailed ReadTimedOut) h_r1
+///     let (h_r2, _) = dispatch RetryReload h_timed_out
+///     let h_dup_ignored = settle_read 1 (ReloadFailed ReadFailed) h_r2
+///     settle_read 2 ReloadSucceeded h_dup_ignored
+///   | None -> h1
+/// let h_committed_done =
+///   match write_attempt with
+///   | Some attempt ->
+///     let (h_r1, _) =
+///       dispatch
+///         (WriteCompleted { attempt; outcome = CommittedWithoutPayload })
+///         { ...h1; model = tr_write.model }
+///     let h_failed = settle_read 1 (ReloadFailed ReadTimedOut) h_r1
+///     let (h_r2, _) = dispatch RetryReload h_failed
+///     let h_dup_ignored = settle_read 1 (ReloadFailed ReadFailed) h_r2
+///     settle_read 2 ReloadSucceeded h_dup_ignored
+///   | None -> h1
+/// ```
 update :
   Eq field =>
   Binding draft valid wire_in wire_out output field ->
@@ -460,6 +702,102 @@ let recovery_actions_for phase =
   | _ -> []
 
 /// Projects the read-only UI view from the authoritative `SubmitModel`.
+///
+/// ## Avoiding silent rejections
+///
+/// `to_view` exposes only fresh `field_errors` and `operation_error` recorded
+/// by the reducer; it does not synthesize fallback copy or revive stale field
+/// errors. Consequently, two caller mistakes silently return the form to
+/// `Editing` with zero effects and no user feedback:
+///
+/// - Returning `Err []` from `Binding.validate`.
+/// - Delivering `ConfirmedFailure (ValidationRejected { field_errors = []; operation_error = None })`
+///   (for example when a server validation payload contains keys that do not
+///   map to any known form field).
+///
+/// Always return at least one `FieldError` on local validation refusal, and
+/// attach a typed application `operation_error` fallback whenever a server
+/// validation refusal maps zero known fields. Keep user-facing wording in the
+/// application or UI layer rather than in the reducer.
+///
+/// ```flick
+/// import List
+/// import String
+/// import Void.Submit.Contract exposing (
+///   AfterSuccess(..),
+///   Binding,
+///   ChangedFields(..),
+///   FailureKind(..),
+///   SubmitEffect(..),
+///   SubmitModel,
+///   SubmitMsg(..),
+///   SubmitOutcome(..),
+///   default_edit_policy,
+///   field_error,
+/// )
+/// import Void.Submit.Core as Core
+///
+/// type NoteField = NoteBody
+///   deriving Eq, Show
+///
+/// type NoteOpError = UnmappedValidation
+///   deriving Eq, Show
+///
+/// opaque unboxed type ValidNote = ValidNote String
+///   deriving Eq, Show
+///
+/// note_binding : Binding String ValidNote String String String NoteField
+/// let note_binding = {
+///   initial = ""
+///   validate = fun text ->
+///     let trimmed = String.trim text
+///     if String.is_empty trimmed then
+///       Err [field_error NoteBody "cannot be blank"]
+///     else
+///       Ok (ValidNote trimmed)
+///   encode = fun (ValidNote text) -> text
+///   extract = identity
+///   after_success = ClearIfUnchanged
+/// }
+///
+/// map_server_validation : List (String, String) -> FailureKind NoteField NoteOpError
+/// let map_server_validation server_errors =
+///   let mapped =
+///     List.filter_map
+///       (fun (key, msg) -> if key == "body" then Some (field_error NoteBody msg) else None)
+///       server_errors
+///   let fallback = if List.is_empty mapped then Some UnmappedValidation else None
+///   ValidationRejected { field_errors = mapped; operation_error = fallback }
+///
+/// // 1. Local refusal: retains input, exposes a non-empty FieldError, emits [].
+/// let m0 : SubmitModel String String NoteField NoteOpError =
+///   Core.init "note-1" default_edit_policy note_binding
+/// let m_blank =
+///   (Core.update note_binding (DraftChanged { changed = SpecificFields [NoteBody]; draft = "   " }) m0).model
+/// let tr_local = Core.update note_binding SubmitRequested m_blank
+/// let local_view = Core.to_view tr_local.model
+///
+/// // 2. Unmapped server refusal: retains input, keeps stale field errors hidden,
+/// // exposes typed `operation_error = Some UnmappedValidation`, and emits [].
+/// let m_valid =
+///   (Core.update
+///     note_binding
+///     (DraftChanged { changed = SpecificFields [NoteBody]; draft = "draft" })
+///     tr_local.model).model
+/// let tr_send = Core.update note_binding SubmitRequested m_valid
+/// let tr_server =
+///   match tr_send.effects with
+///   | [SendWrite w] ->
+///     Core.update
+///       note_binding
+///       (WriteCompleted {
+///         attempt = w.attempt
+///         outcome = ConfirmedFailure (map_server_validation [("unknown_field", "invalid")])
+///       })
+///       tr_send.model
+///   | _ -> tr_send
+/// let server_view = Core.to_view tr_server.model
+/// ```
 to_view : Eq field => SubmitModel scope_key draft field op_err -> SubmitView draft field op_err
 let to_view model = {
   draft = model.draft

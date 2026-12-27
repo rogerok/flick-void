@@ -549,9 +549,211 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
     expect tr_done.model.phase |> to.equal Editing
     expect tr_done.model.draft |> to.equal "v2"
   }
+
+  test "T07/T08: RetryReload reuses stored AttemptRef with complete next state and ignores clicks in flight" {
+    let m1 = edit_body "retry-me" (init_sample default_edit_policy)
+    let tr_send = submit_model m1
+
+    let tr_uncertain =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
+        tr_send.model
+    let tr_uncertain_fail =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadFailed ReadFailed })
+        tr_uncertain.model
+    let tr_uncertain_retry = update sample_binding RetryReload tr_uncertain_fail.model
+    expect tr_uncertain_retry.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+    expect tr_uncertain_retry.model |> to.equal {
+      ...tr_uncertain_fail.model
+      phase =
+        ReconcilingUncertain {
+          attempt = first_attempt
+          reason = Offline
+          reload = ReloadInFlight
+        }
+    }
+    let tr_uncertain_click2 = update sample_binding RetryReload tr_uncertain_retry.model
+    expect tr_uncertain_click2.effects |> to.equal []
+    expect tr_uncertain_click2.model |> to.equal tr_uncertain_retry.model
+
+    let tr_committed =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = CommittedWithoutPayload })
+        tr_send.model
+    let tr_committed_fail =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadFailed ReadFailed })
+        tr_committed.model
+    let tr_committed_retry = update sample_binding RetryReload tr_committed_fail.model
+    expect tr_committed_retry.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+    expect tr_committed_retry.model |> to.equal {
+      ...tr_committed_fail.model
+      phase = RefreshingCommitted { attempt = first_attempt; reload = ReloadInFlight }
+    }
+    let tr_committed_click2 = update sample_binding RetryReload tr_committed_retry.model
+    expect tr_committed_click2.effects |> to.equal []
+    expect tr_committed_click2.model |> to.equal tr_committed_retry.model
+  }
 }
 
 suite "Void.Submit.Core: stale replies and remounts (T09)" {
+  test "T09: resubmitting unchanged draft isolates CommandGeneration from revision and instance" {
+    let m1 = edit_body "same-draft" (init_sample default_edit_policy)
+    let tr1 = submit_model m1
+    let tr_fail =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = first_attempt
+          outcome = ConfirmedFailure (OperationRejected Offline)
+        })
+        tr1.model
+    let tr2 = submit_model tr_fail.model
+    let second_attempt = {
+      form_instance = first_attempt.form_instance
+      generation = next_command_generation first_attempt.generation
+      revision = first_attempt.revision
+    }
+    expect second_attempt.form_instance |> to.equal first_attempt.form_instance
+    expect second_attempt.revision |> to.equal first_attempt.revision
+    expect (second_attempt.generation == first_attempt.generation) |> to.equal false
+    expect tr2.effects |> to.equal [
+      SendWrite { attempt = second_attempt; scope_key = "article-1"; payload = "wire:same-draft" }
+    ]
+    expect tr2.model.phase |> to.equal (Submitting second_attempt)
+
+    let tr_stale =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first_attempt; outcome = Accepted "stale-gen-1" })
+        tr2.model
+    expect tr_stale.effects |> to.equal []
+    expect tr_stale.model |> to.equal tr2.model
+
+    let tr_current =
+      update
+        sample_binding
+        (WriteCompleted { attempt = second_attempt; outcome = Accepted "fresh-gen-2" })
+        tr_stale.model
+    expect tr_current.effects |> to.equal [
+      ApplyCommitted { attempt = second_attempt; scope_key = "article-1"; output = "out:fresh-gen-2" }
+    ]
+    expect tr_current.model.phase |> to.equal Editing
+    expect tr_current.model.draft |> to.equal ""
+  }
+
+  test.each [LockDuringSubmit, AllowEditDuringSubmit] "T09: ContextReset matches fresh init across repeated same-key and different-key resets ({0})" (policy) {
+    let m0 = init_sample policy
+    let m_whole =
+      (update sample_binding (DraftChanged { changed = WholeDraft; draft = "whole" }) m0).model
+    let m_field = edit_body "edited" m_whole
+    let tr_send1 = submit_model m_field
+    let attempt1 = {
+      form_instance = initial_form_instance
+      generation = next_command_generation initial_command_generation
+      revision = m_field.draft_revision
+    }
+    let tr_rejected =
+      update
+        sample_binding
+        (WriteCompleted {
+          attempt = attempt1
+          outcome =
+            ConfirmedFailure (
+              ValidationRejected {
+                field_errors = [field_error Body "bad body", field_error Title "bad title"]
+                operation_error = Some Offline
+              }
+            )
+        })
+        tr_send1.model
+    let tr_pending = submit_model tr_rejected.model
+
+    let tr_same1 =
+      update sample_binding (ContextReset { scope_key = "article-1" }) tr_pending.model
+    let inst2 = next_form_instance initial_form_instance
+    expect tr_same1.effects |> to.equal []
+    expect tr_same1.model |> to.equal {
+      ...(init "article-1" policy sample_binding)
+      form_instance = inst2
+    }
+
+    let tr_dirty2 = submit_model (edit_body "second" tr_same1.model)
+    let attempt2 = {
+      form_instance = inst2
+      generation = next_command_generation initial_command_generation
+      revision = next_draft_revision initial_draft_revision
+    }
+    let tr_uncertain2 =
+      update
+        sample_binding
+        (WriteCompleted { attempt = attempt2; outcome = UncertainOutcome Offline })
+        tr_dirty2.model
+
+    let tr_diff =
+      update sample_binding (ContextReset { scope_key = "article-2" }) tr_uncertain2.model
+    let inst3 = next_form_instance inst2
+    expect tr_diff.effects |> to.equal []
+    expect tr_diff.model |> to.equal {
+      ...(init "article-2" policy sample_binding)
+      form_instance = inst3
+    }
+
+    let tr_same2 = update sample_binding (ContextReset { scope_key = "article-2" }) tr_diff.model
+    let inst4 = next_form_instance inst3
+    expect tr_same2.effects |> to.equal []
+    expect tr_same2.model |> to.equal {
+      ...(init "article-2" policy sample_binding)
+      form_instance = inst4
+    }
+
+    let m_current = edit_body "current" tr_same2.model
+    let tr_current_send = submit_model m_current
+    let current_attempt = {
+      form_instance = inst4
+      generation = next_command_generation initial_command_generation
+      revision = m_current.draft_revision
+    }
+    let tr_old_ignored =
+      update
+        sample_binding
+        (WriteCompleted { attempt = attempt1; outcome = Accepted "ghost-1" })
+        tr_current_send.model
+    expect tr_old_ignored.effects |> to.equal []
+    expect tr_old_ignored.model |> to.equal tr_current_send.model
+
+    let tr_old2_ignored =
+      update
+        sample_binding
+        (WriteCompleted { attempt = attempt2; outcome = Accepted "ghost-2" })
+        tr_old_ignored.model
+    expect tr_old2_ignored.effects |> to.equal []
+    expect tr_old2_ignored.model |> to.equal tr_current_send.model
+
+    let tr_accepted =
+      update
+        sample_binding
+        (WriteCompleted { attempt = current_attempt; outcome = Accepted "srv-current" })
+        tr_old2_ignored.model
+    expect tr_accepted.effects |> to.equal [
+      ApplyCommitted {
+        attempt = current_attempt
+        scope_key = "article-2"
+        output = "out:srv-current"
+      }
+    ]
+    expect tr_accepted.model.phase |> to.equal Editing
+    expect tr_accepted.model.draft |> to.equal ""
+  }
   test "T09: late reply from prior generation or mismatched revision is ignored" {
     let m1 = edit_body "a1" (init_sample default_edit_policy)
     let tr1 = submit_model m1
