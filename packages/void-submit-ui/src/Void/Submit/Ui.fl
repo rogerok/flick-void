@@ -7,11 +7,15 @@
 ///
 /// Flick `0.5.0` `Ui.textarea`, `Ui.field_area`, and `Ui.Host` still do not expose an
 /// HTML `disabled` or `readOnly` attribute, and `Ui.textarea` binds React
-/// `defaultValue` without clearing DOM text on external resets. To enforce true
-/// HTML `disabled` (`T02`, `T07`) and synchronize external resets (`ClearIfUnchanged`,
+/// `defaultValue` and `onChange` only (no external composition callbacks) without
+/// clearing DOM text on external resets. To enforce true HTML `disabled` (`T02`,
+/// `T07`) and synchronize external resets (`ClearIfUnchanged`,
 /// `ConfirmAlreadySaved`, `ContextReset`, `T03`, `T09`) while preserving caret
 /// position during concurrent editing (`T06`), `Void.Submit.Ui` wraps `Ui.textarea`
 /// with a minimal JS-only React `SyncTextarea` element adapter (`@when "js"`).
+/// `upgrade_textarea` is the sole constructor of `SyncTextarea` and supplies the
+/// single positive `input_queue_limit` and required text normalizer; recheck these
+/// host assumptions whenever upgrading `ui` (#57).
 /// `render_status_label` remains pure `Ui` compatible with `Ui.Server.to_html`.
 @when "js"
 module Void.Submit.Ui exposing (
@@ -54,8 +58,6 @@ foreign module inline """
       _voidQueueLimit,
       _voidNormalize,
       onChange,
-      onCompositionStart,
-      onCompositionEnd,
       ...rest
     } = props;
     const ref = useRef(null);
@@ -64,21 +66,13 @@ foreign module inline """
     const composingRef = useRef(false);
     const pendingExternalSyncRef = useRef(false);
 
-    const queueLimit = typeof _voidQueueLimit === "number" && _voidQueueLimit > 0
-      ? _voidQueueLimit
-      : 64;
-
     const handleChange = (event) => {
       const nextValue = event && event.target ? String(event.target.value ?? "") : "";
-      let expectedValue = nextValue;
-      let accepted = true;
-      if (typeof _voidNormalize === "function") {
-        expectedValue = _voidNormalize(nextValue);
-        accepted = expectedValue === nextValue;
-      }
+      const expectedValue = _voidNormalize(nextValue);
+      const accepted = expectedValue === nextValue;
       if (accepted) {
         typedQueueRef.current.push(nextValue);
-        if (typedQueueRef.current.length > queueLimit) {
+        if (typedQueueRef.current.length > _voidQueueLimit) {
           typedQueueRef.current.shift();
         }
       }
@@ -90,18 +84,12 @@ foreign module inline """
       }
     };
 
-    const handleCompositionStart = (event) => {
+    const handleCompositionStart = () => {
       composingRef.current = true;
-      if (typeof onCompositionStart === "function") {
-        onCompositionStart(event);
-      }
     };
 
-    const handleCompositionEnd = (event) => {
+    const handleCompositionEnd = () => {
       composingRef.current = false;
-      if (typeof onCompositionEnd === "function") {
-        onCompositionEnd(event);
-      }
       if (pendingExternalSyncRef.current && ref.current !== null) {
         pendingExternalSyncRef.current = false;
         if (ref.current.value !== lastPropRef.current) {
@@ -263,12 +251,12 @@ let default_comment_labels = {
   reconciling_label = "Write outcome unconfirmed; checking server..."
   reconciling_failed_label = "Could not verify whether the write was saved:"
   awaiting_decision_label =
-    "Server list refreshed. Review it, then keep editing or discard your draft."
+    "Server list refreshed. Confirming the submitted version clears only unchanged input (newer edits stay), or keep editing to preserve your draft."
   refreshing_label = "Saved on server; refreshing..."
   refreshing_failed_label = "Saved, but refresh failed:"
   retry_reload_label = "Retry check"
   resume_editing_label = "Keep editing draft"
-  confirm_saved_label = "Discard draft (already saved)"
+  confirm_saved_label = "Confirm submitted version saved"
 }
 
 /// Domain adapter describing how a single-input form reads/writes `draft` and
@@ -504,10 +492,8 @@ let submit_form props =
   let config = props.config
   let view = props.view
   let error_id = config.field_id ++ "-error"
-  let primary_errors =
-    List.filter (fun err -> config.is_primary_field (field_error_field err)) view.field_errors
-  let other_errors =
-    List.filter (fun err -> not (config.is_primary_field (field_error_field err))) view.field_errors
+  let (primary_errors, other_errors) =
+    List.partition (fun err -> config.is_primary_field (field_error_field err)) view.field_errors
   let locked_flag = if view.is_input_locked then "true" else "false"
   let submit_handler =
     Action.with form_submit_action { on_msg = props.on_msg; msg = SubmitRequested }

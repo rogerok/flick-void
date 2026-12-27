@@ -124,6 +124,18 @@ foreign module inline """
     });
     return found;
   }
+
+  function findSyncTextarea(node) {
+    let found = null;
+    walkElements(node, (el) => {
+      if (found === null && typeof el.tag === "function" && el.attrs && "_voidQueueLimit" in el.attrs) {
+        found = el;
+      }
+    });
+    return found;
+  }
+
+  let predicateCalls = 0;
 """
 
 has_event : Ui -> String -> Bool
@@ -137,6 +149,52 @@ foreign pure has_enabled_button from inline """
   (node, label) => {
     const el = findButtonByText(node, label);
     return el !== null && !el.attrs?.disabled;
+  }
+"""
+
+textarea_queue_limit : Ui -> Int
+foreign pure textarea_queue_limit from inline """
+  (node) => {
+    const el = findSyncTextarea(node);
+    return el === null ? -1 : Number(el.attrs._voidQueueLimit);
+  }
+"""
+
+textarea_normalize_preview : Ui -> String -> String
+foreign pure textarea_normalize_preview from inline """
+  (node, input) => {
+    const el = findSyncTextarea(node);
+    return el === null ? "" : String(el.attrs._voidNormalize(input));
+  }
+"""
+
+textarea_has_external_composition_hooks : Ui -> Bool
+foreign pure textarea_has_external_composition_hooks from inline """
+  (node) => {
+    const el = findSyncTextarea(node);
+    if (el === null) return true;
+    const attrs = el.attrs || {};
+    const events = el.events || {};
+    return (
+      "onCompositionStart" in attrs ||
+      "onCompositionEnd" in attrs ||
+      "onCompositionStart" in events ||
+      "onCompositionEnd" in events
+    );
+  }
+"""
+
+reset_predicate_calls : Unit -> Unit
+foreign pure reset_predicate_calls from inline "() => { predicateCalls = 0; }"
+
+read_predicate_calls : Unit -> Int
+foreign pure read_predicate_calls from inline "() => predicateCalls"
+
+make_counting_predicate : (SampleField -> Bool) -> SampleField -> Bool
+foreign pure make_counting_predicate from inline """
+  (pred, field) => {
+    predicateCalls += 1;
+    return pred(field);
   }
 """
 
@@ -208,6 +266,15 @@ let make_props instance_key view = {
   footer_leading = Ui.empty
   on_msg = noop_dispatch
 }
+
+dispatch_burst : Ui -> Int -> Int ->{Async, Atom.Write} Bool
+let rec dispatch_burst node idx count =
+  if idx >= count then
+    true
+  else if dispatch_input_event node ("step-" ++ Int.to_string idx) then
+    dispatch_burst node (idx + 1) count
+  else
+    false
 
 suite "Void.Submit.Ui scaffold and contract pin" {
   test "links pinned S0 contract version and preserves render_status_label on Ui.Server.to_html" {
@@ -354,6 +421,7 @@ suite "Void.Submit.Ui: React rendering across T01–T09" {
     }
     let html_decision = render_props_html (make_props "inst-1" decision_view)
     expect (String.contains "data-void-status=\"awaiting-user-decision\"" html_decision) |> to.be_true
+    expect (String.contains default_comment_labels.awaiting_decision_label html_decision) |> to.be_true
     expect (String.contains default_comment_labels.resume_editing_label html_decision) |> to.be_true
     expect (String.contains default_comment_labels.confirm_saved_label html_decision) |> to.be_true
     expect (String.contains default_comment_labels.retry_reload_label html_decision) |> to.equal false
@@ -370,6 +438,84 @@ suite "Void.Submit.Ui: React rendering across T01–T09" {
     let html_committed = render_props_html (make_props "inst-1" committed_refresh)
     expect (String.contains "data-void-status=\"refreshing-committed\"" html_committed) |> to.be_true
     expect (String.contains default_comment_labels.retry_reload_label html_committed) |> to.be_true
+  }
+
+  test "#157: awaiting-decision copy distinguishes submitted-version confirmation from discarding newer edits" {
+    expect default_comment_labels.confirm_saved_label |> to.equal "Confirm submitted version saved"
+    expect default_comment_labels.resume_editing_label |> to.equal "Keep editing draft"
+    expect (String.contains "Discard draft" default_comment_labels.confirm_saved_label)
+    |> to.equal false
+    expect (String.contains "unchanged" default_comment_labels.awaiting_decision_label) |> to.be_true
+    expect (String.contains "newer edits" default_comment_labels.awaiting_decision_label) |> to.be_true
+
+    let edited_decision_view = {
+      draft = { body = "two" }
+      status = StatusAwaitingUserDecision { reason = "timeout" }
+      field_errors = []
+      operation_error = Some "timeout"
+      is_input_locked = true
+      can_submit = false
+      recovery_actions = [ActionResumeEditingKeepDraft, ActionConfirmAlreadySaved]
+    }
+    let html = render_props_html (make_props "inst-157" edited_decision_view)
+    expect (String.contains default_comment_labels.awaiting_decision_label html) |> to.be_true
+    expect (String.contains ">Keep editing draft</button>" html) |> to.be_true
+    expect (String.contains ">Confirm submitted version saved</button>" html) |> to.be_true
+    expect (String.contains ">two</textarea>" html) |> to.be_true
+  }
+
+  test "#161: partitions empty, secondary-only, and interleaved duplicate errors in one stable pass" {
+    let counting_config = {
+      ...sample_config
+      is_primary_field = make_counting_predicate (== Body)
+    }
+
+    reset_predicate_calls ()
+    let empty_html =
+      render_props_html { ...(make_props "inst-empty" (idle_view "ok")); config = counting_config }
+    expect (read_predicate_calls ()) |> to.equal 0
+    expect (String.contains "aria-invalid=\"false\"" empty_html) |> to.be_true
+    expect (String.contains "data-void-role=\"field-error\"" empty_html) |> to.equal false
+    expect (String.contains "id=\"comment-body-error-other\"" empty_html) |> to.equal false
+
+    reset_predicate_calls ()
+    let secondary_view = {
+      ...(idle_view "draft")
+      field_errors = [field_error Title "t1", field_error Title "t2"]
+      operation_error = Some "op-secondary"
+    }
+    let secondary_html =
+      render_props_html { ...(make_props "inst-sec" secondary_view); config = counting_config }
+    expect (read_predicate_calls ()) |> to.equal 2
+    expect (String.contains "aria-invalid=\"false\"" secondary_html) |> to.be_true
+    expect (String.contains "id=\"comment-body-error\" aria-hidden=\"true\"" secondary_html)
+    |> to.be_true
+    expect (String.contains "id=\"comment-body-error-other\"" secondary_html) |> to.be_true
+    expect (String.contains "<ul><li>t1</li><li>t2</li></ul>" secondary_html) |> to.be_true
+    expect (String.contains "data-void-role=\"operation-error\"" secondary_html) |> to.be_true
+    expect (String.contains "op-secondary" secondary_html) |> to.be_true
+
+    reset_predicate_calls ()
+    let mixed_view = {
+      ...(idle_view "draft")
+      field_errors = [
+        field_error Body "b1",
+        field_error Title "t1",
+        field_error Body "b1",
+        field_error Title "t2",
+        field_error Body "b2",
+        field_error Title "t1",
+      ]
+      operation_error = Some "op-mixed"
+    }
+    let mixed_html =
+      render_props_html { ...(make_props "inst-mixed" mixed_view); config = counting_config }
+    expect (read_predicate_calls ()) |> to.equal 6
+    expect (String.contains "aria-invalid=\"true\"" mixed_html) |> to.be_true
+    expect (String.contains "<ul><li>b1</li><li>b1</li><li>b2</li></ul>" mixed_html) |> to.be_true
+    expect (String.contains "<ul><li>t1</li><li>t2</li><li>t1</li></ul>" mixed_html) |> to.be_true
+    expect (String.contains "data-void-role=\"operation-error\"" mixed_html) |> to.be_true
+    expect (String.contains "op-mixed" mixed_html) |> to.be_true
   }
 }
 
@@ -508,10 +654,55 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
           footer_leading = Ui.empty
           on_msg = fun msg -> Atom.update dispatched (List.concat [_, [msg]])
         }
+      expect (textarea_normalize_preview ui_readonly "ignored") |> to.equal "init"
       let did_type = dispatch_input_event ui_readonly "ignored"
       expect did_type |> to.be_true
       expect (Atom.current dispatched) |> to.equal
         [DraftChanged { changed = SpecificFields [Body]; draft = { body = "init" } }]
+    }
+  }
+
+  test "#162: SyncTextarea uses single queue limit, required normalizer, no external composition hooks, and handles normalizing writers and queue bursts" {
+    let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
+      Atom.make []
+    let normalizing_config =
+      form_config Body .body (fun text _ -> { body = String.to_upper (String.trim text) }) identity
+    provide Atom.layer {
+      let props = {
+        instance_key = "inst-norm"
+        view = idle_view "seed"
+        config = normalizing_config
+        footer_leading = Ui.empty
+        on_msg = fun msg -> Atom.update dispatched (List.concat [_, [msg]])
+      }
+      let ui_norm = submit_form props
+      expect (textarea_queue_limit ui_norm) |> to.equal 64
+      expect (textarea_has_external_composition_hooks ui_norm) |> to.equal false
+      expect (textarea_normalize_preview ui_norm "  hello  ") |> to.equal "HELLO"
+
+      let html = Ui.Server.render ui_norm
+      expect (String.contains "_voidNormalize" html) |> to.equal false
+      expect (String.contains "_voidQueueLimit" html) |> to.equal false
+      expect (String.contains "onCompositionStart" html) |> to.equal false
+      expect (String.contains "onCompositionEnd" html) |> to.equal false
+
+      let did_norm = dispatch_input_event ui_norm "  abc  "
+      expect did_norm |> to.be_true
+      expect (Atom.current dispatched) |> to.equal
+        [DraftChanged { changed = SpecificFields [Body]; draft = { body = "ABC" } }]
+
+      Atom.set dispatched []
+      let ui_burst =
+        submit_form {
+          instance_key = "inst-burst"
+          view = idle_view ""
+          config = sample_config
+          footer_leading = Ui.empty
+          on_msg = fun msg -> Atom.update dispatched (List.concat [_, [msg]])
+        }
+      let did_burst = dispatch_burst ui_burst 0 65
+      expect did_burst |> to.be_true
+      expect (List.length (Atom.current dispatched)) |> to.equal 65
     }
   }
 
