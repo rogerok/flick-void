@@ -3,9 +3,10 @@ module Conduit.Server.Publishing exposing (..)
 
 import BigInt
 import Conduit.Api exposing (PublicRequest, Request)
-import Conduit.ApiModel as ApiModel exposing (
+import Conduit.ApiModel exposing (
   Article,
   ArticleBody,
+  ArticlePreview,
   ArticlesBody,
   TagsBody,
 )
@@ -47,6 +48,10 @@ import Void.Policy as Policy exposing (
 
 type alias Reading = {...Authorized; NotFound}
 
+/// Publishing resources whose 403/404 RealWorld error keys have one source of truth (`#186`).
+type Resource = ArticleResource | CommentResource
+  deriving Eq, Show
+
 /// Typed denial reasons for Conduit server write policies.
 type DenyReason = ArticleForbidden | CommentForbidden
   deriving Eq, Show
@@ -54,23 +59,42 @@ type DenyReason = ArticleForbidden | CommentForbidden
 article_owner_policy : Policy Account Articles.Row DenyReason
 let article_owner_policy = Policy.owner .id .author_id ArticleForbidden
 
-comment_owner_policy : Policy Account Comments.Row DenyReason
-let comment_owner_policy = Policy.owner .id .author_id CommentForbidden
+article_delete_policy : Policy Account Articles.DeleteTarget DenyReason
+let article_delete_policy = Policy.owner .id Articles.delete_target_author_id ArticleForbidden
 
-deny_field : DenyReason -> String
-let deny_field reason =
-  match reason with
-  | ArticleForbidden -> "article"
-  | CommentForbidden -> "comment"
+comment_owner_policy : Policy Account Comments.DeleteTarget DenyReason
+let comment_owner_policy = Policy.owner .id Comments.delete_target_author_id CommentForbidden
 
-require_access :
-  String -> String -> Access resource DenyReason ->{; NotFound, Forbidden} Permit resource
-let require_access parent_name resource_name access =
+resource_key : Resource -> String
+let resource_key = fun
+  | ArticleResource -> "article"
+  | CommentResource -> "comment"
+
+deny_resource : DenyReason -> Resource
+let deny_resource = fun
+  | ArticleForbidden -> ArticleResource
+  | CommentForbidden -> CommentResource
+
+not_found : Resource ->{; NotFound} a
+let not_found resource = Fail.fail (NotFound (Problem.problem (resource_key resource) "not found"))
+
+forbidden : DenyReason ->{; Forbidden} a
+let forbidden reason =
+  Fail.fail (Forbidden (Problem.problem (resource_key (deny_resource reason)) "forbidden"))
+
+missing_resource : Resource -> MissingTarget -> Resource
+let missing_resource target missing =
+  match (target, missing) with
+  | (ArticleResource, _) -> ArticleResource
+  | (CommentResource, MissingParent) -> ArticleResource
+  | (CommentResource, MissingResource) -> CommentResource
+
+require_access : Resource -> Access resource DenyReason ->{; NotFound, Forbidden} Permit resource
+let require_access target access =
   match access with
   | Granted permit -> permit
-  | Denied reason -> Fail.fail (Forbidden (Problem.problem (deny_field reason) "forbidden"))
-  | Missing MissingParent -> Fail.fail (NotFound (Problem.problem parent_name "not found"))
-  | Missing MissingResource -> Fail.fail (NotFound (Problem.problem resource_name "not found"))
+  | Denied reason -> forbidden reason
+  | Missing missing -> not_found (missing_resource target missing)
 
 now : Unit ->{Host.Clock} String
 let now () = DateTime.format_iso (DateTime.now ())
@@ -78,40 +102,59 @@ let now () = DateTime.format_iso (DateTime.now ())
 shown : Articles.Row ->{Async, Database} Article
 let shown row = Present.article row (Articles.tags_of row.id)
 
+shown_preview : Articles.PreviewRow ->{Async, Database} ArticlePreview
+let shown_preview row = Present.article_preview row (Articles.tags_of row.id)
+
 found : String ->{...InSession; NotFound} Articles.Row
 let found slug =
   match Articles.find (Auth.reader ()) slug with
   | Some row -> row
-  | None -> Fail.fail (NotFound (Problem.problem "article" "not found"))
+  | None -> not_found ArticleResource
+
+found_key : String ->{...InSession; NotFound} Articles.ArticleKey
+let found_key slug =
+  match Articles.find_key slug with
+  | Some key -> key
+  | None -> not_found ArticleResource
 
 authorize_article : String ->{...Reading | r; Forbidden} Permit Articles.Row
 let authorize_article slug =
-  let access =
-    Policy.authorize
-      article_owner_policy
-      (Auth.signed_account (Auth.signed_in ()))
-      (Articles.find (Auth.reader ()) slug)
-  require_access "article" "article" access
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let access = Policy.authorize article_owner_policy actor (Articles.find (Auth.reader ()) slug)
+  require_access ArticleResource access
 
-lookup_comment_in_article : BigInt -> String ->InSession (ScopedLookup Comments.Row)
-let lookup_comment_in_article article_id raw_id =
-  match BigInt.from_string raw_id with
-  | None -> ResourceMissing
-  | Some id ->
-    match Comments.find (Auth.reader ()) article_id id with
-    | None -> ResourceMissing
-    | Some comment -> ScopedFound comment
+authorize_article_delete : String ->{...Reading | r; Forbidden} Permit Articles.DeleteTarget
+let authorize_article_delete slug =
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let access = Policy.authorize article_delete_policy actor (Articles.find_delete_target slug)
+  require_access ArticleResource access
 
-find_scoped_comment : String -> String ->InSession (ScopedLookup Comments.Row)
+pg_bigint_min : BigInt
+let pg_bigint_min = -9223372036854775807n - 1n
+
+pg_bigint_max : BigInt
+let pg_bigint_max = 9223372036854775807n
+
+/// Parses a comment id path segment only when representable as PostgreSQL signed 64-bit `bigint` (`#181`).
+parse_comment_id : String -> Option BigInt
+let parse_comment_id raw =
+  match BigInt.from_string raw with
+  | None -> None
+  | Some id -> if id >= pg_bigint_min && id <= pg_bigint_max then Some id else None
+
+find_scoped_comment : String -> String ->{Async, Database} ScopedLookup Comments.DeleteTarget
 let find_scoped_comment slug raw_id =
-  match Articles.find (Auth.reader ()) slug with
-  | None -> ParentMissing
-  | Some article -> lookup_comment_in_article article.id raw_id
+  match parse_comment_id raw_id with
+  | Some id -> Comments.find_scoped_delete_target slug id
+  | None ->
+    match Articles.find_key slug with
+    | None -> ParentMissing
+    | Some _ -> ResourceMissing
 
 listed : Articles.Filter -> Option Float -> Option Float ->InSession ArticlesBody
 let listed filter limit offset =
   let (rows, total) = Articles.page (Auth.reader ()) filter (Slug.page limit offset)
-  { articles = List.map ApiModel.preview (List.map shown rows); articlesCount = total }
+  { articles = List.map shown_preview rows; articlesCount = total }
 
 list_articles : Request Unit ListQuery Unit ->{...Authorized | r} ArticlesBody
 let list_articles request =
@@ -156,44 +199,53 @@ let update_article request =
 
 delete_article : Request ArticlePath Unit Unit ->{...Reading | r; Forbidden} Unit
 let delete_article request =
-  Articles.delete (authorize_article (Route.Slug.value request.path.slug))
+  Articles.delete (authorize_article_delete (Route.Slug.value request.path.slug))
 
 favorite : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
 let favorite request =
-  let row = found (Route.Slug.value request.path.slug)
-  Articles.favorite (Auth.signed_account (Auth.signed_in ())).id row.id
-  { article = shown (found row.slug) }
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let slug = Route.Slug.value request.path.slug
+  let key = found_key slug
+  Articles.favorite actor.id (Articles.article_key_id key)
+  { article = shown (found slug) }
 
 unfavorite : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
 let unfavorite request =
-  let row = found (Route.Slug.value request.path.slug)
-  Articles.unfavorite (Auth.signed_account (Auth.signed_in ())).id row.id
-  { article = shown (found row.slug) }
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let slug = Route.Slug.value request.path.slug
+  let key = found_key slug
+  Articles.unfavorite actor.id (Articles.article_key_id key)
+  { article = shown (found slug) }
 
 list_comments : Request ArticlePath Unit Unit ->{...Reading | r} CommentsBody
 let list_comments request =
-  let row = found (Route.Slug.value request.path.slug)
-  { comments = List.map Present.comment (Comments.of_article (Auth.reader ()) row.id) }
+  let key = found_key (Route.Slug.value request.path.slug)
+  {
+    comments =
+      List.map Present.comment (Comments.of_article (Auth.reader ()) (Articles.article_key_id key))
+  }
 
 add_comment :
   Request ArticlePath Unit NewCommentBody ->{Host.Clock, ...Reading | r; Unprocessable} CommentBody
 let add_comment request =
-  let row = found (Route.Slug.value request.path.slug)
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let key = found_key (Route.Slug.value request.path.slug)
+  let article_id = Articles.article_key_id key
   let body = Accounts.valid (Validate.comment request.payload.comment.body)
-  let id = Comments.insert row.id (Auth.signed_account (Auth.signed_in ())).id body (now ())
-  match Comments.find (Auth.reader ()) row.id id with
+  let id = Comments.insert article_id actor.id body (now ())
+  match Comments.find (Auth.reader ()) article_id id with
   | Some comment -> { comment = Present.comment comment }
   | None -> Effect.die "a new comment is not there"
 
 delete_comment : Request CommentPath Unit Unit ->{...Reading | r; Forbidden} Unit
 let delete_comment request =
+  let actor = Auth.signed_account (Auth.signed_in ())
   let lookup =
     find_scoped_comment
       (Route.Slug.value request.path.slug)
       (Route.CommentId.value request.path.comment_id)
-  let access =
-    Policy.authorize_scoped comment_owner_policy (Auth.signed_account (Auth.signed_in ())) lookup
-  Comments.delete (require_access "article" "comment" access)
+  let access = Policy.authorize_scoped comment_owner_policy actor lookup
+  Comments.delete (require_access CommentResource access)
 
 tags : PublicRequest Unit Unit Unit ->{Async, Database | r} TagsBody
 let tags _ = { tags = Articles.all_tags () }
