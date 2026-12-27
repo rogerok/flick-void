@@ -48,7 +48,7 @@ Within a single batch PR, keep commits small and logical (Conventional Commits, 
 
 ## 4. Verification checklist by issue category
 
-Run the narrowest targeted check while iterating, then run full `just verify` before opening a PR or handing off.
+Use the [author checklist](quality.md) for the affected guarantees. The category checks below and full `just verify` before opening a PR or handing off still apply to #87 batches.
 
 ### `[testing]` — Unit and property tests
 - Confirm each added test would **fail** under the exact bug/regression described in the issue (e.g., verify via a temporary unshipped mutation or independent trace assertion).

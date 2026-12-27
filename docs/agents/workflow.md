@@ -28,6 +28,7 @@ If any of the three is missing, keep the decision in the issue or PR description
 - Inspect the branch, working tree, and existing worktrees; never overwrite or clean someone else's changes.
 - Confirm your exclusive write scope (for `S1`–`S5`, stay strictly inside the S0-assigned paths; never edit shared contracts, manifests, or lockfiles unless you are the `S0`/`S6` integrator).
 - Write down the exact inputs, entry point, current behavior, and independently justified expected behavior.
+- Before coding, use the [author checklist](quality.md) to name the guarantee, a plausible wrong implementation and an independent test oracle.
 - If a new domain term is resolved, update `GLOSSARY.md` inline (1–2 sentence definition + `_Avoid_` synonyms, zero implementation details).
 
 ## 2. Pin the behavior with tests first
@@ -58,7 +59,7 @@ If any of the three is missing, keep the decision in the issue or PR description
 
 ## 5. Report or hand off
 
-Keep the final report concise and factual. Never mark an unrun or blocked check as passing.
+Give evidence for each affected guarantee or state the exact gap and blocker. Keep the final report concise and factual. Never mark an unrun or blocked check as passing.
 
 ```text
 Task: #<issue> (<short title>)

@@ -6,7 +6,7 @@ See [flick-testing.md](flick-testing.md) for Flick test syntax and CLI options, 
 ## Choose checks by affected behavior, not just paths
 
 1. List every contract and guarantee the change can affect, then apply every matching row below.
-2. Run the smallest targeted regression test while iterating, then run all checks for every affected area before handoff.
+2. Use the [author checklist](quality.md) to choose the smallest distinguishing check while iterating. Before handoff, run all checks for every affected area and any additional checks required by the issue.
 3. Always pass `--forbid-only` on `flick test` before finishing so no stray `test.only` skips coverage.
 4. If a required tool, target runtime, browser, or database service is unavailable, report the **exact check and blocker**. That is **incomplete validation**, never a pass. Do not install unapproved tools, start external services, or use credentials without permission.
 

@@ -6,6 +6,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 ## Start here
 
 - Follow [docs/agents/workflow.md](docs/agents/workflow.md) for every task — including **Step 0: pre-implementation grilling** (`/grill-me`) before coding a non-trivial issue.
+- Use the [author checklist](docs/agents/quality.md) before coding to name the guarantee, a plausible wrong implementation and an independent check. At handoff, give the evidence or exact gap.
 - Read [docs/agents/flick-testing.md](docs/agents/flick-testing.md) before writing Flick code or tests.
 - Use the [validation matrix](docs/agents/validation.md) to select checks by affected behavior, not just edited paths.
 - When working on refactoring [Epic #87](https://github.com/rogerok/flick-void/issues/87), run `just epic-queue` and follow [docs/agents/refactoring-epic.md](docs/agents/refactoring-epic.md) (pick only `ready-for-agent` issues with zero open native `blocked_by` dependencies; skip `needs-decision`).
@@ -24,7 +25,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 | Architectural proposals (№1–163, pre-code context) | `docs/decisions/01-contract-data.md` … `07-repo-tests.md` |
 | Module roadmap (38 domains) | `docs/modules.md` |
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
-| Agent workflow, Flick testing, validation & Epic #87 playbook | `docs/agents/` (`workflow.md`, `flick-testing.md`, `validation.md`, `refactoring-epic.md`) |
+| Agent workflow, author checklist, Flick testing, validation & Epic #87 playbook | `docs/agents/` (`workflow.md`, `quality.md`, `flick-testing.md`, `validation.md`, `refactoring-epic.md`) |
 | Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
 | PR review, compile-fail & SQL hygiene check automation | `scripts/`, `.github/workflows/` |
 
