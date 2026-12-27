@@ -49,13 +49,29 @@ def produce(work, env, run, head):
         path.write_bytes(git(repo, "show", f"{ref}:{PACKAGE}/{name}", env=env))
     workflow = git(q2.ROOT, "show", f"{q2.BASE}:.github/workflows/ci.yml", env=env)
     version = subprocess.check_output(["flick", "--version"], cwd=project, env=env, timeout=5)
+    flags = ("forbid-only", "warnings-as-errors", "offline")
+    seed = 211
+    features = (Path(PACKAGE).name, *flags, f"seed={seed}")
     actual = ci.Selection(
-        head, run, toolchain=version.decode().strip(), workflow_digest=digest(workflow)
+        head,
+        run,
+        toolchain=version.decode().strip(),
+        workflow_digest=digest(workflow),
+        features=features,
     )
-    require(actual == ci.Selection(head, run), "unexpected producer toolchain or workflow")
+    require(actual == ci.Selection(head, run), "unexpected producer selection")
     cmd = [
-        "flick", "test", "--forbid-only", "--warnings-as-errors", "--target", actual.target,
-        "--vm-tier", actual.runtime, "--offline", "--reporter", "json", "--seed", "211",
+        "flick",
+        "test",
+        *(f"--{flag}" for flag in flags),
+        "--target",
+        actual.target,
+        "--vm-tier",
+        actual.runtime,
+        "--reporter",
+        "json",
+        "--seed",
+        str(seed),
     ]
     with (work / actual.artifact).open("w+b") as stream:
         proc = subprocess.run(

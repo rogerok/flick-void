@@ -106,7 +106,7 @@ class ReportTests(unittest.TestCase):
         ):
             with self.subTest(prefix=bad[:40]):
                 result = self.select(bad)
-                self.assert_gap(result, "UNKNOWN")
+                self.assert_gap(result, "malformed report or incomplete inventory")
                 self.assertNotIn("@attacker", result.summary)
 
 
