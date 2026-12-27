@@ -276,7 +276,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `Option AuthToken`, found `Option String`",
     ),
-    # Conduit Server Go-target type-boundary checks (#166, #171, #184, #197)
+    # Conduit Server Go-target type-boundary checks (#166, #171, #179, #184, #197)
     CompileFailCase(
         name="conduit-server-people-insert-registration-fields",
         project_dir="tests/compile-fail/conduit-server-boundaries",
@@ -285,6 +285,30 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_message_substring="expected `Registration`, found `RegistrationFields`",
         expected_related_substrings=(
             "`People.insert` takes `Registration` as its 1st argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-people-save-raw-account",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerPeopleSaveRawAccount.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Change`, found `Account`",
+        expected_related_substrings=(
+            "`People.save` takes `Change` as its 3rd argument",
+        ),
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-people-save-change-fields",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerPeopleSaveChangeFields.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Change`, found `ChangeFields`",
+        expected_related_substrings=(
+            "`People.save` takes `Change` as its 3rd argument",
         ),
         target="go",
         overlay_project_dir="examples/conduit/server",

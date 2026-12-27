@@ -1,7 +1,8 @@
 /// Focused unit and route tests for Conduit server accounts and people persistence
-/// (#164, #167, #169, #172, #178).
+/// (#163, #164, #167, #169, #172, #178, #179).
 module Conduit.Server.AccountsTest
 
+import Codec
 import Conduit.ApiModel exposing (UserBody)
 import Conduit.Input exposing (NewUser, UpdateUser)
 import Conduit.Problem exposing (Conflict(..), Problems, Unprocessable(..))
@@ -9,6 +10,7 @@ import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
 import Conduit.Server.People as People exposing (Account, AccountConflict(..), AvailabilityLookup)
 import Conduit.Server.Session as AuthSession
+import Conduit.Server.Validate as Validate
 import Crypto
 import Database exposing (Database)
 import Effect
@@ -20,13 +22,16 @@ import Http.Method
 import Http.Middleware
 import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
+import Json
 import PlatformError
 import Redacted
 import Ref
 import Sql exposing (DbError(..))
 import Test exposing (expect, to)
+import Void.Auth.Jwt as AuthJwt
 import Void.Auth.Password as Password
-import Void.Auth.Secret as Secret
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Auth.Session as AuthSessionCore
 
 alice_account : Account
 let alice_account = {
@@ -723,5 +728,449 @@ suite "Conduit.Server skip empty profile write (#178)" {
     with
     | GotDefect msg -> expect (String.contains "secret-save-err" msg) |> to.equal false
     | other -> Test.check (Test.is_true "expected GotDefect on save error, got \{show other}" false)
+  }
+}
+
+/// Test-only row coercion for controlled in-memory `Database` layers on Go,
+/// mirroring `Sql.Derive.erase` (`flick:rt` `identity`).
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+users_url : String
+let users_url = "http://127.0.0.1:8037/api/users"
+
+type QueryStep = QueryEmpty | QueryId BigInt | QueryAccounts (List Account) | QueryFail DbError
+
+inserted_snapshot_account : Account
+let inserted_snapshot_account = {
+  id = 9007199254740995n
+  username = "nova"
+  email = "nova@example.com"
+  bio = Some "db-stored-bio-163"
+  image = Some "https://db.example/nova-163.png"
+  password_hash = "db-stored-hash-163"
+}
+
+fixed_clock : Float -> Layer none none {Host.Clock}
+let fixed_clock unix_seconds =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> unix_seconds * 1000.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = fun () -> 0n
+  }
+
+scripted_query_db :
+  Ref (List String) -> Ref (List String) -> Ref (List QueryStep) -> Layer {State} none {Database}
+let scripted_query_db queries execs steps =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.update queries (++ [Sql.text q])
+      match Ref.get steps with
+      | [] -> []
+      | [head, ...rest] ->
+        Ref.set steps rest
+        match head with
+        | QueryEmpty -> []
+        | QueryId id -> [test_db_row { id }]
+        | QueryAccounts rows -> List.map test_db_row rows
+        | QueryFail err -> Fail.fail err
+    run_execute = fun q ->
+      Ref.update execs (++ [Sql.text q])
+      0
+  }
+
+recording_exec_db : Ref (List String) -> Layer {State} none {Database}
+let recording_exec_db execs =
+  Layer.succeed Database {
+    run_query = fun _q -> Effect.die "unexpected query during People.save"
+    run_execute = fun q ->
+      Ref.update execs (++ [Sql.text q])
+      1
+  }
+
+run_route_with_clock :
+  Layer {State} none {Database} ->
+  Layer none none {Host.Clock} ->
+  SigningKey ->
+  ServerRequest ->{IO, State, Async}
+  RouteOutcome
+let run_route_with_clock db_layer clock_layer key req =
+  let layers =
+    Layer.merge (Layer.merge db_layer clock_layer) (Layer.merge (ServerApp.keys key) Crypto.system)
+  provide layers {
+    let maybe_handler =
+      try Some (ServerApp.router None) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_handler with
+    | None -> RouteNoResponse
+    | Some handler ->
+      let captured = Ref.make None
+      let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+      let exit = Effect.exit (task { handled req })
+      match (Exit.is_success exit, Ref.get captured) with
+      | (true, Some resp) -> RouteResponded resp
+      | (false, Some resp) -> RouteFailedWithResponse resp
+      | _ -> RouteNoResponse
+  }
+
+decode_user_body : String -> Result SchemaError UserBody
+let decode_user_body text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result (Codec.json UserBody.schema) raw
+  | Err err -> Err err
+
+expect_insert_returning_sql : String ->{Async; Test.AssertionFailed} Unit
+let expect_insert_returning_sql sql_text =
+  expect (String.starts_with "INSERT INTO \"users\"" sql_text) |> to.be_true
+  expect (String.contains "RETURNING" sql_text) |> to.be_true
+  expect (String.contains "\"id\"" sql_text) |> to.be_true
+  expect (String.contains "\"username\"" sql_text) |> to.be_true
+  expect (String.contains "\"email\"" sql_text) |> to.be_true
+  expect (String.contains "\"password_hash\"" sql_text) |> to.be_true
+  expect (String.contains "\"bio\"" sql_text) |> to.be_true
+  expect (String.contains "\"image\"" sql_text) |> to.be_true
+  expect (String.contains "SELECT" sql_text) |> to.equal false
+  expect (String.contains "IS NULL" sql_text) |> to.equal false
+  expect (String.contains "COALESCE" sql_text) |> to.equal false
+
+expect_500_without_session : String -> RouteOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_500_without_session forbidden_secret outcome =
+  let maybe_resp =
+    match outcome with
+    | RouteFailedWithResponse resp -> Some resp
+    | RouteResponded resp -> Some resp
+    | RouteNoResponse -> None
+  match maybe_resp with
+  | None -> Test.check (Test.is_true "expected 500 response on registration failure" false)
+  | Some resp ->
+    let body = response_text resp
+    expect (Http.ServerResponse.status resp) |> to.equal 500
+    expect (String.contains "\"token\"" body) |> to.equal false
+    expect (String.contains forbidden_secret body) |> to.equal false
+
+valid_register_json : String
+let valid_register_json =
+  "{\"user\":{\"username\":\"nova\",\"email\":\"nova@example.com\",\"password\":\"supersecret163\"}}"
+
+expect_register_three_queries : List String ->{Async; Test.AssertionFailed} Unit
+let expect_register_three_queries seen =
+  match seen with
+  | [u_sql, e_sql, ins_sql] ->
+    expect_narrow_id_sql "username" u_sql
+    expect_narrow_id_sql "email" e_sql
+    expect_insert_returning_sql ins_sql
+  | other ->
+    Test.check
+      (Test.is_true
+        "expected exactly 3 queries (2 availability checks + 1 INSERT RETURNING), got \{show other}"
+        false)
+
+verify_token_subject : SigningKey -> Float -> String ->{IO, Async; Test.AssertionFailed} String
+let verify_token_subject key now raw_token = provide Crypto.system {
+  match AuthJwt.verify_hs256 key now (Redacted.make raw_token) with
+  | Ok claims -> AuthSessionCore.fold_claims (fun sub _ -> sub) (fun sub _ _ -> sub) claims
+  | Err err ->
+    Test.check (Test.is_true "expected valid HS256 JWT, got \{show err}" false)
+    ""
+}
+
+with_test_key :
+  (SigningKey ->{IO, State, Async; Test.AssertionFailed} Unit) ->{IO, State, Async; Test.AssertionFailed}
+  Unit
+let with_test_key run =
+  match Secret.from_redacted_string (Redacted.make "conduit-accounts-163-secret") with
+  | Err _ -> Test.check (Test.is_true "expected valid signing key" false)
+  | Ok key -> run key
+
+suite "Conduit.Server registration INSERT RETURNING (#163)" {
+  test "People.insert_query emits typed INSERT RETURNING over all Account columns without catch-all SQL" {
+    match
+      Validate.registration
+        { username = Some "nova"; email = Some "nova@example.com"; password = Some "supersecret163" }
+    with
+    | Err errs -> Test.check (Test.is_true "expected valid registration, got \{show errs}" false)
+    | Ok parsed -> expect_insert_returning_sql (Sql.template_text (People.insert_query parsed "h"))
+  }
+
+  test "POST /api/users executes 3 SQL queries (0 post-insert SELECTs) and returns 201 with bigint JWT subject and DB row snapshot" {
+    with_test_key (fun key ->
+      let now = 1700000000.0
+      let queries = Ref.make []
+      let execs = Ref.make []
+      let steps =
+        Ref.make [QueryEmpty, QueryEmpty, QueryAccounts [inserted_snapshot_account]]
+      let req = make_json_request Http.Method.POST users_url host_header valid_register_json
+      match run_route_with_clock (scripted_query_db queries execs steps) (fixed_clock now) key req with
+      | RouteResponded resp ->
+        let body = response_text resp
+        expect (Http.ServerResponse.status resp) |> to.equal 201
+        expect_register_three_queries (Ref.get queries)
+        expect (Ref.get execs) |> to.equal []
+        expect (String.contains "password_hash" body) |> to.equal false
+        expect (String.contains "db-stored-hash-163" body) |> to.equal false
+        match decode_user_body body with
+        | Err err -> Test.check (Test.is_true "expected UserBody JSON, got \{show err}" false)
+        | Ok decoded ->
+          expect decoded.user.username |> to.equal "nova"
+          expect decoded.user.email |> to.equal "nova@example.com"
+          expect decoded.user.bio |> to.equal (Some "db-stored-bio-163")
+          expect decoded.user.image |> to.equal (Some "https://db.example/nova-163.png")
+          expect (verify_token_subject key now decoded.user.token) |> to.equal "9007199254740995"
+      | other -> Test.check (Test.is_true "expected 201 RouteResponded, got \{show other}" false)
+    )
+  }
+
+  test "POST /api/users covers 422, sequential 409, and concurrent 23505 409 with no duplicate insert or session" {
+    with_test_key (fun key ->
+      let now = 1700000000.0
+      let invalid_queries = Ref.make []
+      let invalid_execs = Ref.make []
+      let invalid_req =
+        make_json_request
+          Http.Method.POST
+          users_url
+          host_header
+          "{\"user\":{\"username\":\" \",\"email\":\"bad\",\"password\":\"short\"}}"
+      expect_response_status_and_body
+        422
+        "{\"errors\":{\"username\":[\"can't be blank\"],\"email\":[\"is invalid\"],\"password\":[\"is too short (minimum is 8 characters)\"]}}"
+        (run_route_with_clock
+          (scripted_query_db invalid_queries invalid_execs (Ref.make []))
+          (fixed_clock now)
+          key
+          invalid_req)
+      expect (Ref.get invalid_queries, Ref.get invalid_execs) |> to.equal ([], [])
+
+      let seq_queries = Ref.make []
+      let seq_execs = Ref.make []
+      let seq_steps = Ref.make [QueryId 20n, QueryId 30n]
+      let req = make_json_request Http.Method.POST users_url host_header valid_register_json
+      expect_response_status_and_body
+        409
+        "{\"errors\":{\"username\":[\"has already been taken\"],\"email\":[\"has already been taken\"]}}"
+        (run_route_with_clock
+          (scripted_query_db seq_queries seq_execs seq_steps)
+          (fixed_clock now)
+          key
+          req)
+      expect (List.length (Ref.get seq_queries)) |> to.equal 2
+      expect (Ref.get seq_execs) |> to.equal []
+
+      let race_u_queries = Ref.make []
+      let race_u_execs = Ref.make []
+      let race_u_steps =
+        Ref.make [
+          QueryEmpty,
+          QueryEmpty,
+          QueryFail (db_err "23505" "dup" (Some "users_username_key")),
+        ]
+      expect_response_status_and_body
+        409
+        "{\"errors\":{\"username\":[\"has already been taken\"]}}"
+        (run_route_with_clock
+          (scripted_query_db race_u_queries race_u_execs race_u_steps)
+          (fixed_clock now)
+          key
+          req)
+      expect_register_three_queries (Ref.get race_u_queries)
+      expect (Ref.get race_u_execs) |> to.equal []
+
+      let race_e_queries = Ref.make []
+      let race_e_execs = Ref.make []
+      let race_e_steps =
+        Ref.make [
+          QueryEmpty,
+          QueryEmpty,
+          QueryFail (db_err "23505" "dup" (Some "users_email_key")),
+        ]
+      expect_response_status_and_body
+        409
+        "{\"errors\":{\"email\":[\"has already been taken\"]}}"
+        (run_route_with_clock
+          (scripted_query_db race_e_queries race_e_execs race_e_steps)
+          (fixed_clock now)
+          key
+          req)
+      expect_register_three_queries (Ref.get race_e_queries)
+      expect (Ref.get race_e_execs) |> to.equal []
+    )
+  }
+
+  test "POST /api/users turns unknown DB errors, bad RETURNING row counts, and signing failures into 500 without retries or session" {
+    with_test_key (fun key ->
+      let now = 1700000000.0
+      let req = make_json_request Http.Method.POST users_url host_header valid_register_json
+
+      let fail_queries = Ref.make []
+      let fail_execs = Ref.make []
+      let fail_steps =
+        Ref.make [QueryEmpty, QueryEmpty, QueryFail (db_err "08006" "pg-secret-detail-163" None)]
+      expect_500_without_session
+        "pg-secret-detail-163"
+        (run_route_with_clock
+          (scripted_query_db fail_queries fail_execs fail_steps)
+          (fixed_clock now)
+          key
+          req)
+      expect_register_three_queries (Ref.get fail_queries)
+
+      let empty_queries = Ref.make []
+      let empty_execs = Ref.make []
+      let empty_steps = Ref.make [QueryEmpty, QueryEmpty, QueryAccounts []]
+      expect_500_without_session
+        "supersecret163"
+        (run_route_with_clock
+          (scripted_query_db empty_queries empty_execs empty_steps)
+          (fixed_clock now)
+          key
+          req)
+      expect_register_three_queries (Ref.get empty_queries)
+
+      let multi_queries = Ref.make []
+      let multi_execs = Ref.make []
+      let multi_steps =
+        Ref.make [
+          QueryEmpty,
+          QueryEmpty,
+          QueryAccounts [inserted_snapshot_account, inserted_snapshot_account],
+        ]
+      expect_500_without_session
+        "supersecret163"
+        (run_route_with_clock
+          (scripted_query_db multi_queries multi_execs multi_steps)
+          (fixed_clock now)
+          key
+          req)
+      expect_register_three_queries (Ref.get multi_queries)
+
+      let sign_queries = Ref.make []
+      let sign_execs = Ref.make []
+      let sign_steps =
+        Ref.make [QueryEmpty, QueryEmpty, QueryAccounts [inserted_snapshot_account]]
+      let broken_clock = fixed_clock (0.0 / 0.0)
+      expect_500_without_session
+        "supersecret163"
+        (run_route_with_clock
+          (scripted_query_db sign_queries sign_execs sign_steps)
+          broken_clock
+          key
+          req)
+      expect_register_three_queries (Ref.get sign_queries)
+      expect (Ref.get sign_execs) |> to.equal []
+    )
+  }
+}
+
+parse_change_ok : UpdateUser ->{Async; Test.AssertionFailed} Validate.Change
+let parse_change_ok input =
+  match Validate.change input with
+  | Ok parsed -> parsed
+  | Err errs ->
+    Test.check (Test.is_true "expected valid Validate.Change, got \{show errs}" false)
+    Effect.die "unreachable"
+
+suite "Conduit.Server parsed profile persistence (People.save, #179)" {
+  test "People.save derives persisted fields from Validate.Change for omission, blank normalization, explicit clear, and password hashing" {
+    let execs = Ref.make []
+    let hash_calls = Ref.make 0
+    let seen_pw = Ref.make None
+    let tracking_hash = fun pw ->
+      Ref.update hash_calls (+ 1)
+      Validate.with_new_password pw (fun raw ->
+        Ref.set seen_pw (Some raw)
+        "hashed:\{raw}"
+      )
+
+    provide (recording_exec_db execs) {
+      let omit_change = parse_change_ok { ...empty_update; username = Some (Some "  alice-new  ") }
+      expect (People.save tracking_hash alice_account omit_change)
+        |> to.equal (Ok { ...alice_account; username = "alice-new" })
+      expect (Ref.get hash_calls) |> to.equal 0
+
+      let blank_clear =
+        parse_change_ok { ...empty_update; bio = Some (Some "   "); image = Some None }
+      expect (People.save tracking_hash alice_account blank_clear)
+        |> to.equal (Ok { ...alice_account; bio = None; image = None })
+      expect (Ref.get hash_calls) |> to.equal 0
+
+      let null_and_blank =
+        parse_change_ok { ...empty_update; bio = Some None; image = Some (Some "\t \n") }
+      expect (People.save tracking_hash alice_account null_and_blank)
+        |> to.equal (Ok { ...alice_account; bio = None; image = None })
+      expect (Ref.get hash_calls) |> to.equal 0
+
+      let full_change =
+        parse_change_ok {
+          email = Some (Some "  new@example.com  ")
+          username = Some (Some "  alice-final  ")
+          password = Some (Some " exact-pw-179 ")
+          bio = Some (Some "  New bio  ")
+          image = Some (Some "  https://example.com/new.png  ")
+        }
+      expect (People.save tracking_hash alice_account full_change)
+        |> to.equal
+          (Ok {
+            id = alice_account.id
+            username = "alice-final"
+            email = "new@example.com"
+            password_hash = "hashed: exact-pw-179 "
+            bio = Some "New bio"
+            image = Some "https://example.com/new.png"
+          })
+      expect (Ref.get hash_calls) |> to.equal 1
+      expect (Ref.get seen_pw) |> to.equal (Some " exact-pw-179 ")
+    }
+
+    expect (List.length (Ref.get execs)) |> to.equal 4
+    List.each
+      (fun sql_text ->
+        expect (String.starts_with "UPDATE \"users\"" sql_text) |> to.be_true
+        expect (String.contains " SET " sql_text) |> to.be_true
+        expect (String.contains " WHERE " sql_text) |> to.be_true
+        expect (String.contains "IS NULL" sql_text) |> to.equal false
+        expect (String.contains "COALESCE" sql_text) |> to.equal false
+      )
+      (Ref.get execs)
+  }
+
+  test "People.save classifies verified 23505 conflicts and dies without leaking details on unknown DB errors" {
+    let parsed = parse_change_ok { ...empty_update; username = Some (Some "taken-user") }
+    let no_hash = fun _ -> Effect.die "unexpected password hash on non-password change"
+
+    let u_reads = Ref.make 0
+    let u_writes = Ref.make 0
+    let u_db =
+      counting_write_failing_db u_reads u_writes (db_err "23505" "dup" (Some "users_username_key"))
+    provide u_db {
+      expect (People.save no_hash alice_account parsed) |> to.equal (Err UsernameTaken)
+    }
+    expect (Ref.get u_reads, Ref.get u_writes) |> to.equal (0, 1)
+
+    let e_reads = Ref.make 0
+    let e_writes = Ref.make 0
+    let e_db =
+      counting_write_failing_db e_reads e_writes (db_err "23505" "dup" (Some "users_email_key"))
+    provide e_db {
+      expect (People.save no_hash alice_account parsed) |> to.equal (Err EmailTaken)
+    }
+    expect (Ref.get e_reads, Ref.get e_writes) |> to.equal (0, 1)
+
+    let x_reads = Ref.make 0
+    let x_writes = Ref.make 0
+    let x_db =
+      counting_write_failing_db x_reads x_writes (db_err "23514" "secret-save-179" (Some "users_email_key"))
+    let defect =
+      provide x_db {
+        Effect.catch_defect
+          Err
+          (task {
+            ignore (People.save no_hash alice_account parsed)
+            Ok ()
+          })
+      }
+    match defect with
+    | Err msg -> expect (String.contains "secret-save-179" msg) |> to.equal false
+    | Ok () -> Test.check (Test.is_true "expected defect on unknown save DB error" false)
+    expect (Ref.get x_reads, Ref.get x_writes) |> to.equal (0, 1)
   }
 }

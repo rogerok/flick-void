@@ -277,7 +277,7 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(controls_for_a09, ())
 
         selected_conduit = runner.select_cases(runner.CASES, ["conduit-server-"])
-        self.assertEqual(len(selected_conduit), 14)
+        self.assertEqual(len(selected_conduit), 16)
         controls_for_conduit = runner.select_positive_controls(
             runner.POSITIVE_CONTROLS, selected_conduit, ["conduit-server-"]
         )
@@ -304,7 +304,7 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "Duplicate compile-fail case names")
         t003_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T003"]
         t001_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T001"]
-        self.assertEqual(len(t003_cases), 32)
+        self.assertEqual(len(t003_cases), 34)
         self.assertEqual(len(t001_cases), 14)
         for case in runner.CASES:
             self.assertTrue(
