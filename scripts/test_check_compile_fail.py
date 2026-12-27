@@ -121,7 +121,7 @@ class CompileFailRunnerTests(unittest.TestCase):
 
     def test_select_cases_filters_and_detects_empty_match(self) -> None:
         selected = runner.select_cases(runner.CASES, ["a09-"])
-        self.assertEqual(len(selected), 3)
+        self.assertEqual(len(selected), 5)
         self.assertTrue(all(c.name.startswith("a09-") for c in selected))
         self.assertEqual(runner.select_cases(runner.CASES, ["does-not-exist"]), ())
 
@@ -131,7 +131,7 @@ class CompileFailRunnerTests(unittest.TestCase):
             rc_list = runner.main(["--list", "--filter", "a09-"])
         self.assertEqual(rc_list, 0)
         lines = [line for line in stdout_buf.getvalue().splitlines() if line.strip()]
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 5)
         self.assertTrue(all("a09-" in line for line in lines))
 
         stderr_buf = io.StringIO()
@@ -142,10 +142,20 @@ class CompileFailRunnerTests(unittest.TestCase):
 
     def test_all_registered_fixture_directories_exist(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
+        names = [case.name for case in runner.CASES]
+        self.assertEqual(len(names), len(set(names)), "Duplicate compile-fail case names")
+        t003_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T003"]
+        t001_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T001"]
+        self.assertEqual(len(t003_cases), 18)
+        self.assertEqual(len(t001_cases), 14)
         for case in runner.CASES:
             self.assertTrue(
                 (repo_root / case.project_dir).is_dir(),
                 f"Missing fixture directory for {case.name}: {case.project_dir}",
+            )
+            self.assertTrue(
+                (repo_root / case.expected_path).is_file(),
+                f"Missing fixture source file for {case.name}: {case.expected_path}",
             )
 
 
