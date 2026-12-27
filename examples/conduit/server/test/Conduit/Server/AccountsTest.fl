@@ -8,6 +8,7 @@ import Conduit.Input exposing (NewUser, UpdateUser)
 import Conduit.Problem exposing (Conflict(..), Problems, Unprocessable(..))
 import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
+import Conduit.Server.Diagnostics as Diagnostics
 import Conduit.Server.People as People exposing (Account, AccountConflict(..), AvailabilityLookup)
 import Conduit.Server.Session as AuthSession
 import Conduit.Server.Validate as Validate
@@ -189,7 +190,10 @@ let run_route db_layer req =
   match Secret.from_redacted_string (Redacted.make "conduit-accounts-test-secret") with
   | Err _ -> RouteNoResponse
   | Ok key ->
-    let layers = Layer.merge db_layer (Layer.merge (ServerApp.keys key) Crypto.system)
+    let layers =
+      Layer.merge
+        (Layer.merge db_layer Diagnostics.noop_layer)
+        (Layer.merge (ServerApp.keys key) Crypto.system)
     provide layers {
       let maybe_handler =
         try Some (ServerApp.router None) with
@@ -326,7 +330,10 @@ let run_register_outcome db_layer crypto_layer lookup user =
   match Secret.from_redacted_string (Redacted.make "conduit-register-test-secret") with
   | Err _ -> GotDefect "secret construction failed"
   | Ok key ->
-    let layers = Layer.merge db_layer (Layer.merge (ServerApp.keys key) crypto_layer)
+    let layers =
+      Layer.merge
+        (Layer.merge db_layer Diagnostics.noop_layer)
+        (Layer.merge (ServerApp.keys key) crypto_layer)
     provide layers {
       catch_account_outcome (fun () -> Accounts.register_with lookup (register_request user))
     }
@@ -541,7 +548,7 @@ run_update_outcome :
   UpdateUser ->{State, Async, Host.Clock | r}
   AccountOutcome UserBody
 let run_update_outcome db_layer crypto_layer lookup input =
-  let layers = Layer.merge db_layer crypto_layer
+  let layers = Layer.merge (Layer.merge db_layer Diagnostics.noop_layer) crypto_layer
   provide layers {
     catch_account_outcome (fun () ->
       Accounts.apply_user_update_with lookup alice_account (Redacted.make "tok-178") input
@@ -796,7 +803,9 @@ run_route_with_clock :
   RouteOutcome
 let run_route_with_clock db_layer clock_layer key req =
   let layers =
-    Layer.merge (Layer.merge db_layer clock_layer) (Layer.merge (ServerApp.keys key) Crypto.system)
+    Layer.merge
+      (Layer.merge db_layer (Layer.merge clock_layer Diagnostics.noop_layer))
+      (Layer.merge (ServerApp.keys key) Crypto.system)
   provide layers {
     let maybe_handler =
       try Some (ServerApp.router None) with
@@ -1081,7 +1090,7 @@ suite "Conduit.Server parsed profile persistence (People.save, #179)" {
         "hashed:\{raw}"
       )
 
-    provide (recording_exec_db execs) {
+    provide (Layer.merge (recording_exec_db execs) Diagnostics.noop_layer) {
       let omit_change = parse_change_ok { ...empty_update; username = Some (Some "  alice-new  ") }
       expect (People.save tracking_hash alice_account omit_change)
         |> to.equal (Ok { ...alice_account; username = "alice-new" })
@@ -1141,7 +1150,7 @@ suite "Conduit.Server parsed profile persistence (People.save, #179)" {
     let u_writes = Ref.make 0
     let u_db =
       counting_write_failing_db u_reads u_writes (db_err "23505" "dup" (Some "users_username_key"))
-    provide u_db {
+    provide (Layer.merge u_db Diagnostics.noop_layer) {
       expect (People.save no_hash alice_account parsed) |> to.equal (Err UsernameTaken)
     }
     expect (Ref.get u_reads, Ref.get u_writes) |> to.equal (0, 1)
@@ -1150,7 +1159,7 @@ suite "Conduit.Server parsed profile persistence (People.save, #179)" {
     let e_writes = Ref.make 0
     let e_db =
       counting_write_failing_db e_reads e_writes (db_err "23505" "dup" (Some "users_email_key"))
-    provide e_db {
+    provide (Layer.merge e_db Diagnostics.noop_layer) {
       expect (People.save no_hash alice_account parsed) |> to.equal (Err EmailTaken)
     }
     expect (Ref.get e_reads, Ref.get e_writes) |> to.equal (0, 1)
@@ -1160,7 +1169,7 @@ suite "Conduit.Server parsed profile persistence (People.save, #179)" {
     let x_db =
       counting_write_failing_db x_reads x_writes (db_err "23514" "secret-save-179" (Some "users_email_key"))
     let defect =
-      provide x_db {
+      provide (Layer.merge x_db Diagnostics.noop_layer) {
         Effect.catch_defect
           Err
           (task {

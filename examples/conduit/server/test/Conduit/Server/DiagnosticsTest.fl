@@ -1,0 +1,1155 @@
+/// Isolated-collector tests for Conduit Server bounded failure diagnostics
+/// (`#168`, `#177`, `#182`) covering sign-in stages, account write outcomes,
+/// and publishing phases across HTTP and persistence boundaries.
+module Conduit.Server.DiagnosticsTest
+
+import Conduit.ApiModel exposing (ArticleBody)
+import Conduit.Problem exposing (
+  Forbidden(..),
+  NotFound(..),
+  Problems,
+  Unauthorized(..),
+  Unprocessable(..),
+)
+import Conduit.Route as Route
+import Conduit.Server.App as ServerApp
+import Conduit.Server.Db exposing (DbFailure(..), DbFailureKind(..), TxAdapter)
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  AccountWriteOutcome(..),
+  FailureEvent(..),
+  LoginFailureStage(..),
+  PublishingFailureOutcome(..),
+  PublishingOp(..),
+)
+import Conduit.Server.People exposing (Account)
+import Conduit.Server.Publishing as Publishing
+import Conduit.Server.Session as AuthSession
+import Crypto
+import Database exposing (Database)
+import Effect
+import Exit
+import Host
+import Http.Body
+import Http.ClientRequest
+import Http.Method
+import Http.Middleware
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import PlatformError
+import Redacted
+import Ref
+import Sql exposing (DbError(..))
+import Test exposing (expect, to)
+import Void.Auth.Secret as Secret exposing (SigningKey)
+
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+db_err : String -> String -> Option String -> DbError
+let db_err code message constraint = DbError { code; message; constraint }
+
+alice : Account
+let alice = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = Some "Alice bio"
+  image = Some "https://example.com/alice.png"
+  password_hash = "invalid-hash-marker"
+}
+
+bob : Account
+let bob = {
+  id = 20n
+  username = "bob"
+  email = "bob@example.com"
+  bio = None
+  image = None
+  password_hash = "bob-hash-marker"
+}
+
+type alias SyntheticFindRow = {
+  id : BigInt
+  slug : String
+  title : String
+  description : String
+  body : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  favorites : BigInt
+  favorited : Bool
+  following : Bool
+}
+
+sample_find_row : BigInt -> SyntheticFindRow
+let sample_find_row author_id = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  body = "Body"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id
+  username = "alice"
+  bio = Some "Alice bio"
+  image = Some "https://example.com/alice.png"
+  favorites = 0n
+  favorited = false
+  following = false
+}
+
+type QueryStep =
+  | QEmpty
+  | QAccount Account
+  | QAccounts (List Account)
+  | QId BigInt
+  | QFindRow SyntheticFindRow
+  | QArticleDeleteTarget { id : BigInt; author_id : BigInt }
+  | QScopedComment {
+    article_id : BigInt
+    comment_id : Option BigInt
+    comment_author_id : Option BigInt
+  }
+  | QTags (List String)
+  | QFail DbError
+
+type ExecStep = EOk | EFail DbError
+
+type alias DbLog = { queries : Ref (List String); executes : Ref (List String) }
+
+make_db_log : Unit ->{Alloc} DbLog
+let make_db_log () = { queries = Ref.make []; executes = Ref.make [] }
+
+tag_db_row : String -> a
+let tag_db_row name = test_db_row { name }
+
+eval_query_step : QueryStep ->{; DbError} List a
+let eval_query_step = fun
+  | QEmpty -> []
+  | QAccount acc -> [test_db_row acc]
+  | QAccounts rows -> List.map test_db_row rows
+  | QId id -> [test_db_row { id }]
+  | QFindRow row -> [test_db_row row]
+  | QArticleDeleteTarget t -> [test_db_row t]
+  | QScopedComment s -> [test_db_row s]
+  | QTags names -> List.map tag_db_row names
+  | QFail err -> Fail.fail err
+
+eval_exec_step : ExecStep ->{; DbError} Int
+let eval_exec_step = fun
+  | EOk -> 1
+  | EFail err -> Fail.fail err
+
+scripted_db : DbLog -> Ref (List QueryStep) -> Ref (List ExecStep) -> Layer {State} none {Database}
+let scripted_db log q_steps e_steps =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.update log.queries (++ [Sql.text q])
+      match Ref.get q_steps with
+      | [] -> []
+      | [head, ...rest] ->
+        Ref.set q_steps rest
+        eval_query_step head
+    run_execute = fun q ->
+      Ref.update log.executes (++ [Sql.text q])
+      match Ref.get e_steps with
+      | [] -> 0
+      | [head, ...rest] ->
+        Ref.set e_steps rest
+        eval_exec_step head
+  }
+
+fixed_clock : Float -> Layer none none {Host.Clock}
+let fixed_clock unix_seconds =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> unix_seconds * 1000.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = fun () -> 0n
+  }
+
+type RouteResult = RouteOk ServerResponse | RouteFailed ServerResponse | RouteMissing
+
+make_request :
+  Http.Method.Method -> String -> List (String, String) -> Option String -> ServerRequest
+let make_request method url headers maybe_json =
+  let base =
+    Http.ClientRequest.make method url Http.ClientRequest.defaults
+    |> Http.ClientRequest.set_headers headers
+  let with_body =
+    match maybe_json with
+    | Some json -> Http.ClientRequest.body_text json (Some "application/json") base
+    | None -> base
+  Http.ServerRequest.from_client_request with_body
+
+response_text : ServerResponse -> String
+let response_text resp = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
+
+with_test_key :
+  (SigningKey ->{IO, State, Async; Test.AssertionFailed} Unit) ->{IO, State, Async; Test.AssertionFailed}
+  Unit
+let with_test_key run =
+  match Secret.from_redacted_string (Redacted.make "conduit-diagnostics-test-secret") with
+  | Err _ -> Test.check (Test.is_true "expected valid signing key" false)
+  | Ok key -> run key
+
+issue_token : SigningKey -> Account ->{IO, State, Async} String
+let issue_token key account =
+  let layers =
+    Layer.merge (Layer.merge (ServerApp.keys key) (fixed_clock 1700000000.0)) Crypto.system
+  provide layers { AuthSession.issue account }
+
+run_http :
+  Layer {State} none {Database} ->
+  Layer none none {Host.Clock} ->
+  SigningKey ->
+  ServerRequest ->{IO, State, Async}
+  (RouteResult, List FailureEvent)
+let run_http db_layer clock_layer key req =
+  let events = Ref.make []
+  let layers =
+    Layer.merge
+      (Layer.merge db_layer (Layer.merge clock_layer (Diagnostics.collector_layer events)))
+      (Layer.merge (ServerApp.keys key) Crypto.system)
+  let outcome = provide layers {
+    let maybe_handler =
+      try Some (ServerApp.router None) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_handler with
+    | None -> RouteMissing
+    | Some handler ->
+      let captured = Ref.make None
+      let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+      let exit = Effect.exit (task { handled req })
+      match (Exit.is_success exit, Ref.get captured) with
+      | (true, Some resp) -> RouteOk resp
+      | (false, Some resp) -> RouteFailed resp
+      | _ -> RouteMissing
+  }
+  (outcome, Ref.get events)
+
+expect_generic_500 : List String -> RouteResult ->{Async; Test.AssertionFailed} Unit
+let expect_generic_500 forbidden_markers result =
+  let maybe_resp =
+    match result with
+    | RouteFailed resp -> Some resp
+    | RouteOk resp -> Some resp
+    | RouteMissing -> None
+  match maybe_resp with
+  | None -> Test.check (Test.is_true "expected HTTP 500 response" false)
+  | Some resp ->
+    let body = response_text resp
+    expect (Http.ServerResponse.status resp) |> to.equal 500
+    List.each
+      (fun marker -> expect (String.contains marker body) |> to.equal false)
+      forbidden_markers
+
+expect_status : Int -> RouteResult ->{Async; Test.AssertionFailed} ServerResponse
+let expect_status expected result =
+  let maybe_resp =
+    match result with
+    | RouteOk resp -> Some resp
+    | RouteFailed resp -> Some resp
+    | RouteMissing -> None
+  match maybe_resp with
+  | Some resp ->
+    expect (Http.ServerResponse.status resp) |> to.equal expected
+    resp
+  | None ->
+    Test.check (Test.is_true "expected HTTP \{show expected} response" false)
+    Effect.die "unreachable"
+
+host_headers : List (String, String)
+let host_headers = [("host", "127.0.0.1:8037")]
+
+auth_headers : String -> List (String, String)
+let auth_headers token = [("host", "127.0.0.1:8037"), ("authorization", "Token \{token}")]
+
+suite "Conduit.Server.Diagnostics bounded tags, SQLSTATE classification, and console sink" {
+  test "event_tag assigns distinct fixed static tags across all failure events and from_console writes stderr only" {
+    let all_events = [
+      LoginFailure LoginAccountReadFailed,
+      LoginFailure LoginPasswordVerifyFailed,
+      LoginFailure LoginSessionIssueFailed,
+      AccountWriteFailure AccountWriteRejected,
+      AccountWriteFailure AccountWriteOutcomeUncertain,
+      PublishingFailure { op = ArticleEdit; outcome = BeforeMutationFailed },
+      PublishingFailure { op = ArticleEdit; outcome = WriteRejected },
+      PublishingFailure { op = ArticleEdit; outcome = WriteOutcomeUncertain },
+      PublishingFailure { op = ArticleEdit; outcome = PostCommitReadFailed },
+      PublishingFailure { op = ArticleDelete; outcome = BeforeMutationFailed },
+      PublishingFailure { op = ArticleDelete; outcome = WriteRejected },
+      PublishingFailure { op = ArticleDelete; outcome = WriteOutcomeUncertain },
+      PublishingFailure { op = ArticleDelete; outcome = PostCommitReadFailed },
+      PublishingFailure { op = CommentDelete; outcome = BeforeMutationFailed },
+      PublishingFailure { op = CommentDelete; outcome = WriteRejected },
+      PublishingFailure { op = CommentDelete; outcome = WriteOutcomeUncertain },
+      PublishingFailure { op = CommentDelete; outcome = PostCommitReadFailed },
+    ]
+    let tags = List.map Diagnostics.event_tag all_events
+    expect tags
+      |> to.equal [
+        "login.account_read",
+        "login.password_verify",
+        "login.session_issue",
+        "account_write.rejected",
+        "account_write.outcome_uncertain",
+        "publishing.article_edit.before_mutation",
+        "publishing.article_edit.write_rejected",
+        "publishing.article_edit.outcome_uncertain",
+        "publishing.article_edit.post_commit_read",
+        "publishing.article_delete.before_mutation",
+        "publishing.article_delete.write_rejected",
+        "publishing.article_delete.outcome_uncertain",
+        "publishing.article_delete.post_commit_read",
+        "publishing.comment_delete.before_mutation",
+        "publishing.comment_delete.write_rejected",
+        "publishing.comment_delete.outcome_uncertain",
+        "publishing.comment_delete.post_commit_read",
+      ]
+
+    let stdout_lines = Ref.make []
+    let stderr_lines = Ref.make []
+    let fake_console =
+      Layer.succeed Host.Console {
+        stdout_line = fun line -> Ref.update stdout_lines (++ [line])
+        stderr_line = fun line -> Ref.update stderr_lines (++ [line])
+        stdout_write = fun text -> Ref.update stdout_lines (++ [text])
+      }
+    provide (Diagnostics.from_console fake_console) {
+      Diagnostics.record (LoginFailure LoginPasswordVerifyFailed)
+      Diagnostics.record (PublishingFailure { op = ArticleEdit; outcome = WriteOutcomeUncertain })
+    }
+    expect (Ref.get stdout_lines) |> to.equal []
+    expect (Ref.get stderr_lines)
+      |> to.equal [
+        "[conduit.failure] login.password_verify",
+        "[conduit.failure] publishing.article_edit.outcome_uncertain",
+      ]
+  }
+
+  test "SQLSTATE classification relies strictly on structured code and never parses error message text" {
+    // Established PG server-side rejections stay Rejected even if message mentions timeout/connection.
+    List.each
+      (fun code ->
+        let err = db_err code "connection lost timeout commit_unknown" (Some "users_other_key")
+        expect (Diagnostics.is_established_db_rejection err) |> to.be_true
+        expect (Diagnostics.account_write_outcome err) |> to.equal AccountWriteRejected
+        expect (Diagnostics.publishing_write_outcome err) |> to.equal WriteRejected
+      )
+      ["22001", "22P02", "23502", "23503", "23505", "23514", "42501", "44000"]
+
+    // Missing code, commit_unknown, connection/cancel/internal/short codes stay Uncertain
+    // even if message claims a 23505 constraint violation.
+    List.each
+      (fun code ->
+        let err =
+          db_err code "duplicate key value violates unique constraint 23505" (Some "users_other_key")
+        expect (Diagnostics.is_established_db_rejection err) |> to.equal false
+        expect (Diagnostics.account_write_outcome err) |> to.equal AccountWriteOutcomeUncertain
+        expect (Diagnostics.publishing_write_outcome err) |> to.equal WriteOutcomeUncertain
+      )
+      ["", "commit_unknown", "08003", "08006", "57014", "57P01", "53300", "XX000", "23", "235050"]
+  }
+}
+
+suite "Conduit.Server sign-in failure stages (#168)" {
+  test "login emits exactly one stage-specific event for read, password-verify, and session-issue failures" {
+    with_test_key (fun key ->
+      let login_url = "http://127.0.0.1:8037/api/users/login"
+      let payload = Some "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"secret-pw-168\"}}"
+      let req = make_request Http.Method.POST login_url host_headers payload
+      let valid_hash = provide Crypto.system { Effect.or_die (Crypto.hash_password "secret-pw-168") }
+      let ok_alice = { ...alice; password_hash = valid_hash }
+      let bad_hash_alice = { ...alice; password_hash = "corrupted-hash-marker-168" }
+      let markers = ["alice@example.com", "secret-pw-168", "corrupted-hash-marker-168", "pg-secret-168"]
+
+      // Stage 1: account read failure -> LoginAccountReadFailed.
+      let read_log = make_db_log ()
+      let read_db =
+        scripted_db
+          read_log
+          (Ref.make [QFail (db_err "08006" "pg-secret-168" None)])
+          (Ref.make [])
+      let (read_res, read_events) = run_http read_db (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers read_res
+      expect read_events |> to.equal [LoginFailure LoginAccountReadFailed]
+      expect (List.length (Ref.get read_log.queries), List.length (Ref.get read_log.executes))
+        |> to.equal (1, 0)
+
+      // Stage 2: password verification technical failure -> LoginPasswordVerifyFailed.
+      let verify_log = make_db_log ()
+      let verify_db = scripted_db verify_log (Ref.make [QAccount bad_hash_alice]) (Ref.make [])
+      let (verify_res, verify_events) = run_http verify_db (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers verify_res
+      expect verify_events |> to.equal [LoginFailure LoginPasswordVerifyFailed]
+      expect (List.length (Ref.get verify_log.queries), List.length (Ref.get verify_log.executes))
+        |> to.equal (1, 0)
+
+      // Stage 3: session issuance technical failure (NaN clock) -> LoginSessionIssueFailed.
+      let issue_log = make_db_log ()
+      let issue_db = scripted_db issue_log (Ref.make [QAccount ok_alice]) (Ref.make [])
+      let (issue_res, issue_events) = run_http issue_db (fixed_clock (0.0 / 0.0)) key req
+      expect_generic_500 markers issue_res
+      expect issue_events |> to.equal [LoginFailure LoginSessionIssueFailed]
+      expect (List.length (Ref.get issue_log.queries), List.length (Ref.get issue_log.executes))
+        |> to.equal (1, 0)
+    )
+  }
+
+  test "login emits zero diagnostic events on success (200), validation failure (422), and ordinary refusal (401)" {
+    with_test_key (fun key ->
+      let login_url = "http://127.0.0.1:8037/api/users/login"
+      let valid_hash = provide Crypto.system { Effect.or_die (Crypto.hash_password "secret-pw-168") }
+      let ok_alice = { ...alice; password_hash = valid_hash }
+
+      // 200 success -> 0 events.
+      let ok_log = make_db_log ()
+      let ok_db = scripted_db ok_log (Ref.make [QAccount ok_alice]) (Ref.make [])
+      let ok_req =
+        make_request
+          Http.Method.POST
+          login_url
+          host_headers
+          (Some "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"secret-pw-168\"}}")
+      let (ok_res, ok_events) = run_http ok_db (fixed_clock 1700000000.0) key ok_req
+      ignore (expect_status 200 ok_res)
+      expect ok_events |> to.equal []
+      expect (List.length (Ref.get ok_log.queries)) |> to.equal 1
+
+      // 422 validation error -> 0 events, 0 reads.
+      let bad_log = make_db_log ()
+      let bad_db = scripted_db bad_log (Ref.make []) (Ref.make [])
+      let bad_req =
+        make_request
+          Http.Method.POST
+          login_url
+          host_headers
+          (Some "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"   \"}}")
+      let (bad_res, bad_events) = run_http bad_db (fixed_clock 1700000000.0) key bad_req
+      ignore (expect_status 422 bad_res)
+      expect bad_events |> to.equal []
+      expect (List.length (Ref.get bad_log.queries)) |> to.equal 0
+
+      // 401 unknown email -> 0 events, 1 read.
+      let miss_log = make_db_log ()
+      let miss_db = scripted_db miss_log (Ref.make [QEmpty]) (Ref.make [])
+      let (miss_res, miss_events) = run_http miss_db (fixed_clock 1700000000.0) key ok_req
+      let miss_resp = expect_status 401 miss_res
+      expect (response_text miss_resp) |> to.equal "{\"errors\":{\"credentials\":[\"invalid\"]}}"
+      expect miss_events |> to.equal []
+      expect (List.length (Ref.get miss_log.queries)) |> to.equal 1
+
+      // 401 wrong password -> 0 events, 1 read.
+      let wrong_log = make_db_log ()
+      let wrong_db = scripted_db wrong_log (Ref.make [QAccount ok_alice]) (Ref.make [])
+      let wrong_req =
+        make_request
+          Http.Method.POST
+          login_url
+          host_headers
+          (Some "{\"user\":{\"email\":\"alice@example.com\",\"password\":\"wrong-pw-168\"}}")
+      let (wrong_res, wrong_events) = run_http wrong_db (fixed_clock 1700000000.0) key wrong_req
+      let wrong_resp = expect_status 401 wrong_res
+      expect (response_text wrong_resp) |> to.equal "{\"errors\":{\"credentials\":[\"invalid\"]}}"
+      expect wrong_events |> to.equal []
+      expect (List.length (Ref.get wrong_log.queries)) |> to.equal 1
+    )
+  }
+}
+
+suite "Conduit.Server account write failure diagnostics (#177)" {
+  test "POST /api/users distinguishes unrelated DB rejection from lost acknowledgement and emits zero events on 201 and #45 409" {
+    with_test_key (fun key ->
+      let users_url = "http://127.0.0.1:8037/api/users"
+      let body = Some "{\"user\":{\"username\":\"nova\",\"email\":\"nova@example.com\",\"password\":\"supersecret177\"}}"
+      let req = make_request Http.Method.POST users_url host_headers body
+      let markers = ["supersecret177", "users_other_key", "raw-pg-177"]
+
+      // Unrelated constraint rejection -> AccountWriteRejected, 3 queries (no retry), generic 500.
+      let rej_log = make_db_log ()
+      let rej_db =
+        scripted_db
+          rej_log
+          (Ref.make [QEmpty, QEmpty, QFail (db_err "23505" "raw-pg-177" (Some "users_other_key"))])
+          (Ref.make [])
+      let (rej_res, rej_events) = run_http rej_db (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers rej_res
+      expect rej_events |> to.equal [AccountWriteFailure AccountWriteRejected]
+      expect (List.length (Ref.get rej_log.queries), List.length (Ref.get rej_log.executes))
+        |> to.equal (3, 0)
+
+      // Lost acknowledgement (`code == ""`, `commit_unknown`, `08006`, `57014`) -> AccountWriteOutcomeUncertain.
+      List.each
+        (fun code ->
+          let unc_log = make_db_log ()
+          let unc_db =
+            scripted_db
+              unc_log
+              (Ref.make [QEmpty, QEmpty, QFail (db_err code "raw-pg-177" None)])
+              (Ref.make [])
+          let (unc_res, unc_events) = run_http unc_db (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers unc_res
+          expect unc_events |> to.equal [AccountWriteFailure AccountWriteOutcomeUncertain]
+          expect (List.length (Ref.get unc_log.queries), List.length (Ref.get unc_log.executes))
+            |> to.equal (3, 0)
+        )
+        ["", "commit_unknown", "08006", "57014"]
+
+      // Unexpected empty RETURNING -> AccountWriteOutcomeUncertain.
+      let empty_log = make_db_log ()
+      let empty_db = scripted_db empty_log (Ref.make [QEmpty, QEmpty, QAccounts []]) (Ref.make [])
+      let (empty_res, empty_events) = run_http empty_db (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers empty_res
+      expect empty_events |> to.equal [AccountWriteFailure AccountWriteOutcomeUncertain]
+      expect (List.length (Ref.get empty_log.queries)) |> to.equal 3
+
+      // #45 username/email 409 conflicts emit zero events.
+      List.each
+        (fun (constraint, field) ->
+          let c_log = make_db_log ()
+          let c_db =
+            scripted_db
+              c_log
+              (Ref.make [QEmpty, QEmpty, QFail (db_err "23505" "dup" (Some constraint))])
+              (Ref.make [])
+          let (c_res, c_events) = run_http c_db (fixed_clock 1700000000.0) key req
+          let resp = expect_status 409 c_res
+          expect (response_text resp)
+            |> to.equal ("{\"errors\":{\"" ++ field ++ "\":[\"has already been taken\"]}}")
+          expect c_events |> to.equal []
+          expect (List.length (Ref.get c_log.queries)) |> to.equal 3
+        )
+        [("users_username_key", "username"), ("users_email_key", "email")]
+
+      // 201 success emits zero events.
+      let ok_log = make_db_log ()
+      let ok_db = scripted_db ok_log (Ref.make [QEmpty, QEmpty, QAccount alice]) (Ref.make [])
+      let (ok_res, ok_events) = run_http ok_db (fixed_clock 1700000000.0) key req
+      ignore (expect_status 201 ok_res)
+      expect ok_events |> to.equal []
+    )
+  }
+
+  test "PUT /api/user distinguishes unrelated DB rejection from lost acknowledgement and emits zero events on 200 and #45 409" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/user"
+      let req =
+        make_request
+          Http.Method.PUT
+          url
+          (auth_headers token)
+          (Some "{\"user\":{\"bio\":\"Updated bio\"}}")
+      let markers = ["Updated bio", "users_bio_check", "raw-save-177"]
+
+      // Unrelated check constraint rejection -> AccountWriteRejected, 1 execute (0 retries).
+      let rej_log = make_db_log ()
+      let rej_db =
+        scripted_db
+          rej_log
+          (Ref.make [QAccount alice])
+          (Ref.make [EFail (db_err "23514" "raw-save-177" (Some "users_bio_check"))])
+      let (rej_res, rej_events) = run_http rej_db (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers rej_res
+      expect rej_events |> to.equal [AccountWriteFailure AccountWriteRejected]
+      expect (List.length (Ref.get rej_log.executes)) |> to.equal 1
+
+      // Lost ack / timeout -> AccountWriteOutcomeUncertain, 1 execute (0 retries).
+      List.each
+        (fun code ->
+          let unc_log = make_db_log ()
+          let unc_db =
+            scripted_db
+              unc_log
+              (Ref.make [QAccount alice])
+              (Ref.make [EFail (db_err code "raw-save-177" None)])
+          let (unc_res, unc_events) = run_http unc_db (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers unc_res
+          expect unc_events |> to.equal [AccountWriteFailure AccountWriteOutcomeUncertain]
+          expect (List.length (Ref.get unc_log.executes)) |> to.equal 1
+        )
+        ["", "commit_unknown", "08006", "57014"]
+
+      // #45 409 conflict on People.save -> 0 events.
+      let conflict_req =
+        make_request
+          Http.Method.PUT
+          url
+          (auth_headers token)
+          (Some "{\"user\":{\"email\":\"taken@example.com\"}}")
+      let c_log = make_db_log ()
+      let c_db =
+        scripted_db
+          c_log
+          (Ref.make [QAccount alice, QEmpty])
+          (Ref.make [EFail (db_err "23505" "dup" (Some "users_email_key"))])
+      let (c_res, c_events) = run_http c_db (fixed_clock 1700000000.0) key conflict_req
+      let c_resp = expect_status 409 c_res
+      expect (response_text c_resp) |> to.equal "{\"errors\":{\"email\":[\"has already been taken\"]}}"
+      expect c_events |> to.equal []
+
+      // 200 success -> 0 events.
+      let ok_log = make_db_log ()
+      let ok_db = scripted_db ok_log (Ref.make [QAccount alice]) (Ref.make [EOk])
+      let (ok_res, ok_events) = run_http ok_db (fixed_clock 1700000000.0) key req
+      ignore (expect_status 200 ok_res)
+      expect ok_events |> to.equal []
+    )
+  }
+}
+
+type alias TxState = {
+  begun : Ref Int
+  committed : Ref Int
+  rolled_back : Ref Int
+  savepoints : Ref Int
+  savepoints_rolled_back : Ref Int
+}
+
+make_tx_state : Unit ->{Alloc} TxState
+let make_tx_state () = {
+  begun = Ref.make 0
+  committed = Ref.make 0
+  rolled_back = Ref.make 0
+  savepoints = Ref.make 0
+  savepoints_rolled_back = Ref.make 0
+}
+
+make_tx_adapter : TxState -> Option DbError -> TxAdapter {State}
+let make_tx_adapter st commit_failure = {
+  run_tx = fun body ->
+    Ref.update st.begun (+ 1)
+    let failed = Ref.make false
+    let res =
+      try Ok (body ()) with
+      | DbFailure err ->
+        Ref.set failed true
+        Ref.update st.rolled_back (+ 1)
+        Err err
+    match res with
+    | Err err -> Fail.fail (DbFailure err)
+    | Ok () ->
+      match commit_failure with
+      | Some err -> Fail.fail (DbFailure (DbCommandError err))
+      | None -> Ref.update st.committed (+ 1)
+  run_savepoint = fun body ->
+    Ref.update st.savepoints (+ 1)
+    try body () with
+    | DbFailure err ->
+      Ref.update st.savepoints_rolled_back (+ 1)
+      Fail.fail (DbFailure err)
+}
+
+type UpdateOutcome =
+  | UpdOk ArticleBody
+  | Upd401 Problems
+  | Upd403 Problems
+  | Upd404 Problems
+  | Upd422 Problems
+  | UpdDefect String
+  deriving Eq, Show
+
+make_slug : String -> Route.Slug
+let make_slug raw =
+  match Route.Slug.parse raw with
+  | Ok s -> s
+  | Err _ -> Effect.die "invalid test slug"
+
+type alias EditAuth = { key : SigningKey; actor : Account }
+
+run_update_with_http_auth :
+  EditAuth ->
+  Layer {State} none {Database} ->
+  TxAdapter {State} ->
+  {
+    title : Option String
+    description : Option String
+    body : Option String
+    tagList : Option (Option (List String))
+  } ->{IO, State, Async}
+  (UpdateOutcome, List FailureEvent)
+let run_update_with_http_auth auth db_layer tx article_input =
+  let token = issue_token auth.key auth.actor
+  let events = Ref.make []
+  let req = {
+    path = { slug = make_slug "hello-world" }
+    query = ()
+    headers = { authorization = Some ("Token " ++ token) }
+    payload = { article = article_input }
+  }
+  let base_layers =
+    Layer.merge
+      (Layer.merge
+        db_layer
+        (Layer.merge (fixed_clock 1700000000.0) (Diagnostics.collector_layer events)))
+      (Layer.merge (ServerApp.keys auth.key) Crypto.system)
+  let outcome = provide base_layers {
+    Effect.catch_defect
+      UpdDefect
+      (task {
+        try
+          let session_impl = AuthSession.check req
+          provide (Layer.succeed AuthSession.Session session_impl) {
+            UpdOk (Publishing.update_article_with tx req)
+          }
+        with
+        | Unauthorized p -> Upd401 p
+        | Forbidden p -> Upd403 p
+        | NotFound p -> Upd404 p
+        | Unprocessable p -> Upd422 p
+      })
+  }
+  (outcome, Ref.get events)
+
+suite "Conduit.Server publishing failure diagnostics (#182)" {
+  test "ArticleEdit distinguishes BeforeMutationFailed, WriteRejected, WriteOutcomeUncertain (including commit_unknown), and PostCommitReadFailed" {
+    with_test_key (fun key ->
+      let edit_body = {
+        title = Some "Updated Title"
+        description = None
+        body = None
+        tagList = None
+      }
+      let empty_body = { title = None; description = None; body = None; tagList = None }
+
+      // 1. BeforeMutationFailed: Articles.find_checked fails before tx begins.
+      let log1 = make_db_log ()
+      let tx1 = make_tx_state ()
+      let db1 =
+        scripted_db
+          log1
+          (Ref.make [QAccount alice, QFail (db_err "08006" "read-outage-182" None)])
+          (Ref.make [])
+      let alice_auth = { key; actor = alice }
+      let (out1, ev1) = run_update_with_http_auth alice_auth db1 (make_tx_adapter tx1 None) edit_body
+      match out1 with
+      | UpdDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected defect on before-mutation read, got \{show other}" false)
+      expect ev1 |> to.equal [PublishingFailure { op = ArticleEdit; outcome = BeforeMutationFailed }]
+      expect (Ref.get tx1.begun, List.length (Ref.get log1.executes)) |> to.equal (0, 0)
+
+      // 1b. Empty edit {} with tags_of failure -> BeforeMutationFailed (no mutation committed!).
+      let log1b = make_db_log ()
+      let tx1b = make_tx_state ()
+      let db1b =
+        scripted_db
+          log1b
+          (Ref.make [QAccount alice, QFindRow (sample_find_row alice.id), QFail (db_err "08006" "tags-err" None)])
+          (Ref.make [])
+      let (out1b, ev1b) =
+        run_update_with_http_auth alice_auth db1b (make_tx_adapter tx1b None) empty_body
+      match out1b with
+      | UpdDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected defect on empty-edit tags read, got \{show other}" false)
+      expect ev1b |> to.equal [PublishingFailure { op = ArticleEdit; outcome = BeforeMutationFailed }]
+      expect (Ref.get tx1b.begun, List.length (Ref.get log1b.executes)) |> to.equal (0, 0)
+
+      // 2. WriteRejected: established DB rejection (23514) inside tx -> rolled back, 1 event, 0 retries.
+      let log2 = make_db_log ()
+      let tx2 = make_tx_state ()
+      let db2 =
+        scripted_db
+          log2
+          (Ref.make [QAccount alice, QFindRow (sample_find_row alice.id)])
+          (Ref.make [EFail (db_err "23514" "check-failed-182" (Some "articles_title_check"))])
+      let (out2, ev2) = run_update_with_http_auth alice_auth db2 (make_tx_adapter tx2 None) edit_body
+      match out2 with
+      | UpdDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected defect on write rejection, got \{show other}" false)
+      expect ev2 |> to.equal [PublishingFailure { op = ArticleEdit; outcome = WriteRejected }]
+      expect (Ref.get tx2.begun, Ref.get tx2.committed, Ref.get tx2.rolled_back) |> to.equal (1, 0, 1)
+      expect (List.length (Ref.get log2.executes)) |> to.equal 1
+
+      // 3a. WriteOutcomeUncertain: commit_unknown at commit boundary (NEVER equated with rollback!).
+      let log3a = make_db_log ()
+      let tx3a = make_tx_state ()
+      let db3a =
+        scripted_db
+          log3a
+          (Ref.make [QAccount alice, QFindRow (sample_find_row alice.id)])
+          (Ref.make [EOk])
+      let (out3a, ev3a) =
+        run_update_with_http_auth
+          alice_auth
+          db3a
+          (make_tx_adapter tx3a (Some (db_err "commit_unknown" "lost commit ack" None)))
+          edit_body
+      match out3a with
+      | UpdDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected defect on commit_unknown, got \{show other}" false)
+      expect ev3a |> to.equal [PublishingFailure { op = ArticleEdit; outcome = WriteOutcomeUncertain }]
+      expect (Ref.get tx3a.begun, Ref.get tx3a.committed, List.length (Ref.get log3a.executes))
+        |> to.equal (1, 0, 1)
+
+      // 3b. WriteOutcomeUncertain: lost ack (`code == ""`) and statement timeout (`57014`).
+      List.each
+        (fun code ->
+          let log3b = make_db_log ()
+          let tx3b = make_tx_state ()
+          let db3b =
+            scripted_db
+              log3b
+              (Ref.make [QAccount alice, QFindRow (sample_find_row alice.id)])
+              (Ref.make [EFail (db_err code "lost-ack-182" None)])
+          let (out3b, ev3b) =
+            run_update_with_http_auth alice_auth db3b (make_tx_adapter tx3b None) edit_body
+          match out3b with
+          | UpdDefect _ -> expect true |> to.be_true
+          | other -> Test.check (Test.is_true "expected defect on uncertain write, got \{show other}" false)
+          expect ev3b
+            |> to.equal [PublishingFailure { op = ArticleEdit; outcome = WriteOutcomeUncertain }]
+          expect (List.length (Ref.get log3b.executes)) |> to.equal 1
+        )
+        ["", "08006", "57014"]
+
+      // 4a. PostCommitReadFailed: tx commits, then post-commit article reload fails.
+      let log4a = make_db_log ()
+      let tx4a = make_tx_state ()
+      let db4a =
+        scripted_db
+          log4a
+          (Ref.make [
+            QAccount alice,
+            QFindRow (sample_find_row alice.id),
+            QFail (db_err "08006" "reload-failed-182" None),
+          ])
+          (Ref.make [EOk])
+      let (out4a, ev4a) =
+        run_update_with_http_auth alice_auth db4a (make_tx_adapter tx4a None) edit_body
+      match out4a with
+      | UpdDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected defect on post-commit reload, got \{show other}" false)
+      expect ev4a |> to.equal [PublishingFailure { op = ArticleEdit; outcome = PostCommitReadFailed }]
+      expect (Ref.get tx4a.committed, List.length (Ref.get log4a.executes)) |> to.equal (1, 1)
+
+      // 4b. PostCommitReadFailed: tx commits, reload succeeds, then tags_of_checked fails.
+      let log4b = make_db_log ()
+      let tx4b = make_tx_state ()
+      let db4b =
+        scripted_db
+          log4b
+          (Ref.make [
+            QAccount alice,
+            QFindRow (sample_find_row alice.id),
+            QFindRow (sample_find_row alice.id),
+            QFail (db_err "57014" "tags-timeout-182" None),
+          ])
+          (Ref.make [EOk])
+      let (out4b, ev4b) =
+        run_update_with_http_auth alice_auth db4b (make_tx_adapter tx4b None) edit_body
+      match out4b with
+      | UpdDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected defect on post-commit tags read, got \{show other}" false)
+      expect ev4b |> to.equal [PublishingFailure { op = ArticleEdit; outcome = PostCommitReadFailed }]
+      expect (Ref.get tx4b.committed, List.length (Ref.get log4b.executes)) |> to.equal (1, 1)
+    )
+  }
+
+  test "ArticleEdit preserves savepoint recovery on tag conflict, cancellation propagation, and zero events on 403/404/422/200" {
+    with_test_key (fun key ->
+      // Savepoint recovery on 23505 tags_name_key during tag replacement -> succeeds with 0 events!
+      let tag_edit = {
+        title = None
+        description = None
+        body = None
+        tagList = Some (Some ["flick"])
+      }
+      let sp_log = make_db_log ()
+      let sp_tx = make_tx_state ()
+      let sp_db =
+        scripted_db
+          sp_log
+          (Ref.make [
+            QAccount alice,
+            QFindRow (sample_find_row alice.id),
+            QEmpty,
+            QFail (db_err "23505" "dup tag" (Some "tags_name_key")),
+            QId 77n,
+            QFindRow (sample_find_row alice.id),
+            QTags ["flick"],
+          ])
+          (Ref.make [EOk, EOk, EOk])
+      let alice_auth = { key; actor = alice }
+      let bob_auth = { key; actor = bob }
+      let (sp_out, sp_ev) =
+        run_update_with_http_auth alice_auth sp_db (make_tx_adapter sp_tx None) tag_edit
+      match sp_out with
+      | UpdOk body -> expect body.article.tagList |> to.equal ["flick"]
+      | other -> Test.check (Test.is_true "expected UpdOk after savepoint recovery, got \{show other}" false)
+      expect sp_ev |> to.equal []
+      expect (Ref.get sp_tx.committed, Ref.get sp_tx.savepoints, Ref.get sp_tx.savepoints_rolled_back)
+        |> to.equal (1, 1, 1)
+
+      // Normal 403 (non-owner), 404 (missing), and 422 (blank title) emit zero events and zero writes.
+      let f_log = make_db_log ()
+      let f_tx = make_tx_state ()
+      let f_db = scripted_db f_log (Ref.make [QAccount bob, QFindRow (sample_find_row alice.id)]) (Ref.make [])
+      let (f_out, f_ev) =
+        run_update_with_http_auth bob_auth f_db (make_tx_adapter f_tx None) {
+          title = Some "New"
+          description = None
+          body = None
+          tagList = None
+        }
+      expect f_out |> to.equal (Upd403 [("article", ["forbidden"])])
+      expect f_ev |> to.equal []
+      expect (Ref.get f_tx.begun) |> to.equal 0
+
+      let m_log = make_db_log ()
+      let m_tx = make_tx_state ()
+      let m_db = scripted_db m_log (Ref.make [QAccount alice, QEmpty]) (Ref.make [])
+      let (m_out, m_ev) =
+        run_update_with_http_auth alice_auth m_db (make_tx_adapter m_tx None) {
+          title = Some "New"
+          description = None
+          body = None
+          tagList = None
+        }
+      expect m_out |> to.equal (Upd404 [("article", ["not found"])])
+      expect m_ev |> to.equal []
+
+      let v_log = make_db_log ()
+      let v_tx = make_tx_state ()
+      let v_db =
+        scripted_db v_log (Ref.make [QAccount alice, QFindRow (sample_find_row alice.id)]) (Ref.make [])
+      let (v_out, v_ev) =
+        run_update_with_http_auth alice_auth v_db (make_tx_adapter v_tx None) {
+          title = Some "   "
+          description = None
+          body = None
+          tagList = None
+        }
+      expect v_out |> to.equal (Upd422 [("title", ["can't be blank"])])
+      expect v_ev |> to.equal []
+      expect (Ref.get v_tx.begun) |> to.equal 0
+
+      // Cancellation (fiber interrupt) inside transaction propagates untouched without emitting a false diagnostic event.
+      let cancel_events = Ref.make []
+      let cancel_log = make_db_log ()
+      let cancel_db =
+        scripted_db
+          cancel_log
+          (Ref.make [QAccount alice, QFindRow (sample_find_row alice.id)])
+          (Ref.make [])
+      let interrupting_tx : TxAdapter {IO, State} = {
+        run_tx = fun _body -> Effect.interrupt ()
+        run_savepoint = (_ ())
+      }
+      let token = issue_token key alice
+      let req = {
+        path = { slug = make_slug "hello-world" }
+        query = ()
+        headers = { authorization = Some ("Token " ++ token) }
+        payload = {
+          article = { title = Some "Updated"; description = None; body = None; tagList = None }
+        }
+      }
+      let cancel_layers =
+        Layer.merge
+          (Layer.merge cancel_db (Layer.merge (fixed_clock 1700000000.0) (Diagnostics.collector_layer cancel_events)))
+          (Layer.merge (ServerApp.keys key) Crypto.system)
+      let cancel_exit =
+        provide cancel_layers {
+          Effect.exit
+            (task {
+              let session_impl = AuthSession.check req
+              provide (Layer.succeed AuthSession.Session session_impl) {
+                Publishing.update_article_with interrupting_tx req
+              }
+            })
+        }
+      expect (Exit.has_interrupts cancel_exit) |> to.be_true
+      expect (Ref.get cancel_events) |> to.equal []
+    )
+  }
+
+  test "DELETE /api/articles/:slug distinguishes BeforeMutationFailed, WriteRejected, and WriteOutcomeUncertain with zero events on 204/403/404" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let bob_token = issue_token key bob
+      let url = "http://127.0.0.1:8037/api/articles/hello-world"
+      let req = make_request Http.Method.DELETE url (auth_headers token) None
+      let markers = ["raw-del-art-182", "articles_fk"]
+
+      // BeforeMutationFailed.
+      let log_b = make_db_log ()
+      let db_b =
+        scripted_db
+          log_b
+          (Ref.make [QAccount alice, QFail (db_err "08006" "raw-del-art-182" None)])
+          (Ref.make [])
+      let (res_b, ev_b) = run_http db_b (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_b
+      expect ev_b |> to.equal [PublishingFailure { op = ArticleDelete; outcome = BeforeMutationFailed }]
+      expect (List.length (Ref.get log_b.executes)) |> to.equal 0
+
+      // WriteRejected.
+      let log_r = make_db_log ()
+      let db_r =
+        scripted_db
+          log_r
+          (Ref.make [QAccount alice, QArticleDeleteTarget { id = 100n; author_id = alice.id }])
+          (Ref.make [EFail (db_err "23503" "raw-del-art-182" (Some "articles_fk"))])
+      let (res_r, ev_r) = run_http db_r (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_r
+      expect ev_r |> to.equal [PublishingFailure { op = ArticleDelete; outcome = WriteRejected }]
+      expect (List.length (Ref.get log_r.executes)) |> to.equal 1
+
+      // WriteOutcomeUncertain (`""`, `commit_unknown`, `08006`, `57014`).
+      List.each
+        (fun code ->
+          let log_u = make_db_log ()
+          let db_u =
+            scripted_db
+              log_u
+              (Ref.make [QAccount alice, QArticleDeleteTarget { id = 100n; author_id = alice.id }])
+              (Ref.make [EFail (db_err code "raw-del-art-182" None)])
+          let (res_u, ev_u) = run_http db_u (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers res_u
+          expect ev_u
+            |> to.equal [PublishingFailure { op = ArticleDelete; outcome = WriteOutcomeUncertain }]
+          expect (List.length (Ref.get log_u.executes)) |> to.equal 1
+        )
+        ["", "commit_unknown", "08006", "57014"]
+
+      // Normal 204, 403, 404 -> 0 events.
+      let db_ok =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QArticleDeleteTarget { id = 100n; author_id = alice.id }])
+          (Ref.make [EOk])
+      let (res_ok, ev_ok) = run_http db_ok (fixed_clock 1700000000.0) key req
+      ignore (expect_status 204 res_ok)
+      expect ev_ok |> to.equal []
+
+      let bob_req = make_request Http.Method.DELETE url (auth_headers bob_token) None
+      let db_403 =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount bob, QArticleDeleteTarget { id = 100n; author_id = alice.id }])
+          (Ref.make [])
+      let (res_403, ev_403) = run_http db_403 (fixed_clock 1700000000.0) key bob_req
+      ignore (expect_status 403 res_403)
+      expect ev_403 |> to.equal []
+
+      let db_404 = scripted_db (make_db_log ()) (Ref.make [QAccount alice, QEmpty]) (Ref.make [])
+      let (res_404, ev_404) = run_http db_404 (fixed_clock 1700000000.0) key req
+      ignore (expect_status 404 res_404)
+      expect ev_404 |> to.equal []
+    )
+  }
+
+  test "DELETE /api/articles/:slug/comments/:id distinguishes BeforeMutationFailed, WriteRejected, and WriteOutcomeUncertain with zero events on 204/403/404" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let bob_token = issue_token key bob
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments/200"
+      let overflow_url = "http://127.0.0.1:8037/api/articles/hello-world/comments/9223372036854775808"
+      let req = make_request Http.Method.DELETE url (auth_headers token) None
+      let overflow_req = make_request Http.Method.DELETE overflow_url (auth_headers token) None
+      let found_comment = {
+        article_id = 100n
+        comment_id = Some 200n
+        comment_author_id = Some alice.id
+      }
+      let markers = ["raw-del-cmt-182", "comments_fk"]
+
+      // BeforeMutationFailed (valid comment id lookup).
+      let log_b1 = make_db_log ()
+      let db_b1 =
+        scripted_db
+          log_b1
+          (Ref.make [QAccount alice, QFail (db_err "08006" "raw-del-cmt-182" None)])
+          (Ref.make [])
+      let (res_b1, ev_b1) = run_http db_b1 (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_b1
+      expect ev_b1 |> to.equal [PublishingFailure { op = CommentDelete; outcome = BeforeMutationFailed }]
+      expect (List.length (Ref.get log_b1.executes)) |> to.equal 0
+
+      // BeforeMutationFailed (out-of-range comment id parent article key lookup).
+      let log_b2 = make_db_log ()
+      let db_b2 =
+        scripted_db
+          log_b2
+          (Ref.make [QAccount alice, QFail (db_err "57P01" "raw-del-cmt-182" None)])
+          (Ref.make [])
+      let (res_b2, ev_b2) = run_http db_b2 (fixed_clock 1700000000.0) key overflow_req
+      expect_generic_500 markers res_b2
+      expect ev_b2 |> to.equal [PublishingFailure { op = CommentDelete; outcome = BeforeMutationFailed }]
+      expect (List.length (Ref.get log_b2.executes)) |> to.equal 0
+
+      // WriteRejected.
+      let log_r = make_db_log ()
+      let db_r =
+        scripted_db
+          log_r
+          (Ref.make [QAccount alice, QScopedComment found_comment])
+          (Ref.make [EFail (db_err "23503" "raw-del-cmt-182" (Some "comments_fk"))])
+      let (res_r, ev_r) = run_http db_r (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_r
+      expect ev_r |> to.equal [PublishingFailure { op = CommentDelete; outcome = WriteRejected }]
+      expect (List.length (Ref.get log_r.executes)) |> to.equal 1
+
+      // WriteOutcomeUncertain (`""`, `commit_unknown`, `08006`, `57014`).
+      List.each
+        (fun code ->
+          let log_u = make_db_log ()
+          let db_u =
+            scripted_db
+              log_u
+              (Ref.make [QAccount alice, QScopedComment found_comment])
+              (Ref.make [EFail (db_err code "raw-del-cmt-182" None)])
+          let (res_u, ev_u) = run_http db_u (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers res_u
+          expect ev_u
+            |> to.equal [PublishingFailure { op = CommentDelete; outcome = WriteOutcomeUncertain }]
+          expect (List.length (Ref.get log_u.executes)) |> to.equal 1
+        )
+        ["", "commit_unknown", "08006", "57014"]
+
+      // Normal 204, 403, 404 (article missing & comment missing) -> 0 events.
+      let db_ok =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QScopedComment found_comment])
+          (Ref.make [EOk])
+      let (res_ok, ev_ok) = run_http db_ok (fixed_clock 1700000000.0) key req
+      ignore (expect_status 204 res_ok)
+      expect ev_ok |> to.equal []
+
+      let bob_req = make_request Http.Method.DELETE url (auth_headers bob_token) None
+      let db_403 =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount bob, QScopedComment found_comment])
+          (Ref.make [])
+      let (res_403, ev_403) = run_http db_403 (fixed_clock 1700000000.0) key bob_req
+      ignore (expect_status 403 res_403)
+      expect ev_403 |> to.equal []
+
+      let db_404_art = scripted_db (make_db_log ()) (Ref.make [QAccount alice, QEmpty]) (Ref.make [])
+      let (res_404_art, ev_404_art) = run_http db_404_art (fixed_clock 1700000000.0) key req
+      let resp_404_art = expect_status 404 res_404_art
+      expect (response_text resp_404_art) |> to.equal "{\"errors\":{\"article\":[\"not found\"]}}"
+      expect ev_404_art |> to.equal []
+
+      let db_404_cmt =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [
+            QAccount alice,
+            QScopedComment { article_id = 100n; comment_id = None; comment_author_id = None },
+          ])
+          (Ref.make [])
+      let (res_404_cmt, ev_404_cmt) = run_http db_404_cmt (fixed_clock 1700000000.0) key req
+      let resp_404_cmt = expect_status 404 res_404_cmt
+      expect (response_text resp_404_cmt) |> to.equal "{\"errors\":{\"comment\":[\"not found\"]}}"
+      expect ev_404_cmt |> to.equal []
+    )
+  }
+}

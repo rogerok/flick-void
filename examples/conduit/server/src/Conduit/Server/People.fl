@@ -1,11 +1,15 @@
 /// Users and follow-graph persistence queries.
 module Conduit.Server.People exposing (..)
 
-import Conduit.Server.Db as Db
+import Conduit.Server.Db as Db exposing (DbFailure(..), DbFailureKind(..))
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  AccountWriteOutcome(..),
+  Diagnostics,
+  FailureEvent(..),
+)
 import Conduit.Server.Schema exposing (Follows, Users)
 import Conduit.Server.Validate as Validate exposing (Change, NewPassword, Registration)
 import Database exposing (Database)
-import Effect
 import Sql exposing (DbError(..), Pg)
 
 type alias Account = Users
@@ -33,14 +37,27 @@ let classify_conflict (DbError err) =
   else
     None
 
+record_account_write_failure : DbFailureKind ->{Diagnostics} a
+let record_account_write_failure failure =
+  let outcome =
+    match failure with
+    | DbCommandError err -> Diagnostics.account_write_outcome err
+    | DbEncodeFailed -> AccountWriteOutcomeUncertain
+    | DbDecodeFailed -> AccountWriteOutcomeUncertain
+    | DbUnexpectedRowCount -> AccountWriteOutcomeUncertain
+  Diagnostics.record_and_die
+    (AccountWriteFailure outcome)
+    "unexpected database error during account write"
+
 capture_conflict :
-  (Unit ->{Async, Database; DbError} a) ->{Async, Database} Result AccountConflict a
+  (Unit ->{Async, Database; DbFailure} a) ->{Async, Database, Diagnostics} Result AccountConflict a
 let capture_conflict action =
   try Ok (action ()) with
-  | DbError e ->
-    match classify_conflict (DbError e) with
+  | DbFailure (DbCommandError e) ->
+    match classify_conflict e with
     | Some conflict -> Err conflict
-    | None -> Effect.die "unexpected database error during account write"
+    | None -> record_account_write_failure (DbCommandError e)
+  | DbFailure other -> record_account_write_failure other
 
 by_id : BigInt ->{Async, Database} Option Account
 let by_id id =
@@ -51,14 +68,18 @@ let by_id id =
   }
   Db.first q
 
+email_query : String -> Sql.Template Pg {} Account
+let email_query email = sql {
+  from u in Users
+  where u.email == $email
+  select u
+}
+
 by_email : String ->{Async, Database} Option Account
-let by_email email =
-  let q = sql {
-    from u in Users
-    where u.email == $email
-    select u
-  }
-  Db.first q
+let by_email email = Db.first (email_query email)
+
+by_email_checked : String ->{Async, Database; DbFailure} Option Account
+let by_email_checked email = Db.first_checked (email_query email)
 
 by_username : String ->{Async, Database} Option Account
 let by_username username =
@@ -154,7 +175,7 @@ let insert_query registration password_hash =
     }
   }
 
-insert : Registration -> String ->{Async, Database} Result AccountConflict Account
+insert : Registration -> String ->{Async, Database, Diagnostics} Result AccountConflict Account
 let insert registration password_hash =
   capture_conflict (fun () -> Db.insert_row_checked (insert_query registration password_hash))
 
@@ -163,7 +184,7 @@ let insert registration password_hash =
 save :
   (NewPassword ->{r} String) ->
   Account ->
-  Change ->{Async, Database | r}
+  Change ->{Async, Database, Diagnostics | r}
   Result AccountConflict Account
 let save hash_password current parsed_change =
   let fields = Validate.change_fields parsed_change

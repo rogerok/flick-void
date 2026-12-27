@@ -28,6 +28,13 @@ import Conduit.Route as Route
 import Conduit.Server.Accounts as Accounts
 import Conduit.Server.Articles as Articles
 import Conduit.Server.Comments as Comments
+import Conduit.Server.Db as Db exposing (DbFailure(..), TxAdapter)
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  Diagnostics,
+  FailureEvent(..),
+  PublishingFailureOutcome(..),
+  PublishingOp(..),
+)
 import Conduit.Server.People exposing (Account)
 import Conduit.Server.Present as Present
 import Conduit.Server.Session as Auth exposing (Authorized, InSession)
@@ -102,11 +109,30 @@ let now () = DateTime.format_iso (DateTime.now ())
 fail_count_overflow : String -> Articles.CountOverflow -> a
 let fail_count_overflow label err = Effect.die (Articles.count_overflow_message label err)
 
-shown : Articles.Row ->{Async, Database} Article
-let shown row =
-  match Present.checked_article row (Articles.tags_of row.id) with
+guard_publishing_read :
+  PublishingOp ->
+  PublishingFailureOutcome ->
+  (Unit ->{Async, Database | r; DbFailure} a) ->{Async, Database, Diagnostics | r}
+  a
+let guard_publishing_read op outcome read =
+  try read () with
+  | DbFailure _ ->
+    Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing read failed"
+
+present_article : Articles.Row -> List String -> Article
+let present_article row tags =
+  match Present.checked_article row tags with
   | Ok item -> item
   | Err err -> fail_count_overflow "favoritesCount" err
+
+shown : Articles.Row ->{Async, Database} Article
+let shown row = present_article row (Articles.tags_of row.id)
+
+shown_for_publishing :
+  PublishingOp -> PublishingFailureOutcome -> Articles.Row ->{Async, Database, Diagnostics} Article
+let shown_for_publishing op outcome row =
+  let tags = guard_publishing_read op outcome (fun () -> Articles.tags_of_checked row.id)
+  present_article row tags
 
 shown_preview : Articles.PreviewRow ->{Async, Database} ArticlePreview
 let shown_preview row =
@@ -126,16 +152,25 @@ let found_key slug =
   | Some key -> key
   | None -> not_found ArticleResource
 
-authorize_article : String ->{...Reading | r; Forbidden} Permit Articles.Row
+authorize_article : String ->{...Reading, Diagnostics | r; Forbidden} Permit Articles.Row
 let authorize_article slug =
   let actor = Auth.signed_account (Auth.signed_in ())
-  let access = Policy.authorize article_owner_policy actor (Articles.find (Auth.reader ()) slug)
+  let maybe_row =
+    guard_publishing_read ArticleEdit BeforeMutationFailed (fun () ->
+      Articles.find_checked (Auth.reader ()) slug
+    )
+  let access = Policy.authorize article_owner_policy actor maybe_row
   require_access ArticleResource access
 
-authorize_article_delete : String ->{...Reading | r; Forbidden} Permit Articles.DeleteTarget
+authorize_article_delete :
+  String ->{...Reading, Diagnostics | r; Forbidden} Permit Articles.DeleteTarget
 let authorize_article_delete slug =
   let actor = Auth.signed_account (Auth.signed_in ())
-  let access = Policy.authorize article_delete_policy actor (Articles.find_delete_target slug)
+  let maybe_target =
+    guard_publishing_read ArticleDelete BeforeMutationFailed (fun () ->
+      Articles.find_delete_target_checked slug
+    )
+  let access = Policy.authorize article_delete_policy actor maybe_target
   require_access ArticleResource access
 
 pg_bigint_min : BigInt
@@ -157,6 +192,16 @@ let find_scoped_comment slug raw_id =
   | Some id -> Comments.find_scoped_delete_target slug id
   | None ->
     match Articles.find_key slug with
+    | None -> ParentMissing
+    | Some _ -> ResourceMissing
+
+find_scoped_comment_checked :
+  String -> String ->{Async, Database; DbFailure} ScopedLookup Comments.DeleteTarget
+let find_scoped_comment_checked slug raw_id =
+  match parse_comment_id raw_id with
+  | Some id -> Comments.find_scoped_delete_target_checked slug id
+  | None ->
+    match Articles.find_key_checked slug with
     | None -> ParentMissing
     | Some _ -> ResourceMissing
 
@@ -197,18 +242,36 @@ let create_article request =
   | Some row -> { article = shown row }
   | None -> Effect.die "a new article is not there"
 
-update_article :
-  Request ArticlePath Unit UpdateArticleBody ->{Host.Clock, ...Reading | r; Forbidden, Unprocessable}
+reload_updated_article : String ->{...InSession, Diagnostics; NotFound} ArticleBody
+let reload_updated_article slug =
+  let reloaded =
+    guard_publishing_read ArticleEdit PostCommitReadFailed (fun () ->
+      Articles.find_checked (Auth.reader ()) slug
+    )
+  match reloaded with
+  | Some updated_row -> {
+    article = shown_for_publishing ArticleEdit PostCommitReadFailed updated_row
+  }
+  | None -> not_found ArticleResource
+
+update_article_with :
+  TxAdapter r ->
+  Request ArticlePath Unit UpdateArticleBody ->{Host.Clock, ...Reading, Diagnostics | r; Forbidden, Unprocessable}
   ArticleBody
-let update_article request =
+let update_article_with tx request =
   let permit = authorize_article (Route.Slug.value request.path.slug)
   let row = Policy.permitted permit
   let parsed_edit = Accounts.valid (Validate.edit request.payload.article)
-  match Articles.apply_edit permit parsed_edit (now ()) with
-  | Articles.Unchanged -> { article = shown row }
-  | Articles.Updated -> { article = shown (found row.slug) }
+  match Articles.apply_edit_with tx permit parsed_edit (now ()) with
+  | Articles.Unchanged -> { article = shown_for_publishing ArticleEdit BeforeMutationFailed row }
+  | Articles.Updated -> reload_updated_article row.slug
 
-delete_article : Request ArticlePath Unit Unit ->{...Reading | r; Forbidden} Unit
+update_article :
+  Request ArticlePath Unit UpdateArticleBody ->{Host.Clock, ...Reading, Diagnostics | r; Forbidden, Unprocessable}
+  ArticleBody
+let update_article request = update_article_with Db.pg_tx request
+
+delete_article : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r; Forbidden} Unit
 let delete_article request =
   Articles.delete (authorize_article_delete (Route.Slug.value request.path.slug))
 
@@ -248,13 +311,15 @@ let add_comment request =
   | Some comment -> { comment = Present.comment comment }
   | None -> Effect.die "a new comment is not there"
 
-delete_comment : Request CommentPath Unit Unit ->{...Reading | r; Forbidden} Unit
+delete_comment : Request CommentPath Unit Unit ->{...Reading, Diagnostics | r; Forbidden} Unit
 let delete_comment request =
   let actor = Auth.signed_account (Auth.signed_in ())
   let lookup =
-    find_scoped_comment
-      (Route.Slug.value request.path.slug)
-      (Route.CommentId.value request.path.comment_id)
+    guard_publishing_read CommentDelete BeforeMutationFailed (fun () ->
+      find_scoped_comment_checked
+        (Route.Slug.value request.path.slug)
+        (Route.CommentId.value request.path.comment_id)
+    )
   let access = Policy.authorize_scoped comment_owner_policy actor lookup
   Comments.delete (require_access CommentResource access)
 

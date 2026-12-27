@@ -1,21 +1,43 @@
 /// Database query execution helpers over Flick's typed PostgreSQL `Database` service.
 module Conduit.Server.Db exposing (
+  DbFailureKind(..),
+  DbFailure(..),
+  TxAdapter,
   unique_violation,
   rows,
   first,
   run,
   run_once,
   insert_id,
-  insert_id_checked,
+  rows_checked,
+  first_checked,
   insert_row_checked,
   run_checked,
   try_insert_id,
+  try_insert_id_in,
+  pg_tx,
   transaction,
 )
 
 import Database exposing (Database)
 import Effect
 import Sql exposing (DbError(..), DecodeError(..), EncodeError(..), Pg)
+
+/// Structured database failure kinds preserving `Sql.DbError` metadata without
+/// turning errors into premature defects before domain handlers can record diagnostics.
+type DbFailureKind = DbCommandError DbError | DbEncodeFailed | DbDecodeFailed | DbUnexpectedRowCount
+  deriving Eq, Show
+
+/// Error wrapper carrying `DbFailureKind` in Flick error rows.
+type error DbFailure = DbFailure DbFailureKind
+  deriving Eq, Show
+
+/// Transaction and nested-savepoint adapter used by checked multi-statement writes.
+type alias TxAdapter r = {
+  run_tx : (Unit ->{Async, Database | r; DbFailure} Unit) ->{Async, Database | r; DbFailure} Unit
+  run_savepoint : (Unit ->{Async, Database | r; DbFailure} Option BigInt) ->{Async, Database | r; DbFailure}
+    Option BigInt
+}
 
 unique_violation : String
 let unique_violation = "23505"
@@ -53,32 +75,62 @@ let insert_id query =
   | Some row -> row.id
   | None -> Effect.die "an insert returned no row"
 
-/// Executes a single-row `INSERT ... RETURNING` query while preserving `Sql.DbError`
-/// (SQLSTATE and constraint metadata) for domain-level classification and turning
-/// encode/decode mismatches or unexpected row counts into defects.
-insert_row_checked : Sql.Template Pg {} a ->{Async, Database; DbError} a
+/// Executes a typed query preserving structured `DbFailure` instead of dying immediately.
+rows_checked : Sql.Template Pg {} a ->{Async, Database; DbFailure} List a
+let rows_checked query =
+  try Database.query (Sql.bind query {}) with
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | EncodeError _ -> Fail.fail (DbFailure DbEncodeFailed)
+  | DecodeError _ -> Fail.fail (DbFailure DbDecodeFailed)
+
+/// Executes a typed query returning the first row while preserving `DbFailure`.
+first_checked : Sql.Template Pg {} a ->{Async, Database; DbFailure} Option a
+let first_checked query = List.head (rows_checked query)
+
+/// Executes a single-row `INSERT ... RETURNING` query preserving `DbFailure`
+/// (structured `Sql.DbError`, codec failures, or unexpected row counts).
+insert_row_checked : Sql.Template Pg {} a ->{Async, Database; DbFailure} a
 let insert_row_checked query =
-  let found =
-    try Database.query (Sql.bind query {}) with
-    | EncodeError e -> Effect.die "sql encode error: \{e.parameter}: \{e.message}"
-    | DecodeError e -> Effect.die "sql decode error: \{e.column}: \{e.message}"
-  match found with
+  match rows_checked query with
   | [row] -> row
-  | [] -> Effect.die "an insert returned no row"
-  | _ -> Effect.die "an insert returned multiple rows"
+  | _ -> Fail.fail (DbFailure DbUnexpectedRowCount)
 
-/// Executes an `INSERT ... RETURNING id` preserving `Sql.DbError` (SQLSTATE and
-/// constraint metadata) for domain-level classification while turning encode/decode
-/// mismatches into defects.
-insert_id_checked : Sql.Template Pg {} { id : BigInt } ->{Async, Database; DbError} BigInt
-let insert_id_checked query = (insert_row_checked query).id
-
-/// Executes a SQL command preserving `Sql.DbError` (SQLSTATE and constraint metadata)
-/// for domain-level classification while turning encode mismatches into defects.
-run_checked : Sql.Template Pg {} a ->{Async, Database; DbError} Unit
+/// Executes a SQL command preserving structured `DbFailure`.
+run_checked : Sql.Template Pg {} a ->{Async, Database; DbFailure} Unit
 let run_checked query =
   try ignore (Database.execute (Sql.bind query {})) with
-  | EncodeError e -> Effect.die "sql encode error: \{e.parameter}: \{e.message}"
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | EncodeError _ -> Fail.fail (DbFailure DbEncodeFailed)
+
+/// Executes `body` inside a PostgreSQL transaction (or nested savepoint) while
+/// folding commit/begin/rollback `Sql.DbError` (including `commit_unknown`) into
+/// `DbFailure`. Interrupts propagate untouched so cancellation rolls back cleanly.
+pg_transaction_checked :
+  (Unit ->{Async, Database | r; DbFailure} a) ->{Async, Database | r; DbFailure} a
+let pg_transaction_checked body =
+  try Database.transaction (task { body () }) with
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))
+
+/// Production PostgreSQL `TxAdapter` backed directly by `Database.transaction`.
+pg_tx : TxAdapter r
+let pg_tx = { run_tx = pg_transaction_checked; run_savepoint = pg_transaction_checked }
+
+/// Executes an `INSERT ... RETURNING id` inside a savepoint via `tx`, returning
+/// `None` only when PostgreSQL reports SQLSTATE `23505` on `constraint_name`.
+/// All other failures roll back the savepoint and propagate `DbFailure` to the caller.
+try_insert_id_in :
+  TxAdapter r ->
+  String ->
+  Sql.Template Pg {} { id : BigInt } ->{Async, Database | r; DbFailure}
+  Option BigInt
+let try_insert_id_in tx constraint_name query =
+  try tx.run_savepoint (fun () -> Some (insert_row_checked query).id) with
+  | DbFailure (DbCommandError (DbError e)) ->
+    if e.code == unique_violation && e.constraint == Some constraint_name then
+      None
+    else
+      Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | DbFailure other -> Fail.fail (DbFailure other)
 
 /// Executes an `INSERT ... RETURNING id` inside a savepoint (or standalone
 /// transaction), returning `None` only when PostgreSQL reports SQLSTATE `23505`
