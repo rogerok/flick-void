@@ -137,6 +137,66 @@ let double_submit_protection protection_scope origin_policy csrf_cfg =
   }
 
 /// Builds a `WriteProtection` enforcing Origin/`Sec-Fetch-Site` plus custom CSRF extractors.
+///
+/// When reusing `extract_header_token` with a configured header name inside a pure
+/// `(CsrfExtractors r e)^{}` record, pass the placeholder form
+/// `extract_header_token header_name _` rather than a bare partial application or an
+/// explicit lambda so capture qualifiers and `short-functions` checks pass on Go and JS
+/// (`rt` and `effect`).
+///
+/// Effectful lookup failures stay on the handler error row `e`, distinct from typed
+/// `SecurityRejection` denials rendered through `with_on_rejected`:
+///
+/// ```flick
+/// import Http.Middleware exposing (Handler)
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Http.ServerResponse exposing (ServerResponse)
+/// import Http.Status
+/// import Void.Security exposing (SecurityRejection(..))
+/// import Void.Security.Csrf as Csrf exposing (CsrfConfig, CsrfToken)
+/// import Void.Security.Middleware as SecurityMiddleware exposing (
+///   ProtectionScope(..),
+///   WriteProtection,
+/// )
+/// import Void.Security.Origin exposing (OriginPolicy)
+///
+/// render_denial : SecurityRejection -> ServerResponse
+/// let render_denial rejection =
+///   let body =
+///     match rejection with
+///     | CrossOrigin -> "Forbidden: cross-origin write request"
+///     | InvalidCsrfToken -> "Forbidden: invalid or missing CSRF token"
+///   Http.ServerResponse.text body {
+///     ...Http.ServerResponse.defaults
+///     status = Some (Http.Status.from_literal Http.Status.Forbidden)
+///   }
+///
+/// paired_cookie_writes : OriginPolicy -> CsrfConfig -> Handler r e -> Handler r e
+/// let paired_cookie_writes origin_policy csrf_cfg handler =
+///   let protection =
+///     SecurityMiddleware.double_submit_protection CookieBearingRequests origin_policy csrf_cfg
+///     |> SecurityMiddleware.with_on_rejected render_denial
+///   SecurityMiddleware.protect_writes protection handler
+///
+/// custom_lookup_writes :
+///   OriginPolicy ->
+///   CsrfConfig ->
+///   (ServerRequest ->{r; e} Option CsrfToken)^{} ->
+///   Handler r e ->
+///   Handler r e
+/// let custom_lookup_writes origin_policy csrf_cfg lookup_expected handler =
+///   let header_name = Csrf.config_header_name csrf_cfg
+///   let protection : WriteProtection r e =
+///     SecurityMiddleware.custom_csrf_protection
+///       CookieBearingRequests
+///       origin_policy
+///       {
+///         expected = lookup_expected
+///         submitted = SecurityMiddleware.extract_header_token header_name _
+///       }
+///     |> SecurityMiddleware.with_on_rejected render_denial
+///   SecurityMiddleware.protect_writes protection handler
+/// ```
 custom_csrf_protection :
   ProtectionScope^{} -> OriginPolicy -> (CsrfExtractors r e)^{} -> WriteProtection r e
 let custom_csrf_protection protection_scope origin_policy extractors =

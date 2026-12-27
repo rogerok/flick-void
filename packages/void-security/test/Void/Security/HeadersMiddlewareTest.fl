@@ -23,7 +23,12 @@ import Void.Security.HandledTestSupport exposing (
   describe_handled_result,
   run_handled,
 )
-import Void.Security.Headers as Headers
+import Void.Security.Headers as Headers exposing (
+  ContentTypeOptions(..),
+  CrossOriginOpenerPolicy(..),
+  FrameOptions(..),
+  ReferrerPolicySetting(..),
+)
 import Void.Security.HeadersMiddleware as HeadersMiddleware
 import Void.Security.Middleware as SecurityMiddleware exposing (ProtectionScope(..))
 import Void.Security.MiddlewareTestSupport exposing (
@@ -153,5 +158,131 @@ suite "Void.Security.HeadersMiddleware SEC05 security response headers and CORS 
         (Test.is_true
           "expected HandledAfterFailure 500 response, got \{describe_handled_result other}"
           false)
+  }
+
+  test "reuses prepared header pairs across repeated handled and direct responses without drift" {
+    match Headers.hsts_policy 31536000 true true with
+    | Err err -> Test.check (Test.is_true "expected valid HstsPolicy, got \{show err}" false)
+    | Ok hsts ->
+      let calls = Ref.make 0
+      let policy =
+        Headers.default_policy
+        |> Headers.with_opener_policy (Some SameOriginOpener)
+        |> Headers.with_hsts (Some hsts)
+      custom_route : Handler {State} {Http.ServerError.HttpServerError}
+      let custom_route req =
+        if Http.ServerRequest.url req == "/embed" then
+          Http.ServerResponse.text "embed" { ...Http.ServerResponse.defaults; status = Some 200 }
+          |> Http.ServerResponse.set_header "X-Frame-Options" "SAMEORIGIN"
+        else
+          ok_handler calls req
+      let app = custom_route |> HeadersMiddleware.security_headers policy
+      let ok_req = make_request Http.Method.GET [("host", "app.example")]
+      let embed_req =
+        Http.ClientRequest.get "http://app.example/embed"
+        |> Http.ClientRequest.set_header "host" "app.example"
+        |> Http.ServerRequest.from_client_request
+      match (run_handled app ok_req, run_handled app embed_req, run_handled app ok_req) with
+      | (HandledOk first_resp, HandledOk override_resp, HandledOk third_resp) ->
+        let h1 = Http.ServerResponse.headers first_resp
+        let h2 = Http.ServerResponse.headers override_resp
+        let h3 = Http.ServerResponse.headers third_resp
+        expect_baseline_headers h1
+        expect (Http.Headers.get "cross-origin-opener-policy" h1) |> to.equal (Some "same-origin")
+        expect (Http.Headers.get "strict-transport-security" h1)
+          |> to.equal (Some "max-age=31536000; includeSubDomains; preload")
+        expect (Http.Headers.get "x-frame-options" h2) |> to.equal (Some "SAMEORIGIN")
+        expect (Http.Headers.get "cross-origin-opener-policy" h2) |> to.equal (Some "same-origin")
+        expect (Http.Headers.get "strict-transport-security" h2)
+          |> to.equal (Some "max-age=31536000; includeSubDomains; preload")
+        expect_baseline_headers h3
+        expect (Http.Headers.get "strict-transport-security" h3)
+          |> to.equal (Some "max-age=31536000; includeSubDomains; preload")
+      | _ -> Test.check (Test.is_true "expected HandledOk across repeated responses" false)
+
+      let direct_resp = app ok_req
+      let dh = Http.ServerResponse.headers direct_resp
+      expect (Http.ServerResponse.status direct_resp) |> to.equal 200
+      expect_baseline_headers dh
+      expect (Http.Headers.get "cross-origin-opener-policy" dh) |> to.equal (Some "same-origin")
+      expect (Http.Headers.get "strict-transport-security" dh)
+        |> to.equal (Some "max-age=31536000; includeSubDomains; preload")
+      expect (Ref.get calls) |> to.equal 3
+  }
+
+  test "preserves disabled directives, CORS, and error rows across repeated 200 and 500 responses" {
+    let calls = Ref.make 0
+    let disabled_policy =
+      Headers.default_policy
+      |> Headers.with_content_type_options DisableContentTypeOptions
+      |> Headers.with_frame_options DisableFrameOptions
+      |> Headers.with_referrer_policy DisableReferrerPolicy
+    let ok_app =
+      ok_handler calls
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> HeadersMiddleware.security_headers disabled_policy
+    let req = make_request Http.Method.GET [("host", "app.example")]
+    match (run_handled ok_app req, run_handled ok_app req) with
+    | (HandledOk first_resp, HandledOk second_resp) ->
+      let h1 = Http.ServerResponse.headers first_resp
+      let h2 = Http.ServerResponse.headers second_resp
+      expect (Http.Headers.get "access-control-allow-origin" h1) |> to.equal (Some "*")
+      expect (Http.Headers.has "x-content-type-options" h1) |> to.equal false
+      expect (Http.Headers.has "x-frame-options" h1) |> to.equal false
+      expect (Http.Headers.has "referrer-policy" h1) |> to.equal false
+      expect (Http.Headers.has "x-frame-options" h2) |> to.equal false
+    | _ -> Test.check (Test.is_true "expected HandledOk for disabled policy" false)
+
+    failing : Handler {} {FailingHandlerError}
+    let failing _req = Fail.fail FailingHandlerError
+    let fail_app =
+      failing
+      |> Http.Middleware.cors Http.Middleware.cors_options
+      |> HeadersMiddleware.security_headers disabled_policy
+    match run_handled fail_app req with
+    | HandledAfterFailure err_resp ->
+      let eh = Http.ServerResponse.headers err_resp
+      expect (Http.ServerResponse.status err_resp) |> to.equal 500
+      expect (Http.Headers.get "access-control-allow-origin" eh) |> to.equal (Some "*")
+      expect (Http.Headers.has "x-content-type-options" eh) |> to.equal false
+      expect (Http.Headers.has "x-frame-options" eh) |> to.equal false
+      expect (Http.Headers.has "referrer-policy" eh) |> to.equal false
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledAfterFailure 500 for disabled policy, got \{describe_handled_result other}"
+          false)
+
+    expect (Ref.get calls) |> to.equal 2
+  }
+
+  test "isolates prepared header pairs per middleware wrapper without shared global caching" {
+    let calls_a = Ref.make 0
+    let calls_b = Ref.make 0
+    let policy_b =
+      Headers.default_policy
+      |> Headers.with_frame_options SameOriginFrame
+      |> Headers.with_opener_policy (Some SameOriginOpener)
+    let app_a = ok_handler calls_a |> HeadersMiddleware.security_headers Headers.default_policy
+    let app_b = ok_handler calls_b |> HeadersMiddleware.security_headers policy_b
+    let req = make_request Http.Method.GET [("host", "app.example")]
+    match (run_handled app_a req, run_handled app_b req, run_handled app_a req, run_handled app_b req) with
+    | (HandledOk a1, HandledOk b1, HandledOk a2, HandledOk b2) ->
+      let ha1 = Http.ServerResponse.headers a1
+      let hb1 = Http.ServerResponse.headers b1
+      let ha2 = Http.ServerResponse.headers a2
+      let hb2 = Http.ServerResponse.headers b2
+      expect (Http.Headers.get "x-frame-options" ha1) |> to.equal (Some "DENY")
+      expect (Http.Headers.has "cross-origin-opener-policy" ha1) |> to.equal false
+      expect (Http.Headers.get "x-frame-options" hb1) |> to.equal (Some "SAMEORIGIN")
+      expect (Http.Headers.get "cross-origin-opener-policy" hb1) |> to.equal (Some "same-origin")
+      expect (Http.Headers.get "x-frame-options" ha2) |> to.equal (Some "DENY")
+      expect (Http.Headers.has "cross-origin-opener-policy" ha2) |> to.equal false
+      expect (Http.Headers.get "x-frame-options" hb2) |> to.equal (Some "SAMEORIGIN")
+      expect (Http.Headers.get "cross-origin-opener-policy" hb2) |> to.equal (Some "same-origin")
+    | _ -> Test.check (Test.is_true "expected HandledOk across interleaved middleware wrappers" false)
+
+    expect (Ref.get calls_a) |> to.equal 2
+    expect (Ref.get calls_b) |> to.equal 2
   }
 }
