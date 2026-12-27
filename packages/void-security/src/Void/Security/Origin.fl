@@ -18,6 +18,7 @@ module Void.Security.Origin exposing (
   default_policy,
   strict_policy,
   with_trusted_origins,
+  with_parsed_trusted_origins,
   with_missing_origin_policy,
   with_expected_scheme,
   policy_trusted_origins,
@@ -25,6 +26,7 @@ module Void.Security.Origin exposing (
 )
 
 import Bytes
+import HashSet
 import Void.Security exposing (
   MethodSafety(..),
   RequestMethod,
@@ -298,18 +300,65 @@ let parse_origin raw =
           })
       | _ -> Err InvalidOrigin
 
-parse_trusted_loop : List String -> List TrustedOrigin -> Result OriginError (List TrustedOrigin)
-let rec parse_trusted_loop remaining acc =
+type ParsedOriginList = EmptyParsedOrigins | ConsParsedOrigin TrustedOrigin ParsedOriginList
+
+parsed_origins_to_list : ParsedOriginList -> List TrustedOrigin
+let parsed_origins_to_list acc =
+  List.reverse
+    (Seq.to_list
+      (Seq.unfold
+        (fun current ->
+          match current with
+          | EmptyParsedOrigins -> None
+          | ConsParsedOrigin head tail -> Some (head, tail)
+        )
+        acc))
+
+parse_trusted_loop :
+  List String ->
+  HashSet.HashSet w String ->
+  ParsedOriginList ->
+  Result OriginError (List TrustedOrigin)
+let rec parse_trusted_loop remaining seen acc =
   match remaining with
-  | [] -> Ok (List.dedupe (List.reverse acc))
+  | [] -> Ok (parsed_origins_to_list acc)
   | [raw, ...rest] ->
     match parse_origin raw with
     | Err err -> Err err
-    | Ok parsed -> parse_trusted_loop rest ([parsed] ++ acc)
+    | Ok parsed ->
+      let key = origin_text parsed
+      if HashSet.member key seen then
+        parse_trusted_loop rest seen acc
+      else
+        parse_trusted_loop rest (HashSet.insert key seen) (ConsParsedOrigin parsed acc)
 
-/// Parses a list of origin strings into deduplicated `TrustedOrigin` values.
+dedupe_trusted_loop :
+  List TrustedOrigin -> HashSet.HashSet w String -> ParsedOriginList -> List TrustedOrigin
+let rec dedupe_trusted_loop remaining seen acc =
+  match remaining with
+  | [] -> parsed_origins_to_list acc
+  | [origin, ...rest] ->
+    let key = origin_text origin
+    if HashSet.member key seen then
+      dedupe_trusted_loop rest seen acc
+    else
+      dedupe_trusted_loop rest (HashSet.insert key seen) (ConsParsedOrigin origin acc)
+
+dedupe_trusted_origins : List TrustedOrigin -> List TrustedOrigin
+let dedupe_trusted_origins origins =
+  match origins with
+  | [] -> []
+  | [only] -> [only]
+  | _ -> dedupe_trusted_loop origins HashSet.empty EmptyParsedOrigins
+
+/// Parses a list of origin strings into deduplicated `TrustedOrigin` values,
+/// preserving first-seen canonical order and failing fast on the first error.
 parse_trusted_origins : List String -> Result OriginError (List TrustedOrigin)
-let parse_trusted_origins raws = parse_trusted_loop raws []
+let parse_trusted_origins raws =
+  match raws with
+  | [] -> Ok []
+  | [only] -> Result.map List.singleton (parse_origin only)
+  | _ -> parse_trusted_loop raws HashSet.empty EmptyParsedOrigins
 
 /// Returns the canonical `scheme://host[:port]` string of a `TrustedOrigin`.
 origin_text : TrustedOrigin -> String
@@ -360,7 +409,27 @@ let strict_policy =
 /// Sets explicitly trusted origins on an `OriginPolicy` (deduplicated).
 with_trusted_origins : List TrustedOrigin -> OriginPolicy -> OriginPolicy
 let with_trusted_origins origins (OriginPolicy inner) =
-  OriginPolicy { ...inner; trusted_origins = List.dedupe origins }
+  OriginPolicy { ...inner; trusted_origins = dedupe_trusted_origins origins }
+
+/// Parses and sets explicitly trusted origins on an `OriginPolicy` in a single
+/// deduplication pass, preserving first-seen canonical order, failing fast on
+/// the first `OriginError`, and leaving `missing_origin` and `expected_scheme`
+/// unchanged.
+///
+/// ```flick
+/// import Void.Security.Origin as Origin
+///
+/// configured : Result Origin.OriginError Origin.OriginPolicy
+/// let configured =
+///   Origin.strict_policy
+///   |> Origin.with_parsed_trusted_origins
+///     ["https://partner.example", "HTTPS://PARTNER.EXAMPLE:443", "http://localhost:3000"]
+/// ```
+with_parsed_trusted_origins : List String -> OriginPolicy -> Result OriginError OriginPolicy
+let with_parsed_trusted_origins raws (OriginPolicy inner) =
+  match parse_trusted_origins raws with
+  | Err err -> Err err
+  | Ok trusted -> Ok (OriginPolicy { ...inner; trusted_origins = trusted })
 
 /// Sets how an `OriginPolicy` handles unsafe requests with neither `Sec-Fetch-Site` nor `Origin`.
 with_missing_origin_policy : MissingOriginPolicy -> OriginPolicy -> OriginPolicy

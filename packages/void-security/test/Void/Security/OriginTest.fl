@@ -143,15 +143,150 @@ suite "Void.Security.Origin parsing and canonicalization" {
 
   test "with_trusted_origins deduplicates repeated parsed entries and replaces with empty list" {
     match
-      (Origin.parse_origin "https://desk.example", Origin.parse_origin "HTTPS://DESK.EXAMPLE:443")
+      (
+        Origin.parse_origin "https://beta.example",
+        Origin.parse_origin "https://desk.example",
+        Origin.parse_origin "HTTPS://DESK.EXAMPLE:443",
+        Origin.parse_origin "https://beta.example:443",
+      )
     with
-    | (Ok first, Ok second) ->
-      let configured = Origin.default_policy |> Origin.with_trusted_origins [first, second]
+    | (Ok beta, Ok first, Ok second, Ok beta_dup) ->
+      let configured =
+        Origin.default_policy |> Origin.with_trusted_origins [beta, first, second, beta_dup]
       expect (List.map Origin.origin_text (Origin.policy_trusted_origins configured))
+        |> to.equal ["https://beta.example", "https://desk.example"]
+      let single = configured |> Origin.with_trusted_origins [first]
+      expect (List.map Origin.origin_text (Origin.policy_trusted_origins single))
         |> to.equal ["https://desk.example"]
       let cleared = configured |> Origin.with_trusted_origins []
       expect (Origin.policy_trusted_origins cleared) |> to.equal []
     | _ -> Test.check (Test.is_true "expected valid desk origins to parse" false)
+  }
+
+  test "with_parsed_trusted_origins handles empty, single, distinct, and repeated origins in first-seen order" {
+    expect (Origin.default_policy |> Origin.with_parsed_trusted_origins [])
+      |> to.equal (Ok Origin.default_policy)
+
+    match
+      Origin.default_policy
+      |> Origin.with_parsed_trusted_origins [" HTTPS://Solo.Example:443 "]
+    with
+    | Err err -> Test.check (Test.is_true "expected single origin, got \{show err}" false)
+    | Ok single_policy ->
+      expect (List.map Origin.origin_text (Origin.policy_trusted_origins single_policy))
+        |> to.equal ["https://solo.example"]
+
+    let repeated_inputs = [
+      "https://beta.example",
+      "  HTTPS://ALPHA.EXAMPLE:443  ",
+      "https://beta.example:443",
+      "http://gamma.example:80",
+      "http://alpha.example",
+      "HTTP://GAMMA.EXAMPLE",
+      "https://[::1]:8443",
+      "HTTPS://[::1]:8443",
+      "https://alpha.example:8443",
+    ]
+    let expected_canonicals = [
+      "https://beta.example",
+      "https://alpha.example",
+      "http://gamma.example",
+      "http://alpha.example",
+      "https://[::1]:8443",
+      "https://alpha.example:8443",
+    ]
+    match
+      (
+        Origin.default_policy |> Origin.with_parsed_trusted_origins repeated_inputs,
+        Origin.parse_trusted_origins repeated_inputs,
+      )
+    with
+    | (Ok direct_policy, Ok parsed_list) ->
+      expect (List.map Origin.origin_text (Origin.policy_trusted_origins direct_policy))
+        |> to.equal expected_canonicals
+      expect (List.map Origin.origin_text parsed_list) |> to.equal expected_canonicals
+      expect direct_policy
+        |> to.equal (Origin.default_policy |> Origin.with_trusted_origins parsed_list)
+    | _ -> Test.check (Test.is_true "expected repeated origins to parse cleanly" false)
+
+    let batch_inputs = List.initialize 32 (fun i -> "https://app-\{show i}.example")
+    match
+      (
+        Origin.default_policy |> Origin.with_parsed_trusted_origins batch_inputs,
+        Origin.parse_trusted_origins batch_inputs,
+      )
+    with
+    | (Ok direct_batch, Ok parsed_batch) ->
+      expect (List.map Origin.origin_text (Origin.policy_trusted_origins direct_batch))
+        |> to.equal batch_inputs
+      expect direct_batch
+        |> to.equal (Origin.default_policy |> Origin.with_trusted_origins parsed_batch)
+      let first_req =
+        origin_input Post (Some "cross-site") (Some "https://app-0.example") (Some "api.example")
+      let last_req =
+        origin_input Post (Some "cross-site") (Some "https://app-31.example") (Some "api.example")
+      let unknown_req =
+        origin_input Post (Some "cross-site") (Some "https://app-32.example") (Some "api.example")
+      expect (Origin.evaluate_origin direct_batch first_req) |> to.equal Allowed
+      expect (Origin.evaluate_origin direct_batch last_req) |> to.equal Allowed
+      expect (Origin.evaluate_origin direct_batch unknown_req) |> to.equal (Rejected CrossOrigin)
+    | _ -> Test.check (Test.is_true "expected 32 distinct origins to parse cleanly" false)
+  }
+
+  test "with_parsed_trusted_origins replaces prior origins and preserves missing_origin and expected_scheme" {
+    let base_policy = Origin.strict_policy |> Origin.with_expected_scheme (Some Https)
+    match base_policy |> Origin.with_parsed_trusted_origins ["https://old.example"] with
+    | Err err -> Test.check (Test.is_true "expected initial policy, got \{show err}" false)
+    | Ok initial ->
+      match initial |> Origin.with_parsed_trusted_origins ["https://new.example"] with
+      | Err err -> Test.check (Test.is_true "expected replaced policy, got \{show err}" false)
+      | Ok replaced ->
+        expect (List.map Origin.origin_text (Origin.policy_trusted_origins replaced))
+          |> to.equal ["https://new.example"]
+        let old_req =
+          origin_input Post (Some "cross-site") (Some "https://old.example") (Some "api.example")
+        let new_req =
+          origin_input Post (Some "cross-site") (Some "https://new.example") (Some "api.example")
+        let headerless_req = origin_input Post None None (Some "api.example")
+        let downgrade_req = origin_input Post None (Some "http://api.example") (Some "api.example")
+        let https_match_req =
+          origin_input Post None (Some "https://api.example") (Some "api.example")
+        expect (Origin.evaluate_origin replaced old_req) |> to.equal (Rejected CrossOrigin)
+        expect (Origin.evaluate_origin replaced new_req) |> to.equal Allowed
+        expect (Origin.evaluate_origin replaced headerless_req) |> to.equal (Rejected CrossOrigin)
+        expect (Origin.evaluate_origin replaced downgrade_req) |> to.equal (Rejected CrossOrigin)
+        expect (Origin.evaluate_origin replaced https_match_req) |> to.equal Allowed
+
+        match replaced |> Origin.with_parsed_trusted_origins [] with
+        | Err err -> Test.check (Test.is_true "expected cleared policy, got \{show err}" false)
+        | Ok cleared ->
+          expect cleared |> to.equal base_policy
+          expect (Origin.evaluate_origin cleared new_req) |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "with_parsed_trusted_origins and parse_trusted_origins fail fast on the first OriginError" {
+    match Origin.default_policy |> Origin.with_parsed_trusted_origins ["https://keep.example"] with
+    | Err err -> Test.check (Test.is_true "expected base policy, got \{show err}" false)
+    | Ok configured ->
+      expect (Origin.parse_trusted_origins [""]) |> to.equal (Err EmptyOrigin)
+      expect (Origin.parse_trusted_origins ["not-an-origin"]) |> to.equal (Err InvalidOrigin)
+      expect (configured |> Origin.with_parsed_trusted_origins [""]) |> to.equal (Err EmptyOrigin)
+      expect (configured |> Origin.with_parsed_trusted_origins ["not-an-origin"])
+        |> to.equal (Err InvalidOrigin)
+      expect (configured |> Origin.with_parsed_trusted_origins ["https://ok.example", "not-an-origin", ""])
+        |> to.equal (Err InvalidOrigin)
+      expect (configured |> Origin.with_parsed_trusted_origins ["https://ok.example", "   ", "not-an-origin"])
+        |> to.equal (Err EmptyOrigin)
+      expect (Origin.parse_trusted_origins ["", "not-an-origin"]) |> to.equal (Err EmptyOrigin)
+      expect (Origin.parse_trusted_origins ["ftp://bad.example", "   "])
+        |> to.equal (Err InvalidOrigin)
+      expect
+        (configured
+          |> Origin.with_parsed_trusted_origins
+            ["https://ok.example", "HTTPS://OK.EXAMPLE:443", "https://ok.example/path", ""])
+        |> to.equal (Err InvalidOrigin)
+      expect (List.map Origin.origin_text (Origin.policy_trusted_origins configured))
+        |> to.equal ["https://keep.example"]
   }
 }
 
