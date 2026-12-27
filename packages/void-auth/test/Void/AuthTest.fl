@@ -16,6 +16,9 @@ type Method = TokenHeader | ApiKeyHeader | SessionCookie
 type Reason = BadToken | ExpiredToken | BadApiKey
   deriving Eq, Show
 
+type SyntheticInput = AcceptInput | RejectInput
+  deriving Eq, Show
+
 type alias Account = { id : Int; name : String }
 
 type alias FakeRequest = {
@@ -56,10 +59,47 @@ cookie_method : FakeRequest -> Attempt Method Account Reason
 let cookie_method =
   Auth.with_method SessionCookie .cookie (if _ == "good-cookie" then Ok bob else Err BadToken)
 
-counted_api_key : Ref Int -> FakeRequest ->{State} Attempt Method Account Reason
-let counted_api_key calls req =
-  Ref.update calls (+ 1)
-  api_key_method req
+traced_method :
+  Ref (List label) ->
+  label ->
+  (input -> Attempt Method Account Reason) ->
+  input ->{State}
+  Attempt Method Account Reason
+let traced_method trace label inner req =
+  Ref.update trace (++ [label])
+  inner req
+
+expect_required_ok :
+  Method ->
+  Account ->
+  Result (AuthError Reason) (Auth.Identity Method Account) ->{; Test.AssertionFailed}
+  Unit
+let expect_required_ok expected_method expected_subject outcome =
+  match outcome with
+  | Ok identity ->
+    expect (Auth.method identity) |> to.equal expected_method
+    expect (Auth.subject identity) |> to.equal expected_subject
+  | Err err -> Test.check (Test.is_true "expected Ok identity, got Err \{show err}" false)
+
+expect_optional_ok :
+  Method -> Account -> Result Reason (Viewer Method Account) ->{; Test.AssertionFailed} Unit
+let expect_optional_ok expected_method expected_subject outcome =
+  match outcome with
+  | Ok (Authenticated identity) ->
+    expect (Auth.method identity) |> to.equal expected_method
+    expect (Auth.subject identity) |> to.equal expected_subject
+  | Ok Guest -> Test.check (Test.is_true "expected Authenticated viewer, got Guest" false)
+  | Err err -> Test.check (Test.is_true "expected Ok Authenticated, got Err \{show err}" false)
+
+traced_synthetic_method :
+  Ref (List SyntheticInput) -> Option SyntheticInput ->{State} Attempt Method Account Reason
+let traced_synthetic_method trace =
+  Auth.with_method SessionCookie identity (fun raw ->
+    Ref.update trace (++ [raw])
+    match raw with
+    | AcceptInput -> Ok alice
+    | RejectInput -> Err BadApiKey
+  )
 
 no_methods : List (FakeRequest -> Attempt Method Account Reason)
 let no_methods = []
@@ -67,52 +107,151 @@ let no_methods = []
 suite "Void.Auth A01-A04 multi-method resolution and Viewer" {
   test "A01: falls through on Absent and authenticates via second method carrying its tag" {
     let req : FakeRequest = { token = None; api_key = Some "good-key"; cookie = None }
-    match Auth.resolve_required [token_method, api_key_method] req with
-    | Ok identity ->
-      expect (Auth.method identity) |> to.equal ApiKeyHeader
-      expect (Auth.subject identity) |> to.equal bob
-    | Err err -> Test.check (Test.is_true "expected Ok identity, got Err \{show err}" false)
-
-    match Auth.resolve_optional [token_method, api_key_method] req with
-    | Ok (Authenticated identity) ->
-      expect (Auth.method identity) |> to.equal ApiKeyHeader
-      expect (Auth.subject identity) |> to.equal bob
-    | Ok Guest -> Test.check (Test.is_true "expected Authenticated viewer, got Guest" false)
-    | Err err -> Test.check (Test.is_true "expected Ok Authenticated, got Err \{show err}" false)
+    expect_required_ok ApiKeyHeader bob (Auth.resolve_required [token_method, api_key_method] req)
+    expect_optional_ok ApiKeyHeader bob (Auth.resolve_optional [token_method, api_key_method] req)
   }
 
-  test "A01: stops at first Accepted method and never evaluates later methods" {
-    let calls = Ref.make 0
-    let req : FakeRequest = { token = Some "good-token"; api_key = Some "good-key"; cookie = None }
-    match Auth.resolve_required [token_method, counted_api_key calls] req with
-    | Ok identity ->
-      expect (Auth.method identity) |> to.equal TokenHeader
-      expect (Auth.subject identity) |> to.equal alice
-      expect (Ref.get calls) |> to.equal 0
-    | Err err -> Test.check (Test.is_true "expected Ok identity, got Err \{show err}" false)
+  test "A01: stops at first Accepted method and preserves its identity in both resolvers" {
+    let first_req : FakeRequest = {
+      token = Some "good-token"
+      api_key = Some "good-key"
+      cookie = None
+    }
+    let req_first_trace = Ref.make []
+    let req_first_methods = [
+      traced_method req_first_trace 1 token_method,
+      traced_method req_first_trace 2 api_key_method,
+    ]
+    expect_required_ok TokenHeader alice (Auth.resolve_required req_first_methods first_req)
+    expect (Ref.get req_first_trace) |> to.equal [1]
+
+    let opt_first_trace = Ref.make []
+    let opt_first_methods = [
+      traced_method opt_first_trace 1 token_method,
+      traced_method opt_first_trace 2 api_key_method,
+    ]
+    expect_optional_ok TokenHeader alice (Auth.resolve_optional opt_first_methods first_req)
+    expect (Ref.get opt_first_trace) |> to.equal [1]
   }
 
-  test "A02: fails fast on Rejected and never falls back to a later valid method or Guest" {
-    let calls = Ref.make 0
+  test "A01: stops at middle Accepted method after Absent and preserves its identity in both resolvers" {
+    let mid_req : FakeRequest = {
+      token = None
+      api_key = Some "alice-key"
+      cookie = Some "good-cookie"
+    }
+    let req_mid_trace = Ref.make []
+    let req_mid_methods = [
+      traced_method req_mid_trace 1 token_method,
+      traced_method req_mid_trace 2 alice_api_key_method,
+      traced_method req_mid_trace 3 cookie_method,
+    ]
+    expect_required_ok ApiKeyHeader alice (Auth.resolve_required req_mid_methods mid_req)
+    expect (Ref.get req_mid_trace) |> to.equal [1, 2]
+
+    let opt_mid_trace = Ref.make []
+    let opt_mid_methods = [
+      traced_method opt_mid_trace 1 token_method,
+      traced_method opt_mid_trace 2 alice_api_key_method,
+      traced_method opt_mid_trace 3 cookie_method,
+    ]
+    expect_optional_ok ApiKeyHeader alice (Auth.resolve_optional opt_mid_methods mid_req)
+    expect (Ref.get opt_mid_trace) |> to.equal [1, 2]
+  }
+
+  test "A02: fails fast on first Rejected method without calling later methods in either resolver" {
     let req : FakeRequest = {
       token = Some "expired-token"
       api_key = Some "good-key"
       cookie = Some "good-cookie"
     }
-    expect (Auth.resolve_required [token_method, counted_api_key calls, cookie_method] req)
+    let req_trace = Ref.make []
+    let req_methods = [
+      traced_method req_trace 1 token_method,
+      traced_method req_trace 2 api_key_method,
+      traced_method req_trace 3 cookie_method,
+    ]
+    expect (Auth.resolve_required req_methods req)
       |> to.equal (Err (RejectedCredentials ExpiredToken))
-    expect (Auth.resolve_optional [token_method, counted_api_key calls, cookie_method] req)
-      |> to.equal (Err ExpiredToken)
-    expect (Ref.get calls) |> to.equal 0
+    expect (Ref.get req_trace) |> to.equal [1]
+
+    let opt_trace = Ref.make []
+    let opt_methods = [
+      traced_method opt_trace 1 token_method,
+      traced_method opt_trace 2 api_key_method,
+      traced_method opt_trace 3 cookie_method,
+    ]
+    expect (Auth.resolve_optional opt_methods req) |> to.equal (Err ExpiredToken)
+    expect (Ref.get opt_trace) |> to.equal [1]
   }
 
-  test "A03: all methods Absent yields Guest for optional and MissingCredentials for required" {
+  test "A02: fails fast on middle Rejected method after Absent without calling later methods" {
+    let req : FakeRequest = {
+      token = None
+      api_key = Some "bad-key"
+      cookie = Some "good-cookie"
+    }
+    let req_trace = Ref.make []
+    let req_methods = [
+      traced_method req_trace 1 token_method,
+      traced_method req_trace 2 api_key_method,
+      traced_method req_trace 3 cookie_method,
+    ]
+    expect (Auth.resolve_required req_methods req)
+      |> to.equal (Err (RejectedCredentials BadApiKey))
+    expect (Ref.get req_trace) |> to.equal [1, 2]
+
+    let opt_trace = Ref.make []
+    let opt_methods = [
+      traced_method opt_trace 1 token_method,
+      traced_method opt_trace 2 api_key_method,
+      traced_method opt_trace 3 cookie_method,
+    ]
+    expect (Auth.resolve_optional opt_methods req) |> to.equal (Err BadApiKey)
+    expect (Ref.get opt_trace) |> to.equal [1, 2]
+  }
+
+  test "A03: all methods Absent evaluates methods once in order and yields Guest or MissingCredentials" {
     let req : FakeRequest = { token = None; api_key = None; cookie = None }
     expect (Auth.resolve_optional [token_method, api_key_method] req) |> to.equal (Ok Guest)
     expect (Auth.resolve_required [token_method, api_key_method] req)
       |> to.equal (Err MissingCredentials)
     expect (Auth.resolve_optional no_methods req) |> to.equal (Ok Guest)
     expect (Auth.resolve_required no_methods req) |> to.equal (Err MissingCredentials)
+
+    let opt_trace = Ref.make []
+    let opt_methods = [
+      traced_method opt_trace TokenHeader token_method,
+      traced_method opt_trace ApiKeyHeader api_key_method,
+      traced_method opt_trace SessionCookie cookie_method,
+    ]
+    expect (Auth.resolve_optional opt_methods req) |> to.equal (Ok Guest)
+    expect (Ref.get opt_trace) |> to.equal [TokenHeader, ApiKeyHeader, SessionCookie]
+
+    let req_trace = Ref.make []
+    let req_methods = [
+      traced_method req_trace TokenHeader token_method,
+      traced_method req_trace ApiKeyHeader api_key_method,
+      traced_method req_trace SessionCookie cookie_method,
+    ]
+    expect (Auth.resolve_required req_methods req) |> to.equal (Err MissingCredentials)
+    expect (Ref.get req_trace) |> to.equal [TokenHeader, ApiKeyHeader, SessionCookie]
+  }
+
+  test "with_method skips verifier on None and invokes verifier once on Some for accept and reject" {
+    let none_trace = Ref.make []
+    expect (traced_synthetic_method none_trace None) |> to.equal Absent
+    expect (Ref.get none_trace) |> to.equal []
+
+    let accept_trace = Ref.make []
+    expect (traced_synthetic_method accept_trace (Some AcceptInput))
+      |> to.equal (Accepted SessionCookie alice)
+    expect (Ref.get accept_trace) |> to.equal [AcceptInput]
+
+    let reject_trace = Ref.make []
+    expect (traced_synthetic_method reject_trace (Some RejectInput))
+      |> to.equal (Rejected BadApiKey)
+    expect (Ref.get reject_trace) |> to.equal [RejectInput]
   }
 
   test "A04: Viewer helpers and require extract identity or return Unauthenticated" {
