@@ -184,6 +184,53 @@ suite "Conduit.Api query, header, and problem JSON fixtures" {
     expect_err_with "path = \"offset\"" (decode Input.page "{\"offset\":true}")
   }
 
+  test "query_offset preserves negative normalization, fractional truncation, and 32-bit Int max while rejecting >= 2147483648 (#189)" {
+    List.each
+      (fun (raw, expected) ->
+        let wire = "{\"offset\":\"\{raw}\"}"
+        let expected_list : ListQuery = { offset = Some expected }
+        let expected_page : Page = { offset = Some expected }
+        expect (decode Input.list_query wire) |> to.equal (Ok expected_list)
+        expect (decode Input.page wire) |> to.equal (Ok expected_page)
+      )
+      [
+        ("0", 0.0),
+        ("-5", -5.0),
+        ("-100", -100.0),
+        ("-1e20", -1e20),
+        ("1.9", 1.9),
+        ("2147483647", 2147483647.0),
+        ("2147483647.9", 2147483647.9),
+      ]
+
+    List.each
+      (fun raw ->
+        let wire = "{\"offset\":\"\{raw}\"}"
+        let list_res = decode Input.list_query wire
+        let page_res = decode Input.page wire
+        expect_err_with "path = \"offset\"" list_res
+        expect_err_with "2147483647" list_res
+        expect_err_with "path = \"offset\"" page_res
+        expect_err_with "2147483647" page_res
+      )
+      ["2147483648", "4294967296", "1e20", "2147483647.9999999999999999"]
+
+    // Non-finite and malformed offsets still fail on the offset field.
+    List.each
+      (fun raw ->
+        let wire = "{\"offset\":\"\{raw}\"}"
+        expect_err_with "path = \"offset\"" (decode Input.list_query wire)
+        expect_err_with "path = \"offset\"" (decode Input.page wire)
+      )
+      ["", "NaN", "Infinity", "-Infinity", " 0 "]
+
+    // `limit` continues to use `query_number` unchanged (clamped to [1, 100] by Slug.page).
+    let huge_limit_list : ListQuery = { limit = Some 4294967296.0 }
+    let huge_limit_page : Page = { limit = Some 1e20 }
+    expect (decode Input.list_query "{\"limit\":\"4294967296\"}") |> to.equal (Ok huge_limit_list)
+    expect (decode Input.page "{\"limit\":\"1e20\"}") |> to.equal (Ok huge_limit_page)
+  }
+
   test "derived Codec.json rejects missing keys on ? records and rejects string for Float" {
     expect_err_with "a missing key" (decode (Codec.json NewUser.schema) "{}")
     let valid_page : Page = { limit = Some 5; offset = None }

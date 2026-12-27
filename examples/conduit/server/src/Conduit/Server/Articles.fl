@@ -9,8 +9,13 @@ module Conduit.Server.Articles exposing (
   delete_target_id,
   delete_target_author_id,
   EditOutcome(..),
+  CountOverflow(..),
+  max_wire_count,
+  checked_count,
+  count_overflow_message,
   everything,
   is_complete_first_page,
+  checked_page,
   page,
   find,
   find_key,
@@ -267,24 +272,63 @@ let total f = sql {
   select { n = count_all }
 }
 
+/// Explicit failure reason when narrowing a PostgreSQL `bigint` count aggregate
+/// into the RealWorld 32-bit `Int` wire contract `[0, 2147483647]` (`#190`).
+type CountOverflow = NegativeCount | CountExceedsIntMax
+  deriving Eq, Show
+
+/// Maximum count representable in the RealWorld 32-bit `Int` wire contract (`[0, 2147483647]`).
+max_wire_count : BigInt
+let max_wire_count = 2147483647n
+
+/// Checks that a PostgreSQL `bigint` aggregate falls within `[0, 2147483647]`
+/// before narrowing to signed 32-bit `Int` (`#190`). Never silently clamps or wraps.
+checked_count : BigInt -> Result CountOverflow Int
+let checked_count n =
+  if n < 0n then
+    Err NegativeCount
+  else if n > max_wire_count then
+    Err CountExceedsIntMax
+  else
+    Ok (Int.truncate (BigInt.to_number n))
+
+count_overflow_message : String -> CountOverflow -> String
+let count_overflow_message label = fun
+  | NegativeCount -> "\{label} cannot be negative"
+  | CountExceedsIntMax -> "\{label} exceeds signed 32-bit Int max (2147483647)"
+
 /// Returns true when a normalized first page returned strictly fewer rows than `limit`,
 /// meaning those rows are already the complete result set (`#193`).
 is_complete_first_page : { limit : Int; offset : Int } -> Int -> Bool
 let is_complete_first_page at row_count = at.offset == 0 && at.limit > 0 && row_count < at.limit
 
+/// Loads one article preview page and narrows `articlesCount` only when the
+/// aggregate total fits within `[0, 2147483647]` (`#190`, `#193`).
+checked_page :
+  Option BigInt ->
+  Filter ->
+  { limit : Int; offset : Int } ->{Async, Database}
+  Result CountOverflow (List PreviewRow, Int)
+let checked_page reader f at =
+  let found = Db.rows (preview_rows reader f at.limit at.offset)
+  let count = List.length found
+  if is_complete_first_page at count then
+    Ok (found, count)
+  else
+    let n = Option.map .n (Db.first (total f)) |> Option.with_default 0n
+    Result.map (found, _) (checked_count n)
+
+/// Loads one article preview page and dies explicitly if `articlesCount` falls
+/// outside `[0, 2147483647]` instead of returning a wrapped or clamped count (`#190`).
 page :
   Option BigInt ->
   Filter ->
   { limit : Int; offset : Int } ->{Async, Database}
   (List PreviewRow, Int)
 let page reader f at =
-  let found = Db.rows (preview_rows reader f at.limit at.offset)
-  let count = List.length found
-  if is_complete_first_page at count then
-    (found, count)
-  else
-    let n = Option.map .n (Db.first (total f)) |> Option.with_default 0n
-    (found, Int.truncate (BigInt.to_number n))
+  match checked_page reader f at with
+  | Ok result -> result
+  | Err err -> Effect.die (count_overflow_message "articlesCount" err)
 
 find : Option BigInt -> String ->{Async, Database} Option Row
 let find reader slug =
