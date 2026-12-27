@@ -25,6 +25,24 @@ CONFIG = "db98af6de77a8aa9fb33c5fd571537cb9eb5397f892bb5e89f2ff1ac36d79bd4"
 SOURCE_REF = "5636ace73346d6e2acae88add65f292d6a35cd0e"
 ENGINE = "0.3.0+6a735b2ed0cfcc4d6301bc4186d8f05992abfb16"
 GAPS = {"unknown", "omitted", "failed", "timeout", "truncated", "partial"}
+# Bounds stalled isolated offline fake-review subprocesses; not live model latency.
+FAKE_REVIEW_TIMEOUT_SECONDS = 60
+REQUIRED_CASE_KEYS = (
+    "id",
+    "rule",
+    "issue",
+    "split",
+    "path",
+    "context",
+    "failure",
+    "expected",
+    "equivalent",
+    "rationale",
+    "severity",
+    "old",
+    "fault",
+    "control",
+)
 
 
 def require(condition, reason):
@@ -33,23 +51,30 @@ def require(condition, reason):
 
 
 def load_cases():
-    cases = tomllib.loads(PAIRS.read_text(encoding="utf-8"))["pair"]
-    require(len({c["id"] for c in cases}) == len(cases), "duplicate case id")
+    cases = tomllib.loads(PAIRS.read_text(encoding="utf-8")).get("pair")
+    require(isinstance(cases, list) and cases, "missing pair list")
+    seen_ids = set()
     for case in cases:
-        for key in (
-            "issue",
-            "context",
-            "failure",
-            "expected",
-            "equivalent",
-            "rationale",
-            "severity",
-        ):
-            require(case[key], f"missing {key}")
+        require(isinstance(case, dict), "invalid case entry")
+        for key in REQUIRED_CASE_KEYS:
+            value = case.get(key)
+            if key == "issue":
+                require(type(value) is int and value > 0, "missing issue")
+            else:
+                require(isinstance(value, str) and value, f"missing {key}")
+        if "also_old" in case or "also_new" in case:
+            require(
+                isinstance(case.get("also_old"), str) and case["also_old"],
+                "missing also_old",
+            )
+            require(isinstance(case.get("also_new"), str), "missing also_new")
+        require(case["id"] not in seen_ids, "duplicate case id")
+        seen_ids.add(case["id"])
         require(case["split"] in ("holdout", "development"), "unknown partition")
         path = Path(case["path"])
         require(
-            path.parts[0] in ("packages", "examples")
+            bool(path.parts)
+            and path.parts[0] in ("packages", "examples")
             and ".." not in path.parts
             and path.suffix == ".fl",
             "invalid review path",
@@ -58,9 +83,17 @@ def load_cases():
 
 
 def change(case, source, variant):
+    require(variant in ("fault", "control"), "unknown variant")
+    for key in ("path", "old", "fault", "control"):
+        require(isinstance(case.get(key), str) and case[key], f"missing {key}")
     old = case["old"]
-    require(old and len({old, case["fault"], case["control"]}) == 3, "degenerate pair")
-    if "also_old" in case:
+    require(len({old, case["fault"], case["control"]}) == 3, "degenerate pair")
+    if "also_old" in case or "also_new" in case:
+        require(
+            isinstance(case.get("also_old"), str) and case["also_old"],
+            "missing also_old",
+        )
+        require(isinstance(case.get("also_new"), str), "missing also_new")
         require(source.count(case["also_old"]) == 1, "ambiguous common change")
         source = source.replace(case["also_old"], case["also_new"])
     require(source.count(old) == 1, "missing or ambiguous hunk")
@@ -314,7 +347,7 @@ def verify(sych, tmp, env, base, head, target, config):
             cwd=tmp / "repo",
             env={**env, "SYCH_DATABASE_URL": f"sqlite://{tmp}/sych.db"},
             stderr=subprocess.PIPE,
-            timeout=60,
+            timeout=FAKE_REVIEW_TIMEOUT_SECONDS,
         )
         report = checked_review(json.loads(raw), base, head, target, config)
     except subprocess.TimeoutExpired:

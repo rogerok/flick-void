@@ -3,12 +3,21 @@
 import copy
 import io
 import json
+import tempfile
 import unittest
 from collections import Counter
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import sych_eval as ev
+
+
+def _format_toml_case(case):
+    lines = ["[[pair]]"]
+    for key, value in case.items():
+        lines.append(f"{key} = {json.dumps(value)}")
+    return "\n".join(lines) + "\n"
 
 
 class CorpusTests(unittest.TestCase):
@@ -30,6 +39,57 @@ class CorpusTests(unittest.TestCase):
         case["control"] = case["fault"]
         with self.assertRaises(ValueError):
             ev.change(case, old, "fault")
+
+    def test_load_cases_rejects_missing_required_keys(self):
+        base_case = copy.deepcopy(ev.load_cases()[0])
+        with tempfile.TemporaryDirectory() as scratch:
+            pairs_file = Path(scratch) / "pairs.toml"
+            with patch.object(ev, "PAIRS", pairs_file):
+                pairs_file.write_text("", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing pair list"):
+                    ev.load_cases()
+
+                for key in ev.REQUIRED_CASE_KEYS:
+                    broken = copy.deepcopy(base_case)
+                    broken.pop(key)
+                    pairs_file.write_text(_format_toml_case(broken), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"missing {key}"):
+                        ev.load_cases()
+
+                half_also = copy.deepcopy(base_case)
+                half_also["also_old"] = "a"
+                pairs_file.write_text(_format_toml_case(half_also), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing also_new"):
+                    ev.load_cases()
+
+                half_also = copy.deepcopy(base_case)
+                half_also["also_new"] = ""
+                pairs_file.write_text(_format_toml_case(half_also), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing also_old"):
+                    ev.load_cases()
+
+                delete_also = copy.deepcopy(base_case)
+                delete_also["also_old"] = "a"
+                delete_also["also_new"] = ""
+                pairs_file.write_text(_format_toml_case(delete_also), encoding="utf-8")
+                self.assertEqual(len(ev.load_cases()), 1)
+
+    def test_change_rejects_missing_keys_and_unknown_variant(self):
+        base_case = copy.deepcopy(ev.load_cases()[0])
+        source = base_case["old"]
+        for key in ("path", "old", "fault", "control"):
+            broken = copy.deepcopy(base_case)
+            broken.pop(key)
+            with self.assertRaisesRegex(ValueError, f"missing {key}"):
+                ev.change(broken, source, "fault")
+
+        broken_also = copy.deepcopy(base_case)
+        broken_also["also_old"] = "a"
+        with self.assertRaisesRegex(ValueError, "missing also_new"):
+            ev.change(broken_also, "a\n" + source, "fault")
+
+        with self.assertRaisesRegex(ValueError, "unknown variant"):
+            ev.change(base_case, source, "other")
 
 
 class ScoringTests(unittest.TestCase):
