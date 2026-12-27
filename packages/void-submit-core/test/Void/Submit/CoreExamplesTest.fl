@@ -1,0 +1,359 @@
+/// Runnable verification of the documented `Void.Submit.Core` consumer patterns
+/// across Flick VM, Go, and JS (#150, #151, #152).
+module Void.Submit.CoreExamplesTest
+
+import List
+import String
+import Test exposing (expect, to)
+import Void.Submit.Contract exposing (
+  AfterSuccess(..),
+  Binding,
+  ChangedFields(..),
+  FailureKind(..),
+  RecoveryAction(..),
+  ReloadOutcome(..),
+  ReloadState(..),
+  SubmitEffect(..),
+  SubmitModel,
+  SubmitMsg(..),
+  SubmitOutcome(..),
+  SubmitPhase(..),
+  Transition,
+  ViewStatus(..),
+  default_edit_policy,
+  field_error,
+)
+import Void.Submit.Core as Core
+import Void.Submit.Identity exposing (AttemptRef)
+
+type NoteField = NoteBody
+  deriving Eq, Show
+
+type NoteOpError = UnmappedValidation | Forbidden | WriteUncertain | ReadTimedOut | ReadFailed
+  deriving Eq, Show
+
+opaque unboxed type ValidNote = ValidNote String
+  deriving Eq, Show
+
+type alias NoteModel = SubmitModel String String NoteField NoteOpError
+type alias NoteMsg = SubmitMsg String String String NoteField NoteOpError
+type alias NoteTr = Transition String String String String NoteField NoteOpError
+
+note_binding : Binding String ValidNote String String String NoteField
+let note_binding = {
+  initial = ""
+  validate = fun text ->
+    let trimmed = String.trim text
+    if String.is_empty trimmed then
+      Err [field_error NoteBody "cannot be blank"]
+    else
+      Ok (ValidNote trimmed)
+  encode = fun (ValidNote text) -> text
+  extract = identity
+  after_success = ClearIfUnchanged
+}
+
+step_note : NoteMsg -> NoteModel -> NoteTr
+let step_note = Core.update note_binding
+
+// #150 helper: map known server validation fields and attach a typed
+// operation_error fallback when zero fields map.
+map_server_validation : List (String, String) -> FailureKind NoteField NoteOpError
+let map_server_validation server_errors =
+  let mapped =
+    List.filter_map
+      (fun (key, msg) -> if key == "body" then Some (field_error NoteBody msg) else None)
+      server_errors
+  let fallback = if List.is_empty mapped then Some UnmappedValidation else None
+  ValidationRejected { field_errors = mapped; operation_error = fallback }
+
+// #151 helper: host-local monotonic read numbering delivering at most one
+// terminal ReloadCompleted per active read execution.
+type ActiveRead = NoActiveRead | ActiveRead { read_id : Int; attempt : AttemptRef }
+  deriving Eq, Show
+
+type alias ReadHost = {
+  model : NoteModel
+  next_read_id : Int
+  active_read : ActiveRead
+}
+
+start_host : String -> ReadHost
+let start_host scope_key = {
+  model = Core.init scope_key default_edit_policy note_binding
+  next_read_id = 1
+  active_read = NoActiveRead
+}
+
+dispatch_host :
+  NoteMsg -> ReadHost -> (ReadHost, List (SubmitEffect String String String), Option Int)
+let dispatch_host msg host =
+  let tr = step_note msg host.model
+  match tr.effects with
+  | [ReloadScope req] ->
+    let read_id = host.next_read_id
+    let next_host = {
+      model = tr.model
+      next_read_id = read_id + 1
+      active_read = ActiveRead { read_id; attempt = req.attempt }
+    }
+    (next_host, tr.effects, Some read_id)
+  | _ ->
+    let next_active =
+      match msg with
+      | ContextReset _ -> NoActiveRead
+      | _ -> host.active_read
+    ({ ...host; model = tr.model; active_read = next_active }, tr.effects, None)
+
+settle_read :
+  Int ->
+  ReloadOutcome NoteOpError ->
+  ReadHost ->
+  (ReadHost, List (SubmitEffect String String String))
+let settle_read read_id outcome host =
+  match host.active_read with
+  | ActiveRead active ->
+    if active.read_id == read_id then
+      let tr = step_note (ReloadCompleted { attempt = active.attempt; outcome }) host.model
+      ({ ...host; model = tr.model; active_read = NoActiveRead }, tr.effects)
+    else
+      (host, [])
+  | NoActiveRead -> (host, [])
+
+// #152 helper: concrete Transition alias and annotated deferred write handoff.
+deliver_note : AttemptRef -> String -> String -> NoteMsg
+let deliver_note attempt _scope payload =
+  if payload == "forbidden" then
+    WriteCompleted { attempt; outcome = ConfirmedFailure (OperationRejected Forbidden) }
+  else
+    WriteCompleted { attempt; outcome = Accepted ("saved:" ++ payload) }
+
+enqueue_write : NoteTr -> Option (NoteModel -> NoteTr)
+let enqueue_write tr =
+  match tr.effects with
+  | [SendWrite w] -> Some (step_note (deliver_note w.attempt w.scope_key w.payload))
+  | _ -> None
+
+extract_write_attempt : NoteTr -> Option AttemptRef
+let extract_write_attempt tr =
+  match tr.effects with
+  | [SendWrite w] -> Some w.attempt
+  | _ -> None
+
+suite "Void.Submit.Core docs: visible rejections (#150)" {
+  test "local blank refusal and unmapped server validation both retain input, expose a reason, and emit no commands" {
+    let m0 : NoteModel = Core.init "note-1" default_edit_policy note_binding
+    let m_blank =
+      (step_note (DraftChanged { changed = SpecificFields [NoteBody]; draft = "   " }) m0).model
+    let tr_local = step_note SubmitRequested m_blank
+    let local_view = Core.to_view tr_local.model
+    expect tr_local.effects |> to.equal []
+    expect tr_local.model.phase |> to.equal Editing
+    expect tr_local.model.draft |> to.equal "   "
+    expect local_view.field_errors |> to.equal [field_error NoteBody "cannot be blank"]
+    expect local_view.operation_error |> to.equal None
+
+    let m_edited =
+      (step_note
+        (DraftChanged { changed = SpecificFields [NoteBody]; draft = "draft" })
+        tr_local.model).model
+    expect (Core.to_view m_edited).field_errors |> to.equal []
+
+    let tr_send = step_note SubmitRequested m_edited
+    match extract_write_attempt tr_send with
+    | Some attempt ->
+      let tr_unmapped =
+        step_note
+          (WriteCompleted {
+            attempt
+            outcome = ConfirmedFailure (map_server_validation [("unknown_field", "invalid")])
+          })
+          tr_send.model
+      let server_view = Core.to_view tr_unmapped.model
+      expect tr_unmapped.effects |> to.equal []
+      expect tr_unmapped.model.phase |> to.equal Editing
+      expect tr_unmapped.model.draft |> to.equal "draft"
+      expect server_view.field_errors |> to.equal []
+      expect server_view.operation_error |> to.equal (Some UnmappedValidation)
+
+      let tr_send2 = step_note SubmitRequested tr_unmapped.model
+      match extract_write_attempt tr_send2 with
+      | Some attempt2 ->
+        let tr_mapped =
+          step_note
+            (WriteCompleted {
+              attempt = attempt2
+              outcome = ConfirmedFailure (map_server_validation [("body", "too long")])
+            })
+            tr_send2.model
+        let mapped_view = Core.to_view tr_mapped.model
+        expect tr_mapped.effects |> to.equal []
+        expect tr_mapped.model.draft |> to.equal "draft"
+        expect mapped_view.field_errors |> to.equal [field_error NoteBody "too long"]
+        expect mapped_view.operation_error |> to.equal None
+      | None -> expect false |> to.be_true
+    | None -> expect false |> to.be_true
+  }
+}
+
+suite "Void.Submit.Core docs: host-local read delivery for RetryReload (#151)" {
+  test "UncertainOutcome: duplicate read 1 after timeout cannot consume read 2; genuine failure retries; success reaches review" {
+    let (h1, _, _) =
+      dispatch_host
+        (DraftChanged { changed = SpecificFields [NoteBody]; draft = "keep me" })
+        (start_host "note-1")
+    let (h_submitting, write_effects, _) = dispatch_host SubmitRequested h1
+    match write_effects with
+    | [SendWrite w] ->
+      let (h_r1, eff_r1, id1) =
+        dispatch_host
+          (WriteCompleted { attempt = w.attempt; outcome = UncertainOutcome WriteUncertain })
+          h_submitting
+      expect eff_r1 |> to.equal [ReloadScope { attempt = w.attempt; scope_key = "note-1" }]
+      expect id1 |> to.equal (Some 1)
+
+      let (h_timed_out, eff_to) = settle_read 1 (ReloadFailed ReadTimedOut) h_r1
+      expect eff_to |> to.equal []
+      expect (Core.to_view h_timed_out.model).recovery_actions |> to.equal [ActionRetryReload]
+
+      // Late completion of read 1 before retry is dropped.
+      let (h_late_before_retry, eff_late1) = settle_read 1 ReloadSucceeded h_timed_out
+      expect eff_late1 |> to.equal []
+      expect h_late_before_retry |> to.equal h_timed_out
+
+      // Retry starts read 2 with the same AttemptRef and no automatic SendWrite.
+      let (h_r2, eff_r2, id2) = dispatch_host RetryReload h_late_before_retry
+      expect eff_r2 |> to.equal [ReloadScope { attempt = w.attempt; scope_key = "note-1" }]
+      expect id2 |> to.equal (Some 2)
+
+      // Duplicate read 1 failure cannot consume in-flight read 2.
+      let (h_dup_ignored, eff_dup) = settle_read 1 (ReloadFailed ReadFailed) h_r2
+      expect eff_dup |> to.equal []
+      expect h_dup_ignored |> to.equal h_r2
+      expect (Core.to_view h_dup_ignored.model).status |> to.equal (
+        StatusReconcilingUncertain { reason = WriteUncertain; reload = ReloadInFlight }
+      )
+
+      // Genuine failure of read 2 still offers retry without retrying the write.
+      let (h_r2_fail, eff_r2_fail) = settle_read 2 (ReloadFailed ReadFailed) h_dup_ignored
+      expect eff_r2_fail |> to.equal []
+      expect (Core.to_view h_r2_fail.model).recovery_actions |> to.equal [ActionRetryReload]
+      expect (Core.to_view h_r2_fail.model).status |> to.equal (
+        StatusReconcilingUncertain {
+          reason = WriteUncertain
+          reload = ReloadAwaitingRetry ReadFailed
+        }
+      )
+
+      // Genuine success of read 2 advances to review (AwaitingUserDecision).
+      let (h_r2_ok, eff_r2_ok) = settle_read 2 ReloadSucceeded h_dup_ignored
+      expect eff_r2_ok |> to.equal []
+      expect (Core.to_view h_r2_ok.model).status |> to.equal (
+        StatusAwaitingUserDecision { reason = WriteUncertain }
+      )
+      expect (Core.to_view h_r2_ok.model).recovery_actions |> to.equal [
+        ActionResumeEditingKeepDraft,
+        ActionConfirmAlreadySaved,
+      ]
+      expect h_r2_ok.model.draft |> to.equal "keep me"
+    | _ -> expect false |> to.be_true
+  }
+
+  test "CommittedWithoutPayload: duplicate read 1 cannot consume read 2; genuine failure retries; success restores editing" {
+    let (h1, _, _) =
+      dispatch_host
+        (DraftChanged { changed = SpecificFields [NoteBody]; draft = "committed" })
+        (start_host "note-1")
+    let (h_submitting, write_effects, _) = dispatch_host SubmitRequested h1
+    match write_effects with
+    | [SendWrite w] ->
+      let (h_r1, eff_r1, id1) =
+        dispatch_host
+          (WriteCompleted { attempt = w.attempt; outcome = CommittedWithoutPayload })
+          h_submitting
+      expect eff_r1 |> to.equal [ReloadScope { attempt = w.attempt; scope_key = "note-1" }]
+      expect id1 |> to.equal (Some 1)
+
+      let (h_failed, eff_fail) = settle_read 1 (ReloadFailed ReadTimedOut) h_r1
+      expect eff_fail |> to.equal []
+      expect (Core.to_view h_failed.model).recovery_actions |> to.equal [ActionRetryReload]
+
+      let (h_r2, eff_r2, id2) = dispatch_host RetryReload h_failed
+      expect eff_r2 |> to.equal [ReloadScope { attempt = w.attempt; scope_key = "note-1" }]
+      expect id2 |> to.equal (Some 2)
+
+      // Duplicate read 1 failure cannot consume in-flight read 2.
+      let (h_dup_ignored, eff_dup) = settle_read 1 (ReloadFailed ReadFailed) h_r2
+      expect eff_dup |> to.equal []
+      expect h_dup_ignored |> to.equal h_r2
+      expect (Core.to_view h_dup_ignored.model).status |> to.equal (
+        StatusRefreshingCommitted { reload = ReloadInFlight }
+      )
+
+      // Genuine failure of read 2 still offers retry without retrying the write.
+      let (h_r2_fail, eff_r2_fail) = settle_read 2 (ReloadFailed ReadFailed) h_dup_ignored
+      expect eff_r2_fail |> to.equal []
+      expect (Core.to_view h_r2_fail.model).recovery_actions |> to.equal [ActionRetryReload]
+      expect (Core.to_view h_r2_fail.model).status |> to.equal (
+        StatusRefreshingCommitted { reload = ReloadAwaitingRetry ReadFailed }
+      )
+
+      // Genuine success of read 2 completes into Editing and clears the untouched draft.
+      let (h_r2_ok, eff_r2_ok) = settle_read 2 ReloadSucceeded h_dup_ignored
+      expect eff_r2_ok |> to.equal []
+      expect h_r2_ok.model.phase |> to.equal Editing
+      expect h_r2_ok.model.draft |> to.equal ""
+    | _ -> expect false |> to.be_true
+  }
+}
+
+suite "Void.Submit.Core docs: portable deferred delivery (#152)" {
+  test "deferred SendWrite -> WriteCompleted handles success, typed refusal, and ContextReset on current model" {
+    let m0 : NoteModel = Core.init "note-1" default_edit_policy note_binding
+
+    // 1. Success
+    let m_ok =
+      (step_note (DraftChanged { changed = SpecificFields [NoteBody]; draft = "hello" }) m0).model
+    let tr_ok_send = step_note SubmitRequested m_ok
+    match (extract_write_attempt tr_ok_send, enqueue_write tr_ok_send) with
+    | (Some attempt, Some finish) ->
+      let tr_ok = finish tr_ok_send.model
+      expect tr_ok.effects |> to.equal [
+        ApplyCommitted { attempt; scope_key = "note-1"; output = "saved:hello" }
+      ]
+      expect tr_ok.model.phase |> to.equal Editing
+      expect tr_ok.model.draft |> to.equal ""
+    | _ -> expect false |> to.be_true
+
+    // 2. Typed refusal
+    let m_bad =
+      (step_note (DraftChanged { changed = SpecificFields [NoteBody]; draft = "forbidden" }) m0).model
+    let tr_bad_send = step_note SubmitRequested m_bad
+    match enqueue_write tr_bad_send with
+    | Some finish ->
+      let tr_bad = finish tr_bad_send.model
+      expect tr_bad.effects |> to.equal []
+      expect tr_bad.model.phase |> to.equal Editing
+      expect tr_bad.model.draft |> to.equal "forbidden"
+      expect (Core.to_view tr_bad.model).operation_error |> to.equal (Some Forbidden)
+    | None -> expect false |> to.be_true
+
+    // 3. ContextReset before delivery: apply to the current post-reset model
+    let m_old =
+      (step_note (DraftChanged { changed = SpecificFields [NoteBody]; draft = "old" }) m0).model
+    let tr_old_send = step_note SubmitRequested m_old
+    match enqueue_write tr_old_send with
+    | Some finish ->
+      let tr_reset = step_note (ContextReset { scope_key = "note-2" }) tr_old_send.model
+      expect tr_reset.effects |> to.equal []
+      let m_new =
+        (step_note
+          (DraftChanged { changed = SpecificFields [NoteBody]; draft = "fresh-note" })
+          tr_reset.model).model
+      let tr_late = finish m_new
+      expect tr_late.effects |> to.equal []
+      expect tr_late.model |> to.equal m_new
+      expect tr_late.model.draft |> to.equal "fresh-note"
+    | None -> expect false |> to.be_true
+  }
+}
