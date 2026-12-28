@@ -19,7 +19,7 @@ Void — проект типобезопасного fullstack-фреймвор�
 | [`packages/void-submit-core`](packages/void-submit-core) | `Void.Submit.Core` | Чистый MVU-автомат отправки форм | VM, Go, JS |
 | [`packages/void-submit-ui`](packages/void-submit-ui) | `Void.Submit.Ui` | Браузерные привязки Flick UI для `Void.Submit` | JS |
 
-В [`examples/conduit/`](examples/conduit) находится автономное интеграционное приложение Conduit, связывающее эти пакеты (включая сервер на Go и клиент на JS с приёмкой `T01`–`T12`).
+В [`examples/conduit/`](examples/conduit) находится автономное интеграционное приложение Conduit, связывающее эти пакеты (включая [сервер на Go](examples/conduit/server/README.md) и клиент на JS с приёмкой `T01`–`T12`).
 
 ### Быстрая проверка
 
