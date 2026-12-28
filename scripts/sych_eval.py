@@ -20,6 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PAIRS = ROOT / "tests/sych-eval/pairs.toml"
 BASE = "3ce116b6fa3cc193d75c122c1646a8b1ed3244e7"
+# Immutable main commit carrying the frozen Q8 v1 candidate arms (before Q9 promotion).
+Q8_CANDIDATES_REV = "31c22e602b20f962d51957655345aed5a9347ffe"
 POLICY_TREE = "f13d803bded090fd47c189c10e27dd38ce6d4bcd"
 CONFIG = "db98af6de77a8aa9fb33c5fd571537cb9eb5397f892bb5e89f2ff1ac36d79bd4"
 SOURCE_REF = "5636ace73346d6e2acae88add65f292d6a35cd0e"
@@ -223,6 +225,17 @@ def snapshot(tmp, env):
     return base, digest(config)
 
 
+def _frozen_candidate_bytes(rel_path, env):
+    try:
+        return git(ROOT, "show", f"{Q8_CANDIDATES_REV}:{rel_path}", env=env)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        suffix = f": {detail}" if detail else ""
+        raise ValueError(
+            f"failed to read frozen candidate {rel_path} at {Q8_CANDIDATES_REV}{suffix}"
+        ) from exc
+
+
 def candidate_policy(repo, env, arm):
     """Build a sibling commit in the disposable seed, never in the reviewed tree."""
     if arm == "baseline":
@@ -231,13 +244,13 @@ def candidate_policy(repo, env, arm):
     policy = repo / ".sych"
     for name in arm.split("-"):
         numbers = {"q3": range(8, 11), "q4": range(11, 16)}[name]
-        delta = PAIRS.parent / "candidates" / name
-        require(delta.is_dir(), f"missing {name} candidate; install its delta first")
+        rel_dir = f"tests/sych-eval/candidates/{name}"
+        rules_fragment = _frozen_candidate_bytes(f"{rel_dir}/rules.yaml", env)
         with (policy / "rules.yaml").open("ab") as rules:
-            rules.write(b"\n" + (delta / "rules.yaml").read_bytes())
+            rules.write(b"\n" + rules_fragment)
         for number in numbers:
             filename = f"void-{number:02}.md"
-            text = (delta / filename).read_bytes()
+            text = _frozen_candidate_bytes(f"{rel_dir}/{filename}", env)
             require(
                 0 < len(text) <= MAX_CONTRACT_BYTES,
                 f"contract must be 1..{MAX_CONTRACT_BYTES} bytes "

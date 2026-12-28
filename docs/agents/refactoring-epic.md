@@ -86,7 +86,7 @@ Use the [author checklist](quality.md) for the affected guarantees. The category
 ### `[performance]` / `[memory]` / `[refactoring]` — Internal improvements
 - Verify all blocking `[testing]` guards (`blocked_by`) are merged before changing production code.
 - Gather the exact non-timing evidence required by the issue's DoD (e.g., element-visit counts across JS/Go/VM, warmed Go allocation comparison across sizes, or single schema decode verification) and report commands + numbers in the PR/handoff. Do not commit temporary probes or flaky timing assertions.
-- Preserve public signatures, error semantics, wire format, redaction, and `VOID-01`–`VOID-07` invariants.
+- Preserve public signatures, error semantics, wire format, redaction, and `VOID-01`–`VOID-08`, `VOID-10` invariants.
 
 ### `[bug]` / `[api]` / `[observability]` / `[packaging]` — Post-grilling changes
 - Start only after owner decisions are settled via `/grill-me`, recorded in both EN and RU sections of the issue (and `GLOSSARY.md` / ADR if warranted), and the label is switched from `needs-decision` to `ready-for-agent`.

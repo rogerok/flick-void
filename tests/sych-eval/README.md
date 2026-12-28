@@ -25,9 +25,9 @@ The runner pins the public revision, sanitized base, policy tree, CI config dige
 
 ## Candidate policies for Q8
 
-`--policy baseline` (A, default) trusts the sanitized base. `q3` (B) appends `candidates/q3/rules.yaml` and its contracts, and `q3-q4` (C) composes `candidates/q3/` then `candidates/q4/` onto the frozen policy in scratch. Each contract must fit Sych 0.3.0's 4000-byte excerpt. The runner creates a separate policy commit, restores the baseline index and files **before** constructing either diff, and verifies the returned trusted ref independently of the diff base. Only the policy varies: source diffs, absence of CI evidence and model settings stay fixed.
+`--policy baseline` (A, default) trusts the sanitized base. `q3` (B) appends `candidates/q3/rules.yaml` and its contracts, and `q3-q4` (C) composes `candidates/q3/` then `candidates/q4/` onto the frozen policy in scratch. After Q9 promoted `VOID-08` and `VOID-10` into live `.sych/` and retired their duplicated copies under `candidates/q3/`, `scripts/sych_eval.py` reads the frozen Q8 v1 arms from the immutable pre-Q9 commit `31c22e602b20f962d51957655345aed5a9347ffe` so historical Q8 hashes and scoring remain bit-for-bit reproducible. Each contract must fit Sych 0.3.0's 4000-byte excerpt. The runner creates a separate policy commit, restores the baseline index and files **before** constructing either diff, and verifies the returned trusted ref independently of the diff base. Only the policy varies: source diffs, absence of CI evidence and model settings stay fixed.
 
-Run from a trusted checkout. B needs the Q3 delta; C additionally needs the Q4 delta installed alongside it. A missing delta is an error, never a fallback to A.
+Run from a full checkout containing both the frozen Q2 base (`3ce116b6fa`) and the frozen Q8 candidates snapshot (`31c22e602b`). A missing delta is an error, never a fallback to A.
 
 ```sh
 python3 scripts/check-sych-candidates.py q3
@@ -79,3 +79,32 @@ Each line needs a unique scratch head from the verified split, `coverage` (FULL,
 1. The run header records source and scratch base, split, corpus SHA-256, policy tree, original and effective config SHA-256. Verification includes engine, executable SHA-256, model and effort. Scoring alone runs no adapter and leaves these last fields null.
 2. Each row identifies the pair, variant, head and target path and range, with outcome, gaps, matches, duplicates, extras and pending counts where available. During verification `smoke` includes latency in milliseconds, token usage, model attempts, model, effort, source-only evidence provenance, effective policy and rules hashes, diff hunks, coverage and unknown obligations. Failed attempts retain elapsed time and gap classification. For manual scoring, keep the corresponding sanitized run metadata separately, keyed by arm and head.
 3. The final row counts outcomes and overlapping gap reasons. Keep missing and incomplete rows in the denominator. Missing, omitted, failed, timed-out or truncated comparisons exit nonzero. A completed scoring operation makes no rollout decision.
+
+## Q9 rollout and rollback
+
+Based on the [Q8 comparison](q8.md) and [Q7 CI evidence evaluation](ci.md), [Q9](https://github.com/rogerok/flick-void/issues/213) promotes only the proven rules into live trusted policy without changing model, Sych version pin, workflow permissions, or budget:
+
+| Item | Q9 decision | Evidence & rationale |
+| --- | --- | --- |
+| `VOID-08` v1 | **Promoted** | `.sych/rules.yaml` + `.sych/contracts/void-08.md`. `0/2 → 2/2` (`N1` dev, `N2` holdout), `0` HIGH FP. Duplicated `candidates/q3/void-08.md` retired; Q8 provenance pinned at `31c22e602b`. |
+| `VOID-10` v1 | **Promoted** | `.sych/rules.yaml` + `.sych/contracts/void-10.md`. `2/2` (`R1` dev, `R2` holdout) upgraded `MEDIUM → HIGH`, `R1` to `FULL`, plus 2 real pre-existing lost-update bugs, `0` HIGH FP. Duplicated `candidates/q3/void-10.md` retired. |
+| `VOID-09` v1 | **No-go (deferred)** | `0` net catches over baseline on `W1`/`W2` and `1` HIGH FP on holdout `R2` control (`People.update_image`). Remains in `candidates/q3/rules.yaml` + `candidates/q3/void-09.md` for future narrowing. |
+| `VOID-11`–`VOID-15` v1 | **No-go** | `0` net catches across all 10 Q4 pairs (`T1..M2`); Arm C added `+28%` token cost and regressed holdout `N2`/`R2` (`4/4 → 2/4`). |
+| `ci.expected_reports` (Q7 / Arm D) | **No-go** | Kept disabled in `.sych/config.yaml` per [ci.md](ci.md): no PR code execution in privileged CI and no paired evidence benefit without false confidence or staleness risk. |
+| Publisher (`scripts/sych-pr-review.py`) | **Updated** | Renders `finding.triggering_conditions` (required for `EXPLICIT_RULE` counterexamples such as `VOID-08`) in inline and summary-only comments, and prints the trusted `policy` commit and `rules` hash in the summary footer. |
+
+### Single-change rollback
+
+Revert the Q9 merge commit in a single commit (or restore `.sych/rules.yaml` to `VOID-01`–`VOID-07`, delete `.sych/contracts/void-08.md` and `.sych/contracts/void-10.md`, and revert the Q9 live-policy assertion in `scripts/test_sych_pr_review.py`), then verify:
+
+```sh
+sych config validate --config scripts/sych-ci.yaml --repo .
+sych doctor --config scripts/sych-ci.yaml --repo .
+```
+
+### Post-merge verification & 10-PR monitoring
+
+Because Sych enforces `target_tip` policy from `main`, the Q9 PR itself is reviewed under the pre-Q9 policy (`VOID-01`–`VOID-07`). After merging Q9:
+
+1. Verify on the next eligible PR that the summary footer reports the post-Q9 trusted `policy` commit and `rules` hash.
+2. Track the first 10 eligible PR reviews against the Q8 baselines in [q8.md](q8.md) (misses, noise/HIGH FPs, incomplete/`PARTIAL` runs, duration, and OpenCode Go quota). Stop and revert via single-change rollback on any budget, privacy, trust, or quality regression, and link the sanitized outcome to Epic `#204`.
