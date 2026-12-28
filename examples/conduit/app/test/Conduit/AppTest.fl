@@ -23,6 +23,18 @@ import Conduit.App.Coordinator exposing (
   thread_view,
 )
 import Conduit.App.Session as Session
+import Conduit.App.SocialFeedback as SocialFeedback exposing (
+  RefreshPhase(..),
+  RefreshSettlement(..),
+  RefreshStart(..),
+  ReconciledSnapshot(..),
+  SocialIntent(..),
+  SocialTarget(..),
+  TargetLifecycle(..),
+  WriteProblem(..),
+  WriteSettlement(..),
+  WriteStart(..),
+)
 import Conduit.Comment exposing (
   ArticleSlug,
   CommentField(..),
@@ -31,6 +43,7 @@ import Conduit.Comment exposing (
   parse_article_slug,
 )
 import Conduit.Model exposing (Comment, CommentBody)
+import Conduit.Route as Paths
 import Conduit.ThreadContract exposing (
   SnapshotState(..),
   ThreadEvent(..),
@@ -76,6 +89,22 @@ with_slug :
   String -> (ArticleSlug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
 let with_slug raw body =
   match parse_article_slug raw with
+  | Ok slug -> body slug
+  | Err _ -> expect false |> to.be_true
+
+with_route_username :
+  String ->
+  (Paths.Username ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed}
+  Unit
+let with_route_username raw body =
+  match Paths.Username.parse raw with
+  | Ok name -> body name
+  | Err _ -> expect false |> to.be_true
+
+with_route_slug :
+  String -> (Paths.Slug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
+let with_route_slug raw body =
+  match Paths.Slug.parse raw with
   | Ok slug -> body slug
   | Err _ -> expect false |> to.be_true
 
@@ -458,6 +487,374 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
         expect tr_switch.commands |> to.equal [
           RunFetch { thread_scope = scope_anon_b; read_version = initial_read_version }
         ]
+      )
+    )
+  }
+}
+
+suite "Conduit.App.SocialFeedback: scoped ADT lifecycle, reconciliation & late-reply isolation" {
+  test "enforces one write per intent per target while allowing independent targets concurrently" {
+    with_route_slug "article-a" (fun slug_a ->
+      with_route_slug "article-b" (fun slug_b ->
+        let ctx = { session_epoch = 1; route_key = "Home" }
+        let s0 = SocialFeedback.initial_store ctx.session_epoch ctx.route_key
+        let target_a = FavoriteTarget slug_a
+        let target_b = FavoriteTarget slug_b
+
+        let (start_a1, s1) =
+          SocialFeedback.begin_write ctx { target = target_a; intent = FavoriteArticle } s0
+        match start_a1 with
+        | WriteAccepted info_a ->
+          expect info_a.generation |> to.equal 1
+          expect (SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope ctx target_a s1))
+            |> to.be_true
+
+          // Duplicate click on the same target while writing is ignored.
+          let (start_a2, s2) =
+            SocialFeedback.begin_write ctx { target = target_a; intent = FavoriteArticle } s1
+          expect start_a2 |> to.equal WriteIgnoredBusy
+
+          // Clicking an independent card is NOT blocked or dropped.
+          let (start_b1, s3) =
+            SocialFeedback.begin_write ctx { target = target_b; intent = UnfavoriteArticle } s2
+          match start_b1 with
+          | WriteAccepted info_b ->
+            expect info_b.generation |> to.equal 2
+            expect (SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope ctx target_b s3))
+              |> to.be_true
+
+            // Completing target_a clears only target_a and updates its snapshot; target_b stays Writing.
+            let (settle_a, s4) =
+              SocialFeedback.complete_write_ok
+                ctx
+                {
+                  started_scope = info_a.started_scope
+                  target = target_a
+                  generation = info_a.generation
+                }
+                (ReconciledFavorite { slug = slug_a; favorited = true; favorites_count = 3 })
+                s3
+            expect settle_a |> to.equal WriteSettledOk
+            expect (SocialFeedback.lifecycle_in_scope ctx target_a s4) |> to.equal Idle
+            expect (SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope ctx target_b s4))
+              |> to.be_true
+            expect
+              (SocialFeedback.effective_favorite
+                ctx
+                slug_a
+                { favorited = false; favorites_count = 2 }
+                s4)
+              |> to.equal { favorited = true; favorites_count = 3 }
+          | WriteIgnoredBusy -> expect false |> to.be_true
+        | WriteIgnoredBusy -> expect false |> to.be_true
+      )
+    )
+  }
+
+  test "distinguishes 404 TargetMissing from 500 OutcomeUnknown with action-specific copy" {
+    with_route_username "bob" (fun bob ->
+      with_route_slug "missing-post" (fun missing_post ->
+        let ctx = { session_epoch = 2; route_key = "Profile:bob" }
+        let s0 = SocialFeedback.initial_store ctx.session_epoch ctx.route_key
+        let follow_target = FollowTarget bob
+        let fav_target = FavoriteTarget missing_post
+
+        let (start_follow, s1) =
+          SocialFeedback.begin_write ctx { target = follow_target; intent = FollowUser } s0
+        match start_follow with
+        | WriteAccepted f ->
+          let (settle_404, s2) =
+            SocialFeedback.complete_write_problem
+              ctx
+              { started_scope = f.started_scope; target = follow_target; generation = f.generation }
+              TargetMissing
+              s1
+          expect settle_404 |> to.equal (WriteSettledNeedsAttention TargetMissing)
+          let life_404 = SocialFeedback.lifecycle_in_scope ctx follow_target s2
+          expect life_404 |> to.equal (
+            NeedsAttention {
+              generation = f.generation
+              intent = FollowUser
+              problem = TargetMissing
+              refresh = RefreshIdle
+            }
+          )
+          expect (SocialFeedback.feedback_message follow_target "bob" life_404) |> to.equal
+            (Some "Could not follow bob: profile not found.")
+          expect (SocialFeedback.refresh_aria_label follow_target "bob") |> to.equal
+            "Refresh follow status for bob"
+
+          let (start_fav, s3) =
+            SocialFeedback.begin_write ctx { target = fav_target; intent = UnfavoriteArticle } s2
+          match start_fav with
+          | WriteAccepted fav ->
+            let (settle_500, s4) =
+              SocialFeedback.complete_write_problem
+                ctx
+                { started_scope = fav.started_scope; target = fav_target; generation = fav.generation }
+                OutcomeUnknown
+                s3
+            expect settle_500 |> to.equal (WriteSettledNeedsAttention OutcomeUnknown)
+            let life_500 = SocialFeedback.lifecycle_in_scope ctx fav_target s4
+            match SocialFeedback.feedback_message fav_target "My Post" life_500 with
+            | None -> expect false |> to.be_true
+            | Some msg ->
+              expect (String.contains "unfavoriting" msg) |> to.be_true
+              expect (String.contains "My Post" msg) |> to.be_true
+              expect (String.contains "Refresh" msg) |> to.be_true
+            expect (SocialFeedback.refresh_aria_label fav_target "My Post") |> to.equal
+              "Refresh favorite status for My Post"
+            expect (SocialFeedback.refresh_aria_label fav_target "") |> to.equal
+              "Refresh favorite status for this article"
+          | WriteIgnoredBusy -> expect false |> to.be_true
+        | WriteIgnoredBusy -> expect false |> to.be_true
+      )
+    )
+  }
+
+  test "refresh failure stays retryable, 404 stays TargetMissing, and 200 reconciles and clears" {
+    with_route_username "alice" (fun alice ->
+      let ctx = { session_epoch = 3; route_key = "Article:post-1" }
+      let s0 = SocialFeedback.initial_store ctx.session_epoch ctx.route_key
+      let target = FollowTarget alice
+
+      let (start_w, s1) =
+        SocialFeedback.begin_write ctx { target; intent = UnfollowUser } s0
+      match start_w with
+      | WriteAccepted w ->
+        let (_, s2) =
+          SocialFeedback.complete_write_problem
+            ctx
+            { started_scope = w.started_scope; target; generation = w.generation }
+            OutcomeUnknown
+            s1
+        let (r1, s3) = SocialFeedback.begin_refresh ctx target s2
+        match r1 with
+        | RefreshAccepted ref1 ->
+          expect (SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope ctx target s3))
+            |> to.be_true
+          expect (SocialFeedback.refresh_button_label (Refreshing ref1.refresh_generation))
+            |> to.equal "Refreshing..."
+          // Duplicate refresh click or write click while refreshing is ignored.
+          let (dup_ref, _) = SocialFeedback.begin_refresh ctx target s3
+          let (dup_write, _) = SocialFeedback.begin_write ctx { target; intent = UnfollowUser } s3
+          expect dup_ref |> to.equal RefreshIgnored
+          expect dup_write |> to.equal WriteIgnoredBusy
+
+          // First refresh fails -> RefreshFailed, still retryable.
+          let (fail_res, s4) =
+            SocialFeedback.complete_refresh_failed
+              ctx
+              {
+                started_scope = ref1.started_scope
+                target
+                refresh_generation = ref1.refresh_generation
+              }
+              s3
+          expect fail_res |> to.equal RefreshSettledFailed
+          let life_failed = SocialFeedback.lifecycle_in_scope ctx target s4
+          expect (SocialFeedback.is_busy life_failed) |> to.equal false
+          match SocialFeedback.feedback_message target "alice" life_failed with
+          | None -> expect false |> to.be_true
+          | Some msg ->
+            expect (String.contains "Refresh failed" msg) |> to.be_true
+            expect (String.contains "unfollowing alice" msg) |> to.be_true
+
+          // Second refresh gets 404 -> TargetMissing (never claims recovery).
+          let (r2, s5) = SocialFeedback.begin_refresh ctx target s4
+          match r2 with
+          | RefreshAccepted ref2 ->
+            let (miss_res, s6) =
+              SocialFeedback.complete_refresh_missing
+                ctx
+                {
+                  started_scope = ref2.started_scope
+                  target
+                  refresh_generation = ref2.refresh_generation
+                }
+                s5
+            expect miss_res |> to.equal RefreshSettledMissing
+            expect (SocialFeedback.lifecycle_in_scope ctx target s6) |> to.equal (
+              NeedsAttention {
+                generation = w.generation
+                intent = UnfollowUser
+                problem = TargetMissing
+                refresh = RefreshIdle
+              }
+            )
+
+            // Third refresh succeeds -> updates effective_following and clears feedback.
+            let (r3, s7) = SocialFeedback.begin_refresh ctx target s6
+            match r3 with
+            | RefreshAccepted ref3 ->
+              let (ok_res, s8) =
+                SocialFeedback.complete_refresh_ok
+                  ctx
+                  {
+                    started_scope = ref3.started_scope
+                    target
+                    refresh_generation = ref3.refresh_generation
+                  }
+                  (ReconciledFollow { username = alice; following = false })
+                  s7
+              expect ok_res |> to.equal RefreshSettledOk
+              expect (SocialFeedback.lifecycle_in_scope ctx target s8) |> to.equal Idle
+              expect (SocialFeedback.effective_following ctx alice true s8) |> to.equal false
+            | RefreshIgnored -> expect false |> to.be_true
+          | RefreshIgnored -> expect false |> to.be_true
+        | RefreshIgnored -> expect false |> to.be_true
+      | WriteIgnoredBusy -> expect false |> to.be_true
+    )
+  }
+
+  test "drops late write and refresh replies across navigation, return visits, and reader switch" {
+    with_route_slug "post-a" (fun post_a ->
+      let scope_a = { session_epoch = 1; route_key = "Article:post-a" }
+      let scope_b = { session_epoch = 1; route_key = "Article:post-b" }
+      let reader_2 = { session_epoch = 2; route_key = "Article:post-a" }
+      let target = FavoriteTarget post_a
+
+      let s0 = SocialFeedback.initial_store scope_a.session_epoch scope_a.route_key
+      let (start_w, s1) =
+        SocialFeedback.begin_write scope_a { target; intent = FavoriteArticle } s0
+      match start_w with
+      | WriteAccepted w ->
+        // Navigating to scope_b immediately isolates render reads even before sync_scope runs.
+        expect (SocialFeedback.lifecycle_in_scope scope_b target s1) |> to.equal Idle
+
+        // Navigating away and returning to scope_a bumps scope_generation -> late reply dropped.
+        let s_away = SocialFeedback.sync_scope scope_b s1
+        let s_back = SocialFeedback.sync_scope scope_a s_away
+        let (late_write_ok, s_after_late_w) =
+          SocialFeedback.complete_write_ok
+            scope_a
+            { started_scope = w.started_scope; target; generation = w.generation }
+            (ReconciledFavorite { slug = post_a; favorited = true; favorites_count = 99 })
+            s_back
+        expect late_write_ok |> to.equal WriteSettledStale
+        expect
+          (SocialFeedback.effective_favorite
+            scope_a
+            post_a
+            { favorited = false; favorites_count = 0 }
+            s_after_late_w)
+          |> to.equal { favorited = false; favorites_count = 0 }
+
+        // Start a write + refresh in scope_a, then switch to independent reader (session_epoch = 2).
+        let (start_w2, s2) =
+          SocialFeedback.begin_write scope_a { target; intent = FavoriteArticle } s_back
+        match start_w2 with
+        | WriteAccepted w2 ->
+          let (_, s3) =
+            SocialFeedback.complete_write_problem
+              scope_a
+              { started_scope = w2.started_scope; target; generation = w2.generation }
+              OutcomeUnknown
+              s2
+          let (start_r, s4) = SocialFeedback.begin_refresh scope_a target s3
+          match start_r with
+          | RefreshAccepted r ->
+            let (late_unauth, _) =
+              SocialFeedback.complete_refresh_unauthorized
+                reader_2
+                { started_scope = r.started_scope; target; refresh_generation = r.refresh_generation }
+                s4
+            expect late_unauth |> to.equal RefreshSettledStale
+
+            let (late_ref_ok, s5) =
+              SocialFeedback.complete_refresh_ok
+                reader_2
+                { started_scope = r.started_scope; target; refresh_generation = r.refresh_generation }
+                (ReconciledFavorite { slug = post_a; favorited = true; favorites_count = 1 })
+                s4
+            expect late_ref_ok |> to.equal RefreshSettledStale
+            expect (SocialFeedback.lifecycle_in_scope reader_2 target s5) |> to.equal Idle
+            expect
+              (SocialFeedback.effective_favorite
+                reader_2
+                post_a
+                { favorited = false; favorites_count = 1 }
+                s5)
+              |> to.equal { favorited = false; favorites_count = 1 }
+          | RefreshIgnored -> expect false |> to.be_true
+        | WriteIgnoredBusy -> expect false |> to.be_true
+      | WriteIgnoredBusy -> expect false |> to.be_true
+    )
+  }
+
+  test "401 unauthorized clears active feedback when current and drops stale write/refresh errors" {
+    with_route_username "carol" (fun carol ->
+      with_route_slug "post-z" (fun post_z ->
+        let scope_a = { session_epoch = 4; route_key = "Profile:carol" }
+        let scope_b = { session_epoch = 5; route_key = "Profile:carol" }
+        let target = FollowTarget carol
+        let fav_target = FavoriteTarget post_z
+
+        // Verify remaining action-specific TargetMissing copy variants.
+        let unfollow_missing =
+          NeedsAttention {
+            generation = 1
+            intent = UnfollowUser
+            problem = TargetMissing
+            refresh = RefreshIdle
+          }
+        let fav_missing =
+          NeedsAttention {
+            generation = 2
+            intent = FavoriteArticle
+            problem = TargetMissing
+            refresh = RefreshIdle
+          }
+        let unfav_missing =
+          NeedsAttention {
+            generation = 3
+            intent = UnfavoriteArticle
+            problem = TargetMissing
+            refresh = RefreshIdle
+          }
+        expect (SocialFeedback.feedback_message target "carol" unfollow_missing) |> to.equal
+          (Some "Could not unfollow carol: profile not found.")
+        expect (SocialFeedback.feedback_message fav_target "Draft" fav_missing) |> to.equal
+          (Some "Could not favorite \"Draft\": article not found.")
+        expect (SocialFeedback.feedback_message fav_target "" unfav_missing) |> to.equal
+          (Some "Could not unfavorite this article: article not found.")
+
+        // Current 401 unauthorized clears store and bumps scope_generation.
+        let s0 = SocialFeedback.initial_store scope_a.session_epoch scope_a.route_key
+        let (start_w, s1) =
+          SocialFeedback.begin_write scope_a { target; intent = FollowUser } s0
+        match start_w with
+        | WriteAccepted w ->
+          let (unauth_res, s2) =
+            SocialFeedback.complete_write_unauthorized
+              scope_a
+              { started_scope = w.started_scope; target; generation = w.generation }
+              s1
+          expect unauth_res |> to.equal WriteSettledUnauthorized
+          expect (SocialFeedback.lifecycle_in_scope scope_a target s2) |> to.equal Idle
+
+          // Stale write problem and stale unauthorized after session change are dropped.
+          let (start_w2, s3) =
+            SocialFeedback.begin_write scope_a { target; intent = FollowUser } s2
+          match start_w2 with
+          | WriteAccepted w2 ->
+            let (stale_prob, s4) =
+              SocialFeedback.complete_write_problem
+                scope_b
+                { started_scope = w2.started_scope; target; generation = w2.generation }
+                OutcomeUnknown
+                s3
+            expect stale_prob |> to.equal WriteSettledStale
+            expect (SocialFeedback.lifecycle_in_scope scope_b target s4) |> to.equal Idle
+
+            let (stale_unauth, _) =
+              SocialFeedback.complete_write_unauthorized
+                scope_b
+                { started_scope = w2.started_scope; target; generation = w2.generation }
+                s3
+            expect stale_unauth |> to.equal WriteSettledStale
+          | WriteIgnoredBusy -> expect false |> to.be_true
+        | WriteIgnoredBusy -> expect false |> to.be_true
       )
     )
   }

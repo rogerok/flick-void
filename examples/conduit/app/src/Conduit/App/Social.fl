@@ -1,0 +1,450 @@
+/// Reactive browser wiring for scoped follow/unfollow and favorite/unfavorite
+/// actions, inline accessible feedback, and safe read reconciliation (`#239`).
+/// Parses wire DTO `username` / `slug` once at the UI boundary into validated
+/// `Conduit.Route.Username` / `Slug` before any state transition or HTTP call (`VOID-06`).
+@when "js"
+module Conduit.App.Social exposing (
+  sync_context,
+  follow_button,
+  favorite_button,
+  feedback_for_follow,
+  feedback_for_favorite,
+)
+
+import Action
+import Atom
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (ArticleBody, ArticlePreview, ProfileBody)
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session
+import Conduit.App.SocialFeedback as SocialFeedback exposing (
+  FeedbackStore,
+  RefreshPhase(..),
+  RefreshSettlement(..),
+  RefreshStart(..),
+  ReconciledSnapshot(..),
+  ScopeInput,
+  SocialIntent(..),
+  SocialTarget(..),
+  TargetLifecycle(..),
+  WriteProblem(..),
+  WriteSettlement(..),
+  WriteStart(..),
+)
+import Conduit.Input exposing (ArticlePath, Credentials, ProfilePath)
+import Conduit.Model exposing (Profile)
+import Conduit.Problem exposing (NotFound(..), Unauthorized(..))
+import Conduit.Route as Paths
+import HttpApi
+import Ui exposing (Ui, plugin component, plugin ui)
+
+type WriteHttpOutcome a =
+  | WriteHttpOk a
+  | WriteHttpUnauthorized
+  | WriteHttpNotFound
+  | WriteHttpUnknown
+
+type RefreshHttpOutcome a =
+  | RefreshHttpOk a
+  | RefreshHttpUnauthorized
+  | RefreshHttpNotFound
+  | RefreshHttpFailed
+
+type alias ValidatedFollow = {
+  username : Paths.Username
+  following : Bool
+}
+
+type alias ValidatedFavorite = {
+  slug : Paths.Slug
+  favorited : Bool
+  favorites_count : Int
+}
+
+type alias FavoriteButtonProps = {
+  place : String
+  show_label : Bool
+  article : ArticlePreview
+}
+
+type alias FeedbackProps = {
+  target : SocialTarget
+  display_label : String
+}
+
+route_key : Route.Page -> String
+let route_key = show
+
+/// Reactive non-secret social feedback & reconciliation store (`VOID-04`).
+store : Atom.Writable FeedbackStore
+let store = Atom.make (SocialFeedback.initial_store 0 (route_key Route.home))
+
+read_scope : Unit ->{Atom.Read} ScopeInput
+let read_scope () = {
+  session_epoch = Atom.value Session.epoch
+  route_key = route_key (Atom.value Route.current)
+}
+
+current_scope : Unit ->{Atom.Write} ScopeInput
+let current_scope () = {
+  session_epoch = Atom.current Session.epoch
+  route_key = route_key (Atom.current Route.current)
+}
+
+/// Synchronizes the social feedback store to the active `(session_epoch, route)` context,
+/// clearing stale feedback and snapshots on navigation or session change.
+sync_context : Int -> Route.Page ->{Atom.Write} Unit
+let sync_context session_epoch page =
+  Atom.update store (SocialFeedback.sync_scope { session_epoch; route_key = route_key page })
+
+redirect_to_register : Unit ->{Atom.Write} Unit
+let redirect_to_register () =
+  Atom.update store SocialFeedback.reset_for_navigation
+  Atom.set Route.current Register
+
+toggle_follow_http :
+  Bool -> HttpApi.Request ProfilePath Unit Credentials Unit ->{Async} WriteHttpOutcome ProfileBody
+let toggle_follow_http following request =
+  try
+    let body =
+      if following then
+        Session.call request Api.Users.endpoints.unfollow
+      else
+        Session.call request Api.Users.endpoints.follow
+    WriteHttpOk body
+  with
+  | Unauthorized _ -> WriteHttpUnauthorized
+  | NotFound _ -> WriteHttpNotFound
+  | HttpApi.ClientError _ -> WriteHttpUnknown
+
+toggle_favorite_http :
+  Bool -> HttpApi.Request ArticlePath Unit Credentials Unit ->{Async} WriteHttpOutcome ArticleBody
+let toggle_favorite_http favorited request =
+  try
+    let body =
+      if favorited then
+        Session.call request Api.Articles.endpoints.unfavorite
+      else
+        Session.call request Api.Articles.endpoints.favorite
+    WriteHttpOk body
+  with
+  | Unauthorized _ -> WriteHttpUnauthorized
+  | NotFound _ -> WriteHttpNotFound
+  | HttpApi.ClientError _ -> WriteHttpUnknown
+
+settle_write :
+  SocialFeedback.WriteCompletion ->
+  List String ->
+  WriteHttpOutcome ReconciledSnapshot ->{Async, Atom.Write}
+  Unit
+let settle_write comp invalidation_keys outcome =
+  let live = current_scope ()
+  match outcome with
+  | WriteHttpOk snapshot ->
+    let settled = Atom.modify store (SocialFeedback.complete_write_ok live comp snapshot)
+    match settled with
+    | WriteSettledOk -> ignore (Atom.mutation invalidation_keys (fun () -> ()) ())
+    | WriteSettledUnauthorized | WriteSettledNeedsAttention _ | WriteSettledStale -> ()
+  | WriteHttpUnauthorized ->
+    let settled = Atom.modify store (SocialFeedback.complete_write_unauthorized live comp)
+    match settled with
+    | WriteSettledUnauthorized -> Atom.set Route.current Login
+    | WriteSettledOk | WriteSettledNeedsAttention _ | WriteSettledStale -> ()
+  | WriteHttpNotFound ->
+    ignore (Atom.modify store (SocialFeedback.complete_write_problem live comp TargetMissing))
+  | WriteHttpUnknown ->
+    ignore (Atom.modify store (SocialFeedback.complete_write_problem live comp OutcomeUnknown))
+
+run_follow_write : ValidatedFollow ->{Async, Atom.Write} Unit
+let run_follow_write req =
+  let jwt = Session.read_auth_token ()
+  match jwt with
+  | None -> redirect_to_register ()
+  | Some _ ->
+    let live = current_scope ()
+    let following_now =
+      SocialFeedback.effective_following live req.username req.following (Atom.current store)
+    let target = FollowTarget req.username
+    let intent = if following_now then UnfollowUser else FollowUser
+    match Atom.modify store (SocialFeedback.begin_write live { target; intent }) with
+    | WriteIgnoredBusy -> ()
+    | WriteAccepted started ->
+      let comp = {
+        started_scope = started.started_scope
+        target = started.target
+        generation = started.generation
+      }
+      let outcome =
+        match toggle_follow_http following_now (Session.at jwt { username = req.username } ()) with
+        | WriteHttpOk body ->
+          WriteHttpOk
+            (ReconciledFollow {
+              username = req.username
+              following = body.profile.following
+            })
+        | WriteHttpUnauthorized -> WriteHttpUnauthorized
+        | WriteHttpNotFound -> WriteHttpNotFound
+        | WriteHttpUnknown -> WriteHttpUnknown
+      settle_write comp ["articles", "profiles"] outcome
+
+run_favorite_write : ValidatedFavorite ->{Async, Atom.Write} Unit
+let run_favorite_write req =
+  let jwt = Session.read_auth_token ()
+  match jwt with
+  | None -> redirect_to_register ()
+  | Some _ ->
+    let live = current_scope ()
+    let current_fav =
+      SocialFeedback.effective_favorite
+        live
+        req.slug
+        { favorited = req.favorited; favorites_count = req.favorites_count }
+        (Atom.current store)
+    let target = FavoriteTarget req.slug
+    let intent = if current_fav.favorited then UnfavoriteArticle else FavoriteArticle
+    match Atom.modify store (SocialFeedback.begin_write live { target; intent }) with
+    | WriteIgnoredBusy -> ()
+    | WriteAccepted started ->
+      let comp = {
+        started_scope = started.started_scope
+        target = started.target
+        generation = started.generation
+      }
+      let outcome =
+        match
+          toggle_favorite_http current_fav.favorited (Session.at jwt { slug = req.slug } ())
+        with
+        | WriteHttpOk body ->
+          WriteHttpOk
+            (ReconciledFavorite {
+              slug = req.slug
+              favorited = body.article.favorited
+              favorites_count = body.article.favoritesCount
+            })
+        | WriteHttpUnauthorized -> WriteHttpUnauthorized
+        | WriteHttpNotFound -> WriteHttpNotFound
+        | WriteHttpUnknown -> WriteHttpUnknown
+      settle_write comp ["articles"] outcome
+
+fetch_profile_snapshot : Paths.Username ->{Async} RefreshHttpOutcome ReconciledSnapshot
+let fetch_profile_snapshot username =
+  let jwt = Session.read_auth_token ()
+  try
+    let body = Session.call (Session.at jwt { username } ()) Api.Users.endpoints.get_profile
+    RefreshHttpOk (ReconciledFollow { username; following = body.profile.following })
+  with
+  | Unauthorized _ -> RefreshHttpUnauthorized
+  | NotFound _ -> RefreshHttpNotFound
+  | HttpApi.ClientError _ -> RefreshHttpFailed
+
+fetch_article_snapshot : Paths.Slug ->{Async} RefreshHttpOutcome ReconciledSnapshot
+let fetch_article_snapshot slug =
+  let jwt = Session.read_auth_token ()
+  try
+    let body = Session.call (Session.at jwt { slug } ()) Api.Articles.endpoints.get_article
+    RefreshHttpOk
+      (ReconciledFavorite {
+        slug
+        favorited = body.article.favorited
+        favorites_count = body.article.favoritesCount
+      })
+  with
+  | Unauthorized _ -> RefreshHttpUnauthorized
+  | NotFound _ -> RefreshHttpNotFound
+  | HttpApi.ClientError _ -> RefreshHttpFailed
+
+settle_refresh :
+  SocialFeedback.RefreshCompletion -> RefreshHttpOutcome ReconciledSnapshot ->{Atom.Write} Unit
+let settle_refresh comp outcome =
+  let live = current_scope ()
+  match outcome with
+  | RefreshHttpOk snapshot ->
+    ignore (Atom.modify store (SocialFeedback.complete_refresh_ok live comp snapshot))
+  | RefreshHttpUnauthorized ->
+    let settled = Atom.modify store (SocialFeedback.complete_refresh_unauthorized live comp)
+    match settled with
+    | RefreshSettledUnauthorized -> Atom.set Route.current Login
+    | RefreshSettledOk | RefreshSettledMissing | RefreshSettledFailed | RefreshSettledStale -> ()
+  | RefreshHttpNotFound ->
+    ignore (Atom.modify store (SocialFeedback.complete_refresh_missing live comp))
+  | RefreshHttpFailed ->
+    ignore (Atom.modify store (SocialFeedback.complete_refresh_failed live comp))
+
+run_scoped_refresh : SocialTarget ->{Async, Atom.Write} Unit
+let run_scoped_refresh target =
+  let live = current_scope ()
+  match Atom.modify store (SocialFeedback.begin_refresh live target) with
+  | RefreshIgnored -> ()
+  | RefreshAccepted started ->
+    let comp = {
+      started_scope = started.started_scope
+      target = started.target
+      refresh_generation = started.refresh_generation
+    }
+    let outcome =
+      match target with
+      | FollowTarget username -> fetch_profile_snapshot username
+      | FavoriteTarget slug -> fetch_article_snapshot slug
+    settle_refresh comp outcome
+
+follow_action : Action.Action (ValidatedFollow, Ui.ClickSnapshot)
+let follow_action = Action.concurrent 16 (fun (req, _) -> task { run_follow_write req })
+
+favorite_action : Action.Action (ValidatedFavorite, Ui.ClickSnapshot)
+let favorite_action = Action.concurrent 16 (fun (req, _) -> task { run_favorite_write req })
+
+refresh_action : Action.Action (SocialTarget, Ui.ClickSnapshot)
+let refresh_action = Action.concurrent 16 (fun (target, _) -> task { run_scoped_refresh target })
+
+noop_action : Action.Action Ui.ClickSnapshot
+let noop_action = Action.exhaust (fun _ -> task { () })
+
+component follow_button_view (author : Profile) = ui {
+  match Paths.Username.parse author.username with
+  | Err _ ->
+    with_host
+      { ...host; class_name = Some "btn btn-sm btn-outline-secondary" }
+      button { disabled = true; on_click = noop_action }
+        icon { class_name = "ion-plus-round" }
+        text " Follow"
+  | Ok username ->
+    let live = read_scope ()
+    let state = Atom.value store
+    let following = SocialFeedback.effective_following live username author.following state
+    let target = FollowTarget username
+    let disabled = SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope live target state)
+    let (style, label) =
+      if following then
+        ("btn btn-sm btn-secondary", "Unfollow ")
+      else
+        ("btn btn-sm btn-outline-secondary", "Follow ")
+    with_host
+      { ...host; class_name = Some style }
+      button { disabled; on_click = Action.with follow_action { username; following } }
+        icon { class_name = "ion-plus-round" }
+        text " \{label}\{Paths.Username.value username}"
+}
+
+/// Follow/unfollow button with boundary validation, per-target disabling, and reconciled status.
+follow_button : Profile -> Ui
+let follow_button author = Ui.render follow_button_view author
+
+component favorite_button_view (props : FavoriteButtonProps) = ui {
+  let article = props.article
+  match Paths.Slug.parse article.slug with
+  | Err _ ->
+    with_host
+      { ...host; class_name = Some "btn btn-sm btn-outline-primary \{props.place}" }
+      button { disabled = true; on_click = noop_action }
+        icon { class_name = "ion-heart" }
+        text " \{article.favoritesCount}"
+  | Ok slug ->
+    let live = read_scope ()
+    let state = Atom.value store
+    let fav =
+      SocialFeedback.effective_favorite
+        live
+        slug
+        { favorited = article.favorited; favorites_count = article.favoritesCount }
+        state
+    let target = FavoriteTarget slug
+    let disabled = SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope live target state)
+    let style = if fav.favorited then "btn btn-sm btn-primary" else "btn btn-sm btn-outline-primary"
+    let full_label =
+      if not props.show_label then
+        ""
+      else if fav.favorited then
+        "Unfavorite Article "
+      else
+        "Favorite Article "
+    let payload = { slug; favorited = fav.favorited; favorites_count = fav.favorites_count }
+    with_host
+      { ...host; class_name = Some "\{style} \{props.place}" }
+      button { disabled; on_click = Action.with favorite_action payload }
+        icon { class_name = "ion-heart" }
+        text " \{full_label}\{fav.favorites_count}"
+}
+
+/// Favorite/unfavorite button with boundary validation, per-target disabling, and reconciled status/count.
+favorite_button : String -> String -> ArticlePreview -> Ui
+let favorite_button place label article =
+  Ui.render favorite_button_view { place; show_label = label != ""; article }
+
+target_kind_slug : SocialTarget -> String
+let target_kind_slug target =
+  match target with
+  | FollowTarget _ -> "follow"
+  | FavoriteTarget _ -> "favorite"
+
+problem_kind_slug : WriteProblem -> String
+let problem_kind_slug problem =
+  match problem with
+  | TargetMissing -> "missing"
+  | OutcomeUnknown -> "unknown"
+
+refresh_kind_slug : RefreshPhase -> String
+let refresh_kind_slug phase =
+  match phase with
+  | RefreshIdle -> "idle"
+  | Refreshing _ -> "refreshing"
+  | RefreshFailed -> "failed"
+
+component feedback_view (props : FeedbackProps) = ui {
+  let live = read_scope ()
+  let state = Atom.value store
+  let lifecycle = SocialFeedback.lifecycle_in_scope live props.target state
+  match lifecycle with
+  | Idle | Writing _ -> empty
+  | NeedsAttention info ->
+    let message =
+      Option.with_default
+        ""
+        SocialFeedback.feedback_message props.target props.display_label lifecycle
+    let refreshing = SocialFeedback.is_refreshing info.refresh
+    let (role_name, live_mode) =
+      if refreshing then ("status", Ui.Polite) else ("alert", Ui.Assertive)
+    let target_kind = target_kind_slug props.target
+    let refresh_btn =
+      with_host
+        {
+          ...host
+          class_name = Some "btn btn-sm btn-outline-secondary social-feedback-refresh"
+          aria_label = Some (SocialFeedback.refresh_aria_label props.target props.display_label)
+          data = [("social-action", "refresh"), ("social-target", target_kind)]
+        }
+        button { disabled = refreshing; on_click = Action.with refresh_action props.target }
+          text (SocialFeedback.refresh_button_label info.refresh)
+    let status_node =
+      with_host
+        {
+          ...host
+          class_name = Some "social-feedback-message"
+          role = Some role_name
+          aria_live = Some live_mode
+          data = [
+            ("social-feedback", target_kind),
+            ("social-problem", problem_kind_slug info.problem),
+            ("social-refresh", refresh_kind_slug info.refresh),
+          ]
+        }
+        span { class_name = "social-feedback-message" } (text message)
+    div { class_name = "social-feedback" } status_node refresh_btn
+}
+
+/// Scoped accessible inline feedback for follow/unfollow, parsed once at the UI boundary.
+feedback_for_follow : String -> Ui
+let feedback_for_follow raw_username =
+  match Paths.Username.parse raw_username with
+  | Err _ -> Ui.empty
+  | Ok username ->
+    Ui.render feedback_view {
+      target = FollowTarget username
+      display_label = Paths.Username.value username
+    }
+
+/// Scoped accessible inline feedback for favorite/unfavorite, parsed once at the UI boundary.
+feedback_for_favorite : String -> String -> Ui
+let feedback_for_favorite raw_slug title =
+  match Paths.Slug.parse raw_slug with
+  | Err _ -> Ui.empty
+  | Ok slug -> Ui.render feedback_view { target = FavoriteTarget slug; display_label = title }
