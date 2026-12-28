@@ -6,6 +6,7 @@
 module Conduit.App.Comments exposing (
   PanelProps,
   comment_form_config,
+  render_cold_thread_nodes,
   panel,
 )
 
@@ -13,12 +14,14 @@ import Action
 import Atom
 import Conduit.App.Coordinator exposing (
   AppCommand(..),
+  ColdCommitStatus(..),
   CoordinatorState,
   CoordinatorTransition,
+  can_retry_cold_thread,
   comment_transport_config,
   format_comment_delete_error,
   format_comment_error,
-  format_comment_read_error,
+  format_thread_read_error,
   init_coordinator,
   instance_key_for,
   on_delete_completed,
@@ -26,6 +29,7 @@ import Conduit.App.Coordinator exposing (
   on_scope_changed,
   on_submit_msg,
   on_thread_event,
+  on_thread_retry_requested,
   request_initial_snapshot,
   submit_view,
   thread_view,
@@ -180,6 +184,16 @@ let delete_comment_action =
     apply_transition payload.state_atom payload.sink_atom (on_delete_requested payload.comment_id)
   })
 
+type alias RetryDispatch = {
+  on_retry : Unit ->{Async, Atom.Write} Unit
+}
+
+run_retry_dispatch : RetryDispatch ->{Async, Atom.Write} Unit
+let run_retry_dispatch payload = payload.on_retry ()
+
+retry_thread_action : Action.Action (RetryDispatch, Ui.ClickSnapshot)
+let retry_thread_action = Action.exhaust (fun (payload, _) -> task { run_retry_dispatch payload })
+
 component comment_card (props : {
   reader : Option SessionUser
   comment : Comment
@@ -245,6 +259,63 @@ let render_form_or_prompt props state dispatch_msg =
       on_msg = dispatch_msg
     }
 
+render_cold_read_failed :
+  CoordinatorState -> CommentOperationError -> (Unit ->{Async, Atom.Write} Unit) -> List Ui
+let render_cold_read_failed state err on_retry =
+  let alert_node =
+    Ui.with_host
+      { ...Ui.host; role = Some "alert"; data = [("void-role", "read-error")] }
+      (Ui.div { class_name = "error-messages" } [
+        Ui.text (format_thread_read_error state.cold_commit_status err),
+      ])
+  if can_retry_cold_thread state then
+    let retry_btn =
+      Ui.with_host
+        {
+          ...Ui.host
+          class_name = Some "btn btn-sm btn-outline-secondary"
+          aria_label = Some "Retry loading comments"
+          data = [("void-action", "retry-thread-load")]
+        }
+        (Ui.button { disabled = false; on_click = Action.with retry_thread_action { on_retry } } [
+          Ui.text "Retry loading comments",
+        ])
+    [alert_node, Ui.div { class_name = "void-comments-retry" } [retry_btn]]
+  else
+    [alert_node]
+
+render_cold_loading : ColdCommitStatus -> List Ui
+let render_cold_loading cold_status =
+  match cold_status with
+  | NoColdCommit -> [
+    Ui.div { class_name = "void-comments-loading" } [Ui.text "Loading comments..."],
+  ]
+  | ConfirmedOnColdThread -> [
+    Ui.with_host
+      {
+        ...Ui.host
+        role = Some "status"
+        aria_live = Some Ui.Polite
+        data = [("void-role", "cold-commit-loading")]
+      }
+      (Ui.div { class_name = "void-comments-loading" } [
+        Ui.text "Your comment was saved. Loading comments...",
+      ]),
+  ]
+
+/// Renders cold-thread loading or read-failure feedback and list-level retry
+/// controls for `state`; returns an empty list once the thread is `Warm` (`#246`).
+render_cold_thread_nodes : CoordinatorState -> (Unit ->{Async, Atom.Write} Unit) -> List Ui
+let render_cold_thread_nodes state on_retry =
+  let tv = thread_view state
+  match tv.snapshot with
+  | Warm _ -> []
+  | Cold ->
+    match tv.read_state with
+    | ReadFailed err -> render_cold_read_failed state err on_retry
+    | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ ->
+      render_cold_loading state.cold_commit_status
+
 render_comments_list :
   Option SessionUser ->
   CoordinatorState ->
@@ -268,15 +339,8 @@ let render_comments_list reader state state_atom sink_atom =
       )
       comments
   | Cold ->
-    match tv.read_state with
-    | ReadFailed err -> [
-      Ui.with_host
-        { ...Ui.host; role = Some "alert"; data = [("void-role", "read-error")] }
-        (Ui.div { class_name = "error-messages" } [Ui.text (format_comment_read_error err)]),
-    ]
-    | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ -> [
-      Ui.div { class_name = "void-comments-loading" } [Ui.text "Loading comments..."],
-    ]
+    let on_retry = fun () -> apply_transition state_atom sink_atom on_thread_retry_requested
+    render_cold_thread_nodes state on_retry
 
 /// Complete comment form + comment thread powered by `Void.Submit` (`S1`–`S5`).
 component panel (props : PanelProps) =

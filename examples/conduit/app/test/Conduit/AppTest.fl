@@ -7,13 +7,17 @@ module Conduit.AppTest
 import Atom
 import Conduit.ApiModel exposing (User)
 import Conduit.App exposing (wired_contract_version)
-import Conduit.App.Comments exposing (comment_form_config)
+import Conduit.App.Comments exposing (comment_form_config, render_cold_thread_nodes)
 import Conduit.App.Coordinator exposing (
   AppCommand(..),
+  ColdCommitStatus(..),
+  can_retry_cold_thread,
   comment_transport_config,
+  format_cold_commit_read_error,
   format_comment_delete_error,
   format_comment_error,
   format_comment_read_error,
+  format_thread_read_error,
   init_coordinator,
   instance_key_for,
   on_delete_completed,
@@ -21,6 +25,7 @@ import Conduit.App.Coordinator exposing (
   on_scope_changed,
   on_submit_msg,
   on_thread_event,
+  on_thread_retry_requested,
   request_initial_snapshot,
   submit_view,
   thread_view,
@@ -47,7 +52,9 @@ import Conduit.Comment exposing (
 )
 import Conduit.Model exposing (Comment, CommentBody)
 import Conduit.Route as Paths
+import Conduit.Thread as Thread
 import Conduit.ThreadContract exposing (
+  ReadState(..),
   SnapshotState(..),
   ThreadEvent(..),
   ThreadScope,
@@ -71,6 +78,7 @@ import Void.Submit.Contract exposing (
   field_error,
 )
 import Void.Submit.Identity exposing (
+  AttemptRef,
   SessionId(..),
   initial_command_generation,
   initial_draft_revision,
@@ -139,6 +147,52 @@ let render_comment_form_html state = provide Atom.layer {
       on_msg = noop_submit_msg
     })
 }
+
+noop_retry : Unit ->{Async, Atom.Write} Unit
+let noop_retry () = ()
+
+active_attempt : Conduit.App.Coordinator.CoordinatorState -> AttemptRef
+let active_attempt state = {
+  form_instance = state.submit.form_instance
+  generation = state.submit.generation
+  revision = state.submit.draft_revision
+}
+
+render_cold_thread_html : Conduit.App.Coordinator.CoordinatorState ->{Async} String
+let render_cold_thread_html state = provide Atom.layer {
+  Ui.Server.render (Ui.fragment (render_cold_thread_nodes state noop_retry))
+}
+
+reach_cold_commit_failed :
+  ThreadScope -> Comment -> CommentOperationError -> Conduit.App.Coordinator.CoordinatorState
+let reach_cold_commit_failed ts saved read_err =
+  let v0 = initial_read_version
+  let v1 = next_read_version v0
+  let s0 = init_coordinator ts default_edit_policy
+  let tr_init = request_initial_snapshot s0
+  let tr_edit =
+    on_submit_msg
+      (DraftChanged { changed = SpecificFields [Body]; draft = { body = saved.body } })
+      tr_init.state
+  let tr_send = on_submit_msg SubmitRequested tr_edit.state
+  let attempt1 = {
+    form_instance = initial_form_instance
+    generation = next_command_generation initial_command_generation
+    revision = next_draft_revision initial_draft_revision
+  }
+  let tr_201 =
+    on_submit_msg
+      (WriteCompleted { attempt = attempt1; outcome = Accepted { comment = saved } })
+      tr_send.state
+  let tr_stale =
+    on_thread_event
+      (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [] })
+      tr_201.state
+  let tr_fail =
+    on_thread_event
+      (SnapshotLoadFailed { thread_scope = ts; read_version = v1; cause = read_err })
+      tr_stale.state
+  tr_fail.state
 
 contains_write_uncertainty : String -> Bool
 let contains_write_uncertainty text =
@@ -713,6 +767,286 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           RunFetch { thread_scope = scope_anon_b; read_version = initial_read_version }
         ]
       )
+    )
+  }
+
+  test "#246: complete 201 on cold thread stays Cold + ConfirmedOnColdThread across stale GET and 503, keeps new draft, retries GET-only" {
+    with_scope "alice" "cold-retry-post" (fun ts ->
+      let v0 = initial_read_version
+      let v1 = next_read_version v0
+      let v2 = next_read_version v1
+      let saved = sample_comment 301 "alice" "Saved while cold"
+      let other_comment = sample_comment 302 "bob" "Other author comment"
+      let err_503 = ServerError { status = 503; detail = "unavailable" }
+
+      let tr_init = request_initial_snapshot (init_coordinator ts default_edit_policy)
+      expect tr_init.state.cold_commit_status |> to.equal NoColdCommit
+      expect tr_init.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v0 }]
+
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = saved.body } })
+          tr_init.state
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt1 = active_attempt tr_send.state
+      let tr_201 =
+        on_submit_msg
+          (WriteCompleted { attempt = attempt1; outcome = Accepted { comment = saved } })
+          tr_send.state
+      expect tr_201.commands |> to.equal []
+      expect (submit_view tr_201.state).status |> to.equal StatusIdle
+      expect (submit_view tr_201.state).draft |> to.equal { body = "" }
+      expect (thread_view tr_201.state).snapshot |> to.equal Cold
+      expect tr_201.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+
+      let tr_stale =
+        on_thread_event
+          (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [] })
+          tr_201.state
+      expect tr_stale.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v1 }]
+      expect (thread_view tr_stale.state).snapshot |> to.equal Cold
+      expect tr_stale.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+
+      let tr_fail =
+        on_thread_event
+          (SnapshotLoadFailed { thread_scope = ts; read_version = v1; cause = err_503 })
+          tr_stale.state
+      expect (thread_view tr_fail.state).snapshot |> to.equal Cold
+      expect (thread_view tr_fail.state).read_state |> to.equal (ReadFailed err_503)
+      expect tr_fail.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+      expect (can_retry_cold_thread tr_fail.state) |> to.be_true
+
+      let tr_new_draft =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "Follow-up draft" } })
+          tr_fail.state
+      let tr_retry = on_thread_retry_requested tr_new_draft.state
+      expect tr_retry.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v2 }]
+      expect (submit_view tr_retry.state).draft |> to.equal { body = "Follow-up draft" }
+      expect tr_retry.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+      expect (can_retry_cold_thread tr_retry.state) |> to.equal false
+      expect (on_thread_retry_requested tr_retry.state).commands |> to.equal []
+
+      let tr_ok =
+        on_thread_event
+          (SnapshotLoaded {
+            thread_scope = ts
+            read_version = v2
+            comments = [saved, other_comment, saved]
+          })
+          tr_retry.state
+      expect (thread_view tr_ok.state).snapshot |> to.equal (Warm [saved, other_comment])
+      expect tr_ok.state.cold_commit_status |> to.equal NoColdCommit
+      expect (submit_view tr_ok.state).draft |> to.equal { body = "Follow-up draft" }
+      expect (can_retry_cold_thread tr_ok.state) |> to.equal false
+    )
+  }
+
+  test "#246: rendered cold-thread UI distinguishes ConfirmedOnColdThread from NoColdCommit and hides retry while loading" {
+    with_scope "alice" "cold-ui-post" (fun ts ->
+      let err_503 = ServerError { status = 503; detail = "down" }
+      let saved = sample_comment 305 "alice" "Saved cold UI"
+      let failed_after_commit = reach_cold_commit_failed ts saved err_503
+
+      let expected_msg =
+        "Your comment was saved, but the comment list could not be loaded: Server error (503)."
+      expect (format_cold_commit_read_error err_503) |> to.equal expected_msg
+      expect (format_thread_read_error ConfirmedOnColdThread err_503) |> to.equal expected_msg
+      expect (format_thread_read_error NoColdCommit err_503) |> to.equal
+        "Could not load comments: Server error (503)."
+      expect (contains_write_uncertainty expected_msg) |> to.equal false
+
+      let html_failed = render_cold_thread_html failed_after_commit
+      expect (String.contains "role=\"alert\"" html_failed) |> to.be_true
+      expect (String.contains "data-void-role=\"read-error\"" html_failed) |> to.be_true
+      expect (String.contains expected_msg html_failed) |> to.be_true
+      expect (String.contains "type=\"button\"" html_failed) |> to.be_true
+      expect (String.contains "aria-label=\"Retry loading comments\"" html_failed) |> to.be_true
+      expect (String.contains "Retry loading comments" html_failed) |> to.be_true
+
+      let tr_retrying = on_thread_retry_requested failed_after_commit
+      let html_loading = render_cold_thread_html tr_retrying.state
+      expect (String.contains "Your comment was saved. Loading comments..." html_loading)
+        |> to.be_true
+      expect (String.contains "Retry loading comments" html_loading) |> to.equal false
+
+      let tr_init = request_initial_snapshot (init_coordinator ts default_edit_policy)
+      let tr_init_fail =
+        on_thread_event
+          (SnapshotLoadFailed {
+            thread_scope = ts
+            read_version = initial_read_version
+            cause = err_503
+          })
+          tr_init.state
+      let html_no_commit = render_cold_thread_html tr_init_fail.state
+      expect (String.contains "Could not load comments: Server error (503)." html_no_commit)
+        |> to.be_true
+      expect (implies_write_operation "Could not load comments: Server error (503).") |> to.equal false
+      expect (String.contains "Retry loading comments" html_no_commit) |> to.be_true
+    )
+  }
+
+  test "#246: scope change and logout clear ConfirmedOnColdThread and reject late replies" {
+    with_scope "alice" "article-a" (fun scope_a ->
+      with_scope "alice" "article-b" (fun scope_b ->
+        let v0 = initial_read_version
+        let v1 = next_read_version v0
+        let v2 = next_read_version v1
+        let saved_a = sample_comment 310 "alice" "Saved on A"
+        let err_503 = ServerError { status = 503; detail = "down" }
+
+        let failed_a = reach_cold_commit_failed scope_a saved_a err_503
+        let tr_retry_a = on_thread_retry_requested failed_a
+        expect tr_retry_a.commands |> to.equal [RunFetch { thread_scope = scope_a; read_version = v2 }]
+
+        // Switch article within same session -> clears ConfirmedOnColdThread; drive scope_b
+        // on the SAME coordinator store so scope_a's in-flight ReadLoading v2 really settles
+        // FreshReadSucceeded and proves cross-scope settlements never clear scope_b's status.
+        let tr_to_b = on_scope_changed scope_b tr_retry_a.state
+        expect tr_to_b.state.cold_commit_status |> to.equal NoColdCommit
+        let saved_b = sample_comment 311 "alice" "Saved on B"
+        let tr_b_edit =
+          on_submit_msg
+            (DraftChanged { changed = SpecificFields [Body]; draft = { body = saved_b.body } })
+            tr_to_b.state
+        let tr_b_send = on_submit_msg SubmitRequested tr_b_edit.state
+        let attempt_b = active_attempt tr_b_send.state
+        let tr_b_201 =
+          on_submit_msg
+            (WriteCompleted { attempt = attempt_b; outcome = Accepted { comment = saved_b } })
+            tr_b_send.state
+        let tr_b_stale =
+          on_thread_event
+            (SnapshotLoaded { thread_scope = scope_b; read_version = v0; comments = [] })
+            tr_b_201.state
+        let tr_b_fail =
+          on_thread_event
+            (SnapshotLoadFailed { thread_scope = scope_b; read_version = v1; cause = err_503 })
+            tr_b_stale.state
+        expect tr_b_fail.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+        let tr_late_a =
+          on_thread_event
+            (SnapshotLoaded { thread_scope = scope_a; read_version = v2; comments = [saved_a] })
+            tr_b_fail.state
+        expect (Thread.snapshot_for scope_a tr_late_a.state.thread) |> to.equal (Warm [saved_a])
+        expect tr_late_a.commands |> to.equal []
+        expect tr_late_a.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+        expect (thread_view tr_late_a.state).snapshot |> to.equal Cold
+
+        // Logout while retry v2 is in flight -> evicts session with version tombstone; re-login drops late v2.
+        let scope_anon : ThreadScope = { session = Anonymous; article = scope_a.article }
+        let tr_logout = on_scope_changed scope_anon tr_retry_a.state
+        expect tr_logout.state.cold_commit_status |> to.equal NoColdCommit
+        let tr_relogin = on_scope_changed scope_a tr_logout.state
+        expect tr_relogin.state.cold_commit_status |> to.equal NoColdCommit
+        let tr_late_pre_logout =
+          on_thread_event
+            (SnapshotLoaded { thread_scope = scope_a; read_version = v2; comments = [saved_a] })
+            tr_relogin.state
+        expect tr_late_pre_logout.commands |> to.equal []
+        expect (thread_view tr_late_pre_logout.state).snapshot |> to.equal Cold
+        expect tr_late_pre_logout.state.cold_commit_status |> to.equal NoColdCommit
+      )
+    )
+  }
+
+  test "#246: T07/T08 ActionRetryReload suppresses duplicate list-level retry and warm-list path stays unchanged" {
+    with_scope "alice" "no-dup-retry" (fun ts ->
+      let err_503 = ServerError { status = 503; detail = "down" }
+      let t07_state =
+        submit_and_fail_refresh ts "Uncertain cold" (UncertainOutcome (TransportFailure "drop")) err_503
+      expect (thread_view t07_state).snapshot |> to.equal Cold
+      expect (thread_view t07_state).read_state |> to.equal (ReadFailed err_503)
+      expect (submit_view t07_state).recovery_actions |> to.equal [ActionRetryReload]
+      expect (can_retry_cold_thread t07_state) |> to.equal false
+      expect (on_thread_retry_requested t07_state).commands |> to.equal []
+      let html_t07 = render_cold_thread_html t07_state
+      expect (String.contains "data-void-role=\"read-error\"" html_t07) |> to.be_true
+      expect (String.contains "Retry loading comments" html_t07) |> to.equal false
+      expect (String.contains "data-void-action=\"retry-thread-load\"" html_t07) |> to.equal false
+
+      let t08_state = submit_and_fail_refresh ts "No body cold" CommittedWithoutPayload err_503
+      expect (thread_view t08_state).snapshot |> to.equal Cold
+      expect (thread_view t08_state).read_state |> to.equal (ReadFailed err_503)
+      expect (submit_view t08_state).recovery_actions |> to.equal [ActionRetryReload]
+      expect (can_retry_cold_thread t08_state) |> to.equal false
+      expect (on_thread_retry_requested t08_state).commands |> to.equal []
+      let html_t08 = render_cold_thread_html t08_state
+      expect (String.contains "data-void-role=\"read-error\"" html_t08) |> to.be_true
+      expect (String.contains "Retry loading comments" html_t08) |> to.equal false
+
+      // Warm-list path stays unchanged: Accepted appends locally and never enters ConfirmedOnColdThread.
+      let existing = sample_comment 401 "bob" "Existing warm"
+      let fresh = sample_comment 402 "alice" "Appended warm"
+      let tr_load = request_initial_snapshot (init_coordinator ts default_edit_policy)
+      let tr_warm =
+        on_thread_event
+          (SnapshotLoaded {
+            thread_scope = ts
+            read_version = initial_read_version
+            comments = [existing]
+          })
+          tr_load.state
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = fresh.body } })
+          tr_warm.state
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt1 = active_attempt tr_send.state
+      let tr_ok =
+        on_submit_msg
+          (WriteCompleted { attempt = attempt1; outcome = Accepted { comment = fresh } })
+          tr_send.state
+      expect tr_ok.commands |> to.equal []
+      expect (thread_view tr_ok.state).snapshot |> to.equal (Warm [existing, fresh])
+      expect tr_ok.state.cold_commit_status |> to.equal NoColdCommit
+      expect (can_retry_cold_thread tr_ok.state) |> to.equal false
+      expect (on_thread_retry_requested tr_ok.state).commands |> to.equal []
+    )
+  }
+
+  test "#246: repeated retry failure keeps ConfirmedOnColdThread and subsequent ReloadScope clears it" {
+    with_scope "alice" "repeat-and-uncertain" (fun ts ->
+      let v0 = initial_read_version
+      let v1 = next_read_version v0
+      let v2 = next_read_version v1
+      let v3 = next_read_version v2
+      let err_503 = ServerError { status = 503; detail = "down" }
+      let saved = sample_comment 410 "alice" "Saved cold"
+
+      let failed_v1 = reach_cold_commit_failed ts saved err_503
+      let tr_retry1 = on_thread_retry_requested failed_v1
+      expect tr_retry1.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v2 }]
+
+      // Retry v2 also fails -> remains ConfirmedOnColdThread and retryable again at v3.
+      let tr_fail_v2 =
+        on_thread_event
+          (SnapshotLoadFailed { thread_scope = ts; read_version = v2; cause = err_503 })
+          tr_retry1.state
+      expect tr_fail_v2.state.cold_commit_status |> to.equal ConfirmedOnColdThread
+      expect (can_retry_cold_thread tr_fail_v2.state) |> to.be_true
+      let tr_retry2 = on_thread_retry_requested tr_fail_v2.state
+      expect tr_retry2.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v3 }]
+
+      // If a later write hits UncertainOutcome (ReloadScope), cold_commit_status clears so
+      // the form's uncertainty banner is never contradicted by "Your comment was saved".
+      let tr_edit =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "Second comment" } })
+          tr_fail_v2.state
+      let tr_send = on_submit_msg SubmitRequested tr_edit.state
+      let attempt2 = active_attempt tr_send.state
+      let tr_unc =
+        on_submit_msg
+          (WriteCompleted {
+            attempt = attempt2
+            outcome = UncertainOutcome (TransportFailure "drop")
+          })
+          tr_send.state
+      expect tr_unc.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v3 }]
+      expect tr_unc.state.cold_commit_status |> to.equal NoColdCommit
+      expect (can_retry_cold_thread tr_unc.state) |> to.equal false
     )
   }
 }
