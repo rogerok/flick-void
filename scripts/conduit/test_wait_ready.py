@@ -177,11 +177,12 @@ def _start_http_server(
 
 
 def _wait_until_zombie_or_gone(pid: int, timeout: float = 2.0) -> None:
-    """Wait until a child process has terminated (either zombie in /proc or gone)."""
+    """Wait until a child process has terminated (either zombie or gone)."""
     deadline = time.monotonic() + timeout
+    has_proc = Path("/proc").is_dir()
     stat_path = Path(f"/proc/{pid}/stat")
     while time.monotonic() < deadline:
-        if Path("/proc").is_dir():
+        if has_proc:
             try:
                 text = stat_path.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
@@ -193,6 +194,26 @@ def _wait_until_zombie_or_gone(pid: int, timeout: float = 2.0) -> None:
                 fields = text[close_paren + 1 :].split()
                 if fields and fields[0] in {"Z", "X", "x"}:
                     return
+        else:
+            try:
+                proc = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.0,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise unittest.SkipTest(
+                    "neither /proc nor ps is available to observe zombie state"
+                ) from exc
+            if proc.returncode != 0:
+                return
+            state = proc.stdout.strip()
+            if not state or "Z" in state or "X" in state:
+                return
         time.sleep(0.01)
     raise AssertionError(f"process {pid} did not exit within {timeout}s")
 
@@ -205,7 +226,8 @@ class WaitReadyHttpTests(unittest.TestCase):
     def test_permanent_refusal_hits_bounded_deadline_without_secret_leaks(self) -> None:
         port = _unused_ephemeral_port()
         secret_jwt = "super-secret-jwt-value-999"
-        secret_db = "postgres://postgres:topsecretpw@127.0.0.1:54329/postgres"
+        secret_db_password = "topsecretpw"
+        secret_db = f"postgres://postgres:{secret_db_password}@127.0.0.1:54329/postgres"
         env = dict(os.environ)
         env["JWT_SECRET"] = secret_jwt
         env["DATABASE_URL"] = secret_db
@@ -246,7 +268,8 @@ class WaitReadyHttpTests(unittest.TestCase):
         self.assertIn("last_error=connection_refused", diag)
         self.assertIn(f"http://127.0.0.1:{port}/api/tags", diag)
         self.assertNotIn(secret_jwt, diag)
-        self.assertNotIn("topsecretpw", diag)
+        self.assertNotIn(secret_db, diag)
+        self.assertNotIn(secret_db_password, diag)
         self.assertNotIn("JWT_SECRET", diag)
         self.assertNotIn("DATABASE_URL", diag)
 
@@ -606,7 +629,7 @@ class WaitReadyPostgresTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "deadline_exceeded")
         self.assertEqual(result.last_error, "probe_timeout")
-        # Probe timeouts must be clamped to remaining phase time (2.0, 2.0 -> 0.5 remaining or 0).
+        # Both stalled probes use the full 2.0s per-probe cap within the 5.0s phase budget.
         self.assertEqual(observed_timeouts, [2.0, 2.0])
         self.assertLessEqual(now[0], 5.0)
 
@@ -662,6 +685,71 @@ class WaitReadyPostgresTests(unittest.TestCase):
 
         self.assertFalse(result.ok)
         self.assertEqual(result.reason, "container_stopped")
+
+    def test_pg_deadline_exhausted_at_psql_completion_fails_instead_of_overrunning(self) -> None:
+        now = [0.0]
+        inspect_calls = 0
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            nonlocal inspect_calls
+            if cmd[:2] == ["docker", "inspect"]:
+                inspect_calls += 1
+                return subprocess.CompletedProcess(cmd, 0, stdout="running\n", stderr="")
+            now[0] = 5.0
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+
+        result = self.wr.wait_pg_ready(
+            phase="conduit-run:postgres",
+            container="void-conduit-run-db",
+            timeout=5.0,
+            probe_timeout=2.0,
+            interval=0.1,
+            runner=fake_runner,
+            clock=fake_clock,
+        )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "deadline_exceeded")
+        self.assertEqual(inspect_calls, 1)
+
+    def test_pg_transient_inspect_error_retries_until_ready(self) -> None:
+        inspect_calls = 0
+
+        def fake_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            nonlocal inspect_calls
+            if cmd[:2] == ["docker", "inspect"]:
+                inspect_calls += 1
+                if inspect_calls == 1:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, stdout="", stderr="Error response from daemon: temporary error"
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="running\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+
+        now = [0.0]
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(dt: float) -> None:
+            now[0] += dt
+
+        result = self.wr.wait_pg_ready(
+            phase="conduit-api:postgres",
+            container="void-conduit-api-db",
+            timeout=5.0,
+            probe_timeout=1.0,
+            interval=0.1,
+            runner=fake_runner,
+            clock=fake_clock,
+            sleep_fn=fake_sleep,
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(inspect_calls, 3)
 
 
 class WaitReadyValidationTests(unittest.TestCase):
@@ -743,6 +831,36 @@ class WaitReadyValidationTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("VOID_READY_TIMEOUT", proc.stderr)
         self.assertNotIn("secret-bad-timeout-value", proc.stderr)
+
+    def test_cli_accepts_multiple_pid_flags_like_submit_e2e(self) -> None:
+        port = _unused_ephemeral_port()
+        bash_cmd = (
+            f"{sys.executable} -c 'import time; time.sleep(10)' &\n"
+            "server=$!\n"
+            f"{sys.executable} -c 'import time, sys; time.sleep(0.08); sys.exit(1)' &\n"
+            "harness_server=$!\n"
+            "trap 'kill \"$server\" \"$harness_server\" 2>/dev/null || true' EXIT\n"
+            f"{sys.executable} {SCRIPT_PATH} http "
+            "--phase submit-e2e:http-server "
+            f"--url http://127.0.0.1:{port}/api/tags "
+            '--pid "server=$server" '
+            '--pid "harness_server=$harness_server" '
+            "--timeout 10 --probe-timeout 1 --interval 0.05\n"
+        )
+        started = time.monotonic()
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", bash_cmd],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLess(elapsed, 2.0)
+        self.assertIn("phase=submit-e2e:http-server", proc.stderr)
+        self.assertIn("reason=child_exited", proc.stderr)
+        self.assertIn("(harness_server)", proc.stderr)
 
 
 if __name__ == "__main__":

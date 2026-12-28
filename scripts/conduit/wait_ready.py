@@ -217,22 +217,25 @@ def _probe_http_once(
     conn = conn_cls(host, port, timeout=probe_timeout)
     try:
         conn.request("GET", request_target, headers={"Connection": "close"})
+        # Preserve the underlying socket handle because HTTPConnection detaches
+        # `conn.sock` to `resp.fp` during `getresponse()` when `Connection: close`.
+        sock = conn.sock
         rem = probe_deadline - clock()
         if rem <= 0:
             return False, "probe_timeout"
-        if conn.sock is not None:
-            conn.sock.settimeout(rem)
+        if sock is not None:
+            sock.settimeout(rem)
         resp = conn.getresponse()
         if not (200 <= resp.status < 300):
             return False, f"http_status_{resp.status}"
         # Drain response body bounded by the same per-probe deadline so a server
-        # that sends 200 headers and stalls the body cannot hang or pass.
+        # that sends 200 headers and stalls or trickles the body cannot hang or pass.
         while True:
             rem = probe_deadline - clock()
             if rem <= 0:
                 return False, "probe_timeout"
-            if conn.sock is not None:
-                conn.sock.settimeout(rem)
+            if sock is not None and sock.fileno() != -1:
+                sock.settimeout(rem)
             chunk = resp.read(8192)
             if not chunk:
                 break
@@ -395,7 +398,7 @@ def _default_command_runner(cmd: list[str], timeout: float) -> subprocess.Comple
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         timeout=timeout,
         check=False,
@@ -422,7 +425,10 @@ def _check_container_status(
         return "transient", "inspect_error"
 
     if proc.returncode != 0:
-        return "container_missing", None
+        stderr_lower = (proc.stderr or "").lower()
+        if not stderr_lower.strip() or "no such" in stderr_lower:
+            return "container_missing", None
+        return "transient", "inspect_error"
     status = _clean_token(proc.stdout).lower()
     if status in allowed_statuses:
         return "ok", status
@@ -541,10 +547,18 @@ def wait_pg_ready(
                 last_error = "exec_error"
             else:
                 if proc.returncode == 0:
-                    post_remaining = min(
-                        probe_timeout,
-                        max(min(0.05, probe_timeout), deadline - clock()),
-                    )
+                    post_remaining = min(probe_timeout, deadline - clock())
+                    if post_remaining <= 0:
+                        return WaitResult(
+                            ok=False,
+                            phase=clean_phase,
+                            target=clean_container,
+                            elapsed=max(0.0, clock() - started),
+                            attempts=attempts,
+                            reason="deadline_exceeded",
+                            timeout=timeout,
+                            last_error=last_error,
+                        )
                     post_state, post_detail = _check_container_status(
                         clean_container,
                         post_remaining,
@@ -552,6 +566,17 @@ def wait_pg_ready(
                         frozenset({"running"}),
                     )
                     if post_state == "ok":
+                        if deadline - clock() <= 0:
+                            return WaitResult(
+                                ok=False,
+                                phase=clean_phase,
+                                target=clean_container,
+                                elapsed=max(0.0, clock() - started),
+                                attempts=attempts,
+                                reason="deadline_exceeded",
+                                timeout=timeout,
+                                last_error=last_error,
+                            )
                         return WaitResult(
                             ok=True,
                             phase=clean_phase,
