@@ -231,42 +231,50 @@ def assert_all_tags_plan_has_no_orphan_probe_regression(
     *,
     context: str = "all_tags",
 ) -> dict[str, Any]:
-    """Assert `Articles.all_tags` does not probe `article_tags` in a per-tag Nested Loop."""
+    """Assert `Articles.all_tags` does not probe `article_tags` inside a per-tag Nested Loop."""
     if not explain_json or not isinstance(explain_json[0], dict):
         raise AssertionError(f"[{context}] invalid EXPLAIN JSON payload")
     root = explain_json[0].get("Plan")
     if not isinstance(root, dict):
         raise AssertionError(f"[{context}] missing root Plan node in EXPLAIN JSON")
 
-    nodes = collect_plan_nodes(root)
-    at_nodes = [
-        n
-        for n in nodes
-        if n.get("Relation Name") == "article_tags"
-        or n.get("Index Name") in {EXPECTED_INDEX_NAME, "article_tags_pkey"}
-    ]
+    at_nodes: list[dict[str, Any]] = []
+    nested_loop_probes: list[tuple[Any, Any, Any]] = []
+
+    def walk(node: dict[str, Any], inside_nested_loop: bool) -> None:
+        is_at = (
+            node.get("Relation Name") == "article_tags"
+            or node.get("Index Name") in {EXPECTED_INDEX_NAME, "article_tags_pkey"}
+        )
+        if is_at:
+            at_nodes.append(node)
+            if inside_nested_loop and int(node.get("Actual Loops", 0)) > 1:
+                nested_loop_probes.append(
+                    (
+                        node.get("Node Type"),
+                        node.get("Index Name"),
+                        node.get("Actual Loops"),
+                    )
+                )
+        next_nl = inside_nested_loop or node.get("Node Type") == "Nested Loop"
+        for child in node.get("Plans", []):
+            if isinstance(child, dict):
+                walk(child, next_nl)
+
+    walk(root, False)
     if not at_nodes:
         seen = [
             (n.get("Node Type"), n.get("Relation Name"), n.get("Index Name"))
-            for n in nodes
+            for n in collect_plan_nodes(root)
         ]
         raise AssertionError(
             f"[{context}] expected plan to scan article_tags, saw nodes={seen!r}"
         )
 
-    repeated_probes = [
-        (
-            n.get("Node Type"),
-            n.get("Index Name"),
-            n.get("Actual Loops"),
-        )
-        for n in at_nodes
-        if int(n.get("Actual Loops", 0)) > 1
-    ]
-    if repeated_probes:
+    if nested_loop_probes:
         raise AssertionError(
-            f"[{context}] orphan-heavy all_tags regressed into repeated per-tag probes "
-            f"on article_tags: {repeated_probes!r}"
+            f"[{context}] orphan-heavy all_tags regressed into repeated Nested Loop "
+            f"per-tag probes on article_tags: {nested_loop_probes!r}"
         )
 
     return at_nodes[0]
@@ -556,6 +564,29 @@ class TagIndexPlanHelperTest(unittest.TestCase):
         node = assert_all_tags_plan_has_no_orphan_probe_regression(good_plan)
         self.assertEqual(node["Actual Loops"], 1)
 
+        parallel_plan = [
+            {
+                "Plan": {
+                    "Node Type": "Gather",
+                    "Plans": [
+                        {
+                            "Node Type": "Hash Join",
+                            "Plans": [
+                                {
+                                    "Node Type": "Seq Scan",
+                                    "Relation Name": "article_tags",
+                                    "Actual Loops": 2,
+                                    "Actual Rows": 2127,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }
+        ]
+        parallel_node = assert_all_tags_plan_has_no_orphan_probe_regression(parallel_plan)
+        self.assertEqual(parallel_node["Actual Loops"], 2)
+
         regressed_plan = [
             {
                 "Plan": {
@@ -580,7 +611,7 @@ class TagIndexPlanHelperTest(unittest.TestCase):
         ]
         with self.assertRaises(AssertionError) as ctx:
             assert_all_tags_plan_has_no_orphan_probe_regression(regressed_plan)
-        self.assertIn("repeated per-tag probes", str(ctx.exception))
+        self.assertIn("repeated Nested Loop per-tag probes", str(ctx.exception))
 
     def test_parse_applied_migrations(self) -> None:
         self.assertEqual(parse_applied_migrations("migrations applied: [1, 2, 3]"), [1, 2, 3])
@@ -794,13 +825,16 @@ class TagIndexPlanTest(unittest.TestCase):
         reader_user = f"t263_plan_reader_{self.run_uid}"
         tag_prefix = f"t263plan_{self.run_uid}_"
         rare_tag = f"{tag_prefix}rare"
+        rare_article_row_numbers = (100, 350, 650, 900)
+        expected_rare_count = len(rare_article_row_numbers)
+        rare_rn_sql = ", ".join(str(rn) for rn in rare_article_row_numbers)
 
         def cleanup_seeded_data() -> None:
             self.pg.psql(
                 """
                 DELETE FROM users WHERE username IN (:'seed_user', :'reader_user');
                 DELETE FROM tags t
-                WHERE t.name LIKE :'tag_like'
+                WHERE starts_with(t.name, :'tag_prefix')
                   AND NOT EXISTS (
                     SELECT 1 FROM article_tags at WHERE at.tag_id = t.id
                   );
@@ -811,7 +845,7 @@ class TagIndexPlanTest(unittest.TestCase):
                 variables={
                     "seed_user": seed_user,
                     "reader_user": reader_user,
-                    "tag_like": f"{tag_prefix}%",
+                    "tag_prefix": tag_prefix,
                 },
             )
 
@@ -892,7 +926,9 @@ class TagIndexPlanTest(unittest.TestCase):
               UNION ALL
               SELECT na.id, ins_rare.id, 99
               FROM numbered_articles na, ins_rare
-              WHERE na.rn IN (100, 350, 650, 900)
+              WHERE na.rn IN ("""
+            + rare_rn_sql
+            + """)
               UNION ALL
               SELECT na.id, ins_pop.id, 98
               FROM numbered_articles na, ins_pop
@@ -974,8 +1010,8 @@ class TagIndexPlanTest(unittest.TestCase):
                     expected_index=EXPECTED_INDEX_NAME,
                     context=f"direct-tag-list-{cache_mode}",
                 )
-                self.assertEqual(parsed[0]["Plan"]["Actual Rows"], 4)
-                self.assertEqual(idx_node.get("Actual Rows"), 4)
+                self.assertEqual(parsed[0]["Plan"]["Actual Rows"], expected_rare_count)
+                self.assertEqual(idx_node.get("Actual Rows"), expected_rare_count)
                 for node in collect_plan_nodes(parsed[0]["Plan"]):
                     if (
                         node.get("Relation Name") == "article_tags"
@@ -1010,7 +1046,7 @@ class TagIndexPlanTest(unittest.TestCase):
                     context=f"direct-tag-total-{cache_mode}",
                 )
                 self.assertEqual(parsed[0]["Plan"]["Actual Rows"], 1)
-                self.assertEqual(idx_node.get("Actual Rows"), 4)
+                self.assertEqual(idx_node.get("Actual Rows"), expected_rare_count)
                 for node in collect_plan_nodes(parsed[0]["Plan"]):
                     if (
                         node.get("Relation Name") == "article_tags"
@@ -1090,6 +1126,7 @@ class TagIndexPlanTest(unittest.TestCase):
             empty_res[0], 200, f"empty tags failed: {_safe_response_summary(empty_res)}"
         )
         self.assertEqual(_media_type(empty_res[3]), "application/json")
+        self.assertEqual(empty_res[1], {"tags": []})
         self.assertEqual(empty_res[2], '{"tags":[]}')
 
         # 2. Create 3 articles in order so id(tie2_b) < id(tie2_a) and id(tie1_a) < id(tie1_b),
