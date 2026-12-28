@@ -487,7 +487,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Comments.insert` takes `ValidatedCommentText` as its 3rd argument",
         ),
-        expected_span_text="raw_body",
+        expected_span_text='"unvalidated comment"',
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -548,6 +548,7 @@ def _matches_expected_span(
     expected_span_text: str | None,
     source_bytes: bytes | None,
 ) -> bool:
+    """Match Flick's half-open UTF-8 byte range `[start, end)` against `expected_span_text`."""
     if expected_span_text is None:
         return True
     if source_bytes is None:

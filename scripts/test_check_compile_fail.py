@@ -170,7 +170,10 @@ class CompileFailRunnerTests(unittest.TestCase):
             self.assertTrue(any("no diagnostic matched" in e for e in wrong_arg))
 
     def test_expected_span_text_pins_exact_diagnostic_location(self) -> None:
-        source_bytes = b"let f raw_body = Validate.ValidatedCommentText raw_body\n"
+        source_bytes = (
+            "/// Multi-byte prefix — UTF-8\n"
+            "let f raw_body = Validate.ValidatedCommentText raw_body\n"
+        ).encode("utf-8")
         ctor_start = source_bytes.index(b"Validate.ValidatedCommentText")
         ctor_end = ctor_start + len(b"Validate.ValidatedCommentText")
         arg_start = source_bytes.rindex(b"raw_body")
