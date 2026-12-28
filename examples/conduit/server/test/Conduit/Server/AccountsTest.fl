@@ -1,15 +1,29 @@
 /// Focused unit and route tests for Conduit server accounts and people persistence
-/// (#163, #164, #167, #169, #172, #178, #179).
+/// (#163, #164, #167, #169, #172, #178, #179, #241).
 module Conduit.Server.AccountsTest
 
 import Codec
-import Conduit.ApiModel exposing (UserBody)
+import Conduit.ApiModel exposing (ProfileBody, UserBody)
+import Conduit.Model exposing (Profile)
 import Conduit.Input exposing (NewUser, UpdateUser)
-import Conduit.Problem exposing (Conflict(..), Problems, Unprocessable(..))
+import Conduit.Problem exposing (
+  Conflict(..),
+  NotFound(..),
+  Problems,
+  Unauthorized(..),
+  Unprocessable(..),
+)
+import Conduit.Route as Route
 import Conduit.Server.Accounts as Accounts
 import Conduit.Server.App as ServerApp
 import Conduit.Server.Diagnostics as Diagnostics
-import Conduit.Server.People as People exposing (Account, AccountConflict(..), AvailabilityLookup)
+import Conduit.Server.People as People exposing (
+  Account,
+  AccountConflict(..),
+  AvailabilityLookup,
+  GuestProfileRow,
+  ViewerProfileRow,
+)
 import Conduit.Server.Session as AuthSession
 import Conduit.Server.Validate as Validate
 import Crypto
@@ -1181,5 +1195,575 @@ suite "Conduit.Server parsed profile persistence (People.save, #179)" {
     | Err msg -> expect (String.contains "secret-save-179" msg) |> to.equal false
     | Ok () -> Test.check (Test.is_true "expected defect on unknown save DB error" false)
     expect (Ref.get x_reads, Ref.get x_writes) |> to.equal (0, 1)
+  }
+}
+
+profile_url : String -> String
+let profile_url username = "http://127.0.0.1:8037/api/profiles/\{username}"
+
+bob_account : Account
+let bob_account = {
+  id = 20n
+  username = "bob"
+  email = "bob@example.com"
+  bio = Some "Bob bio"
+  image = Some "https://example.com/bob.png"
+  password_hash = "stored-hash-bob"
+}
+
+carol_account : Account
+let carol_account = {
+  id = 30n
+  username = "carol"
+  email = "carol@example.com"
+  bio = None
+  image = None
+  password_hash = "stored-hash-carol"
+}
+
+type ProfileQueryStep =
+  | PEmpty
+  | PAccount Account
+  | PGuestRow GuestProfileRow
+  | PViewerRow ViewerProfileRow
+  | PFail DbError
+
+type ProfileHandlerOutcome =
+  | GotProfileOk ProfileBody
+  | GotProfileNotFound Problems
+  | GotProfileUnauthorized Problems
+  | GotProfileDefect String
+  deriving Eq, Show
+
+profile_step_db :
+  Ref (List String) ->
+  Ref (List String) ->
+  Ref (List ProfileQueryStep) ->
+  Layer {State} none {Database}
+let profile_step_db queries execs steps =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.update queries (++ [Sql.text q])
+      match Ref.get steps with
+      | [] -> []
+      | [head, ...rest] ->
+        Ref.set steps rest
+        match head with
+        | PEmpty -> []
+        | PAccount acc -> [test_db_row acc]
+        | PGuestRow row -> [test_db_row row]
+        | PViewerRow row -> [test_db_row row]
+        | PFail err -> Fail.fail err
+    run_execute = fun q ->
+      Ref.update execs (++ [Sql.text q])
+      0
+  }
+
+interrupting_profile_db : Ref (List String) -> Layer {IO, State} none {Database}
+let interrupting_profile_db queries =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.update queries (++ [Sql.text q])
+      Effect.interrupt ()
+    run_execute = fun _q -> Effect.die "unexpected execute during profile read"
+  }
+
+make_username : String -> Route.Username
+let make_username raw =
+  match Route.Username.parse raw with
+  | Ok name -> name
+  | Err _ -> Effect.die "invalid test username"
+
+profile_request :
+  String ->
+  Option String ->
+  {
+    headers : { authorization : Option String }
+    path : { username : Route.Username }
+    query : Unit
+    payload : Unit
+  }
+let profile_request username auth_header = {
+  headers = { authorization = auth_header }
+  path = { username = make_username username }
+  query = ()
+  payload = ()
+}
+
+decode_profile_body : String -> Result SchemaError ProfileBody
+let decode_profile_body text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result (Codec.json ProfileBody.schema) raw
+  | Err err -> Err err
+
+expect_guest_profile_sql : String ->{Async; Test.AssertionFailed} Unit
+let expect_guest_profile_sql sql_text =
+  expect (String.contains "FROM \"users\" AS \"u\"" sql_text) |> to.be_true
+  expect (String.contains "\"u\".\"username\"" sql_text) |> to.be_true
+  expect (String.contains "\"u\".\"bio\"" sql_text) |> to.be_true
+  expect (String.contains "\"u\".\"image\"" sql_text) |> to.be_true
+  expect (String.contains "WHERE (\"u\".\"username\" = $1)" sql_text) |> to.be_true
+  expect (String.contains "\"follows\"" sql_text) |> to.equal false
+  expect (String.contains "JOIN" sql_text) |> to.equal false
+  expect (String.contains "email" sql_text) |> to.equal false
+  expect (String.contains "password_hash" sql_text) |> to.equal false
+  expect (String.contains "IS NULL" sql_text) |> to.equal false
+  expect (String.contains "COALESCE" sql_text) |> to.equal false
+  expect (String.contains "GROUP BY" sql_text) |> to.equal false
+  expect (String.contains "COUNT" sql_text) |> to.equal false
+
+expect_viewer_profile_sql : String ->{Async; Test.AssertionFailed} Unit
+let expect_viewer_profile_sql sql_text =
+  expect (String.contains "FROM \"users\" AS \"u\"" sql_text) |> to.be_true
+  expect (String.contains "LEFT JOIN \"follows\" AS \"f\"" sql_text) |> to.be_true
+  expect (String.contains "\"f\".\"followed_id\" = \"u\".\"id\"" sql_text) |> to.be_true
+  expect (String.contains "\"f\".\"follower_id\" = $1" sql_text) |> to.be_true
+  expect (String.contains "WHERE (\"u\".\"username\" = $2)" sql_text) |> to.be_true
+  expect (String.contains "\"u\".\"username\"" sql_text) |> to.be_true
+  expect (String.contains "\"u\".\"bio\"" sql_text) |> to.be_true
+  expect (String.contains "\"u\".\"image\"" sql_text) |> to.be_true
+  expect (String.contains "\"f\".\"follower_id\"" sql_text) |> to.be_true
+  expect (String.contains "email" sql_text) |> to.equal false
+  expect (String.contains "password_hash" sql_text) |> to.equal false
+  expect (String.contains "IS NULL" sql_text) |> to.equal false
+  expect (String.contains "COALESCE" sql_text) |> to.equal false
+  expect (String.contains "GROUP BY" sql_text) |> to.equal false
+  expect (String.contains "COUNT" sql_text) |> to.equal false
+
+issue_test_token : SigningKey -> Float -> Account ->{IO, Async} String
+let issue_test_token key now account =
+  let layers = Layer.merge (Layer.merge (ServerApp.keys key) Crypto.system) (fixed_clock now)
+  provide layers { AuthSession.issue account }
+
+resolve_profile_session :
+  SigningKey ->
+  Float ->
+  Option Account ->
+  {
+    headers : { authorization : Option String }
+    path : { username : Route.Username }
+    query : Unit
+    payload : Unit
+  } ->{IO, State, Async}
+  (Result Problems AuthSession.Session.Impl, List String)
+let resolve_profile_session key now session_account req =
+  let s_queries = Ref.make []
+  let s_execs = Ref.make []
+  let s_steps =
+    match session_account with
+    | Some acc -> Ref.make [PAccount acc]
+    | None -> Ref.make [PEmpty]
+  let db = profile_step_db s_queries s_execs s_steps
+  let layers =
+    Layer.merge (Layer.merge db (fixed_clock now)) (Layer.merge (ServerApp.keys key) Crypto.system)
+  let resolved = provide layers {
+    try Ok (AuthSession.maybe req) with
+    | Unauthorized problems -> Err problems
+  }
+  (resolved, Ref.get s_queries)
+
+run_get_profile_separated :
+  AuthSession.Session.Impl ->
+  List ProfileQueryStep ->
+  {
+    headers : { authorization : Option String }
+    path : { username : Route.Username }
+    query : Unit
+    payload : Unit
+  } ->{State, Async}
+  (ProfileHandlerOutcome, List String, List String)
+let run_get_profile_separated session_impl steps req =
+  let p_queries = Ref.make []
+  let p_execs = Ref.make []
+  let db = profile_step_db p_queries p_execs (Ref.make steps)
+  let layers = Layer.merge db (Layer.succeed AuthSession.Session session_impl)
+  let outcome = provide layers {
+    Effect.catch_defect
+      GotProfileDefect
+      (task {
+        try GotProfileOk (Accounts.get_profile req) with
+        | NotFound problems -> GotProfileNotFound problems
+        | Unauthorized problems -> GotProfileUnauthorized problems
+      })
+  }
+  (outcome, Ref.get p_queries, Ref.get p_execs)
+
+expect_profile_200 : Profile -> RouteOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_profile_200 expected outcome =
+  match outcome with
+  | RouteResponded resp ->
+    let raw = response_text resp
+    expect (Http.ServerResponse.status resp) |> to.equal 200
+    expect (String.contains "email" raw) |> to.equal false
+    expect (String.contains "password_hash" raw) |> to.equal false
+    match decode_profile_body raw with
+    | Ok body -> expect body |> to.equal { profile = expected }
+    | Err err -> Test.check (Test.is_true "expected ProfileBody JSON, got \{show err}" false)
+  | other -> Test.check (Test.is_true "expected 200 RouteResponded, got \{show other}" false)
+
+expect_profile_500 : String -> RouteOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_profile_500 secret_marker outcome =
+  let maybe_resp =
+    match outcome with
+    | RouteFailedWithResponse resp -> Some resp
+    | RouteResponded resp -> Some resp
+    | RouteNoResponse -> None
+  match maybe_resp with
+  | None -> Test.check (Test.is_true "expected 500 response on profile DB error" false)
+  | Some resp ->
+    let raw = response_text resp
+    expect (Http.ServerResponse.status resp) |> to.equal 500
+    expect (String.contains "\"following\"" raw) |> to.equal false
+    expect (String.contains secret_marker raw) |> to.equal false
+
+suite "Conduit.Server profile single-query read (#241)" {
+  test "profile_for_guest_query and profile_for_viewer_query emit narrow, VOID-07-compliant SQL" {
+    expect_guest_profile_sql (Sql.template_text (People.profile_for_guest_query "alice"))
+    expect_viewer_profile_sql (Sql.template_text (People.profile_for_viewer_query 20n "alice"))
+  }
+
+  test "handler counts SQL separately from session: 1 query on signed-in hit/miss and 1 users-only query on guest hit/miss" {
+    with_test_key (fun key ->
+      let now = 1700000000.0
+      let bob_token = issue_test_token key now bob_account
+      let signed_req = profile_request "alice" (Some ("Token " ++ bob_token))
+      let guest_req = profile_request "alice" None
+
+      match resolve_profile_session key now (Some bob_account) signed_req with
+      | (Err errs, _) -> Test.check (Test.is_true "expected valid session, got \{show errs}" false)
+      | (Ok signed_session, s_queries) ->
+        expect (List.length s_queries) |> to.equal 1
+
+        let hit_row : ViewerProfileRow = {
+          username = alice_account.username
+          bio = alice_account.bio
+          image = alice_account.image
+          follower_id = Some bob_account.id
+        }
+        let (hit_out, hit_q, hit_w) =
+          run_get_profile_separated signed_session [PViewerRow hit_row] signed_req
+        expect hit_out
+          |> to.equal
+            (GotProfileOk {
+              profile = {
+                username = "alice"
+                bio = Some "Existing bio"
+                image = Some "https://example.com/alice.png"
+                following = true
+              }
+            })
+        expect (List.length hit_q, List.length hit_w) |> to.equal (1, 0)
+        match hit_q with
+        | [sql_text] -> expect_viewer_profile_sql sql_text
+        | other -> Test.check (Test.is_true "expected 1 viewer SQL, got \{show other}" false)
+
+        let (miss_out, miss_q, miss_w) = run_get_profile_separated signed_session [PEmpty] signed_req
+        expect miss_out |> to.equal (GotProfileNotFound [("profile", ["not found"])])
+        expect (List.length miss_q, List.length miss_w) |> to.equal (1, 0)
+        match miss_q with
+        | [sql_text] -> expect_viewer_profile_sql sql_text
+        | other -> Test.check (Test.is_true "expected 1 viewer miss SQL, got \{show other}" false)
+
+      match resolve_profile_session key now None guest_req with
+      | (Err errs, _) -> Test.check (Test.is_true "expected guest session, got \{show errs}" false)
+      | (Ok guest_session, g_s_queries) ->
+        expect g_s_queries |> to.equal []
+
+        let guest_row : GuestProfileRow = {
+          username = alice_account.username
+          bio = alice_account.bio
+          image = alice_account.image
+        }
+        let (g_hit_out, g_hit_q, g_hit_w) =
+          run_get_profile_separated guest_session [PGuestRow guest_row] guest_req
+        expect g_hit_out
+          |> to.equal
+            (GotProfileOk {
+              profile = {
+                username = "alice"
+                bio = Some "Existing bio"
+                image = Some "https://example.com/alice.png"
+                following = false
+              }
+            })
+        expect (List.length g_hit_q, List.length g_hit_w) |> to.equal (1, 0)
+        match g_hit_q with
+        | [sql_text] -> expect_guest_profile_sql sql_text
+        | other -> Test.check (Test.is_true "expected 1 guest SQL, got \{show other}" false)
+
+        let (g_miss_out, g_miss_q, g_miss_w) =
+          run_get_profile_separated guest_session [PEmpty] guest_req
+        expect g_miss_out |> to.equal (GotProfileNotFound [("profile", ["not found"])])
+        expect (List.length g_miss_q, List.length g_miss_w) |> to.equal (1, 0)
+        match g_miss_q with
+        | [sql_text] -> expect_guest_profile_sql sql_text
+        | other -> Test.check (Test.is_true "expected 1 guest miss SQL, got \{show other}" false)
+    )
+  }
+
+  test "GET /api/profiles/:username verifies exact fields across two readers, reverse follow, self-profile, no link, guest, 404, and 401" {
+    with_test_key (fun key ->
+      let now = 1700000000.0
+      let alice_tok = issue_test_token key now alice_account
+      let bob_tok = issue_test_token key now bob_account
+      let carol_tok = issue_test_token key now carol_account
+
+      // Reader 1 (bob) follows alice -> following = true.
+      let q1 = Ref.make []
+      let e1 = Ref.make []
+      let s1 =
+        Ref.make [
+          PAccount bob_account,
+          PViewerRow {
+            username = "alice"
+            bio = Some "Existing bio"
+            image = Some "https://example.com/alice.png"
+            follower_id = Some bob_account.id
+          },
+        ]
+      let req_bob =
+        make_json_request
+          Http.Method.GET
+          (profile_url "alice")
+          [("host", "127.0.0.1:8037"), ("authorization", "Token \{bob_tok}")]
+          ""
+      expect_profile_200
+        {
+          username = "alice"
+          bio = Some "Existing bio"
+          image = Some "https://example.com/alice.png"
+          following = true
+        }
+        (run_route_with_clock (profile_step_db q1 e1 s1) (fixed_clock now) key req_bob)
+      expect (List.length (Ref.get q1), List.length (Ref.get e1)) |> to.equal (2, 0)
+
+      // Reader 2 (carol) has no follow edge (or only reverse follow alice->carol) -> following = false.
+      let q2 = Ref.make []
+      let e2 = Ref.make []
+      let s2 =
+        Ref.make [
+          PAccount carol_account,
+          PViewerRow {
+            username = "alice"
+            bio = Some "Existing bio"
+            image = Some "https://example.com/alice.png"
+            follower_id = None
+          },
+        ]
+      let req_carol =
+        make_json_request
+          Http.Method.GET
+          (profile_url "alice")
+          [("host", "127.0.0.1:8037"), ("authorization", "Token \{carol_tok}")]
+          ""
+      expect_profile_200
+        {
+          username = "alice"
+          bio = Some "Existing bio"
+          image = Some "https://example.com/alice.png"
+          following = false
+        }
+        (run_route_with_clock (profile_step_db q2 e2 s2) (fixed_clock now) key req_carol)
+      expect (List.length (Ref.get q2), List.length (Ref.get e2)) |> to.equal (2, 0)
+
+      // Self-profile without self-follow -> following = false; with self-follow -> following = true.
+      let q_self0 = Ref.make []
+      let e_self0 = Ref.make []
+      let s_self0 =
+        Ref.make [
+          PAccount alice_account,
+          PViewerRow {
+            username = "alice"
+            bio = Some "Existing bio"
+            image = Some "https://example.com/alice.png"
+            follower_id = None
+          },
+        ]
+      let req_self =
+        make_json_request
+          Http.Method.GET
+          (profile_url "alice")
+          [("host", "127.0.0.1:8037"), ("authorization", "Token \{alice_tok}")]
+          ""
+      expect_profile_200
+        {
+          username = "alice"
+          bio = Some "Existing bio"
+          image = Some "https://example.com/alice.png"
+          following = false
+        }
+        (run_route_with_clock (profile_step_db q_self0 e_self0 s_self0) (fixed_clock now) key req_self)
+
+      let q_self1 = Ref.make []
+      let e_self1 = Ref.make []
+      let s_self1 =
+        Ref.make [
+          PAccount alice_account,
+          PViewerRow {
+            username = "alice"
+            bio = Some "Existing bio"
+            image = Some "https://example.com/alice.png"
+            follower_id = Some alice_account.id
+          },
+        ]
+      expect_profile_200
+        {
+          username = "alice"
+          bio = Some "Existing bio"
+          image = Some "https://example.com/alice.png"
+          following = true
+        }
+        (run_route_with_clock (profile_step_db q_self1 e_self1 s_self1) (fixed_clock now) key req_self)
+
+      // Guest hit with None bio/image -> 200 with following = false and 1 users-only query.
+      let q_guest = Ref.make []
+      let e_guest = Ref.make []
+      let s_guest = Ref.make [PGuestRow { username = "carol"; bio = None; image = None }]
+      let req_guest = make_json_request Http.Method.GET (profile_url "carol") host_header ""
+      expect_profile_200
+        { username = "carol"; bio = None; image = None; following = false }
+        (run_route_with_clock (profile_step_db q_guest e_guest s_guest) (fixed_clock now) key req_guest)
+      match Ref.get q_guest with
+      | [sql_text] -> expect_guest_profile_sql sql_text
+      | other -> Test.check (Test.is_true "expected 1 guest profile query, got \{show other}" false)
+
+      // Missing target -> 404 for both guest (1 query) and signed-in (1 session + 1 profile query).
+      let q_404_g = Ref.make []
+      let e_404_g = Ref.make []
+      expect_response_status_and_body
+        404
+        "{\"errors\":{\"profile\":[\"not found\"]}}"
+        (run_route_with_clock
+          (profile_step_db q_404_g e_404_g (Ref.make [PEmpty]))
+          (fixed_clock now)
+          key
+          (make_json_request Http.Method.GET (profile_url "nobody") host_header ""))
+      expect (List.length (Ref.get q_404_g)) |> to.equal 1
+
+      let q_404_u = Ref.make []
+      let e_404_u = Ref.make []
+      expect_response_status_and_body
+        404
+        "{\"errors\":{\"profile\":[\"not found\"]}}"
+        (run_route_with_clock
+          (profile_step_db q_404_u e_404_u (Ref.make [PAccount bob_account, PEmpty]))
+          (fixed_clock now)
+          key
+          (make_json_request
+            Http.Method.GET
+            (profile_url "nobody")
+            [("host", "127.0.0.1:8037"), ("authorization", "Token \{bob_tok}")]
+            ""))
+      expect (List.length (Ref.get q_404_u)) |> to.equal 2
+
+      // Invalid credentials -> 401 before profile lookup (0 queries on bad JWT, 1 session query on revoked).
+      let q_401_bad = Ref.make []
+      let e_401_bad = Ref.make []
+      expect_response_status_and_body
+        401
+        "{\"errors\":{\"token\":[\"is invalid\"]}}"
+        (run_route_with_clock
+          (profile_step_db q_401_bad e_401_bad (Ref.make []))
+          (fixed_clock now)
+          key
+          (make_json_request
+            Http.Method.GET
+            (profile_url "alice")
+            [("host", "127.0.0.1:8037"), ("authorization", "Token invalid.jwt.token")]
+            ""))
+      expect (Ref.get q_401_bad) |> to.equal []
+
+      let q_401_rev = Ref.make []
+      let e_401_rev = Ref.make []
+      expect_response_status_and_body
+        401
+        "{\"errors\":{\"token\":[\"is invalid\"]}}"
+        (run_route_with_clock
+          (profile_step_db q_401_rev e_401_rev (Ref.make [PEmpty]))
+          (fixed_clock now)
+          key
+          req_bob)
+      expect (List.length (Ref.get q_401_rev)) |> to.equal 1
+    )
+  }
+
+  test "DB errors and fiber interruption never degrade into 404 or 200 with following=false" {
+    with_test_key (fun key ->
+      let now = 1700000000.0
+      let bob_tok = issue_test_token key now bob_account
+      let err = db_err "57P01" "profile-outage-secret-241" None
+
+      // Signed-in HTTP route DB failure -> 500 (never 404 or 200 following=false).
+      let q_err_u = Ref.make []
+      let e_err_u = Ref.make []
+      let req_bob =
+        make_json_request
+          Http.Method.GET
+          (profile_url "alice")
+          [("host", "127.0.0.1:8037"), ("authorization", "Token \{bob_tok}")]
+          ""
+      expect_profile_500
+        "profile-outage-secret-241"
+        (run_route_with_clock
+          (profile_step_db q_err_u e_err_u (Ref.make [PAccount bob_account, PFail err]))
+          (fixed_clock now)
+          key
+          req_bob)
+      expect (List.length (Ref.get q_err_u)) |> to.equal 2
+
+      // Guest HTTP route DB failure -> 500 (never 404 or 200 following=false).
+      let q_err_g = Ref.make []
+      let e_err_g = Ref.make []
+      let req_guest = make_json_request Http.Method.GET (profile_url "alice") host_header ""
+      expect_profile_500
+        "profile-outage-secret-241"
+        (run_route_with_clock
+          (profile_step_db q_err_g e_err_g (Ref.make [PFail err]))
+          (fixed_clock now)
+          key
+          req_guest)
+      expect (List.length (Ref.get q_err_g)) |> to.equal 1
+
+      // Handler-level DB failure and fiber interruption (signed-in and guest).
+      let signed_h_req = profile_request "alice" (Some ("Token " ++ bob_tok))
+      let guest_h_req = profile_request "alice" None
+      match resolve_profile_session key now (Some bob_account) signed_h_req with
+      | (Err errs, _) -> Test.check (Test.is_true "expected valid session, got \{show errs}" false)
+      | (Ok signed_session, _) ->
+        let (db_fail_out, db_fail_q, _) =
+          run_get_profile_separated signed_session [PFail err] signed_h_req
+        match db_fail_out with
+        | GotProfileDefect _ -> expect (List.length db_fail_q) |> to.equal 1
+        | other -> Test.check (Test.is_true "expected defect on signed-in DB error, got \{show other}" false)
+
+        let int_q = Ref.make []
+        let int_layers =
+          Layer.merge
+            (interrupting_profile_db int_q)
+            (Layer.succeed AuthSession.Session signed_session)
+        let int_exit =
+          provide int_layers { Effect.exit (task { Accounts.get_profile signed_h_req }) }
+        expect (Exit.has_interrupts int_exit) |> to.be_true
+        expect (List.length (Ref.get int_q)) |> to.equal 1
+
+      match resolve_profile_session key now None guest_h_req with
+      | (Err errs, _) -> Test.check (Test.is_true "expected guest session, got \{show errs}" false)
+      | (Ok guest_session, _) ->
+        let (g_fail_out, g_fail_q, _) =
+          run_get_profile_separated guest_session [PFail err] guest_h_req
+        match g_fail_out with
+        | GotProfileDefect _ -> expect (List.length g_fail_q) |> to.equal 1
+        | other -> Test.check (Test.is_true "expected defect on guest DB error, got \{show other}" false)
+
+        let g_int_q = Ref.make []
+        let g_int_layers =
+          Layer.merge
+            (interrupting_profile_db g_int_q)
+            (Layer.succeed AuthSession.Session guest_session)
+        let g_int_exit =
+          provide g_int_layers { Effect.exit (task { Accounts.get_profile guest_h_req }) }
+        expect (Exit.has_interrupts g_int_exit) |> to.be_true
+        expect (List.length (Ref.get g_int_q)) |> to.equal 1
+    )
   }
 }
