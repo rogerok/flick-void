@@ -1112,4 +1112,258 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
       page.locator('.card:not(.comment-form) .card-block:has-text("Foreign concurrent comment")'),
     ).toBeVisible();
   });
+
+  test("#245: initial failed GET (503 and transport failure) never implies a write", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t245init");
+    const slug503 = await createArticleApi(request, user.token, "Issue 245 Initial GET 503");
+    const slugNet = await createArticleApi(request, user.token, "Issue 245 Initial GET Abort");
+
+    let postCount = 0;
+    await page.route(`**/api/articles/${slug503}/comments`, async (route) => {
+      if (route.request().method() === "POST") {
+        postCount += 1;
+        await route.continue();
+        return;
+      }
+      await route.fulfill({ status: 503, contentType: "application/json", body: "" });
+    });
+    await page.route(`**/api/articles/${slugNet}/comments`, async (route) => {
+      if (route.request().method() === "POST") {
+        postCount += 1;
+        await route.continue();
+        return;
+      }
+      await route.abort("internetdisconnected");
+    });
+
+    await signInBrowser(page, user);
+
+    await openArticle(page, slug503);
+    const readError503 = page.locator('[data-void-role="read-error"]');
+    await expect(readError503).toBeVisible();
+    await expect(readError503).toHaveText("Could not load comments: Server error (503).");
+    await expect(readError503).not.toContainText(/write|saved|unconfirmed|draft|verify/i);
+    expect(postCount).toBe(0);
+
+    await openArticle(page, slugNet);
+    const readErrorNet = page.locator('[data-void-role="read-error"]');
+    await expect(readErrorNet).toBeVisible();
+    await expect(readErrorNet).toHaveText(
+      "Could not load comments: Unable to connect to the server.",
+    );
+    await expect(readErrorNet).not.toContainText(/write|saved|unconfirmed|draft|verify/i);
+    expect(postCount).toBe(0);
+  });
+
+  test("#245: confirmed 201 without usable body + failed GET renders saved + refresh failed without unknown-write wording and recovers via GET-only retry", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t245cwp");
+    const slug = await createArticleApi(request, user.token, "Issue 245 Committed Refresh Fail");
+
+    let postCount = 0;
+    let getAfterPost = 0;
+    await page.route(`**/api/articles/${slug}/comments`, async (route) => {
+      const method = route.request().method();
+      if (method === "POST") {
+        postCount += 1;
+        const real = await route.fetch();
+        expect(real.status()).toBe(201);
+        await route.fulfill({ status: 201, contentType: "application/json", body: "" });
+        return;
+      }
+      if (method === "GET" && postCount > 0) {
+        getAfterPost += 1;
+        if (getAfterPost === 1) {
+          await route.fulfill({ status: 503, contentType: "application/json", body: "" });
+          return;
+        }
+        if (getAfterPost === 2) {
+          await route.abort("internetdisconnected");
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await signInBrowser(page, user);
+    await openArticle(page, slug);
+
+    const textarea = page.locator('textarea[name="comment"]');
+    const statusBanner = page.locator('.comment-form [role="status"]');
+    const retryBtn = page.getByRole("button", { name: "Retry check" });
+
+    await textarea.fill("Confirmed 201 refresh failure");
+    await page.getByRole("button", { name: "Post Comment" }).click();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "refreshing-committed",
+    );
+    await expect(statusBanner).toHaveText("Saved, but refresh failed: Server error (503).");
+    await expect(statusBanner).not.toContainText(
+      /write outcome|unconfirmed|verify whether|Could not verify|draft was preserved/i,
+    );
+    await expect(page.locator('[data-void-role="operation-error"]')).toHaveCount(0);
+    await expect(retryBtn).toBeVisible();
+    expect(postCount).toBe(1);
+    expect(getAfterPost).toBe(1);
+
+    // Retry #1 sends GET only -> transport failure keeps saved + refresh-failed wording.
+    await retryBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "refreshing-committed",
+    );
+    await expect(statusBanner).toHaveText(
+      "Saved, but refresh failed: Unable to connect to the server.",
+    );
+    await expect(statusBanner).not.toContainText(
+      /write outcome|unconfirmed|verify whether|Could not verify|draft was preserved/i,
+    );
+    await expect(page.locator('[data-void-role="operation-error"]')).toHaveCount(0);
+    expect(postCount).toBe(1);
+    expect(getAfterPost).toBe(2);
+
+    // Retry #2 sends GET only -> succeeds and shows the saved server row once, clearing draft.
+    await retryBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue("");
+    await expect(page.locator(".card:not(.comment-form)")).toHaveCount(1);
+    await expect(
+      page.locator('.card:not(.comment-form) .card-block:has-text("Confirmed 201 refresh failure")'),
+    ).toBeVisible();
+    expect(postCount).toBe(1);
+    expect(getAfterPost).toBe(3);
+  });
+
+  test("#245: unconfirmed POST (500 and abort) + GET 503 retains uncertainty warning and draft, retries GET only, and recovers; delete 503 preserves delete uncertainty", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t245unc");
+    const slug = await createArticleApi(request, user.token, "Issue 245 Unconfirmed Post");
+
+    let postCount = 0;
+    let getAfterPost = 0;
+    let postMode: "500" | "abort" | "pass" = "500";
+    let failNextGetAfterPost = true;
+
+    await page.route(`**/api/articles/${slug}/comments`, async (route) => {
+      const method = route.request().method();
+      if (method === "POST") {
+        postCount += 1;
+        if (postMode === "500") {
+          await route.fulfill({ status: 500, contentType: "application/json", body: "" });
+          return;
+        }
+        if (postMode === "abort") {
+          await route.abort("internetdisconnected");
+          return;
+        }
+      }
+      if (method === "GET" && postCount > 0) {
+        getAfterPost += 1;
+        if (failNextGetAfterPost) {
+          failNextGetAfterPost = false;
+          await route.fulfill({ status: 503, contentType: "application/json", body: "" });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.route(`**/api/articles/${slug}/comments/*`, async (route) => {
+      if (route.request().method() === "DELETE") {
+        await route.fulfill({ status: 503, contentType: "application/json", body: "" });
+        return;
+      }
+      await route.continue();
+    });
+
+    await signInBrowser(page, user);
+    await openArticle(page, slug);
+
+    const textarea = page.locator('textarea[name="comment"]');
+    const statusBanner = page.locator('.comment-form [role="status"]');
+    const opError = page.locator('[data-void-role="operation-error"]');
+    const retryBtn = page.getByRole("button", { name: "Retry check" });
+
+    // Case 1: POST 500 -> GET 503 retains uncertainty warning + cause + draft; Retry sends GET only.
+    await textarea.fill("Uncertain 500 draft");
+    await page.getByRole("button", { name: "Post Comment" }).click();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "reconciling-uncertain",
+    );
+    await expect(statusBanner).toHaveText(
+      "Could not verify whether the write was saved: Server error (503).",
+    );
+    await expect(opError).toHaveText("Server error (500).");
+    await expect(textarea).toHaveValue("Uncertain 500 draft");
+    expect(postCount).toBe(1);
+    expect(getAfterPost).toBe(1);
+
+    await retryBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "awaiting-user-decision",
+    );
+    await expect(textarea).toHaveValue("Uncertain 500 draft");
+    expect(postCount).toBe(1);
+    expect(getAfterPost).toBe(2);
+
+    await page.getByRole("button", { name: "Keep editing draft" }).click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+    await expect(textarea).toHaveValue("Uncertain 500 draft");
+    expect(postCount).toBe(1);
+
+    // Case 2: POST abort -> GET 503 retains uncertainty warning + Unable to connect + draft.
+    postMode = "abort";
+    failNextGetAfterPost = true;
+    await page.getByRole("button", { name: "Post Comment" }).click();
+
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "reconciling-uncertain",
+    );
+    await expect(statusBanner).toHaveText(
+      "Could not verify whether the write was saved: Server error (503).",
+    );
+    await expect(opError).toHaveText("Unable to connect to the server.");
+    await expect(textarea).toHaveValue("Uncertain 500 draft");
+    expect(postCount).toBe(2);
+    expect(getAfterPost).toBe(3);
+
+    await retryBtn.click();
+    await expect(page.locator(".comment-form")).toHaveAttribute(
+      "data-void-status",
+      "awaiting-user-decision",
+    );
+    expect(postCount).toBe(2);
+    expect(getAfterPost).toBe(4);
+
+    await page.getByRole("button", { name: "Keep editing draft" }).click();
+    await expect(page.locator(".comment-form")).toHaveAttribute("data-void-status", "idle");
+
+    // Case 3: Submit successfully, then DELETE 503 surfaces delete-specific uncertainty copy.
+    postMode = "pass";
+    await page.getByRole("button", { name: "Post Comment" }).click();
+    const card = page.locator(".card:not(.comment-form)", {
+      has: page.locator('text="Uncertain 500 draft"'),
+    });
+    await expect(card).toBeVisible();
+    await card.locator("span.mod-options i.ion-trash-a").click();
+
+    const deleteError = page.locator('[data-void-role="delete-error"]');
+    await expect(deleteError).toBeVisible();
+    await expect(deleteError).toContainText(
+      "Could not confirm whether the comment was deleted: Server error (503).",
+    );
+  });
 });

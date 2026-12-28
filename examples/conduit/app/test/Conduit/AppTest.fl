@@ -7,10 +7,13 @@ module Conduit.AppTest
 import Atom
 import Conduit.ApiModel exposing (User)
 import Conduit.App exposing (wired_contract_version)
+import Conduit.App.Comments exposing (comment_form_config)
 import Conduit.App.Coordinator exposing (
   AppCommand(..),
   comment_transport_config,
+  format_comment_delete_error,
   format_comment_error,
+  format_comment_read_error,
   init_coordinator,
   instance_key_for,
   on_delete_completed,
@@ -54,6 +57,8 @@ import Conduit.ThreadContract exposing (
 import Conduit.Transport exposing (classify_write_response)
 import String
 import Test exposing (expect, to)
+import Ui
+import Ui.Server
 import Void.Submit.Contract exposing (
   ChangedFields(..),
   EditPolicy(..),
@@ -74,6 +79,7 @@ import Void.Submit.Identity exposing (
   next_draft_revision,
   parse_viewer_key,
 )
+import Void.Submit.Ui exposing (submit_form)
 
 with_scope :
   String ->
@@ -117,14 +123,233 @@ let sample_comment id_num author_name text = {
   author = { username = author_name; bio = None; image = None; following = false }
 }
 
+noop_submit_msg :
+  SubmitMsg ThreadScope Conduit.Comment.CommentDraft CommentBody CommentField CommentOperationError ->{Async, Atom.Write}
+  Unit
+let noop_submit_msg _ = ()
+
+render_comment_form_html : Conduit.App.Coordinator.CoordinatorState ->{Async} String
+let render_comment_form_html state = provide Atom.layer {
+  Ui.Server.render
+    (submit_form {
+      instance_key = instance_key_for state
+      view = submit_view state
+      config = comment_form_config
+      footer_leading = Ui.empty
+      on_msg = noop_submit_msg
+    })
+}
+
+contains_write_uncertainty : String -> Bool
+let contains_write_uncertainty text =
+  String.contains "write outcome" text
+    || String.contains "unconfirmed" text
+    || String.contains "verify whether" text
+    || String.contains "draft was preserved" text
+    || String.contains "Could not verify" text
+
+implies_write_operation : String -> Bool
+let implies_write_operation text =
+  contains_write_uncertainty text
+    || String.contains "write" text
+    || String.contains "saved" text
+    || String.contains "post" text
+    || String.contains "delete" text
+    || String.contains "draft" text
+
+submit_and_fail_refresh :
+  ThreadScope ->
+  String ->
+  SubmitOutcome CommentBody CommentField CommentOperationError ->
+  CommentOperationError ->
+  Conduit.App.Coordinator.CoordinatorState
+let submit_and_fail_refresh ts body_text write_outcome read_err =
+  let v1 = next_read_version initial_read_version
+  let s0 = init_coordinator ts default_edit_policy
+  let tr_edit =
+    on_submit_msg
+      (DraftChanged { changed = SpecificFields [Body]; draft = { body = body_text } })
+      s0
+  let tr_send = on_submit_msg SubmitRequested tr_edit.state
+  let attempt1 = {
+    form_instance = initial_form_instance
+    generation = next_command_generation initial_command_generation
+    revision = next_draft_revision initial_draft_revision
+  }
+  let tr_write =
+    on_submit_msg (WriteCompleted { attempt = attempt1; outcome = write_outcome }) tr_send.state
+  let tr_fail =
+    on_thread_event
+      (SnapshotLoadFailed { thread_scope = ts; read_version = v1; cause = read_err })
+      tr_write.state
+  tr_fail.state
+
 suite "Conduit.App contract pin and error formatting" {
   test "links all S0-S6 packages on pinned s0-v3 contract" {
     expect wired_contract_version |> to.equal "s0-v3"
   }
 
-  test "formats TransportFailure with Unable to connect wording for RealWorld and T07" {
-    let text = format_comment_error (TransportFailure "fetch failed")
-    expect (String.contains "Unable to connect" text) |> to.be_true
+  test "formats comment failure causes without write-outcome wording while keeping status codes and connection hint" {
+    with_slug "first-post" (fun slug ->
+      let srv_503 = format_comment_error (ServerError { status = 503; detail = "down" })
+      let transport = format_comment_error (TransportFailure "fetch failed")
+      let unexpected = format_comment_error (UnexpectedStatus { status = 502; detail = "bad gw" })
+      let unauth = format_comment_error (Unauthenticated "auth required")
+      let forbidden = format_comment_error (ForbiddenAction "forbidden")
+      let missing = format_comment_error (ArticleNotFound slug)
+      let decode = format_comment_error (ResponseDecodeFailure "bad json")
+      let unmapped = format_comment_error (UnmappedValidation [("article", ["is locked"])])
+
+      expect srv_503 |> to.equal "Server error (503)."
+      expect transport |> to.equal "Unable to connect to the server."
+      expect unexpected |> to.equal "Unexpected response (502)."
+      expect unauth |> to.equal "You must be signed in."
+      expect forbidden |> to.equal "You do not have permission to perform this action."
+      expect missing |> to.equal "Article not found."
+      expect decode |> to.equal "Could not read server response: bad json"
+      expect unmapped |> to.equal "article is locked"
+      expect (contains_write_uncertainty srv_503) |> to.equal false
+      expect (contains_write_uncertainty transport) |> to.equal false
+      expect (contains_write_uncertainty unexpected) |> to.equal false
+      expect (String.contains "Unable to connect" transport) |> to.be_true
+    )
+  }
+
+  test "#245: initial failed GET formatting never implies a write while keeping status codes and connection hint" {
+    with_slug "first-post" (fun slug ->
+      let srv_503 = format_comment_read_error (ServerError { status = 503; detail = "down" })
+      let transport = format_comment_read_error (TransportFailure "fetch failed")
+      let unexpected = format_comment_read_error (UnexpectedStatus { status = 502; detail = "gw" })
+      let unauth = format_comment_read_error (Unauthenticated "auth required")
+      let missing = format_comment_read_error (ArticleNotFound slug)
+
+      expect srv_503 |> to.equal "Could not load comments: Server error (503)."
+      expect transport |> to.equal "Could not load comments: Unable to connect to the server."
+      expect unexpected |> to.equal "Could not load comments: Unexpected response (502)."
+      expect unauth |> to.equal "Could not load comments: You must be signed in."
+      expect missing |> to.equal "Could not load comments: Article not found."
+      expect (implies_write_operation srv_503) |> to.equal false
+      expect (implies_write_operation transport) |> to.equal false
+      expect (implies_write_operation unexpected) |> to.equal false
+      expect (implies_write_operation unauth) |> to.equal false
+    )
+  }
+
+  test "#245: delete error formatting preserves deletion uncertainty without polluting read/refresh errors" {
+    with_slug "first-post" (fun slug ->
+      expect (format_comment_delete_error (ServerError { status = 503; detail = "down" }))
+        |> to.equal "Could not confirm whether the comment was deleted: Server error (503)."
+      expect (format_comment_delete_error (TransportFailure "fetch failed")) |> to.equal
+        "Could not confirm whether the comment was deleted: Unable to connect to the server."
+      expect (format_comment_delete_error (UnexpectedStatus { status = 502; detail = "gw" }))
+        |> to.equal "Could not confirm whether the comment was deleted: Unexpected response (502)."
+      expect (format_comment_delete_error (Unauthenticated "auth")) |> to.equal
+        "You must be signed in to delete comments."
+      expect (format_comment_delete_error (ForbiddenAction "no")) |> to.equal
+        "You do not have permission to delete this comment."
+      expect (format_comment_delete_error (ArticleNotFound slug)) |> to.equal "Article not found."
+    )
+  }
+
+  test "#245: confirmed 201 without usable body + failed GET renders saved + refresh failed without unknown-write wording" {
+    with_scope "alice" "first-post" (fun ts ->
+      let v2 = next_read_version (next_read_version initial_read_version)
+      let failed_503 =
+        submit_and_fail_refresh
+          ts
+          "Saved no body"
+          CommittedWithoutPayload
+          (ServerError { status = 503; detail = "unavailable" })
+      let html_503 = render_comment_form_html failed_503
+      expect (String.contains "Saved, but refresh failed: Server error (503)." html_503)
+        |> to.be_true
+      expect (contains_write_uncertainty html_503) |> to.equal false
+      expect (String.contains "data-void-role=\"operation-error\"" html_503) |> to.equal false
+
+      let failed_transport =
+        submit_and_fail_refresh
+          ts
+          "Saved no body"
+          CommittedWithoutPayload
+          (TransportFailure "fetch failed")
+      let html_transport = render_comment_form_html failed_transport
+      expect
+        (String.contains "Saved, but refresh failed: Unable to connect to the server." html_transport)
+        |> to.be_true
+      expect (contains_write_uncertainty html_transport) |> to.equal false
+
+      let failed_502 =
+        submit_and_fail_refresh
+          ts
+          "Saved no body"
+          CommittedWithoutPayload
+          (UnexpectedStatus { status = 502; detail = "bad gateway" })
+      let html_502 = render_comment_form_html failed_502
+      expect (String.contains "Saved, but refresh failed: Unexpected response (502)." html_502)
+        |> to.be_true
+      expect (contains_write_uncertainty html_502) |> to.equal false
+
+      let tr_retry = on_submit_msg RetryReload failed_503
+      expect tr_retry.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v2 }]
+
+      let srv = sample_comment 245 "alice" "Saved no body"
+      let tr_ok =
+        on_thread_event
+          (SnapshotLoaded { thread_scope = ts; read_version = v2; comments = [srv] })
+          tr_retry.state
+      expect (submit_view tr_ok.state).status |> to.equal StatusIdle
+      expect (submit_view tr_ok.state).draft |> to.equal { body = "" }
+      expect (thread_view tr_ok.state).snapshot |> to.equal (Warm [srv])
+    )
+  }
+
+  test "#245: unconfirmed POST + failed GET retains uncertainty warning, draft, and GET-only retry" {
+    with_scope "alice" "first-post" (fun ts ->
+      let v2 = next_read_version (next_read_version initial_read_version)
+      let failed_transport_503 =
+        submit_and_fail_refresh
+          ts
+          "Uncertain body"
+          (UncertainOutcome (TransportFailure "fetch failed"))
+          (ServerError { status = 503; detail = "unavailable" })
+      let html_1 = render_comment_form_html failed_transport_503
+      expect
+        (String.contains
+          "Could not verify whether the write was saved: Server error (503)."
+          html_1)
+        |> to.be_true
+      expect (String.contains "Unable to connect to the server." html_1) |> to.be_true
+      expect (submit_view failed_transport_503).draft |> to.equal { body = "Uncertain body" }
+
+      let failed_500_transport =
+        submit_and_fail_refresh
+          ts
+          "Uncertain 500"
+          (UncertainOutcome (ServerError { status = 500; detail = "boom" }))
+          (TransportFailure "fetch failed")
+      let html_2 = render_comment_form_html failed_500_transport
+      expect
+        (String.contains
+          "Could not verify whether the write was saved: Unable to connect to the server."
+          html_2)
+        |> to.be_true
+      expect (String.contains "Server error (500)." html_2) |> to.be_true
+      expect (submit_view failed_500_transport).draft |> to.equal { body = "Uncertain 500" }
+
+      let tr_retry = on_submit_msg RetryReload failed_transport_503
+      expect tr_retry.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v2 }]
+
+      let srv = sample_comment 246 "alice" "Uncertain body"
+      let tr_ok =
+        on_thread_event
+          (SnapshotLoaded { thread_scope = ts; read_version = v2; comments = [srv] })
+          tr_retry.state
+      expect (submit_view tr_ok.state).status |> to.equal (
+        StatusAwaitingUserDecision { reason = TransportFailure "fetch failed" }
+      )
+      expect (submit_view tr_ok.state).draft |> to.equal { body = "Uncertain body" }
+      expect (thread_view tr_ok.state).snapshot |> to.equal (Warm [srv])
+    )
   }
 
   test "Session parses stored auth tokens into opaque AuthToken and maps malformed storage to None" {
