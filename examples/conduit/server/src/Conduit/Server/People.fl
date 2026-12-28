@@ -1,6 +1,7 @@
 /// Users and follow-graph persistence queries.
 module Conduit.Server.People exposing (..)
 
+import Conduit.Route exposing (Username)
 import Conduit.Server.Db as Db exposing (DbFailure(..), DbFailureKind(..))
 import Conduit.Server.Diagnostics as Diagnostics exposing (
   AccountWriteOutcome(..),
@@ -212,14 +213,60 @@ let save hash_password current parsed_change =
   }
   Result.map (fun () -> updated) (capture_conflict (fun () -> Db.run_checked q))
 
-follows : Option BigInt -> BigInt ->{Async, Database} Bool
-let follows reader author =
-  let q = sql {
-    from f in Follows
-    where f.follower_id == $reader && f.followed_id == $author
-    select { n = count_all }
+/// Narrow public profile row for unauthenticated reads (omits `email` and `password_hash`, `#241`).
+type alias GuestProfileRow = {
+  username : String
+  bio : Option String
+  image : Option String
+}
+
+/// Narrow public profile and viewer follow-link row for signed-in reads (`#241`).
+type alias ViewerProfileRow = {
+  username : String
+  bio : Option String
+  image : Option String
+  follower_id : Option BigInt
+}
+
+/// Narrow guest profile query touching only `users` without joining `follows` (`#241`).
+profile_for_guest_query : Username -> Sql.Template Pg {} GuestProfileRow
+let profile_for_guest_query username =
+  let name = Username.value username
+  sql {
+    from u in Users
+    where u.username == $name
+    select {
+      username = u.username;
+      bio = u.bio;
+      image = u.image;
+    }
   }
-  Option.map (_.n > 0n) (Db.first q) |> Option.with_default false
+
+/// Narrow signed-in profile query joining `users` and `follows` in one read (`#241`).
+/// Relies on unique `users.username` and primary key `(follower_id, followed_id)` on `follows`
+/// so at most one row is returned and an absent follow pair preserves the profile row.
+profile_for_viewer_query : BigInt -> Username -> Sql.Template Pg {} ViewerProfileRow
+let profile_for_viewer_query viewer_id username =
+  let name = Username.value username
+  sql {
+    from u in Users
+    left_join f in Follows on f.followed_id == u.id && f.follower_id == $viewer_id
+    where u.username == $name
+    select {
+      username = u.username;
+      bio = u.bio;
+      image = u.image;
+      follower_id = f.follower_id;
+    }
+  }
+
+/// Reads a public profile for a guest without querying `follows` (`#241`).
+profile_for_guest : Username ->{Async, Database} Option GuestProfileRow
+let profile_for_guest username = Db.first (profile_for_guest_query username)
+
+/// Reads a public profile and viewer follow state in a single query (`#241`).
+profile_for_viewer : BigInt -> Username ->{Async, Database} Option ViewerProfileRow
+let profile_for_viewer viewer_id username = Db.first (profile_for_viewer_query viewer_id username)
 
 follow : BigInt -> BigInt ->{Async, Database} Unit
 let follow reader author =
