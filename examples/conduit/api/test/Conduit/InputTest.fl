@@ -5,8 +5,10 @@
 module Conduit.InputTest
 
 import Codec
-import Conduit.ApiModel exposing (TagsBody)
+import Conduit.ApiModel exposing (Article, ArticleBody, TagsBody)
 import Conduit.Input as Input exposing (
+  ArticlePath,
+  CommentPath,
   Credentials,
   ListQuery,
   Login,
@@ -17,6 +19,8 @@ import Conduit.Input as Input exposing (
   UpdateUser,
 )
 import Conduit.Problem as Problem exposing (Unprocessable(..))
+import Conduit.Route as Route exposing (CommentId, Slug)
+import Effect
 import Json
 import Test exposing (expect, to)
 
@@ -45,6 +49,18 @@ let expect_err_with expected_fragment res =
         (String.contains expected_fragment msg))
   | Ok _ ->
     Test.check (Test.is_true "expected decode error containing \{expected_fragment}, got Ok" false)
+
+parse_slug : String -> Slug
+let parse_slug raw =
+  match Route.Slug.parse raw with
+  | Ok slug -> slug
+  | Err err -> Effect.die "expected valid test Slug \{raw}, got \{show err}"
+
+parse_comment_id : String -> CommentId
+let parse_comment_id raw =
+  match Route.CommentId.parse raw with
+  | Ok id -> id
+  | Err err -> Effect.die "expected valid test CommentId \{raw}, got \{show err}"
 
 suite "Conduit.Api registration and login JSON fixtures" {
   test "NewUser decodes omitted fields, preserves password whitespace, and rejects non-strings" {
@@ -280,5 +296,130 @@ suite "Conduit.Api TagsBody wire JSON fixtures (#264)" {
     expect_err_with "path = \"tags" (decode wire "{\"tags\":[{}]}")
     expect_err_with "path = \"tags" (decode wire "{\"tags\":[\"ok\",1]}")
     expect_err_with "extra" (decode wire "{\"tags\":[],\"extra\":1}")
+  }
+}
+
+populated_article_sample : Article
+let populated_article_sample = {
+  slug = "how-to-train-your-dragon-abc12345"
+  title = "How to train your dragon"
+  description = "Ever wonder how?"
+  body = "It takes a \"jacob\" \\ кириллица"
+  tagList = ["zeta", "alpha", "dragons"]
+  createdAt = "2026-04-18T10:00:00.000Z"
+  updatedAt = "2026-04-18T11:30:00.000Z"
+  favorited = true
+  favoritesCount = 2
+  author = {
+    username = "jake"
+    bio = Some "I work at statefarm"
+    image = Some "https://i.stack.imgur.com/N4VcG.jpg"
+    following = true
+  }
+}
+
+populated_article_json : String
+let populated_article_json =
+  "{\"article\":{\"author\":{\"bio\":\"I work at statefarm\",\"following\":true,\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\",\"username\":\"jake\"},\"body\":\"It takes a \\\"jacob\\\" \\\\ кириллица\",\"createdAt\":\"2026-04-18T10:00:00.000Z\",\"description\":\"Ever wonder how?\",\"favorited\":true,\"favoritesCount\":2,\"slug\":\"how-to-train-your-dragon-abc12345\",\"tagList\":[\"zeta\",\"alpha\",\"dragons\"],\"title\":\"How to train your dragon\",\"updatedAt\":\"2026-04-18T11:30:00.000Z\"}}"
+
+populated_article_realworld_order_json : String
+let populated_article_realworld_order_json =
+  "{\"article\":{\"slug\":\"how-to-train-your-dragon-abc12345\",\"title\":\"How to train your dragon\",\"description\":\"Ever wonder how?\",\"body\":\"It takes a \\\"jacob\\\" \\\\ кириллица\",\"tagList\":[\"zeta\",\"alpha\",\"dragons\"],\"createdAt\":\"2026-04-18T10:00:00.000Z\",\"updatedAt\":\"2026-04-18T11:30:00.000Z\",\"favorited\":true,\"favoritesCount\":2,\"author\":{\"username\":\"jake\",\"bio\":\"I work at statefarm\",\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\",\"following\":true}}}"
+
+minimal_article_sample : Article
+let minimal_article_sample = {
+  slug = "empty-tags-null-profile"
+  title = "Minimal"
+  description = "Null author fields"
+  body = "Plain body"
+  tagList = []
+  createdAt = "2026-04-18T12:00:00.000Z"
+  updatedAt = "2026-04-18T12:00:00.000Z"
+  favorited = false
+  favoritesCount = 0
+  author = { username = "guest-author"; bio = None; image = None; following = false }
+}
+
+minimal_article_json : String
+let minimal_article_json =
+  "{\"article\":{\"author\":{\"bio\":null,\"following\":false,\"image\":null,\"username\":\"guest-author\"},\"body\":\"Plain body\",\"createdAt\":\"2026-04-18T12:00:00.000Z\",\"description\":\"Null author fields\",\"favorited\":false,\"favoritesCount\":0,\"slug\":\"empty-tags-null-profile\",\"tagList\":[],\"title\":\"Minimal\",\"updatedAt\":\"2026-04-18T12:00:00.000Z\"}}"
+
+suite "Conduit.Api ArticleBody and path wire JSON fixtures (#271)" {
+  test "ArticleBody encodes and decodes populated, empty tagList, and null bio/image against independent JSON" {
+    let wire = Codec.json ArticleBody.schema
+    let populated : ArticleBody = { article = populated_article_sample }
+    let minimal : ArticleBody = { article = minimal_article_sample }
+
+    expect (encode wire populated) |> to.equal populated_article_json
+    expect (decode wire populated_article_json) |> to.equal (Ok populated)
+    expect (decode wire populated_article_realworld_order_json) |> to.equal (Ok populated)
+
+    expect (encode wire minimal) |> to.equal minimal_article_json
+    expect (decode wire minimal_article_json) |> to.equal (Ok minimal)
+  }
+
+  test "ArticleBody rejects unknown keys and missing required fields" {
+    let wire = Codec.json ArticleBody.schema
+    let base_author = "\"username\":\"a\",\"bio\":null,\"image\":null,\"following\":false"
+    let base_fields =
+      "\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":[],\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"favorited\":false,\"favoritesCount\":0"
+
+    // Envelope-level rejections
+    expect_err_with "a missing key" (decode wire "{}")
+    expect_err_with "object" (decode wire "null")
+    expect_err_with "extra" (decode wire "{\"article\":{\{base_fields},\"author\":{\{base_author}}},\"extra\":1}")
+
+    // Unknown extra keys inside article and author
+    expect_err_with "extra" (decode wire "{\"article\":{\{base_fields},\"author\":{\{base_author}},\"extra\":true}}")
+    expect_err_with "extra" (decode wire "{\"article\":{\{base_fields},\"author\":{\{base_author},\"extra\":\"x\"}}}")
+
+    // Missing required fields in article and author
+    expect_err_with "a missing key" (decode wire "{\"article\":{\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":[],\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"favorited\":false,\"favoritesCount\":0,\"author\":{\{base_author}}}}")
+    expect_err_with "a missing key" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"tagList\":[],\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"favorited\":false,\"favoritesCount\":0,\"author\":{\{base_author}}}}")
+    expect_err_with "a missing key" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"favorited\":false,\"favoritesCount\":0,\"author\":{\{base_author}}}}")
+    expect_err_with "a missing key" (decode wire "{\"article\":{\{base_fields}}}")
+    expect_err_with "a missing key" (decode wire "{\"article\":{\{base_fields},\"author\":{\"username\":\"a\",\"bio\":null,\"image\":null}}}")
+    expect_err_with "a missing key" (decode wire "{\"article\":{\{base_fields},\"author\":{\"username\":\"a\",\"following\":false}}}")
+  }
+
+  test "ArticleBody rejects invalid field types without coercion" {
+    let wire = Codec.json ArticleBody.schema
+    let ok_author = "\"author\":{\"username\":\"a\",\"bio\":null,\"image\":null,\"following\":false}"
+
+    expect_err_with "path = \"article.tagList\"" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":null,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":false,\"favoritesCount\":0,\{ok_author}}}")
+    expect_err_with "path = \"article.tagList" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":[1],\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":false,\"favoritesCount\":0,\{ok_author}}}")
+    expect_err_with "path = \"article.favorited\"" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":[],\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":\"false\",\"favoritesCount\":0,\{ok_author}}}")
+    expect_err_with "path = \"article.favoritesCount\"" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":[],\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":false,\"favoritesCount\":\"0\",\{ok_author}}}")
+    expect_err_with "path = \"article.author.following\"" (decode wire "{\"article\":{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"b\",\"tagList\":[],\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":false,\"favoritesCount\":0,\"author\":{\"username\":\"a\",\"bio\":null,\"image\":null,\"following\":1}}}")
+  }
+
+  test "Input.article_path encodes and decodes valid Slug and rejects empty, missing, and non-string values" {
+    let valid_path : ArticlePath = { slug = parse_slug "how-to-train-your-dragon" }
+    expect (encode Input.article_path valid_path) |> to.equal "{\"slug\":\"how-to-train-your-dragon\"}"
+    expect (decode Input.article_path "{\"slug\":\"how-to-train-your-dragon\"}")
+      |> to.equal (Ok valid_path)
+
+    expect_err_with "path = \"slug\"" (decode Input.article_path "{\"slug\":\"\"}")
+    expect_err_with "a missing key" (decode Input.article_path "{}")
+    expect_err_with "path = \"slug\"" (decode Input.article_path "{\"slug\":null}")
+    expect_err_with "path = \"slug\"" (decode Input.article_path "{\"slug\":123}")
+  }
+
+  test "Input.comment_path encodes and decodes valid Slug + CommentId and rejects empty, missing, and non-string values" {
+    let valid_path : CommentPath = {
+      slug = parse_slug "how-to-train-your-dragon"
+      comment_id = parse_comment_id "9223372036854775807"
+    }
+    let expected_json = "{\"slug\":\"how-to-train-your-dragon\",\"comment_id\":\"9223372036854775807\"}"
+    expect (encode Input.comment_path valid_path) |> to.equal expected_json
+    expect (decode Input.comment_path expected_json) |> to.equal (Ok valid_path)
+
+    expect_err_with "path = \"slug\"" (decode Input.comment_path "{\"slug\":\"\",\"comment_id\":\"42\"}")
+    expect_err_with "path = \"comment_id\"" (decode Input.comment_path "{\"slug\":\"hello\",\"comment_id\":\"\"}")
+    expect_err_with "a missing key" (decode Input.comment_path "{}")
+    expect_err_with "a missing key" (decode Input.comment_path "{\"slug\":\"hello\"}")
+    expect_err_with "a missing key" (decode Input.comment_path "{\"comment_id\":\"42\"}")
+    expect_err_with "path = \"slug\"" (decode Input.comment_path "{\"slug\":null,\"comment_id\":\"42\"}")
+    expect_err_with "path = \"comment_id\"" (decode Input.comment_path "{\"slug\":\"hello\",\"comment_id\":42}")
   }
 }
