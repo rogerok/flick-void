@@ -1,6 +1,6 @@
 # Working on Void (`flick-void`)
 
-Void is a type-safe fullstack framework written in **Flick**, targeting **Go + JS** and **Flick VM + JS**.
+Void is a type-safe backend and shared-contract application framework written in **Flick**, targeting **Go**, **Flick VM**, and **JS** (for portable cores and shared contracts), with thin server-side integration for **`flick-ui`**.
 These instructions apply throughout the repository. Read the nearest area doc or `AGENTS.md` (if present) before editing there.
 
 ## Start here
@@ -14,7 +14,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 - First vertical slice **`Void.Submit`** is complete ([docs/submit/README.md](docs/submit/README.md), [docs/submit/acceptance.md](docs/submit/acceptance.md), Epic `#1`, sub-issues `#2`–`#8`, contract `s0-v3`). Its `T01`–`T12` checks remain the regression baseline. The next slice is not chosen yet; see roadmap epics `#9`–`#14`.
 - Inspect the current branch and working tree before editing. Treat existing changes and other worktrees as someone else's work; do not overwrite or clean them.
 - Local research notes and architectural proposals (`docs/decisions/`) are design context, not proof of what is implemented. Verify claims against this checkout and the pinned Flick 0.5.0 revision (`f3d9be1`). Do not publish private plans or notes.
-- **Ecosystem dependency direction:** `bondiano/flick-lang` → `bondiano/flick-ui` (`packages/ui-core` MVU primitives and higher-level UI layers) → `rogerok/flick-void`. Void pulls UI primitives and add-ons **from** `bondiano/flick-ui` (via tagged/tarball Flick dependencies as they land) rather than syncing `flick-void` upstream into `flick-ui`.
+- **Ecosystem boundary ([ADR-0004](docs/adr/0004-backend-and-contract-scope-over-flick-ui.md)):** `bondiano/flick-lang` (language, stdlib, low-level `http`/`sql`/`rpc`, runtimes) → `bondiano/flick-ui` (shipped as Flick's `ui` package: MVU runtime, `Ui.Node`/`Ui.Html`, DOM/SSR/hydration/native hosts, `Ui.Router`, `Ui.Form`, `Ui.Kit`, `Ui.Store`/`Ui.Query`, `ui-test`, UI devtools) and `rogerok/flick-void` (backend architecture, security, policies, data/SQL, domain operations across REST/OpenAPI/MCP, realtime channels, jobs/bus, lifecycle, backend/fullstack `scenario` testing, safe server-side `flick-ui` SSR integration, and the optional UI-agnostic reliable-mutation core `void-submit-contract`/`void-submit-core`). Do not build competing UI/HTML/HTMX/Datastar renderers, client routers, form widgets, or UI devtools in Void; `packages/void-submit-ui` is a temporary pre-MVU Flick `0.5.0` adapter scheduled for retirement in `#57`.
 
 ## Repository map
 
@@ -23,7 +23,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 | Domain glossary (ubiquitous language) | `GLOSSARY.md` |
 | Accepted Architecture Decision Records (ADRs) | `docs/adr/0001-*.md` … |
 | Architectural proposals (№1–163, pre-code context) | `docs/decisions/01-contract-data.md` … `07-repo-tests.md` |
-| Module roadmap (38 domains) | `docs/modules.md` |
+| Module roadmap (originally 38 domains; scoped by ADR-0004) | `docs/modules.md` |
 | `Void.Submit` slice plan & acceptance | `docs/submit/README.md`, `S0.md`–`S6.md`, `acceptance.md` |
 | Agent workflow, author checklist, Flick testing, validation & refactoring-epic playbook | `docs/agents/` (`workflow.md`, `quality.md`, `flick-testing.md`, `validation.md`, `refactoring-epic.md`) |
 | Sych repository review policy & invariant rules | `.sych/config.yaml`, `.sych/rules.yaml`, `.sych/contracts/` |
@@ -43,7 +43,7 @@ Do not reinvent wheels from scratch — freely borrow proven APIs, implementatio
 | Reference | What to borrow |
 |---|---|
 | **[Loco.rs](https://loco.rs/docs/tutorials/your-first-app/)** | Fullstack Rust DX: `AppContext`, app lifecycle hooks/initializers, controllers & routing ergonomics, background workers, CLI tasks, generators, `doctor`, and in-process request testing harnesses |
-| **[Lustre (Gleam)](https://hexdocs.pm/lustre/)** | Pure MVU (`Model` / `Msg` / `update` / `Effect`), typed UI/HTML composition, server components, SSR & hydration |
+| **[Lustre (Gleam)](https://hexdocs.pm/lustre/)** | Pure MVU state-machine patterns (`Model` / `Msg` / `update` / `Effect`) for portable cores such as `Void.Submit.Core` (UI rendering, HTML, and SSR belong to `flick-ui`) |
 | **[Phoenix (Elixir)](https://hexdocs.pm/phoenix/)** | Domain contexts, router & plug/middleware pipelines, realtime channels & presence |
 | **Ecto / Laravel / [Void (Janet)](https://bondiano.github.io/void-old/)** | Typed changesets & repositories (Ecto), CLI/dev tooling (Laravel), package modularity & extension points (old Void) |
 

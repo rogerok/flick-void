@@ -2,6 +2,12 @@
 
 [Индекс](../../README.md) · Архитектурные предложения, не описание готового API.
 
+> [!IMPORTANT]
+> **Уточнение границ по [ADR-0004](../adr/0004-backend-and-contract-scope-over-flick-ui.md) (нумерация №44–81 сохранена без изменений):**
+> - **Делегировано [`flick-ui`](https://github.com/bondiano/flick-ui) (не реализуется в Void):** локальный MVU, конкуренция команд, компоненты и ключи, клиентский роутинг, базовые формы/валидация/редакторы/пагинация/диалоги, безопасный HTML-вывод и базовый UI-кеш — **№44–45, №47–50, №54, №57–61, №63–64, №67, №71–75**.
+> - **Выведено из роудмапа Void:** собственный протокол серверных UI-компонентов — **№76–81** (в экосистеме его заменяют `Ui.Web.Root`, SSR и потоковая гидратация `flick-ui`).
+> - **Сохраняет значение для Void на серверно-контрактной границе:** доставка учётных данных и CSRF/cookie (**№53**), восстановление и изоляция сессии без утечки секретов (**№51–52, №56**), проекция `Policy` для UI (**№68**), а также семантика надёжных мутаций и сверки чтением там, где приложение подключает UI-независимый `Void.Submit.Core` (**№46, №55, №62, №65–66, №69–70**).
+
 Эталон: [Article.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/client/src/Conduit/Client/Article.fl), [Settings.fl](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/examples/conduit/client/src/Conduit/Client/Settings.fl). Проект: `Forms.fl`, `Data.fl`, `Discussion.fl`. Реальные возможности [Form](https://github.com/bondiano/flick-lang/blob/0ee625f798c19b1f82dc078fc5f278df90a5c0ad/docs/src/content/docs/ru/reference/form.md) не равны будущему Submit.
 
 ## Состояние, навигация и сессия
