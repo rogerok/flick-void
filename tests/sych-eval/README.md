@@ -95,7 +95,7 @@ Based on the [Q8 comparison](q8.md) and [Q7 CI evidence evaluation](ci.md), [Q9]
 
 ### Single-change rollback
 
-Revert the Q9 merge commit in a single commit (or restore `.sych/rules.yaml` to `VOID-01`–`VOID-07` and delete `.sych/contracts/void-08.md` and `.sych/contracts/void-10.md`), then verify:
+Revert the Q9 merge commit in a single commit (or restore `.sych/rules.yaml` to `VOID-01`–`VOID-07`, delete `.sych/contracts/void-08.md` and `.sych/contracts/void-10.md`, and revert the Q9 live-policy assertion in `scripts/test_sych_pr_review.py`), then verify:
 
 ```sh
 sych config validate --config scripts/sych-ci.yaml --repo .
