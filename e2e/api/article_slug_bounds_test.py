@@ -181,7 +181,7 @@ class ArticleSlugBoundsTest(unittest.TestCase):
             raise AssertionError("register response missing non-empty token")
         cls.author_token = token
 
-    def _create_with_cleanup(self, title: str, label: str) -> tuple[str, dict[str, Any]]:
+    def _create_with_cleanup(self, title: str, label: str) -> str:
         res = self.client.create_article(
             self.author_token,
             title=title,
@@ -196,10 +196,11 @@ class ArticleSlugBoundsTest(unittest.TestCase):
         slug = article["slug"]
         self.assertIsInstance(slug, str)
         self.addCleanup(self._cleanup_article, slug)
-        return slug, article
+        return slug
 
     def _cleanup_article(self, slug: str) -> None:
-        # Best-effort cleanup so failed assertions do not leave orphaned test rows.
+        # Best-effort HTTP cleanup for routable slugs only; >100-char regression
+        # slugs cannot match `/api/articles/:slug` and return router 404.
         if len(slug) <= MAX_SLUG_LENGTH:
             self.client.delete_article(self.author_token, slug)
 
@@ -304,14 +305,14 @@ class ArticleSlugBoundsTest(unittest.TestCase):
         ]
         for label, title in cases:
             with self.subTest(case=label):
-                slug, _ = self._create_with_cleanup(title, label)
+                slug = self._create_with_cleanup(title, label)
                 self._assert_bounded_slug_format(slug, label)
                 self._exercise_all_slug_routes(slug, title, label)
 
     def test_duplicate_long_titles_remain_unique_and_short_titles_preserved(self) -> None:
         repeated_title = "d" * 130
-        slug_first, _ = self._create_with_cleanup(repeated_title, "dup-long-1")
-        slug_second, _ = self._create_with_cleanup(repeated_title, "dup-long-2")
+        slug_first = self._create_with_cleanup(repeated_title, "dup-long-1")
+        slug_second = self._create_with_cleanup(repeated_title, "dup-long-2")
 
         self._assert_bounded_slug_format(slug_first, "dup-long-1")
         self._assert_bounded_slug_format(slug_second, "dup-long-2")
@@ -324,7 +325,7 @@ class ArticleSlugBoundsTest(unittest.TestCase):
             )
             self.assertEqual(res[1]["article"]["slug"], slug)
 
-        short_slug, _ = self._create_with_cleanup(
+        short_slug = self._create_with_cleanup(
             "How to train your Dragon?!", "short-title"
         )
         self._assert_bounded_slug_format(short_slug, "short-title")
