@@ -1,0 +1,472 @@
+"""Offline unit tests for scripts/sych-pr-review.py and promoted Q9 Sych policy."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+PUBLISHER_PATH = ROOT / "scripts/sych-pr-review.py"
+
+
+def _load_publisher():
+    spec = importlib.util.spec_from_file_location("sych_pr_review", PUBLISHER_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pub = _load_publisher()
+
+
+def _sample_pr_files():
+    return [
+        {
+            "filename": "examples/conduit/server/src/Conduit/Server/Publishing.fl",
+            "status": "modified",
+            "patch": (
+                "@@ -99,3 +99,6 @@\n"
+                "   | Some id ->\n"
+                "+    if id < (-9223372036854775807n - 1n) then\n"
+                "+      ResourceMissing\n"
+                "+    else\n"
+                "       match Comments.find (Auth.reader ()) article_id id with\n"
+                "@@ -140,2 +143,3 @@\n"
+                " let helper x =\n"
+                "+  x + 1\n"
+                "   x\n"
+            ),
+        }
+    ]
+
+
+def _make_finding(
+    fid: str,
+    *,
+    path: str = "examples/conduit/server/src/Conduit/Server/Publishing.fl",
+    side: str = "HEAD",
+    start_line: int = 100,
+    end_line: int = 102,
+    severity: str = "HIGH",
+    category: str = "RULE_VIOLATION",
+    rule_id: str | None = "VOID-08",
+    title: str = "VOID-08 violated: Preserve numeric meaning across representation boundaries",
+    explanation: str = "Changed numeric paths must preserve the contracted value.",
+    triggering_conditions: list[str] | None = None,
+    consequence: str = "Out-of-range value reaches SQL.",
+    action: str = "Check upper bound before Comments.find.",
+):
+    return {
+        "id": fid,
+        "fingerprint": f"fp-{fid}",
+        "lifecycle": "OPEN",
+        "category": category,
+        "severity": severity,
+        "rule_id": rule_id,
+        "title": title,
+        "explanation": explanation,
+        "triggering_conditions": triggering_conditions or [],
+        "consequence": consequence,
+        "suggested_action": action,
+        "anchors": [
+            {
+                "side": side,
+                "path": path,
+                "start_line": start_line,
+                "end_line": end_line,
+            }
+        ],
+    }
+
+
+def _make_report(
+    findings=None,
+    obligations=None,
+    *,
+    coverage="COMPLETE_FOR_SCOPE",
+    rec=None,
+    head="a" * 40,
+    unresolved=None,
+    excluded=None,
+    policy=None,
+):
+    findings = findings or []
+    obligations = obligations or []
+    if rec is None:
+        rec = "ATTENTION_REQUIRED" if findings else "NO_BLOCKING_FINDINGS_IN_SCOPE"
+    report = {
+        "snapshot": {"head": f"sha1:{head}", "target_ref": "main"},
+        "review_result": {
+            "language": "ru",
+            "recommendation": rec,
+            "coverage": coverage,
+            "execution_outcome": "PLAN_EXECUTED",
+            "run_id": "test-run-1",
+            "findings": findings,
+            "obligations": obligations,
+            "unresolved_questions": list(unresolved or []),
+            "excluded_or_unreviewed": list(excluded or []),
+            "usage_summary": {"model_attempts": 3, "input_tokens": 1000, "output_tokens": 500},
+            "provenance": {
+                "engine_version": "0.3.0+6a735b2ed0cfcc4d6301bc4186d8f05992abfb16",
+                "model_adapters": ["cheap_go:deepseek-v4.1-flash"],
+            },
+        },
+    }
+    if policy is not None:
+        report["policy"] = policy
+    return report
+
+
+class FakeGitHubClient:
+    """In-memory stub for GitHubClient verifying comment upsert, dedup, and head updates."""
+
+    def __init__(self, pr_files, head_sha="a" * 40, issue_comments=None, inline_comments=None):
+        self.pr_files = pr_files
+        self.head_sha = head_sha
+        self.issue_comments = list(issue_comments or [])
+        self.inline_comments = list(inline_comments or [])
+        self.requests: list[tuple[str, str, dict | None]] = []
+        self._next_id = 100
+
+    def current_login(self):
+        return "github-actions[bot]"
+
+    def get_json(self, path):
+        return {"head": {"sha": self.head_sha}, "base": {"ref": "main"}}
+
+    def get_paginated(self, path, max_pages=30):
+        if path.endswith("/files"):
+            return list(self.pr_files)
+        if path.endswith("/issues/42/comments"):
+            return list(self.issue_comments)
+        if path.endswith("/pulls/42/comments"):
+            return list(self.inline_comments)
+        return []
+
+    def request(self, method, path_or_url, payload=None):
+        self.requests.append((method, path_or_url, payload))
+        if method == "POST" and path_or_url.endswith("/pulls/42/reviews"):
+            for c in (payload or {}).get("comments") or []:
+                self.inline_comments.append({"body": c["body"], "path": c["path"], "line": c["line"]})
+            return 200, {}, {"id": 1}
+        if method == "POST" and path_or_url.endswith("/issues/42/comments"):
+            self._next_id += 1
+            rec = {"id": self._next_id, "user": {"login": "github-actions[bot]"}, "body": payload["body"]}
+            self.issue_comments.append(rec)
+            return 201, {}, rec
+        if method == "PATCH" and "/issues/comments/" in path_or_url:
+            cid = int(path_or_url.rsplit("/", 1)[1])
+            for c in self.issue_comments:
+                if c["id"] == cid:
+                    c["body"] = payload["body"]
+            return 200, {}, {"id": cid}
+        return 200, {}, {}
+
+
+class PublisherTests(unittest.TestCase):
+    def test_triggering_conditions_rendered_in_inline_and_summary_only_and_neutralized(self):
+        tc = [
+            'При raw_id = "9223372036854775808"\n(см. @maintainers) <b>обойдёт</b> проверку.',
+        ]
+        f = _make_finding("1", triggering_conditions=tc)
+        body = pub.format_inline_body(
+            f,
+            "ru",
+            ("examples/conduit/server/src/Conduit/Server/Publishing.fl", "RIGHT", 100, 102),
+        )
+        self.assertIn("**Условия срабатывания:**", body)
+        self.assertIn("9223372036854775808", body)
+        self.assertIn("`@maintainers`", body)
+        self.assertNotIn("<b>", body)
+        self.assertNotIn("9223372036854775808\"\n(", body)
+
+        # Out-of-diff / summary-only rendering also preserves triggering_conditions and policy footer.
+        policy = {
+            "source": {"kind": "trusted_ref", "commit": "sha1:" + "9" * 40},
+            "rules_hash": "sha256:" + "8" * 64,
+        }
+        report = _make_report(findings=[f], policy=policy)["review_result"]
+        summary = pub.render_summary(
+            report,
+            "a" * 40,
+            "main",
+            {"1": "в сводке (вне diff PR)"},
+            set(),
+            policy=policy,
+        )
+        self.assertIn("**Условия срабатывания:**", summary)
+        self.assertIn("9223372036854775808", summary)
+        self.assertIn("`@maintainers`", summary)
+        self.assertIn(f"policy: `{'9' * 10}`", summary)
+        self.assertIn(f"rules: `{'8' * 12}`", summary)
+
+    def test_safe_changed_line_anchors_single_multi_cross_hunk_and_out_of_diff(self):
+        by_new, by_old = pub.build_diff_index(_sample_pr_files())
+        # Same-hunk multi-line anchor
+        f_same = _make_finding("1", start_line=100, end_line=102)
+        self.assertEqual(
+            pub.resolve_anchor(f_same, by_new, by_old),
+            ("examples/conduit/server/src/Conduit/Server/Publishing.fl", "RIGHT", 100, 102),
+        )
+        # Cross-hunk anchor falls back to end_line only
+        f_cross = _make_finding("2", start_line=100, end_line=144)
+        self.assertEqual(
+            pub.resolve_anchor(f_cross, by_new, by_old),
+            ("examples/conduit/server/src/Conduit/Server/Publishing.fl", "RIGHT", 144, 144),
+        )
+        # Out-of-diff line returns None
+        f_outside = _make_finding("3", start_line=5, end_line=6)
+        self.assertIsNone(pub.resolve_anchor(f_outside, by_new, by_old))
+
+    def test_prioritizes_concrete_defects_over_suggestions_and_lower_severity(self):
+        findings = [
+            _make_finding("nit-1", category="NIT", severity="LOW", start_line=100, end_line=100, title="Style nit"),
+            _make_finding("imp-1", category="IMPROVEMENT", severity="MEDIUM", start_line=100, end_line=100, title="Refactor idea"),
+            _make_finding("med-1", category="DEFECT", severity="MEDIUM", start_line=100, end_line=100, title="Medium defect"),
+            *[
+                _make_finding(
+                    f"high-{i}",
+                    category="RULE_VIOLATION",
+                    severity="HIGH",
+                    start_line=100,
+                    end_line=100,
+                    title=f"High violation {i}",
+                )
+                for i in range(1, 9)
+            ],
+        ]
+        fake_gh = FakeGitHubClient(_sample_pr_files(), head_sha="d" * 40)
+        with tempfile.TemporaryDirectory() as scratch:
+            report_path = Path(scratch) / "prio.json"
+            report_path.write_text(json.dumps(_make_report(findings=findings, head="d" * 40)), encoding="utf-8")
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+            ):
+                rc = pub.main(["42", "--repo", "rogerok/flick-void", "--from-json", str(report_path)])
+            self.assertEqual(rc, 0)
+            # All 8 inline slots go to HIGH RULE_VIOLATION; MEDIUM defect is capped to summary;
+            # NIT/IMPROVEMENT go to collapsed details and never take inline slots.
+            self.assertEqual(len(fake_gh.inline_comments), 8)
+            for c in fake_gh.inline_comments:
+                self.assertIn("P1 · HIGH", c["body"])
+                self.assertNotIn("Style nit", c["body"])
+                self.assertNotIn("Refactor idea", c["body"])
+                self.assertNotIn("Medium defect", c["body"])
+            summary = fake_gh.issue_comments[0]["body"]
+            self.assertIn("Medium defect", summary)
+            self.assertIn("в сводке (лимит 8 inline)", summary)
+            self.assertIn("Улучшения и мелкие замечания (2)", summary)
+            self.assertIn("Style nit", summary)
+            self.assertIn("Refactor idea", summary)
+
+    def test_max_inline_cap_dedup_repeated_sych_and_head_change(self):
+        findings = [
+            _make_finding(
+                str(i),
+                start_line=100,
+                end_line=100,
+                triggering_conditions=[f"counterexample-{i}"],
+            )
+            for i in range(1, 10)
+        ]
+        # Add an out-of-diff 10th finding
+        findings.append(
+            _make_finding(
+                "10",
+                start_line=1,
+                end_line=1,
+                triggering_conditions=["out-of-diff-counterexample"],
+            )
+        )
+        fake_gh = FakeGitHubClient(_sample_pr_files(), head_sha="a" * 40)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            report_path = Path(scratch) / "review.json"
+            report_path.write_text(
+                json.dumps(_make_report(findings=findings, head="a" * 40)),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+            ):
+                rc1 = pub.main(
+                    ["42", "--repo", "rogerok/flick-void", "--from-json", str(report_path)]
+                )
+            self.assertEqual(rc1, 0)
+            # Exactly 8 inline comments posted (9th capped, 10th out-of-diff -> both in summary).
+            self.assertEqual(len(fake_gh.inline_comments), 8)
+            self.assertEqual(len(fake_gh.issue_comments), 1)
+            body1 = fake_gh.issue_comments[0]["body"]
+            self.assertIn("a" * 10, body1)
+            self.assertIn("counterexample-9", body1)
+            self.assertIn("out-of-diff-counterexample", body1)
+            self.assertIn("в сводке (лимит 8 inline)", body1)
+            self.assertIn("в сводке (вне diff PR)", body1)
+
+            # Second run (/sych rerun on same head): 0 duplicate inline comments, summary PATCHed.
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+            ):
+                rc2 = pub.main(
+                    ["42", "--repo", "rogerok/flick-void", "--from-json", str(report_path)]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(fake_gh.issue_comments), 1)
+            self.assertIn("inline (уже опубликован)", fake_gh.issue_comments[0]["body"])
+            # Only finding #9 (previously capped, not yet posted) becomes inline now; total = 9.
+            self.assertEqual(len(fake_gh.inline_comments), 9)
+
+            # Third run on same head: all 9 in-diff findings already exist -> 0 new review POSTs.
+            review_posts_before = sum(
+                1 for m, p, _ in fake_gh.requests if m == "POST" and p.endswith("/pulls/42/reviews")
+            )
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+            ):
+                rc2b = pub.main(
+                    ["42", "--repo", "rogerok/flick-void", "--from-json", str(report_path)]
+                )
+            self.assertEqual(rc2b, 0)
+            self.assertEqual(len(fake_gh.inline_comments), 9)
+            review_posts_after = sum(
+                1 for m, p, _ in fake_gh.requests if m == "POST" and p.endswith("/pulls/42/reviews")
+            )
+            self.assertEqual(review_posts_after, review_posts_before)
+
+            # Head change with one new finding updates summary header and keeps 1 summary comment.
+            fake_gh.head_sha = "b" * 40
+            new_finding = _make_finding("11", start_line=101, end_line=101, triggering_conditions=["new-head-tc"])
+            report_path.write_text(
+                json.dumps(_make_report(findings=[new_finding], head="b" * 40)),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+            ):
+                rc3 = pub.main(
+                    ["42", "--repo", "rogerok/flick-void", "--from-json", str(report_path)]
+                )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len(fake_gh.issue_comments), 1)
+            self.assertIn("b" * 10, fake_gh.issue_comments[0]["body"])
+            self.assertEqual(len(fake_gh.inline_comments), 10)
+            self.assertIn("new-head-tc", fake_gh.inline_comments[-1]["body"])
+
+    def test_no_findings_and_partial_unknown_obligations_dry_run(self):
+        fake_gh = FakeGitHubClient(_sample_pr_files(), head_sha="c" * 40)
+        with tempfile.TemporaryDirectory() as scratch:
+            # 1) Clean no-findings run
+            clean_path = Path(scratch) / "clean.json"
+            clean_path.write_text(json.dumps(_make_report(findings=[], head="c" * 40)), encoding="utf-8")
+            out = io.StringIO()
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+                redirect_stdout(out),
+            ):
+                rc = pub.main(
+                    ["42", "--repo", "rogerok/flick-void", "--from-json", str(clean_path), "--dry-run"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("Блокирующих проблем в проверенной области не найдено", out.getvalue())
+            self.assertIn("Открытых дефектов и нарушений правил не найдено.", out.getvalue())
+            self.assertIn("COMPLETE_FOR_SCOPE", out.getvalue())
+            self.assertEqual(fake_gh.requests, [])
+
+            # 2) Partial review with UNKNOWN VOID-08 obligation explicitly surfaced
+            partial_path = Path(scratch) / "partial.json"
+            obs = [
+                {
+                    "rule_id": "VOID-08",
+                    "required": True,
+                    "status": "UNKNOWN",
+                    "reason_code": "NOT_ASSESSED",
+                    "question": "Check numeric boundaries.",
+                }
+            ]
+            partial_path.write_text(
+                json.dumps(
+                    _make_report(
+                        findings=[],
+                        obligations=obs,
+                        coverage="PARTIAL",
+                        rec="NEEDS_EVIDENCE",
+                        head="c" * 40,
+                        unresolved=["Missing CI evidence for compile-fail check"],
+                        excluded=[{"path": "examples/conduit/server/src/Gen.fl", "reason_code": "GENERATED"}],
+                        policy={
+                            "source": {"kind": "trusted_ref", "commit": "sha1:" + "7" * 40},
+                            "rules_hash": "sha256:" + "6" * 64,
+                        },
+                    )
+                ),
+                encoding="utf-8",
+            )
+            out2 = io.StringIO()
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+                redirect_stdout(out2),
+            ):
+                rc2 = pub.main(
+                    ["42", "--repo", "rogerok/flick-void", "--from-json", str(partial_path), "--dry-run"]
+                )
+            self.assertEqual(rc2, 0)
+            rendered = out2.getvalue()
+            self.assertIn("PARTIAL", rendered)
+            self.assertIn("VOID-08", rendered)
+            self.assertIn("UNKNOWN", rendered)
+            self.assertIn("Missing CI evidence for compile-fail check", rendered)
+            self.assertIn("examples/conduit/server/src/Gen.fl", rendered)
+            self.assertIn(f"policy: `{'7' * 10}`", rendered)
+            self.assertIn(f"rules: `{'6' * 12}`", rendered)
+            self.assertEqual(fake_gh.requests, [])
+
+    def test_live_sych_policy_promotes_only_void_08_and_void_10_and_retires_duplicates(self):
+        raw = subprocess.check_output(
+            ["sych", "config", "validate", "--config", "scripts/sych-ci.yaml", "--repo", "."],
+            cwd=ROOT,
+        )
+        repo_cfg = json.loads(raw)["repository"]
+        rule_ids = [r["id"] for r in repo_cfg["rules"]]
+        self.assertEqual(
+            rule_ids,
+            [
+                "VOID-01",
+                "VOID-02",
+                "VOID-03",
+                "VOID-04",
+                "VOID-05",
+                "VOID-06",
+                "VOID-07",
+                "VOID-08",
+                "VOID-10",
+            ],
+        )
+        self.assertIn(".sych/contracts/void-08.md", repo_cfg["contracts"])
+        self.assertIn(".sych/contracts/void-10.md", repo_cfg["contracts"])
+        self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-08.md").exists())
+        self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-10.md").exists())
+        # Q7 no-go: expected_reports stays off.
+        ci_cfg = (repo_cfg.get("config") or {}).get("ci") or {}
+        self.assertFalse(ci_cfg.get("expected_reports"))
+
+
+if __name__ == "__main__":
+    unittest.main()

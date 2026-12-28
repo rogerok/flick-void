@@ -392,6 +392,24 @@ def resolve_anchor(
     return None
 
 
+def extract_triggering_conditions(finding: dict[str, Any]) -> list[str]:
+    raw = finding.get("triggering_conditions")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        compact = " ".join(line.strip() for line in item.splitlines() if line.strip())
+        if compact:
+            out.append(neutralize_prose(compact))
+    return out
+
+
+def _safe_code_token(value: str) -> str:
+    return value.replace("`", "").replace("\r", "").replace("\n", "").strip()
+
+
 def format_inline_body(finding: dict[str, Any], lang: str, anchor: tuple[str, str, int, int]) -> str:
     sev = str(finding.get("severity", "INFO"))
     badge = SEVERITY_BADGE.get(sev, sev)
@@ -406,6 +424,14 @@ def format_inline_body(finding: dict[str, Any], lang: str, anchor: tuple[str, st
         "",
         neutralize_prose(str(finding.get("explanation", ""))),
     ]
+
+    conditions = extract_triggering_conditions(finding)
+    if conditions:
+        label = "Условия срабатывания" if lang == "ru" else "Triggering conditions"
+        if len(conditions) == 1:
+            lines.extend(["", f"**{label}:** {conditions[0]}"])
+        else:
+            lines.extend(["", f"**{label}:**", *(f"- {c}" for c in conditions)])
 
     consequence = str(finding.get("consequence") or "").strip()
     if consequence:
@@ -460,6 +486,7 @@ def render_summary(
     target_ref: str,
     placements: dict[str, str],
     failed_inline_ids: set[str],
+    policy: dict[str, Any] | None = None,
 ) -> str:
     lang = str(result.get("language") or "ru")
     ru = lang == "ru"
@@ -552,6 +579,10 @@ def render_summary(
                 expl = neutralize_prose(str(f.get("explanation", "")))
                 if expl:
                     lines.append(f"  - {expl}")
+                conditions = extract_triggering_conditions(f)
+                if conditions:
+                    lbl = "Условия срабатывания" if ru else "Triggering conditions"
+                    lines.append(f"  - **{lbl}:** {'; '.join(conditions)}")
                 action = neutralize_prose(str(f.get("suggested_action", "")))
                 if action:
                     lbl = "Рекомендация" if ru else "Action"
@@ -610,13 +641,31 @@ def render_summary(
     attempts = usage.get("model_attempts", 0)
     in_tok = usage.get("input_tokens", 0)
     out_tok = usage.get("output_tokens", 0)
-    engine_v = prov.get("engine_version", "sych")
-    adapters = ", ".join(prov.get("model_adapters") or []) or "—"
+    engine_v = _safe_code_token(str(prov.get("engine_version", "sych")))
+    adapters = _safe_code_token(", ".join(prov.get("model_adapters") or []) or "—")
+    footer_parts = [
+        f"`{engine_v}`",
+        f"adapters: `{adapters}`",
+        f"attempts: `{attempts}`",
+        f"tokens: `{in_tok}` in / `{out_tok}` out",
+    ]
+    if isinstance(policy, dict):
+        source = policy.get("source")
+        p_commit = _safe_code_token(
+            strip_hash_prefix(source.get("commit") if isinstance(source, dict) else None)
+        )
+        r_hash = _safe_code_token(strip_hash_prefix(policy.get("rules_hash")))
+        if p_commit:
+            footer_parts.append(f"policy: `{p_commit[:10]}`")
+        if r_hash:
+            footer_parts.append(f"rules: `{r_hash[:12]}`")
+    run_id = _safe_code_token(str(result.get("run_id", "?")))
+    footer_parts.append(f"run `{run_id}`")
     lines.extend(
         [
             "",
             "---",
-            f"<sub>`{engine_v}` · adapters: `{adapters}` · attempts: `{attempts}` · tokens: `{in_tok}` in / `{out_tok}` out · run `{result.get('run_id', '?')}`</sub>",
+            f"<sub>{' · '.join(footer_parts)}</sub>",
         ]
     )
 
@@ -886,8 +935,10 @@ def main(argv: list[str]) -> int:
         )
         placements[fid] = "inline"
 
+    policy = report.get("policy") if isinstance(report.get("policy"), dict) else None
+
     if args.dry_run:
-        summary = render_summary(result, head_sha, target_ref, placements, set())
+        summary = render_summary(result, head_sha, target_ref, placements, set(), policy=policy)
         print("=== SUMMARY ===")
         print(summary)
         print(f"=== PLANNED INLINE COMMENTS ({len(plans)}) ===")
@@ -898,7 +949,7 @@ def main(argv: list[str]) -> int:
         return 0
 
     failed_inline = post_inline_comments(gh, repo, pr_number, head_sha, plans)
-    summary = render_summary(result, head_sha, target_ref, placements, failed_inline)
+    summary = render_summary(result, head_sha, target_ref, placements, failed_inline, policy=policy)
     upsert_summary_comment(gh, repo, pr_number, summary)
 
     if args.comment_id:
