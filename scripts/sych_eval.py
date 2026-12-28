@@ -229,8 +229,10 @@ def _frozen_candidate_bytes(rel_path, env):
     try:
         return git(ROOT, "show", f"{Q8_CANDIDATES_REV}:{rel_path}", env=env)
     except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        suffix = f": {detail}" if detail else ""
         raise ValueError(
-            f"missing frozen candidate file {rel_path} at {Q8_CANDIDATES_REV}"
+            f"failed to read frozen candidate {rel_path} at {Q8_CANDIDATES_REV}{suffix}"
         ) from exc
 
 

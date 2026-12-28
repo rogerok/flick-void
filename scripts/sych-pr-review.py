@@ -287,8 +287,8 @@ def detect_pr_number(explicit: int | None) -> int:
     raise PublishError("Укажи номер PR аргументом (например: `scripts/sych-pr-review.py 12`).")
 
 
-def strip_hash_prefix(sha: str | None) -> str:
-    if not sha:
+def strip_hash_prefix(sha: Any) -> str:
+    if not isinstance(sha, str) or not sha:
         return ""
     for prefix in ("sha1:", "sha256:"):
         if sha.startswith(prefix):
@@ -394,7 +394,9 @@ def resolve_anchor(
 
 def extract_triggering_conditions(finding: dict[str, Any]) -> list[str]:
     raw = finding.get("triggering_conditions")
-    if not isinstance(raw, list):
+    if isinstance(raw, str):
+        raw = [raw]
+    elif not isinstance(raw, list):
         return []
     out: list[str] = []
     for item in raw:
@@ -638,9 +640,9 @@ def render_summary(
 
     usage = result.get("usage_summary") or {}
     prov = result.get("provenance") or {}
-    attempts = usage.get("model_attempts", 0)
-    in_tok = usage.get("input_tokens", 0)
-    out_tok = usage.get("output_tokens", 0)
+    attempts = _safe_code_token(str(usage.get("model_attempts", 0)))
+    in_tok = _safe_code_token(str(usage.get("input_tokens", 0)))
+    out_tok = _safe_code_token(str(usage.get("output_tokens", 0)))
     engine_v = _safe_code_token(str(prov.get("engine_version", "sych")))
     adapters = _safe_code_token(", ".join(prov.get("model_adapters") or []) or "—")
     footer_parts = [

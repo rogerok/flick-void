@@ -1,4 +1,4 @@
-"""Offline unit tests for scripts/sych-pr-review.py and promoted Q9 Sych policy."""
+"""Unit tests for scripts/sych-pr-review.py (offline) and live Q9 .sych/ policy validation (requires `sych`)."""
 
 from __future__ import annotations
 
@@ -210,6 +210,41 @@ class PublisherTests(unittest.TestCase):
         self.assertIn("`@maintainers`", summary)
         self.assertIn(f"policy: `{'9' * 10}`", summary)
         self.assertIn(f"rules: `{'8' * 12}`", summary)
+
+        # Multi-condition list renders as bullet points; single string is also accepted defensively.
+        multi = _make_finding("2", triggering_conditions=["Condition A\nline2", "Condition B @team"])
+        multi_body = pub.format_inline_body(
+            multi,
+            "en",
+            ("examples/conduit/server/src/Conduit/Server/Publishing.fl", "RIGHT", 100, 102),
+        )
+        self.assertIn("**Triggering conditions:**\n- Condition A line2\n- Condition B `@team`", multi_body)
+        single_str = _make_finding("3")
+        single_str["triggering_conditions"] = "Scalar condition <tag>"
+        self.assertEqual(pub.extract_triggering_conditions(single_str), ["Scalar condition &lt;tag&gt;"])
+
+        # Non-string policy hashes and footer usage values must not crash or break code spans.
+        malformed_policy = {
+            "source": {"kind": "trusted_ref", "commit": 12345},
+            "rules_hash": {"unexpected": True},
+        }
+        malformed_res = _make_report(findings=[f], policy=malformed_policy)["review_result"]
+        malformed_res["usage_summary"] = {
+            "model_attempts": "3`bad\n",
+            "input_tokens": 1000,
+            "output_tokens": 500,
+        }
+        safe_summary = pub.render_summary(
+            malformed_res,
+            "a" * 40,
+            "main",
+            {"1": "в сводке (вне diff PR)"},
+            set(),
+            policy=malformed_policy,
+        )
+        self.assertNotIn("policy:", safe_summary)
+        self.assertNotIn("rules:", safe_summary)
+        self.assertIn("attempts: `3bad`", safe_summary)
 
     def test_safe_changed_line_anchors_single_multi_cross_hunk_and_out_of_diff(self):
         by_new, by_old = pub.build_diff_index(_sample_pr_files())
@@ -459,10 +494,21 @@ class PublisherTests(unittest.TestCase):
                 "VOID-10",
             ],
         )
+        by_id = {r["id"]: r for r in repo_cfg["rules"]}
+        for rid in ("VOID-08", "VOID-10"):
+            rule = by_id[rid]
+            self.assertEqual(rule["version"], 1)
+            self.assertEqual(rule["kind"], "invariant")
+            self.assertTrue(rule["required"])
+            self.assertEqual(rule["severity_on_violation"], "high")
         self.assertIn(".sych/contracts/void-08.md", repo_cfg["contracts"])
         self.assertIn(".sych/contracts/void-10.md", repo_cfg["contracts"])
         self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-08.md").exists())
         self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-10.md").exists())
+        q3_rules = (ROOT / "tests/sych-eval/candidates/q3/rules.yaml").read_text(encoding="utf-8")
+        self.assertIn("id: VOID-09", q3_rules)
+        self.assertNotIn("id: VOID-08", q3_rules)
+        self.assertNotIn("id: VOID-10", q3_rules)
         # Q7 no-go: expected_reports stays off.
         ci_cfg = (repo_cfg.get("config") or {}).get("ci") or {}
         self.assertFalse(ci_cfg.get("expected_reports"))
