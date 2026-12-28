@@ -5,8 +5,8 @@ Verifies:
    `favorites (article_id)` recorded as migration 4 without modifying applied
    migrations 1, 2, or 3).
 2. Both clean-database migration (`[1, 2, 3, 4]`) and existing-database migration
-   upgrade (from migrations 1-3 with pre-existing users, articles, tags, comments,
-   and `favorites` rows -> migration 4 applying `[4]`, preserving all rows, creating
+   upgrade (from migrations 1-3 with pre-existing users, articles, and `favorites`
+   rows -> migration 4 applying `[4]`, preserving all rows, creating
    `favorites_by_article`, and remaining idempotent on re-run).
 3. On a selective dataset (8 target favorites interleaved among 4,000+ unrelated
    `favorites` rows across 512 articles, after `ANALYZE`), PostgreSQL
@@ -563,9 +563,10 @@ class FavoriteIndexPlanTest(unittest.TestCase):
             """
             SELECT indexdef FROM pg_indexes
             WHERE schemaname = 'public' AND tablename = 'favorites'
-              AND indexname = 'favorites_by_article';
+              AND indexname = :'index_name';
             """,
             db=clean_db,
+            variables={"index_name": EXPECTED_INDEX_NAME},
         )
         self.assertIn("USING btree (article_id)", clean_idx)
         self.assertEqual(parse_applied_migrations(self.pg.run_migrator(clean_db)), [])
@@ -602,9 +603,10 @@ class FavoriteIndexPlanTest(unittest.TestCase):
             """
             SELECT count(*) FROM pg_indexes
             WHERE schemaname = 'public' AND tablename = 'favorites'
-              AND indexname = 'favorites_by_article';
+              AND indexname = :'index_name';
             """,
             db=upgrade_db,
+            variables={"index_name": EXPECTED_INDEX_NAME},
         )
         self.assertEqual(before_idx, "0")
 
@@ -618,9 +620,10 @@ class FavoriteIndexPlanTest(unittest.TestCase):
             """
             SELECT indexdef FROM pg_indexes
             WHERE schemaname = 'public' AND tablename = 'favorites'
-              AND indexname = 'favorites_by_article';
+              AND indexname = :'index_name';
             """,
             db=upgrade_db,
+            variables={"index_name": EXPECTED_INDEX_NAME},
         )
         self.assertIn("USING btree (article_id)", after_idx)
 
@@ -779,9 +782,41 @@ class FavoriteIndexPlanTest(unittest.TestCase):
 
         # 1. Articles.find_for_guest & Articles.find_for_reader + FK cascade lookup
         #    under both custom and generic prepared-statement plans.
+        def run_and_assert_explain(
+            sql: str,
+            *,
+            variables: dict[str, str],
+            context: str,
+            expected_root_rows: int | None,
+            check_alias: str | None = None,
+        ) -> None:
+            raw_plan = self.pg.psql(sql, variables=variables)
+            start = raw_plan.find("[")
+            end = raw_plan.rfind("]")
+            self.assertNotEqual(start, -1, f"[{context}] missing JSON array start")
+            self.assertGreater(end, start, f"[{context}] missing JSON array end")
+            parsed = json.loads(raw_plan[start : end + 1])
+            idx_node = assert_plan_uses_favorites_index(
+                parsed,
+                expected_index=EXPECTED_INDEX_NAME,
+                context=context,
+            )
+            if expected_root_rows is not None:
+                self.assertEqual(parsed[0]["Plan"]["Actual Rows"], expected_root_rows)
+            self.assertEqual(idx_node.get("Actual Rows"), target_favs)
+            for node in collect_plan_nodes(parsed[0]["Plan"]):
+                matches_target = (
+                    node.get("Alias") == check_alias
+                    if check_alias is not None
+                    else node.get("Relation Name") == "favorites"
+                )
+                if matches_target or node.get("Index Name") == EXPECTED_INDEX_NAME:
+                    self.assertEqual(node.get("Rows Removed by Filter", 0), 0)
+                    self.assertEqual(node.get("Rows Removed by Index Recheck", 0), 0)
+
         for cache_mode in ("force_custom_plan", "force_generic_plan"):
             with self.subTest(query="find_for_guest", plan_cache_mode=cache_mode):
-                raw_plan = self.pg.psql(
+                run_and_assert_explain(
                     f"""
                     PREPARE f270_find_guest(text) AS
                     SELECT a.id, a.slug, a.title, a.description, a.body,
@@ -803,25 +838,12 @@ class FavoriteIndexPlanTest(unittest.TestCase):
                     EXECUTE f270_find_guest(:'slug');
                     """,
                     variables={"slug": target_slug},
-                )
-                parsed = json.loads(raw_plan[raw_plan.find("[") :])
-                idx_node = assert_plan_uses_favorites_index(
-                    parsed,
-                    expected_index=EXPECTED_INDEX_NAME,
                     context=f"find-for-guest-{cache_mode}",
+                    expected_root_rows=1,
                 )
-                self.assertEqual(parsed[0]["Plan"]["Actual Rows"], 1)
-                self.assertEqual(idx_node.get("Actual Rows"), target_favs)
-                for node in collect_plan_nodes(parsed[0]["Plan"]):
-                    if (
-                        node.get("Relation Name") == "favorites"
-                        or node.get("Index Name") == EXPECTED_INDEX_NAME
-                    ):
-                        self.assertEqual(node.get("Rows Removed by Filter", 0), 0)
-                        self.assertEqual(node.get("Rows Removed by Index Recheck", 0), 0)
 
             with self.subTest(query="find_for_reader", plan_cache_mode=cache_mode):
-                raw_plan = self.pg.psql(
+                run_and_assert_explain(
                     f"""
                     PREPARE f270_find_reader(bigint, text) AS
                     SELECT a.id, a.slug, a.title, a.description, a.body,
@@ -854,25 +876,13 @@ class FavoriteIndexPlanTest(unittest.TestCase):
                         "reader_id": str(reader_id),
                         "slug": target_slug,
                     },
-                )
-                parsed = json.loads(raw_plan[raw_plan.find("[") :])
-                idx_node = assert_plan_uses_favorites_index(
-                    parsed,
-                    expected_index=EXPECTED_INDEX_NAME,
                     context=f"find-for-reader-{cache_mode}",
+                    expected_root_rows=1,
+                    check_alias="fav",
                 )
-                self.assertEqual(parsed[0]["Plan"]["Actual Rows"], 1)
-                self.assertEqual(idx_node.get("Actual Rows"), target_favs)
-                for node in collect_plan_nodes(parsed[0]["Plan"]):
-                    if (
-                        node.get("Alias") == "fav"
-                        or node.get("Index Name") == EXPECTED_INDEX_NAME
-                    ):
-                        self.assertEqual(node.get("Rows Removed by Filter", 0), 0)
-                        self.assertEqual(node.get("Rows Removed by Index Recheck", 0), 0)
 
             with self.subTest(query="fk_cascade_delete", plan_cache_mode=cache_mode):
-                raw_plan = self.pg.psql(
+                run_and_assert_explain(
                     f"""
                     PREPARE f270_fk_cascade(bigint) AS
                     DELETE FROM ONLY public.favorites WHERE article_id = $1;
@@ -884,21 +894,9 @@ class FavoriteIndexPlanTest(unittest.TestCase):
                     ROLLBACK;
                     """,
                     variables={"article_id": str(target_article_id)},
-                )
-                parsed = json.loads(raw_plan[raw_plan.find("[") : raw_plan.rfind("]") + 1])
-                idx_node = assert_plan_uses_favorites_index(
-                    parsed,
-                    expected_index=EXPECTED_INDEX_NAME,
                     context=f"fk-cascade-{cache_mode}",
+                    expected_root_rows=None,
                 )
-                self.assertEqual(idx_node.get("Actual Rows"), target_favs)
-                for node in collect_plan_nodes(parsed[0]["Plan"]):
-                    if (
-                        node.get("Relation Name") == "favorites"
-                        or node.get("Index Name") == EXPECTED_INDEX_NAME
-                    ):
-                        self.assertEqual(node.get("Rows Removed by Filter", 0), 0)
-                        self.assertEqual(node.get("Rows Removed by Index Recheck", 0), 0)
 
         # Confirm rolled-back EXPLAIN DELETE left all target favorites intact.
         remaining = int(
