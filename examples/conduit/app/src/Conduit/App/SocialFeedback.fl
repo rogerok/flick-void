@@ -1,0 +1,579 @@
+/// Pure ADT state machine for scoped follow/unfollow and favorite/unfavorite
+/// feedback, per-target write protection, and safe read reconciliation (`#239`).
+///
+/// Enforces:
+/// - `VOID-04`: zero credentials/tokens in state or messages, and never auto-retries writes;
+/// - `VOID-06`: explicit sum-type lifecycle ADTs (`TargetLifecycle`, `WriteProblem`,
+///   `RefreshPhase`) and explicit settlement ADTs (`WriteSettlement`, `RefreshSettlement`);
+/// - `VOID-10`: every write and refresh is bound to `(session_epoch, route_key, scope_generation)`
+///   plus a monotonic `generation` so late replies after navigation, session switch, or newer
+///   actions are discarded without overwriting newer state.
+module Conduit.App.SocialFeedback exposing (
+  SocialIntent(..),
+  SocialTarget(..),
+  WriteProblem(..),
+  RefreshPhase(..),
+  TargetLifecycle(..),
+  ContextScope,
+  ScopeInput,
+  WriteRequest,
+  WriteCompletion,
+  RefreshCompletion,
+  FollowSnapshot,
+  FavoriteSnapshot,
+  ReconciledSnapshot(..),
+  WriteStart(..),
+  WriteSettlement(..),
+  RefreshStart(..),
+  RefreshSettlement(..),
+  TargetEntry,
+  FeedbackStore,
+  initial_store,
+  sync_scope,
+  reset_for_navigation,
+  begin_write,
+  complete_write_ok,
+  complete_write_problem,
+  complete_write_unauthorized,
+  begin_refresh,
+  complete_refresh_ok,
+  complete_refresh_missing,
+  complete_refresh_failed,
+  complete_refresh_unauthorized,
+  lifecycle_in_scope,
+  is_busy,
+  is_refreshing,
+  effective_following,
+  effective_favorite,
+  feedback_message,
+  refresh_button_label,
+  refresh_aria_label,
+)
+
+import List
+import String
+
+/// Explicit user-initiated social action intent.
+type SocialIntent = FollowUser | UnfollowUser | FavoriteArticle | UnfavoriteArticle
+  deriving Eq, Show
+
+/// Non-secret resource target key for social actions (`VOID-04`).
+type SocialTarget = FollowTarget String | FavoriteTarget String
+  deriving Eq, Show
+
+/// Explicit distinction between a missing resource (`404`) and an unknown write outcome
+/// (`500`, lost response, or client transport error).
+type WriteProblem = TargetMissing | OutcomeUnknown
+  deriving Eq, Show
+
+/// Explicit refresh lifecycle for a target needing attention (`VOID-06`).
+type RefreshPhase = RefreshIdle | Refreshing Int | RefreshFailed
+  deriving Eq, Show
+
+/// Authoritative per-target social action lifecycle (`VOID-06`).
+type TargetLifecycle =
+  | Idle
+  | Writing { generation : Int; intent : SocialIntent }
+  | NeedsAttention {
+    generation : Int
+    intent : SocialIntent
+    problem : WriteProblem
+    refresh : RefreshPhase
+  }
+  deriving Eq, Show
+
+/// Non-secret active UI context pinning feedback and snapshots to one session epoch,
+/// route key, and monotonic scope generation (`VOID-04`, `VOID-10`).
+type alias ContextScope = {
+  session_epoch : Int
+  route_key : String
+  scope_generation : Int
+}
+
+/// Live `(session_epoch, route_key)` snapshot observed at an action or render boundary.
+type alias ScopeInput = {
+  session_epoch : Int
+  route_key : String
+}
+
+/// Parameters for starting a single social write attempt.
+type alias WriteRequest = {
+  target : SocialTarget
+  intent : SocialIntent
+}
+
+/// Identity of an in-flight write checked before applying any reply (`VOID-10`).
+type alias WriteCompletion = {
+  started_scope : ContextScope
+  target : SocialTarget
+  generation : Int
+}
+
+/// Identity of an in-flight safe read checked before applying any reply (`VOID-10`).
+type alias RefreshCompletion = {
+  started_scope : ContextScope
+  target : SocialTarget
+  refresh_generation : Int
+}
+
+/// Authoritative reader-specific follow flag returned by a current server response.
+type alias FollowSnapshot = {
+  username : String
+  following : Bool
+}
+
+/// Authoritative reader-specific favorite flag and count returned by a current server response.
+type alias FavoriteSnapshot = {
+  slug : String
+  favorited : Bool
+  favorites_count : Int
+}
+
+/// Scoped snapshot update applied only when a current write or refresh succeeds.
+type ReconciledSnapshot = ReconciledFollow FollowSnapshot | ReconciledFavorite FavoriteSnapshot
+  deriving Eq, Show
+
+/// Result of attempting to begin a social write for a target.
+type WriteStart =
+  | WriteAccepted {
+    started_scope : ContextScope
+    target : SocialTarget
+    generation : Int
+    intent : SocialIntent
+  }
+  | WriteIgnoredBusy
+  deriving Eq, Show
+
+/// Result of settling an in-flight social write reply.
+type WriteSettlement =
+  | WriteSettledOk
+  | WriteSettledUnauthorized
+  | WriteSettledNeedsAttention WriteProblem
+  | WriteSettledStale
+  deriving Eq, Show
+
+/// Result of attempting to begin a safe read refresh for a target.
+type RefreshStart =
+  | RefreshAccepted {
+    started_scope : ContextScope
+    target : SocialTarget
+    refresh_generation : Int
+  }
+  | RefreshIgnored
+  deriving Eq, Show
+
+/// Result of settling an in-flight safe read refresh reply.
+type RefreshSettlement =
+  | RefreshSettledOk
+  | RefreshSettledUnauthorized
+  | RefreshSettledMissing
+  | RefreshSettledFailed
+  | RefreshSettledStale
+  deriving Eq, Show
+
+/// Association entry mapping one `SocialTarget` to its `TargetLifecycle`.
+type alias TargetEntry = {
+  target : SocialTarget
+  lifecycle : TargetLifecycle
+}
+
+/// Pure store holding scoped per-target lifecycles and reconciled snapshots.
+type alias FeedbackStore = {
+  active_scope : ContextScope
+  next_generation : Int
+  entries : List TargetEntry
+  follow_snapshots : List FollowSnapshot
+  favorite_snapshots : List FavoriteSnapshot
+}
+
+/// Builds an empty store pinned to the initial non-secret session epoch and route key.
+initial_store : Int -> String -> FeedbackStore
+let initial_store session_epoch route_key = {
+  active_scope = { session_epoch; route_key; scope_generation = 0 }
+  next_generation = 1
+  entries = []
+  follow_snapshots = []
+  favorite_snapshots = []
+}
+
+scope_matches_input : ScopeInput -> ContextScope -> Bool
+let scope_matches_input live ctx =
+  ctx.session_epoch == live.session_epoch && ctx.route_key == live.route_key
+
+/// Aligns the store to `live`, clearing stale feedback and snapshots and advancing
+/// `scope_generation` whenever the session epoch or route changes.
+sync_scope : ScopeInput -> FeedbackStore -> FeedbackStore
+let sync_scope live store =
+  if scope_matches_input live store.active_scope then
+    store
+  else {
+    active_scope = {
+      session_epoch = live.session_epoch
+      route_key = live.route_key
+      scope_generation = store.active_scope.scope_generation + 1
+    }
+    next_generation = store.next_generation
+    entries = []
+    follow_snapshots = []
+    favorite_snapshots = []
+  }
+
+/// Clears active feedback and snapshots and advances `scope_generation` before an auth redirect.
+reset_for_navigation : FeedbackStore -> FeedbackStore
+let reset_for_navigation store = {
+  active_scope = {
+    ...store.active_scope
+    scope_generation = store.active_scope.scope_generation + 1
+  }
+  next_generation = store.next_generation
+  entries = []
+  follow_snapshots = []
+  favorite_snapshots = []
+}
+
+lookup_lifecycle : SocialTarget -> List TargetEntry -> TargetLifecycle
+let lookup_lifecycle target entries =
+  match List.find (_.target == target) entries with
+  | Some entry -> entry.lifecycle
+  | None -> Idle
+
+set_entry : SocialTarget -> TargetLifecycle -> List TargetEntry -> List TargetEntry
+let set_entry target lifecycle entries =
+  let rest = List.filter (_.target != target) entries
+  match lifecycle with
+  | Idle -> rest
+  | Writing _ | NeedsAttention _ -> List.concat [rest, [{ target; lifecycle }]]
+
+upsert_follow_snapshot : FollowSnapshot -> List FollowSnapshot -> List FollowSnapshot
+let upsert_follow_snapshot snap snapshots =
+  let rest = List.filter (_.username != snap.username) snapshots
+  List.concat [rest, [snap]]
+
+upsert_favorite_snapshot : FavoriteSnapshot -> List FavoriteSnapshot -> List FavoriteSnapshot
+let upsert_favorite_snapshot snap snapshots =
+  let rest = List.filter (_.slug != snap.slug) snapshots
+  List.concat [rest, [snap]]
+
+apply_snapshot : ReconciledSnapshot -> FeedbackStore -> FeedbackStore
+let apply_snapshot snapshot store =
+  match snapshot with
+  | ReconciledFollow snap -> {
+    ...store
+    follow_snapshots = upsert_follow_snapshot snap store.follow_snapshots
+  }
+  | ReconciledFavorite snap -> {
+    ...store
+    favorite_snapshots = upsert_favorite_snapshot snap store.favorite_snapshots
+  }
+
+/// Whether `phase` represents an in-flight safe read refresh.
+is_refreshing : RefreshPhase -> Bool
+let is_refreshing phase =
+  match phase with
+  | Refreshing _ -> true
+  | RefreshIdle -> false
+  | RefreshFailed -> false
+
+/// Whether the target's action button should be disabled (write or refresh in flight).
+is_busy : TargetLifecycle -> Bool
+let is_busy lifecycle =
+  match lifecycle with
+  | Idle -> false
+  | Writing _ -> true
+  | NeedsAttention info -> is_refreshing info.refresh
+
+/// Attempts to start a single write for `req.target` in `live`.
+/// Rejects duplicate clicks while a write or refresh for the same target is already in flight,
+/// without blocking unrelated targets.
+begin_write : ScopeInput -> WriteRequest -> FeedbackStore -> (WriteStart, FeedbackStore)
+let begin_write live req store =
+  let aligned = sync_scope live store
+  if is_busy (lookup_lifecycle req.target aligned.entries) then
+    (WriteIgnoredBusy, aligned)
+  else
+    let generation = aligned.next_generation
+    let lifecycle = Writing { generation; intent = req.intent }
+    let next_store = {
+      ...aligned
+      next_generation = generation + 1
+      entries = set_entry req.target lifecycle aligned.entries
+    }
+    let started =
+      WriteAccepted {
+        started_scope = aligned.active_scope
+        target = req.target
+        generation
+        intent = req.intent
+      }
+    (started, next_store)
+
+matches_active_write : WriteCompletion -> FeedbackStore -> Option SocialIntent
+let matches_active_write comp store =
+  if store.active_scope != comp.started_scope then
+    None
+  else
+    match lookup_lifecycle comp.target store.entries with
+    | Writing info when info.generation == comp.generation -> Some info.intent
+    | _ -> None
+
+/// Settles a successful write (`200 OK`) if and only if its scope and generation are still current.
+complete_write_ok :
+  ScopeInput ->
+  WriteCompletion ->
+  ReconciledSnapshot ->
+  FeedbackStore ->
+  (WriteSettlement, FeedbackStore)
+let complete_write_ok live comp snapshot store =
+  let aligned = sync_scope live store
+  match matches_active_write comp aligned with
+  | None -> (WriteSettledStale, aligned)
+  | Some _ ->
+    let cleared = { ...aligned; entries = set_entry comp.target Idle aligned.entries }
+    (WriteSettledOk, apply_snapshot snapshot cleared)
+
+/// Settles a `404` (`TargetMissing`) or `500`/lost (`OutcomeUnknown`) write failure if current.
+complete_write_problem :
+  ScopeInput -> WriteCompletion -> WriteProblem -> FeedbackStore -> (WriteSettlement, FeedbackStore)
+let complete_write_problem live comp problem store =
+  let aligned = sync_scope live store
+  match matches_active_write comp aligned with
+  | None -> (WriteSettledStale, aligned)
+  | Some intent ->
+    let lifecycle =
+      NeedsAttention {
+        generation = comp.generation
+        intent
+        problem
+        refresh = RefreshIdle
+      }
+    let next_store = { ...aligned; entries = set_entry comp.target lifecycle aligned.entries }
+    (WriteSettledNeedsAttention problem, next_store)
+
+/// Settles a `401 Unauthorized` write reply if current, clearing stale feedback before redirect.
+complete_write_unauthorized :
+  ScopeInput -> WriteCompletion -> FeedbackStore -> (WriteSettlement, FeedbackStore)
+let complete_write_unauthorized live comp store =
+  let aligned = sync_scope live store
+  match matches_active_write comp aligned with
+  | None -> (WriteSettledStale, aligned)
+  | Some _ -> (WriteSettledUnauthorized, reset_for_navigation aligned)
+
+/// Attempts to start a scoped safe `GET` refresh for a target currently needing attention.
+begin_refresh : ScopeInput -> SocialTarget -> FeedbackStore -> (RefreshStart, FeedbackStore)
+let begin_refresh live target store =
+  let aligned = sync_scope live store
+  match lookup_lifecycle target aligned.entries with
+  | NeedsAttention info when not (is_refreshing info.refresh) ->
+    let refresh_generation = aligned.next_generation
+    let lifecycle = NeedsAttention { ...info; refresh = Refreshing refresh_generation }
+    let next_store = {
+      ...aligned
+      next_generation = refresh_generation + 1
+      entries = set_entry target lifecycle aligned.entries
+    }
+    (
+      RefreshAccepted { started_scope = aligned.active_scope; target; refresh_generation },
+      next_store,
+    )
+  | _ -> (RefreshIgnored, aligned)
+
+type alias ActiveAttention = {
+  generation : Int
+  intent : SocialIntent
+  problem : WriteProblem
+}
+
+matches_active_refresh : RefreshCompletion -> FeedbackStore -> Option ActiveAttention
+let matches_active_refresh comp store =
+  if store.active_scope != comp.started_scope then
+    None
+  else
+    match lookup_lifecycle comp.target store.entries with
+    | NeedsAttention info ->
+      match info.refresh with
+      | Refreshing active_gen when active_gen == comp.refresh_generation ->
+        Some { generation = info.generation; intent = info.intent; problem = info.problem }
+      | _ -> None
+    | _ -> None
+
+/// Applies an authoritative `200 OK` refresh snapshot and clears feedback if still current.
+complete_refresh_ok :
+  ScopeInput ->
+  RefreshCompletion ->
+  ReconciledSnapshot ->
+  FeedbackStore ->
+  (RefreshSettlement, FeedbackStore)
+let complete_refresh_ok live comp snapshot store =
+  let aligned = sync_scope live store
+  match matches_active_refresh comp aligned with
+  | None -> (RefreshSettledStale, aligned)
+  | Some _ ->
+    let cleared = { ...aligned; entries = set_entry comp.target Idle aligned.entries }
+    (RefreshSettledOk, apply_snapshot snapshot cleared)
+
+/// Transitions an active refresh to `TargetMissing` on `404 NotFound` without claiming recovery.
+complete_refresh_missing :
+  ScopeInput -> RefreshCompletion -> FeedbackStore -> (RefreshSettlement, FeedbackStore)
+let complete_refresh_missing live comp store =
+  let aligned = sync_scope live store
+  match matches_active_refresh comp aligned with
+  | None -> (RefreshSettledStale, aligned)
+  | Some active ->
+    let lifecycle =
+      NeedsAttention {
+        generation = active.generation
+        intent = active.intent
+        problem = TargetMissing
+        refresh = RefreshIdle
+      }
+    let next_store = { ...aligned; entries = set_entry comp.target lifecycle aligned.entries }
+    (RefreshSettledMissing, next_store)
+
+/// Transitions an active refresh to `RefreshFailed` on `500`/transport failure while keeping
+/// the page visible and the `Refresh` control retryable.
+complete_refresh_failed :
+  ScopeInput -> RefreshCompletion -> FeedbackStore -> (RefreshSettlement, FeedbackStore)
+let complete_refresh_failed live comp store =
+  let aligned = sync_scope live store
+  match matches_active_refresh comp aligned with
+  | None -> (RefreshSettledStale, aligned)
+  | Some active ->
+    let lifecycle =
+      NeedsAttention {
+        generation = active.generation
+        intent = active.intent
+        problem = active.problem
+        refresh = RefreshFailed
+      }
+    let next_store = { ...aligned; entries = set_entry comp.target lifecycle aligned.entries }
+    (RefreshSettledFailed, next_store)
+
+/// Settles a `401 Unauthorized` refresh reply if current, clearing feedback before redirect.
+complete_refresh_unauthorized :
+  ScopeInput -> RefreshCompletion -> FeedbackStore -> (RefreshSettlement, FeedbackStore)
+let complete_refresh_unauthorized live comp store =
+  let aligned = sync_scope live store
+  match matches_active_refresh comp aligned with
+  | None -> (RefreshSettledStale, aligned)
+  | Some _ -> (RefreshSettledUnauthorized, reset_for_navigation aligned)
+
+/// Reads the target's lifecycle strictly within `live`, returning `Idle` immediately if
+/// the route or session epoch has moved on before any async scope watcher runs.
+lifecycle_in_scope : ScopeInput -> SocialTarget -> FeedbackStore -> TargetLifecycle
+let lifecycle_in_scope live target store =
+  if scope_matches_input live store.active_scope then
+    lookup_lifecycle target store.entries
+  else
+    Idle
+
+/// Projects the reconciled reader-specific `following` flag for `username` within `live`.
+effective_following : ScopeInput -> String -> Bool -> FeedbackStore -> Bool
+let effective_following live username fallback store =
+  if not (scope_matches_input live store.active_scope) then
+    fallback
+  else
+    match List.find (_.username == username) store.follow_snapshots with
+    | Some snap -> snap.following
+    | None -> fallback
+
+/// Projects the reconciled reader-specific `favorited` and `favorites_count` for `slug` within `live`.
+effective_favorite :
+  ScopeInput ->
+  String ->
+  { favorited : Bool; favorites_count : Int } ->
+  FeedbackStore ->
+  { favorited : Bool; favorites_count : Int }
+let effective_favorite live slug fallback store =
+  if not (scope_matches_input live store.active_scope) then
+    fallback
+  else
+    match List.find (_.slug == slug) store.favorite_snapshots with
+    | Some snap -> { favorited = snap.favorited; favorites_count = snap.favorites_count }
+    | None -> fallback
+
+subject_label : SocialTarget -> String -> String
+let subject_label target display_label =
+  match target with
+  | FollowTarget username -> username
+  | FavoriteTarget _ ->
+    let trimmed = String.trim display_label
+    if trimmed == "" then "this article" else "\"" ++ trimmed ++ "\""
+
+action_verb : SocialIntent -> String
+let action_verb intent =
+  match intent with
+  | FollowUser -> "follow"
+  | UnfollowUser -> "unfollow"
+  | FavoriteArticle -> "favorite"
+  | UnfavoriteArticle -> "unfavorite"
+
+action_gerund : SocialIntent -> String
+let action_gerund intent =
+  match intent with
+  | FollowUser -> "following"
+  | UnfollowUser -> "unfollowing"
+  | FavoriteArticle -> "favoriting"
+  | UnfavoriteArticle -> "unfavoriting"
+
+missing_noun : SocialTarget -> String
+let missing_noun target =
+  match target with
+  | FollowTarget _ -> "profile"
+  | FavoriteTarget _ -> "article"
+
+/// Accessible, action-specific status message for `target` and `lifecycle`.
+feedback_message : SocialTarget -> String -> TargetLifecycle -> Option String
+let feedback_message target display_label lifecycle =
+  let subject = subject_label target display_label
+  match lifecycle with
+  | Idle -> None
+  | Writing _ -> None
+  | NeedsAttention info ->
+    match info.refresh with
+    | Refreshing _ ->
+      match target with
+      | FollowTarget _ -> Some ("Refreshing follow status for " ++ subject ++ "...")
+      | FavoriteTarget _ -> Some ("Refreshing favorite status for " ++ subject ++ "...")
+    | RefreshFailed ->
+      Some
+        ("Refresh failed while checking whether "
+          ++ action_gerund info.intent
+          ++ " "
+          ++ subject
+          ++ " succeeded. Try Refresh again to check the latest status.")
+    | RefreshIdle ->
+      match info.problem with
+      | TargetMissing ->
+        Some
+          ("Could not "
+            ++ action_verb info.intent
+            ++ " "
+            ++ subject
+            ++ ": "
+            ++ missing_noun target
+            ++ " not found.")
+      | OutcomeUnknown ->
+        Some
+          ("Could not confirm whether "
+            ++ action_gerund info.intent
+            ++ " "
+            ++ subject
+            ++ " succeeded. The change may or may not have been saved. Refresh to check the latest status.")
+
+/// Visible button label for the safe read recovery button.
+refresh_button_label : RefreshPhase -> String
+let refresh_button_label phase =
+  match phase with
+  | Refreshing _ -> "Refreshing..."
+  | RefreshIdle -> "Refresh"
+  | RefreshFailed -> "Refresh"
+
+/// Scoped accessible name (`aria-label`) for the recovery button.
+refresh_aria_label : SocialTarget -> String -> String
+let refresh_aria_label target display_label =
+  match target with
+  | FollowTarget username -> "Refresh follow status for " ++ username
+  | FavoriteTarget slug ->
+    let trimmed = String.trim display_label
+    let name = if trimmed == "" then slug else trimmed
+    "Refresh favorite status for " ++ name
