@@ -1,0 +1,144 @@
+/// Unit regression tests for bounded article slug generation (`#266`).
+module Conduit.Server.SlugTest
+
+import Conduit.Server.Slug as Slug
+import Test exposing (expect, to)
+
+is_slug_char : String -> Bool
+let is_slug_char c = Slug.is_word c || c == "-"
+
+expect_valid_bounded_slug : String ->{Async; Test.AssertionFailed} Unit
+let expect_valid_bounded_slug generated =
+  let len = String.length generated
+  Test.check (Test.is_true "slug must be non-empty" (len >= 1))
+  Test.check
+    (Test.is_true
+      "slug length \{show len} must be <= \{show Slug.max_slug_length}"
+      (len <= Slug.max_slug_length))
+  expect (String.starts_with "-" generated) |> to.equal false
+  expect (String.ends_with "-" generated) |> to.equal false
+  expect (String.contains "--" generated) |> to.equal false
+  Test.check
+    (Test.is_true
+      "slug must contain only lowercase [a-z0-9-]"
+      (List.all is_slug_char (String.chars generated)))
+
+suite "Conduit.Server.Slug bounded slugs (#266)" {
+  test "max_slug_length matches Http.Router default maxParamLength (100)" {
+    expect Slug.max_slug_length |> to.equal 100
+  }
+
+  test "short titles and punctuation/non-ASCII fallbacks preserve existing normalization" {
+    expect (Slug.base "How to train your Dragon?!") |> to.equal "how-to-train-your-dragon"
+    expect (Slug.slug "How to train your Dragon?!" "abcd1234")
+      |> to.equal "how-to-train-your-dragon-abcd1234"
+    expect (Slug.base "!!!") |> to.equal "article"
+    expect (Slug.slug "!!!" "abcd1234") |> to.equal "article-abcd1234"
+    expect (Slug.base "Привет, мир!!!") |> to.equal "article"
+    expect (Slug.slug "Привет, мир!!!" "abcd1234") |> to.equal "article-abcd1234"
+    expect (Slug.slug "   ---   " "abcd1234") |> to.equal "article-abcd1234"
+    expect (Slug.slug "Café 2026 — Café" "abcd1234") |> to.equal "caf-2026-caf-abcd1234"
+  }
+
+  test "91-, 92-, and 200-char titles stay within the 100-char router parameter limit" {
+    let title_91 = String.repeat 91 "b"
+    let slug_91 = Slug.slug title_91 "abcd1234"
+    expect slug_91 |> to.equal (title_91 ++ "-abcd1234")
+    expect (String.length slug_91) |> to.equal Slug.max_slug_length
+    expect_valid_bounded_slug slug_91
+
+    let title_92 = String.repeat 92 "a"
+    let slug_92 = Slug.slug title_92 "abcd1234"
+    expect slug_92 |> to.equal (String.repeat 91 "a" ++ "-abcd1234")
+    expect (String.length slug_92) |> to.equal Slug.max_slug_length
+    expect_valid_bounded_slug slug_92
+
+    let title_200 = String.repeat 200 "z"
+    let slug_200 = Slug.slug title_200 "abcd1234"
+    expect slug_200 |> to.equal (String.repeat 91 "z" ++ "-abcd1234")
+    expect (String.length slug_200) |> to.equal Slug.max_slug_length
+    expect_valid_bounded_slug slug_200
+
+    let base_200 = Slug.base title_200
+    expect base_200 |> to.equal (String.repeat 100 "z")
+    expect_valid_bounded_slug base_200
+  }
+
+  test "truncation strips trailing hyphens at the boundary and never emits double hyphens" {
+    let boundary_space = String.repeat 90 "a" ++ " word"
+    let slug_space = Slug.slug boundary_space "abcd1234"
+    expect slug_space |> to.equal (String.repeat 90 "a" ++ "-abcd1234")
+    expect (String.length slug_space) |> to.equal 99
+    expect_valid_bounded_slug slug_space
+
+    let boundary_punct = String.repeat 90 "a" ++ " --- !!! word"
+    let slug_punct = Slug.slug boundary_punct "abcd1234"
+    expect slug_punct |> to.equal (String.repeat 90 "a" ++ "-abcd1234")
+    expect_valid_bounded_slug slug_punct
+
+    let boundary_word = String.repeat 89 "a" ++ " b c d"
+    let slug_word = Slug.slug boundary_word "abcd1234"
+    expect slug_word |> to.equal (String.repeat 89 "a" ++ "-b-abcd1234")
+    expect (String.length slug_word) |> to.equal Slug.max_slug_length
+    expect_valid_bounded_slug slug_word
+
+    let base_boundary = Slug.base (String.repeat 99 "a" ++ " word")
+    expect base_boundary |> to.equal (String.repeat 99 "a")
+    expect_valid_bounded_slug base_boundary
+  }
+
+  test "distinct suffixes preserve uniqueness for identical long titles" {
+    let long_title = String.repeat 200 "a"
+    let first = Slug.slug long_title "1111aaaa"
+    let second = Slug.slug long_title "2222bbbb"
+    expect (first == second) |> to.equal false
+    expect (String.ends_with "-1111aaaa" first) |> to.be_true
+    expect (String.ends_with "-2222bbbb" second) |> to.be_true
+    expect_valid_bounded_slug first
+    expect_valid_bounded_slug second
+  }
+
+  test "empty, custom, and oversized suffixes stay bounded and normalized" {
+    let empty_short = Slug.slug "How to train your Dragon?!" ""
+    expect empty_short |> to.equal "how-to-train-your-dragon"
+    expect_valid_bounded_slug empty_short
+
+    let empty_long = Slug.slug (String.repeat 150 "q") ""
+    expect empty_long |> to.equal (String.repeat 100 "q")
+    expect_valid_bounded_slug empty_long
+
+    let punct_suffix = Slug.slug "Hello" "---"
+    expect punct_suffix |> to.equal "hello"
+    expect_valid_bounded_slug punct_suffix
+
+    let long_suffix_12 = Slug.slug (String.repeat 120 "a") "1234567890ab"
+    expect long_suffix_12 |> to.equal (String.repeat 87 "a" ++ "-1234567890ab")
+    expect_valid_bounded_slug long_suffix_12
+
+    let suffix_96 = String.repeat 96 "x"
+    let fallback_clamped = Slug.slug "!!!" suffix_96
+    expect fallback_clamped |> to.equal ("art-" ++ suffix_96)
+    expect_valid_bounded_slug fallback_clamped
+
+    let suffix_98 = String.repeat 98 "x"
+    let one_char_prefix = Slug.slug "Hello" suffix_98
+    expect one_char_prefix |> to.equal ("h-" ++ suffix_98)
+    expect_valid_bounded_slug one_char_prefix
+
+    let suffix_99 = String.repeat 99 "x"
+    expect (Slug.slug "Hello" suffix_99) |> to.equal suffix_99
+    expect_valid_bounded_slug (Slug.slug "Hello" suffix_99)
+
+    let suffix_120 = String.repeat 120 "x"
+    expect (Slug.slug "Hello" suffix_120) |> to.equal (String.repeat 100 "x")
+    expect_valid_bounded_slug (Slug.slug "Hello" suffix_120)
+
+    let suffix_boundary_hyphen = String.repeat 99 "x" ++ "-tail"
+    expect (Slug.slug "Hello" suffix_boundary_hyphen) |> to.equal (String.repeat 99 "x")
+    expect_valid_bounded_slug (Slug.slug "Hello" suffix_boundary_hyphen)
+
+    let noisy_suffix = Slug.slug "Hello" "-ABcd-1234-"
+    expect noisy_suffix |> to.equal "hello-abcd-1234"
+    expect_valid_bounded_slug noisy_suffix
+  }
+}
