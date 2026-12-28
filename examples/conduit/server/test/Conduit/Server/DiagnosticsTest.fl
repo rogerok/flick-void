@@ -1,5 +1,5 @@
 /// Isolated-collector tests for Conduit Server bounded failure diagnostics
-/// (`#168`, `#177`, `#182`) covering sign-in stages, account write outcomes,
+/// (`#168`, `#177`, `#182`, `#243`) covering sign-in stages, account write outcomes,
 /// and publishing phases across HTTP and persistence boundaries.
 module Conduit.Server.DiagnosticsTest
 
@@ -16,6 +16,7 @@ import Conduit.Server.App as ServerApp
 import Conduit.Server.Db exposing (DbFailure(..), DbFailureKind(..), TxAdapter)
 import Conduit.Server.Diagnostics as Diagnostics exposing (
   AccountWriteOutcome(..),
+  Diagnostics,
   FailureEvent(..),
   LoginFailureStage(..),
   PublishingFailureOutcome(..),
@@ -203,19 +204,14 @@ let issue_token key account =
     Layer.merge (Layer.merge (ServerApp.keys key) (fixed_clock 1700000000.0)) Crypto.system
   provide layers { AuthSession.issue account }
 
-run_http :
-  Layer {State} none {Database} ->
-  Layer none none {Host.Clock} ->
+run_http_with_layers :
+  Layer {IO, State} none {Database, Host.Clock, Diagnostics} ->
   SigningKey ->
   ServerRequest ->{IO, State, Async}
-  (RouteResult, List FailureEvent)
-let run_http db_layer clock_layer key req =
-  let events = Ref.make []
-  let layers =
-    Layer.merge
-      (Layer.merge db_layer (Layer.merge clock_layer (Diagnostics.collector_layer events)))
-      (Layer.merge (ServerApp.keys key) Crypto.system)
-  let outcome = provide layers {
+  RouteResult
+let run_http_with_layers env_layers key req =
+  let layers = Layer.merge env_layers (Layer.merge (ServerApp.keys key) Crypto.system)
+  provide layers {
     let maybe_handler =
       try Some (ServerApp.router None) with
       | PlatformError.PlatformError _ -> None
@@ -230,6 +226,18 @@ let run_http db_layer clock_layer key req =
       | (false, Some resp) -> RouteFailed resp
       | _ -> RouteMissing
   }
+
+run_http :
+  Layer {IO, State} none {Database} ->
+  Layer none none {Host.Clock} ->
+  SigningKey ->
+  ServerRequest ->{IO, State, Async}
+  (RouteResult, List FailureEvent)
+let run_http db_layer clock_layer key req =
+  let events = Ref.make []
+  let env_layers =
+    Layer.merge db_layer (Layer.merge clock_layer (Diagnostics.collector_layer events))
+  let outcome = run_http_with_layers env_layers key req
   (outcome, Ref.get events)
 
 expect_generic_500 : List String -> RouteResult ->{Async; Test.AssertionFailed} Unit
@@ -285,6 +293,10 @@ suite "Conduit.Server.Diagnostics bounded tags, SQLSTATE classification, and con
       PublishingFailure { op = ArticleDelete; outcome = WriteRejected },
       PublishingFailure { op = ArticleDelete; outcome = WriteOutcomeUncertain },
       PublishingFailure { op = ArticleDelete; outcome = PostCommitReadFailed },
+      PublishingFailure { op = CommentCreate; outcome = BeforeMutationFailed },
+      PublishingFailure { op = CommentCreate; outcome = WriteRejected },
+      PublishingFailure { op = CommentCreate; outcome = WriteOutcomeUncertain },
+      PublishingFailure { op = CommentCreate; outcome = PostCommitReadFailed },
       PublishingFailure { op = CommentDelete; outcome = BeforeMutationFailed },
       PublishingFailure { op = CommentDelete; outcome = WriteRejected },
       PublishingFailure { op = CommentDelete; outcome = WriteOutcomeUncertain },
@@ -306,6 +318,10 @@ suite "Conduit.Server.Diagnostics bounded tags, SQLSTATE classification, and con
         "publishing.article_delete.write_rejected",
         "publishing.article_delete.outcome_uncertain",
         "publishing.article_delete.post_commit_read",
+        "publishing.comment_create.before_mutation",
+        "publishing.comment_create.write_rejected",
+        "publishing.comment_create.outcome_uncertain",
+        "publishing.comment_create.post_commit_read",
         "publishing.comment_delete.before_mutation",
         "publishing.comment_delete.write_rejected",
         "publishing.comment_delete.outcome_uncertain",
@@ -323,12 +339,14 @@ suite "Conduit.Server.Diagnostics bounded tags, SQLSTATE classification, and con
     provide (Diagnostics.from_console fake_console) {
       Diagnostics.record (LoginFailure LoginPasswordVerifyFailed)
       Diagnostics.record (PublishingFailure { op = ArticleEdit; outcome = WriteOutcomeUncertain })
+      Diagnostics.record (PublishingFailure { op = CommentCreate; outcome = PostCommitReadFailed })
     }
     expect (Ref.get stdout_lines) |> to.equal []
     expect (Ref.get stderr_lines)
       |> to.equal [
         "[conduit.failure] login.password_verify",
         "[conduit.failure] publishing.article_edit.outcome_uncertain",
+        "[conduit.failure] publishing.comment_create.post_commit_read",
       ]
   }
 
@@ -1150,6 +1168,473 @@ suite "Conduit.Server publishing failure diagnostics (#182)" {
       let resp_404_cmt = expect_status 404 res_404_cmt
       expect (response_text resp_404_cmt) |> to.equal "{\"errors\":{\"comment\":[\"not found\"]}}"
       expect ev_404_cmt |> to.equal []
+    )
+  }
+}
+
+type alias SyntheticCommentRow = {
+  id : BigInt
+  body : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  following : BigInt
+}
+
+sample_comment_row : BigInt -> String -> SyntheticCommentRow
+let sample_comment_row id body = {
+  id
+  body
+  created_at = "2023-11-14T22:13:20.000Z"
+  updated_at = "2023-11-14T22:13:20.000Z"
+  author_id = alice.id
+  username = alice.username
+  bio = alice.bio
+  image = alice.image
+  following = 0n
+}
+
+type CommentFault =
+  | NoCommentFault
+  | ArticleMissing
+  | FailBeforeInsert DbError
+  | InterruptBeforeInsert
+  | RejectInsertBeforeApply DbError
+  | FailInsertBeforeApply DbError
+  | FailInsertAfterApply DbError
+  | UnexpectedInsertRowsAfterApply (List BigInt)
+  | InterruptOnInsert
+  | FailPostCommitRead DbError
+  | MissingPostCommitRead
+  | InterruptPostCommitRead
+
+type alias CommentStore = {
+  fault : Ref CommentFault
+  next_id : Ref BigInt
+  persisted : Ref (List SyntheticCommentRow)
+  insert_attempts : Ref Int
+  read_attempts : Ref Int
+  body_text : String
+}
+
+make_comment_store : CommentFault -> String ->{Alloc} CommentStore
+let make_comment_store fault body_text = {
+  fault = Ref.make fault
+  next_id = Ref.make 200n
+  persisted = Ref.make []
+  insert_attempts = Ref.make 0
+  read_attempts = Ref.make 0
+  body_text
+}
+
+append_persisted_comment : CommentStore ->{State} BigInt
+let append_persisted_comment store =
+  let id = Ref.get store.next_id
+  Ref.set store.next_id (id + 1n)
+  Ref.update store.persisted (++ [sample_comment_row id store.body_text])
+  id
+
+id_db_row : BigInt -> a
+let id_db_row id = test_db_row { id }
+
+eval_article_key_query : CommentStore ->{IO, State; DbError} List a
+let eval_article_key_query store =
+  match Ref.get store.fault with
+  | ArticleMissing -> []
+  | FailBeforeInsert err -> Fail.fail err
+  | InterruptBeforeInsert -> Effect.interrupt ()
+  | _ -> [id_db_row 100n]
+
+eval_comment_insert_query : CommentStore ->{IO, State; DbError} List a
+let eval_comment_insert_query store =
+  Ref.update store.insert_attempts (+ 1)
+  match Ref.get store.fault with
+  | RejectInsertBeforeApply err -> Fail.fail err
+  | FailInsertBeforeApply err -> Fail.fail err
+  | FailInsertAfterApply err ->
+    ignore (append_persisted_comment store)
+    Fail.fail err
+  | UnexpectedInsertRowsAfterApply ids ->
+    ignore (append_persisted_comment store)
+    List.map id_db_row ids
+  | InterruptOnInsert -> Effect.interrupt ()
+  | _ -> [id_db_row (append_persisted_comment store)]
+
+eval_comment_read_query : CommentStore ->{IO, State; DbError} List a
+let eval_comment_read_query store =
+  Ref.update store.read_attempts (+ 1)
+  match Ref.get store.fault with
+  | FailPostCommitRead err -> Fail.fail err
+  | MissingPostCommitRead -> []
+  | InterruptPostCommitRead -> Effect.interrupt ()
+  | _ -> List.map test_db_row (Ref.get store.persisted)
+
+comment_store_db : CommentStore -> Layer {IO, State} none {Database}
+let comment_store_db store =
+  Layer.succeed Database {
+    run_query = fun q ->
+      let text = Sql.text q
+      if String.contains "FROM \"users\"" text then
+        [test_db_row alice]
+      else if String.contains "FROM \"articles\"" text then
+        eval_article_key_query store
+      else if String.contains "INSERT INTO \"comments\"" text then
+        eval_comment_insert_query store
+      else
+        eval_comment_read_query store
+    run_execute = fun _q -> 0
+  }
+
+run_http_with_stderr :
+  Layer {IO, State} none {Database} ->
+  SigningKey ->
+  ServerRequest ->{IO, State, Async}
+  (RouteResult, List String, List String)
+let run_http_with_stderr db_layer key req =
+  let stdout_lines = Ref.make []
+  let stderr_lines = Ref.make []
+  let fake_console =
+    Layer.succeed Host.Console {
+      stdout_line = fun line -> Ref.update stdout_lines (++ [line])
+      stderr_line = fun line -> Ref.update stderr_lines (++ [line])
+      stdout_write = fun text -> Ref.update stdout_lines (++ [text])
+    }
+  let env_layers =
+    Layer.merge
+      db_layer
+      (Layer.merge (fixed_clock 1700000000.0) (Diagnostics.from_console fake_console))
+  let outcome = run_http_with_layers env_layers key req
+  (outcome, Ref.get stdout_lines, Ref.get stderr_lines)
+
+expect_fresh_get_has_comment :
+  CommentStore -> SigningKey -> String -> String ->{IO, State, Async; Test.AssertionFailed} Unit
+let expect_fresh_get_has_comment store key token expected_body =
+  Ref.set store.fault NoCommentFault
+  let get_url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+  let get_req = make_request Http.Method.GET get_url (auth_headers token) None
+  let (get_res, get_ev) = run_http (comment_store_db store) (fixed_clock 1700000000.0) key get_req
+  let get_resp = expect_status 200 get_res
+  expect (String.contains expected_body (response_text get_resp)) |> to.be_true
+  expect get_ev |> to.equal []
+
+suite "Conduit.Server CommentCreate failure diagnostics (#243)" {
+  test "POST /api/articles/:slug/comments distinguishes pre-write failure, established rejection, uncertain insert (before/after apply), and post-commit read failure (including missing row)" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let secret_body = "secret-comment-body-243"
+      let req =
+        make_request
+          Http.Method.POST
+          url
+          (auth_headers token)
+          (Some ("{\"comment\":{\"body\":\"" ++ secret_body ++ "\"}}"))
+      let markers = [
+        secret_body,
+        "hello-world",
+        token,
+        "raw-cmt-243",
+        "comments_article_id_fkey",
+        "INSERT INTO",
+        "200",
+      ]
+
+      // 1. Pre-write article lookup failure -> BeforeMutationFailed, 0 insert/read attempts, 0 persisted rows.
+      let s_before =
+        make_comment_store
+          (FailBeforeInsert (db_err "08006" "raw-cmt-243 article lookup" None))
+          secret_body
+      let (res_b, ev_b) =
+        run_http (comment_store_db s_before) (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_b
+      expect ev_b |> to.equal [PublishingFailure { op = CommentCreate; outcome = BeforeMutationFailed }]
+      expect
+        (
+          Ref.get s_before.insert_attempts,
+          Ref.get s_before.read_attempts,
+          List.length (Ref.get s_before.persisted),
+        )
+        |> to.equal (0, 0, 0)
+
+      // 2. Established DB rejection before apply (23503 FK / 23514 check) -> WriteRejected, 1 insert, 0 reads, 0 persisted rows.
+      List.each
+        (fun code ->
+          let s_rej =
+            make_comment_store
+              (RejectInsertBeforeApply
+                (db_err code "raw-cmt-243 rejected" (Some "comments_article_id_fkey")))
+              secret_body
+          let (res_r, ev_r) =
+            run_http (comment_store_db s_rej) (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers res_r
+          expect ev_r |> to.equal [PublishingFailure { op = CommentCreate; outcome = WriteRejected }]
+          expect
+            (
+              Ref.get s_rej.insert_attempts,
+              Ref.get s_rej.read_attempts,
+              List.length (Ref.get s_rej.persisted),
+            )
+            |> to.equal (1, 0, 0)
+        )
+        ["23503", "23514"]
+
+      // 3a. Uncertain insert failure BEFORE apply -> WriteOutcomeUncertain, 1 insert (no retry), 0 reads, 0 persisted rows.
+      let s_unc_before =
+        make_comment_store
+          (FailInsertBeforeApply (db_err "08006" "raw-cmt-243 before apply" None))
+          secret_body
+      let (res_ub, ev_ub) =
+        run_http (comment_store_db s_unc_before) (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_ub
+      expect ev_ub
+        |> to.equal [PublishingFailure { op = CommentCreate; outcome = WriteOutcomeUncertain }]
+      expect
+        (
+          Ref.get s_unc_before.insert_attempts,
+          Ref.get s_unc_before.read_attempts,
+          List.length (Ref.get s_unc_before.persisted),
+        )
+        |> to.equal (1, 0, 0)
+
+      // 3b. Uncertain insert failure AFTER apply (`""`, `commit_unknown`, `08006`, `57014`) ->
+      // WriteOutcomeUncertain, 1 insert (no duplicate write), 0 post-commit reads, row IS persisted and visible to fresh GET!
+      List.each
+        (fun code ->
+          let s_unc_after =
+            make_comment_store
+              (FailInsertAfterApply (db_err code "raw-cmt-243 lost ack" None))
+              secret_body
+          let (res_ua, ev_ua) =
+            run_http (comment_store_db s_unc_after) (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers res_ua
+          expect ev_ua
+            |> to.equal [PublishingFailure { op = CommentCreate; outcome = WriteOutcomeUncertain }]
+          expect
+            (
+              Ref.get s_unc_after.insert_attempts,
+              Ref.get s_unc_after.read_attempts,
+              List.length (Ref.get s_unc_after.persisted),
+            )
+            |> to.equal (1, 0, 1)
+          expect_fresh_get_has_comment s_unc_after key token secret_body
+        )
+        ["", "commit_unknown", "08006", "57014"]
+
+      // 3c. Unexpected RETURNING row count (`[]` or `[200n, 201n]`) after apply ->
+      // WriteOutcomeUncertain, 1 insert, 0 post-commit reads, persisted row remains.
+      List.each
+        (fun returned_ids ->
+          let s_rows =
+            make_comment_store (UnexpectedInsertRowsAfterApply returned_ids) secret_body
+          let (res_rows, ev_rows) =
+            run_http (comment_store_db s_rows) (fixed_clock 1700000000.0) key req
+          expect_generic_500 markers res_rows
+          expect ev_rows
+            |> to.equal [PublishingFailure { op = CommentCreate; outcome = WriteOutcomeUncertain }]
+          expect
+            (
+              Ref.get s_rows.insert_attempts,
+              Ref.get s_rows.read_attempts,
+              List.length (Ref.get s_rows.persisted),
+            )
+            |> to.equal (1, 0, 1)
+        )
+        [[], [200n, 201n]]
+
+      // 4a. Post-commit read DB failure after confirmed INSERT -> PostCommitReadFailed, 1 insert, 1 read, persisted row remains & visible to fresh GET.
+      let s_read =
+        make_comment_store
+          (FailPostCommitRead (db_err "08006" "raw-cmt-243 post read" None))
+          secret_body
+      let (res_pr, ev_pr) =
+        run_http (comment_store_db s_read) (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_pr
+      expect ev_pr |> to.equal [PublishingFailure { op = CommentCreate; outcome = PostCommitReadFailed }]
+      expect
+        (
+          Ref.get s_read.insert_attempts,
+          Ref.get s_read.read_attempts,
+          List.length (Ref.get s_read.persisted),
+        )
+        |> to.equal (1, 1, 1)
+      expect_fresh_get_has_comment s_read key token secret_body
+
+      // 4b. Post-commit read returns None (missing row) after confirmed INSERT -> PostCommitReadFailed, 1 insert, 1 read, persisted row remains.
+      let s_miss = make_comment_store MissingPostCommitRead secret_body
+      let (res_pm, ev_pm) =
+        run_http (comment_store_db s_miss) (fixed_clock 1700000000.0) key req
+      expect_generic_500 markers res_pm
+      expect ev_pm |> to.equal [PublishingFailure { op = CommentCreate; outcome = PostCommitReadFailed }]
+      expect
+        (
+          Ref.get s_miss.insert_attempts,
+          Ref.get s_miss.read_attempts,
+          List.length (Ref.get s_miss.persisted),
+        )
+        |> to.equal (1, 1, 1)
+    )
+  }
+
+  test "POST /api/articles/:slug/comments emits zero events on 201, 401, 404, 422 and writes only bounded static ASCII stderr tag on failures" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let body_text = "Visible comment 243"
+      let ok_req =
+        make_request
+          Http.Method.POST
+          url
+          (auth_headers token)
+          (Some ("{\"comment\":{\"body\":\"" ++ body_text ++ "\"}}"))
+
+      // 201 success -> 0 events, 1 write, 1 post-commit read, 1 persisted row.
+      let s_ok = make_comment_store NoCommentFault body_text
+      let (res_ok, ev_ok) =
+        run_http (comment_store_db s_ok) (fixed_clock 1700000000.0) key ok_req
+      let resp_ok = expect_status 201 res_ok
+      expect (String.contains body_text (response_text resp_ok)) |> to.be_true
+      expect ev_ok |> to.equal []
+      expect
+        (
+          Ref.get s_ok.insert_attempts,
+          Ref.get s_ok.read_attempts,
+          List.length (Ref.get s_ok.persisted),
+        )
+        |> to.equal (1, 1, 1)
+
+      // 404 missing article -> 0 events, 0 writes, 0 reads.
+      let s_404 = make_comment_store ArticleMissing body_text
+      let (res_404, ev_404) =
+        run_http (comment_store_db s_404) (fixed_clock 1700000000.0) key ok_req
+      let resp_404 = expect_status 404 res_404
+      expect (response_text resp_404) |> to.equal "{\"errors\":{\"article\":[\"not found\"]}}"
+      expect ev_404 |> to.equal []
+      expect
+        (
+          Ref.get s_404.insert_attempts,
+          Ref.get s_404.read_attempts,
+          List.length (Ref.get s_404.persisted),
+        )
+        |> to.equal (0, 0, 0)
+
+      // 422 blank comment body -> 0 events, 0 writes, 0 reads.
+      let blank_req =
+        make_request
+          Http.Method.POST
+          url
+          (auth_headers token)
+          (Some "{\"comment\":{\"body\":\"   \"}}")
+      let s_422 = make_comment_store NoCommentFault "   "
+      let (res_422, ev_422) =
+        run_http (comment_store_db s_422) (fixed_clock 1700000000.0) key blank_req
+      let resp_422 = expect_status 422 res_422
+      expect (response_text resp_422) |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+      expect ev_422 |> to.equal []
+      expect
+        (
+          Ref.get s_422.insert_attempts,
+          Ref.get s_422.read_attempts,
+          List.length (Ref.get s_422.persisted),
+        )
+        |> to.equal (0, 0, 0)
+
+      // 401 unauthenticated -> 0 events, 0 writes, 0 reads.
+      let unauth_req =
+        make_request
+          Http.Method.POST
+          url
+          host_headers
+          (Some ("{\"comment\":{\"body\":\"" ++ body_text ++ "\"}}"))
+      let s_401 = make_comment_store NoCommentFault body_text
+      let (res_401, ev_401) =
+        run_http (comment_store_db s_401) (fixed_clock 1700000000.0) key unauth_req
+      let resp_401 = expect_status 401 res_401
+      expect (response_text resp_401) |> to.equal "{\"errors\":{\"token\":[\"is missing\"]}}"
+      expect ev_401 |> to.equal []
+      expect
+        (
+          Ref.get s_401.insert_attempts,
+          Ref.get s_401.read_attempts,
+          List.length (Ref.get s_401.persisted),
+        )
+        |> to.equal (0, 0, 0)
+
+      // Stderr sink emits ONLY bounded static ASCII tag with zero SQL/payload/error/token/id leakage.
+      List.each
+        (fun (fault, expected_tag) ->
+          let s_err = make_comment_store fault "private-comment-payload-243"
+          let err_req =
+            make_request
+              Http.Method.POST
+              url
+              (auth_headers token)
+              (Some "{\"comment\":{\"body\":\"private-comment-payload-243\"}}")
+          let (res_e, out_lines, err_lines) =
+            run_http_with_stderr (comment_store_db s_err) key err_req
+          ignore (expect_status 500 res_e)
+          expect out_lines |> to.equal []
+          expect err_lines |> to.equal ["[conduit.failure] " ++ expected_tag]
+        )
+        [
+          (
+            FailBeforeInsert (db_err "08006" "pg-leak-before" None),
+            "publishing.comment_create.before_mutation",
+          ),
+          (
+            RejectInsertBeforeApply (db_err "23503" "pg-leak-fk" (Some "comments_article_id_fkey")),
+            "publishing.comment_create.write_rejected",
+          ),
+          (
+            FailInsertAfterApply (db_err "commit_unknown" "pg-leak-uncertain" None),
+            "publishing.comment_create.outcome_uncertain",
+          ),
+          (
+            FailPostCommitRead (db_err "57014" "pg-leak-post-read" None),
+            "publishing.comment_create.post_commit_read",
+          ),
+          (MissingPostCommitRead, "publishing.comment_create.post_commit_read"),
+        ]
+    )
+  }
+
+  test "CommentCreate preserves fiber cancellation across pre-write, insert, and post-commit read stages without emitting diagnostics" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      List.each
+        (fun (fault, expected_inserts, expected_reads) ->
+          let store = make_comment_store fault "cancel-comment-243"
+          let events = Ref.make []
+          let req = {
+            path = { slug = make_slug "hello-world" }
+            query = ()
+            headers = { authorization = Some ("Token " ++ token) }
+            payload = { comment = { body = Some "cancel-comment-243" } }
+          }
+          let layers =
+            Layer.merge
+              (Layer.merge
+                (comment_store_db store)
+                (Layer.merge (fixed_clock 1700000000.0) (Diagnostics.collector_layer events)))
+              (Layer.merge (ServerApp.keys key) Crypto.system)
+          let cancel_exit =
+            provide layers {
+              Effect.exit
+                (task {
+                  let session_impl = AuthSession.check req
+                  provide (Layer.succeed AuthSession.Session session_impl) {
+                    Publishing.add_comment req
+                  }
+                })
+            }
+          expect (Exit.has_interrupts cancel_exit) |> to.be_true
+          expect (Ref.get events) |> to.equal []
+          expect (Ref.get store.insert_attempts, Ref.get store.read_attempts)
+            |> to.equal (expected_inserts, expected_reads)
+        )
+        [(InterruptBeforeInsert, 0, 0), (InterruptOnInsert, 1, 0), (InterruptPostCommitRead, 1, 1)]
     )
   }
 }

@@ -119,6 +119,14 @@ let guard_publishing_read op outcome read =
   | DbFailure _ ->
     Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing read failed"
 
+guard_publishing_write :
+  PublishingOp -> (Unit ->{Async, Database | r; DbFailure} a) ->{Async, Database, Diagnostics | r} a
+let guard_publishing_write op write =
+  try write () with
+  | DbFailure failure ->
+    let outcome = Diagnostics.publishing_db_failure_outcome failure
+    Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing write failed"
+
 present_article : Articles.Row -> List String -> Article
 let present_article row tags =
   match Present.checked_article row tags with
@@ -149,6 +157,15 @@ let found slug =
 found_key : String ->{...InSession; NotFound} Articles.ArticleKey
 let found_key slug =
   match Articles.find_key slug with
+  | Some key -> key
+  | None -> not_found ArticleResource
+
+found_key_for_publishing :
+  PublishingOp -> String ->{...InSession, Diagnostics; NotFound} Articles.ArticleKey
+let found_key_for_publishing op slug =
+  match
+    guard_publishing_read op BeforeMutationFailed (fun () -> Articles.find_key_checked slug)
+  with
   | Some key -> key
   | None -> not_found ArticleResource
 
@@ -300,16 +317,27 @@ let list_comments request =
   }
 
 add_comment :
-  Request ArticlePath Unit NewCommentBody ->{Host.Clock, ...Reading | r; Unprocessable} CommentBody
+  Request ArticlePath Unit NewCommentBody ->{Host.Clock, ...Reading, Diagnostics | r; Unprocessable}
+  CommentBody
 let add_comment request =
   let actor = Auth.signed_account (Auth.signed_in ())
-  let key = found_key (Route.Slug.value request.path.slug)
+  let key = found_key_for_publishing CommentCreate (Route.Slug.value request.path.slug)
   let article_id = Articles.article_key_id key
   let body = Accounts.valid (Validate.comment request.payload.comment.body)
-  let id = Comments.insert article_id actor.id body (now ())
-  match Comments.find (Auth.reader ()) article_id id with
+  let id =
+    guard_publishing_write CommentCreate (fun () ->
+      Comments.insert_checked article_id actor.id body (now ())
+    )
+  let created =
+    guard_publishing_read CommentCreate PostCommitReadFailed (fun () ->
+      Comments.find_checked (Auth.reader ()) article_id id
+    )
+  match created with
   | Some comment -> { comment = Present.comment comment }
-  | None -> Effect.die "a new comment is not there"
+  | None ->
+    Diagnostics.record_and_die
+      (PublishingFailure { op = CommentCreate; outcome = PostCommitReadFailed })
+      "a new comment is not there"
 
 delete_comment : Request CommentPath Unit Unit ->{...Reading, Diagnostics | r; Forbidden} Unit
 let delete_comment request =

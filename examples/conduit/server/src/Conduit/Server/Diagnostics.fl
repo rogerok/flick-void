@@ -1,4 +1,4 @@
-/// Bounded operator failure diagnostics for Conduit Server (`#168`, `#177`, `#182`).
+/// Bounded operator failure diagnostics for Conduit Server (`#168`, `#177`, `#182`, `#243`).
 /// Every diagnostic event is a closed ADT with zero `String` fields so SQL text,
 /// constraint names, request payloads, identifiers, credentials, and raw errors
 /// cannot leak into operator output by construction.
@@ -14,6 +14,7 @@ module Conduit.Server.Diagnostics exposing (
   is_established_db_rejection,
   account_write_outcome,
   publishing_write_outcome,
+  publishing_db_failure_outcome,
   record_and_die,
   from_console,
   stderr_layer,
@@ -21,6 +22,7 @@ module Conduit.Server.Diagnostics exposing (
   collector_layer,
 )
 
+import Conduit.Server.Db exposing (DbFailureKind(..))
 import Context
 import Effect
 import Host
@@ -39,8 +41,8 @@ type LoginFailureStage =
 type AccountWriteOutcome = AccountWriteRejected | AccountWriteOutcomeUncertain
   deriving Eq, Show
 
-/// Mutating Conduit publishing operations tracked by failure diagnostics (`#182`).
-type PublishingOp = ArticleEdit | ArticleDelete | CommentDelete
+/// Mutating Conduit publishing operations tracked by failure diagnostics (`#182`, `#243`).
+type PublishingOp = ArticleEdit | ArticleDelete | CommentCreate | CommentDelete
   deriving Eq, Show
 
 /// Operator-facing phase/outcome of a publishing technical failure (`#182`).
@@ -81,6 +83,7 @@ publishing_op_tag : PublishingOp -> String
 let publishing_op_tag = fun
   | ArticleEdit -> "article_edit"
   | ArticleDelete -> "article_delete"
+  | CommentCreate -> "comment_create"
   | CommentDelete -> "comment_delete"
 
 publishing_outcome_tag : PublishingFailureOutcome -> String
@@ -121,6 +124,16 @@ let account_write_outcome err =
 publishing_write_outcome : DbError -> PublishingFailureOutcome
 let publishing_write_outcome err =
   if is_established_db_rejection err then WriteRejected else WriteOutcomeUncertain
+
+/// Classifies a structured publishing-write `DbFailureKind` conservatively:
+/// only established SQLSTATE rejections map to `WriteRejected`; codec failures,
+/// unexpected row counts, and non-established `DbError` codes stay `WriteOutcomeUncertain`.
+publishing_db_failure_outcome : DbFailureKind -> PublishingFailureOutcome
+let publishing_db_failure_outcome = fun
+  | DbCommandError err -> publishing_write_outcome err
+  | DbEncodeFailed -> WriteOutcomeUncertain
+  | DbDecodeFailed -> WriteOutcomeUncertain
+  | DbUnexpectedRowCount -> WriteOutcomeUncertain
 
 /// Records one bounded `FailureEvent` and turns the failure into a generic defect.
 record_and_die : FailureEvent -> String ->{Diagnostics} a
