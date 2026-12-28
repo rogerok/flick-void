@@ -1,9 +1,12 @@
 /// Article slug generation and pagination bounds.
+/// Generated slugs stay within `max_slug_length` (`100` ASCII chars, matching
+/// `Http.Router`'s default `maxParamLength`; `#266`).
 /// Supported normalized `offset` range is `[0, 2147483647]` (signed 32-bit
 /// `Int` max across VM, Go, and JS; `#189`).
 module Conduit.Server.Slug exposing (
   OffsetError(..),
   max_offset,
+  max_slug_length,
   base,
   is_word,
   slug,
@@ -23,20 +26,68 @@ type OffsetError = NonFiniteOffset | OffsetExceedsIntMax
 max_offset : Int
 let max_offset = 2147483647
 
+/// Maximum generated article slug length, matching `Http.Router`'s default
+/// `maxParamLength = 100` (`#266`).
+max_slug_length : Int
+let max_slug_length = 100
+
+fallback_base : String
+let fallback_base = "article"
+
 max_offset_exclusive : Float
 let max_offset_exclusive = 2147483648.0
 
 is_word : String -> Bool
 let is_word c = (c >= "a" && c <= "z") || (c >= "0" && c <= "9")
 
-base : String -> String
-let base title =
-  let marked = List.map (if is_word _1 then _1 else " ") (String.chars (String.to_lower title))
+normalize_words : String -> String
+let normalize_words text =
+  let marked = List.map (if is_word _1 then _1 else " ") (String.chars (String.to_lower text))
   let words = List.filter (!= "") (String.split " " (String.join "" marked))
-  if List.is_empty words then "article" else String.join "-" words
+  String.join "-" words
 
+strip_trailing_hyphens : String -> String
+let rec strip_trailing_hyphens text =
+  if String.ends_with "-" text then
+    strip_trailing_hyphens (String.slice 0 (String.length text - 1) text)
+  else
+    text
+
+slice_prefix : Int -> String -> String
+let slice_prefix max_len text =
+  if max_len <= 0 then
+    ""
+  else if String.length text > max_len then
+    String.slice 0 max_len text
+  else
+    text
+
+truncate_base : Int -> String -> String
+let truncate_base max_len candidate =
+  let trimmed = strip_trailing_hyphens (slice_prefix max_len candidate)
+  if trimmed == "" then slice_prefix max_len fallback_base else trimmed
+
+/// Normalizes a title into a lowercase `[a-z0-9-]` slug base bounded to
+/// `max_slug_length`, stripping trailing hyphens and falling back to `"article"`.
+base : String -> String
+let base title = truncate_base max_slug_length (normalize_words title)
+
+/// Generates a lowercase `[a-z0-9-]` article slug strictly within
+/// `max_slug_length` (`<= 100` ASCII chars) including `"-"` and `suffix`,
+/// stripping any trailing hyphen introduced by truncation and falling back to
+/// `"article"` (clamped to the remaining budget) if the base is empty.
 slug : String -> String -> String
-let slug title suffix = "\{base title}-\{suffix}"
+let slug title suffix =
+  let clean_suffix = normalize_words suffix
+  let suffix_len = String.length clean_suffix
+  if suffix_len == 0 then
+    base title
+  else if suffix_len >= max_slug_length - 1 then
+    truncate_base max_slug_length clean_suffix
+  else
+    let max_base_len = max_slug_length - 1 - suffix_len
+    let prefix = truncate_base max_base_len (normalize_words title)
+    "\{prefix}-\{clean_suffix}"
 
 /// Normalizes an optional query offset into `[0, 2147483647]` (`#189`).
 /// Negative finite values clamp to `0` and fractional values `< 2147483648`
