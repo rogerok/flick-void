@@ -47,7 +47,8 @@ INDEX_ACCESS_NODE_TYPES = frozenset(
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIGRATE_BIN = REPO_ROOT / "examples" / "conduit" / "server" / "dist" / "flick-migrate"
 
-# Verbatim migration 1 schema (used to simulate an existing pre-#244 database before upgrade).
+# Migration 1 DDL from Schema.fl plus the flick_migrations tracking row written by
+# Database.Migrate.run after applying migration 1 (simulates a pre-#244 database).
 MIGRATION_1_DDL = """
 CREATE TABLE flick_migrations (
   version integer PRIMARY KEY,
@@ -138,6 +139,17 @@ def _safe_response_summary(res: ApiResponse) -> str:
         f"status={status} keys={sorted(body.keys())!r} errors={body.get('errors')!r} "
         f"comment_id={comment_id!r} comment_ids={comment_ids!r}"
     )
+
+
+def parse_applied_migrations(stdout: str) -> list[int]:
+    """Parse `migrations applied: [1, 2]` output from `flick-migrate`."""
+    match = re.search(r"migrations applied:\s*\[([^\]]*)\]", stdout)
+    if not match:
+        raise AssertionError(f"unexpected flick-migrate output: {stdout!r}")
+    inner = match.group(1).strip()
+    if not inner:
+        return []
+    return [int(part.strip()) for part in inner.split(",")]
 
 
 def collect_plan_nodes(plan_root: dict[str, Any]) -> list[dict[str, Any]]:
@@ -518,7 +530,7 @@ class CommentIndexPlanTest(unittest.TestCase):
         mig_rows = self.pg.psql(
             "SELECT version || '|' || name FROM flick_migrations ORDER BY version;"
         ).splitlines()
-        self.assertEqual(mig_rows, ["1|conduit", "2|comments_by_article"])
+        self.assertEqual(mig_rows[:2], ["1|conduit", "2|comments_by_article"])
 
     def test_clean_and_existing_database_migration_upgrade_from_v1_to_v2(self) -> None:
         clean_db = f"c244_clean_{self.run_uid}"
@@ -533,10 +545,11 @@ class CommentIndexPlanTest(unittest.TestCase):
             f"DROP DATABASE IF EXISTS {upgrade_db} WITH (FORCE);",
         )
 
-        # 1. Clean database: applies migrations [1, 2] and creates comments_by_article.
+        # 1. Clean database: applies migration 1 and migration 2 (plus any later migrations)
+        #    and creates comments_by_article.
         self.pg.psql(f"CREATE DATABASE {clean_db};")
-        clean_out = self.pg.run_migrator(clean_db)
-        self.assertIn("migrations applied: [1, 2]", clean_out)
+        clean_applied = parse_applied_migrations(self.pg.run_migrator(clean_db))
+        self.assertEqual(clean_applied[:2], [1, 2])
 
         clean_idx = self.pg.psql(
             """
@@ -547,10 +560,13 @@ class CommentIndexPlanTest(unittest.TestCase):
             db=clean_db,
         )
         self.assertIn("USING btree (article_id)", clean_idx)
-        self.assertIn("migrations applied: []", self.pg.run_migrator(clean_db))
+        self.assertEqual(
+            parse_applied_migrations(self.pg.run_migrator(clean_db)), []
+        )
 
         # 2. Existing database at migration 1 with pre-existing rows:
-        #    applying migrations runs ONLY [2], creates the index, and preserves all rows.
+        #    applying migrations skips migration 1, runs migration 2, creates the index,
+        #    and preserves all rows.
         self.pg.psql(f"CREATE DATABASE {upgrade_db};")
         self.pg.psql(MIGRATION_1_DDL, db=upgrade_db)
         self.pg.psql(
@@ -584,8 +600,9 @@ class CommentIndexPlanTest(unittest.TestCase):
         )
         self.assertEqual(before_idx, "0")
 
-        upgrade_out = self.pg.run_migrator(upgrade_db)
-        self.assertIn("migrations applied: [2]", upgrade_out)
+        upgrade_applied = parse_applied_migrations(self.pg.run_migrator(upgrade_db))
+        self.assertNotIn(1, upgrade_applied)
+        self.assertEqual(upgrade_applied[:1], [2])
 
         after_idx = self.pg.psql(
             """
@@ -618,10 +635,12 @@ class CommentIndexPlanTest(unittest.TestCase):
             "SELECT version || '|' || name FROM flick_migrations ORDER BY version;",
             db=upgrade_db,
         ).splitlines()
-        self.assertEqual(versions, ["1|conduit", "2|comments_by_article"])
+        self.assertEqual(versions[:2], ["1|conduit", "2|comments_by_article"])
 
         # Re-running migrator is a no-op.
-        self.assertIn("migrations applied: []", self.pg.run_migrator(upgrade_db))
+        self.assertEqual(
+            parse_applied_migrations(self.pg.run_migrator(upgrade_db)), []
+        )
 
     def test_selective_article_comment_query_uses_comments_by_article_index(self) -> None:
         seed_user = f"c244_plan_seed_{self.run_uid}"
@@ -719,8 +738,9 @@ class CommentIndexPlanTest(unittest.TestCase):
 
         self.pg.psql("ANALYZE comments; ANALYZE articles; ANALYZE users; ANALYZE follows;")
 
-        # Verify direct article-scoped list query uses comments_by_article under both
-        # custom and generic prepared-statement plans.
+        # Verify direct article-scoped list query (coordinating with #32 Q04 / #249;
+        # Comments.fl itself is intentionally unchanged in #244) uses comments_by_article
+        # under both custom and generic prepared-statement plans without post-scan filtering.
         for cache_mode in ("force_custom_plan", "force_generic_plan"):
             with self.subTest(plan_cache_mode=cache_mode):
                 raw_plan = self.pg.psql(
@@ -752,7 +772,16 @@ class CommentIndexPlanTest(unittest.TestCase):
                     context=f"direct-list-{cache_mode}",
                 )
                 self.assertEqual(parsed[0]["Plan"]["Actual Rows"], 4)
-                self.assertEqual(idx_node.get("Rows Removed by Filter", 0), 0)
+                self.assertEqual(idx_node.get("Actual Rows"), 4)
+                comments_nodes = [
+                    n
+                    for n in collect_plan_nodes(parsed[0]["Plan"])
+                    if n.get("Relation Name") == "comments"
+                    or n.get("Index Name") == EXPECTED_INDEX_NAME
+                ]
+                for node in comments_nodes:
+                    self.assertEqual(node.get("Rows Removed by Filter", 0), 0)
+                    self.assertEqual(node.get("Rows Removed by Index Recheck", 0), 0)
 
     def test_functional_preservation_order_flags_empty_scoped_reads_and_fk_cascade(
         self,
