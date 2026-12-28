@@ -10,8 +10,9 @@ Run commands below from the **repository root**.
   ```sh
   pnpm install --frozen-lockfile && just install-locked
   ```
+  (Without `just`, run `pnpm install --frozen-lockfile && flick install --locked --project examples/conduit/server`.)
 - **Disposable local run (`just conduit-run`):** `just` and Docker (starts a temporary `postgres:17-alpine` container).
-- **Direct binary run:** a reachable PostgreSQL database of your choice (`just` is optional if you run `flick build` and `pnpm` directly).
+- **Direct binary run:** a reachable PostgreSQL database of your choice (`just` is optional if you install and build directly with `pnpm` and `flick`).
 
 ## 1. Disposable Local Run (`just conduit-run`)
 
@@ -75,7 +76,7 @@ DATABASE_URL='postgres://<user>:<password>@127.0.0.1:5432/<database>' \
   examples/conduit/server/dist/flick-main
 ```
 
-To override `PORT` and `STATIC_DIR` (required if you run the binary from another working directory or serve a SPA built elsewhere):
+To override `PORT` or `STATIC_DIR` (overriding `STATIC_DIR` is required when running the binary from another working directory or serving a SPA built elsewhere):
 
 ```sh
 DATABASE_URL='postgres://<user>:<password>@127.0.0.1:5432/<database>' \
