@@ -1,6 +1,6 @@
 # Void
 
-Void — проект типобезопасного fullstack-фреймворка на [Flick](https://github.com/bondiano/flick-lang). Клиент и сервер используют общий контракт для маршрутов, запросов, ответов и ошибок. Целевые сборки — **Go + JS** и **Flick VM + JS**.
+Void — проект типобезопасного фреймворка серверной архитектуры и общих контрактов на [Flick](https://github.com/bondiano/flick-lang). Сервер и клиент разделяют общий контракт маршрутов, запросов, ответов и ошибок; UI, рендеринг, SSR/гидратация, клиентский роутинг и базовые формы делегируются [`flick-ui`](https://github.com/bondiano/flick-ui) ([ADR-0004](docs/adr/0004-backend-and-contract-scope-over-flick-ui.md)). Целевые сборки — **Go**, **Flick VM** и **JS** (для переносимых ядер и контрактов).
 
 **Статус: в workspace репозитория реализованы отдельные библиотечные пакеты (`0.1.0`) и интеграционный пример Conduit; остальные материалы в `docs/` — проектные предложения.** Наличие пакета в workspace не означает публикацию в реестре и не гарантирует стабильный API: публичные контракты и структура модулей могут меняться.
 
@@ -15,9 +15,9 @@ Void — проект типобезопасного fullstack-фреймвор�
 | [`packages/void-auth-http`](packages/void-auth-http) | `Void.Auth.Http` | Разбор HTTP-заголовка `Authorization` и проверка схем поверх `void-auth` | VM, Go, JS |
 | [`packages/void-policy`](packages/void-policy) | `Void.Policy` | Чистые политики доступа (`Policy`, `AccessDecision`, непрозрачный `Permit`) | VM, Go, JS |
 | [`packages/void-security`](packages/void-security) | `Void.Security` | Защита браузерных записей (`OriginPolicy`, `Csrf`, `Headers`, HTTP-middleware и заголовки безопасности) | VM, Go, JS (`rt`, `effect`) |
-| [`packages/void-submit-contract`](packages/void-submit-contract) | `Void.Submit.Contract` | Общий контракт отправки и непрозрачные типы ошибок и идентификаторов | VM, Go, JS |
-| [`packages/void-submit-core`](packages/void-submit-core) | `Void.Submit.Core` | Чистый MVU-автомат отправки форм | VM, Go, JS |
-| [`packages/void-submit-ui`](packages/void-submit-ui) | `Void.Submit.Ui` | Браузерные привязки Flick UI для `Void.Submit` | JS |
+| [`packages/void-submit-contract`](packages/void-submit-contract) | `Void.Submit.Contract` | UI-независимый контракт надёжных мутаций (4 исхода записи, непрозрачные ошибки и идентификаторы) | VM, Go, JS |
+| [`packages/void-submit-core`](packages/void-submit-core) | `Void.Submit.Core` | Чистый UI-независимый MVU-протокол надёжных мутаций и сверки чтением | VM, Go, JS |
+| [`packages/void-submit-ui`](packages/void-submit-ui) | `Void.Submit.Ui` | Временные браузерные привязки под pre-MVU Flick `0.5.0` (подлежат упразднению при переходе на `flick-ui` в `#57`, см. [ADR-0004](docs/adr/0004-backend-and-contract-scope-over-flick-ui.md)) | JS |
 
 В [`examples/conduit/`](examples/conduit) находится автономное интеграционное приложение Conduit, связывающее эти пакеты (включая [сервер на Go](examples/conduit/server/README.md) и клиент на JS с приёмкой `T01`–`T12`).
 
@@ -41,7 +41,7 @@ just verify
 - [Принятые ADR](docs/adr) — зафиксированные архитектурные решения для реализованного кода.
 - [План и реализация Void.Submit](docs/submit/README.md) — общий контракт S0, параллельные задачи и интеграция S6.
 - [12 сценариев приёмки Void.Submit](docs/submit/acceptance.md) — от валидации до гонок между чтением и записью.
-- [Карта 38 модулей](docs/modules.md) — проектный обзор направлений, не перечень готовых или обещанных модулей.
+- [Карта модулей](docs/modules.md) — проектный обзор направлений с учётом границ [ADR-0004](docs/adr/0004-backend-and-contract-scope-over-flick-ui.md), не перечень готовых или обещанных модулей.
 
 ## Архитектурные предложения
 
@@ -67,9 +67,11 @@ just verify
 
 [Реализация Conduit на Flick](https://github.com/bondiano/flick-lang/tree/f3d9be1684322226f1297cde75b6494c703b1e8c/examples/conduit) — ориентир поведения RealWorld. Ссылки на код и [справочник языка](https://github.com/bondiano/flick-lang/tree/f3d9be1684322226f1297cde75b6494c703b1e8c/docs/src/content/docs/ru/reference) привязаны к ревизии [`f3d9be1`](https://github.com/bondiano/flick-lang/commit/f3d9be1684322226f1297cde75b6494c703b1e8c) (`v0.5.0`). Возможности каждого хоста нужно проверять отдельно. Упомянутые в документах экспериментальные генераторы и прототипы не входят в этот репозиторий и не нужны для чтения предложений.
 
-Для UI рассматриваем `component` и `ui {}` из Flick UI, а не отдельный `screen` DSL. Обозначение `token : Credential String` использует прозрачный псевдоним как маркер, не как защиту значения. Остальные замены аннотаций открыты. `repository`, `projection`, `endpoints`, `collection`, `compose`, `Submit.to` и `scenario` в `docs/decisions/` описывают проектные наброски, а не утверждённый или гарантированный API.
+**Разделение ответственности в экосистеме ([ADR-0004](docs/adr/0004-backend-and-contract-scope-over-flick-ui.md)):** `bondiano/flick-lang` отвечает за язык, `std` и низкоуровневые `http`/`sql`/`rpc`; [`bondiano/flick-ui`](https://github.com/bondiano/flick-ui) (и стандартный пакет `ui` в Flick) отвечает за переносимый MVU, рендеринг HTML/DOM/SSR/гидратацию, клиентский роутинг (`Ui.Router`), базовые формы (`deriving Form`, `Ui.Form`), доступные виджеты (`Ui.Kit`), `Ui.Store`/`Ui.Query`, UI-тесты и UI DevTools. **Void** фокусируется на серверной архитектуре и общих контрактах (аутентификация, политики и `Permit`, защита браузерных записей, работа с БД и SQL, прикладные операции, REST/OpenAPI/MCP, realtime-каналы, фоновые задачи/события, жизненный цикл и сквозные `scenario`-проверки), безопасной серверной стыковке с `flick-ui` SSR и опциональном UI-независимом протоколе надёжных мутаций (`void-submit-contract`, `void-submit-core`). Собственный UI/HTML/HTMX/Datastar-рендеринг и серверные UI-компоненты в Void не разрабатываются.
 
-[Старый Void на Janet](https://bondiano.github.io/void-old/) служит ориентиром для модульности и расширений. Другие ключевые источники идей, API и паттернов реализации: [Loco.rs](https://loco.rs/docs/tutorials/your-first-app/) — fullstack-эргономика (`AppContext`, контроллеры, воркеры, CLI-задачи, in-process тесты), [Lustre (Gleam)](https://hexdocs.pm/lustre/) — MVU и эффекты, [Phoenix](https://hexdocs.pm/phoenix/) — контексты, пайплайны и маршрутизация, Ecto — изменения и репозитории, Laravel — инструменты разработчика.
+Обозначение `token : Credential String` в предпроектных заметках использует прозрачный псевдоним как маркер, не как защиту значения. `repository`, `projection`, `endpoints`, `collection`, `compose`, `Submit.to` и `scenario` в `docs/decisions/` описывают проектные наброски, а не утверждённый или гарантированный API.
+
+[Старый Void на Janet](https://bondiano.github.io/void-old/) служит ориентиром для модульности и расширений. Другие ключевые источники идей, API и паттернов реализации: [Loco.rs](https://loco.rs/docs/tutorials/your-first-app/) — серверная и fullstack-эргономика (`AppContext`, контроллеры, воркеры, CLI-задачи, in-process тесты), [Phoenix](https://hexdocs.pm/phoenix/) — контексты, пайплайны, маршрутизация и realtime-каналы, Ecto — изменения и репозитории, Laravel — инструменты разработчика, а [Lustre (Gleam)](https://hexdocs.pm/lustre/) — паттерны чистого MVU для переносимых автоматов вроде `Void.Submit.Core` (сам UI и SSR принадлежат `flick-ui`).
 
 ## Как уточнять решения
 
