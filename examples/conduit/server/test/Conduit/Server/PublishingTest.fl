@@ -1278,15 +1278,10 @@ suite "Conduit.Server comment follow presence without GROUP BY (#249)" {
     | other -> Test.check (Test.is_true "expected 1 checked find query, got \{show other}" false)
   }
 
-  test "GET /api/articles/:slug/comments preserves exact JSON and single comment query for guest, signed-in, repeated authors, and empty thread" {
+  test "GET /api/articles/:slug/comments preserves exact JSON and single comment query for guest and empty thread" {
     with_test_key (fun key ->
       let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
       let anon = [("host", "127.0.0.1:8037")]
-      let bob_tok = issue_token key other_account
-      let bob_headers = [
-        ("host", "127.0.0.1:8037"),
-        ("authorization", "Token " ++ Redacted.reveal bob_tok),
-      ]
 
       // Guest read: 2 SQL reads (article key + 1 comment query), all following = false.
       let row_a1_guest = make_comment_row_249 1n "alice first" author_account None
@@ -1297,13 +1292,60 @@ suite "Conduit.Server comment follow presence without GROUP BY (#249)" {
       let out_guest = run_http (scripted_db log_guest q_guest) key (make_get url anon)
       expect_comments_http_200
         [
-          Present.comment row_a1_guest,
-          Present.comment row_b_guest,
-          Present.comment row_a2_guest,
+          {
+            id = 1
+            body = "alice first"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = {
+              username = "alice"
+              bio = Some "Author bio"
+              image = Some "https://example.com/alice.png"
+              following = false
+            }
+          },
+          {
+            id = 2
+            body = "bob reply"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = { username = "bob"; bio = None; image = None; following = false }
+          },
+          {
+            id = 3
+            body = "alice repeat"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = {
+              username = "alice"
+              bio = Some "Author bio"
+              image = Some "https://example.com/alice.png"
+              following = false
+            }
+          },
         ]
         out_guest
       expect (List.length (Ref.get log_guest.queries), List.length (Ref.get log_guest.executes))
         |> to.equal (2, 0)
+
+      // Empty thread returns {"comments":[]} with 2 reads for guest.
+      let log_empty = make_recorder ()
+      let q_empty = Ref.make [ResId 100n, ResEmpty]
+      let out_empty = run_http (scripted_db log_empty q_empty) key (make_get url anon)
+      expect_comments_http_200 [] out_empty
+      expect (List.length (Ref.get log_empty.queries), List.length (Ref.get log_empty.executes))
+        |> to.equal (2, 0)
+    )
+  }
+
+  test "GET /api/articles/:slug/comments preserves exact JSON and single comment query for signed-in reader with repeated authors" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let bob_tok = issue_token key other_account
+      let bob_headers = [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal bob_tok),
+      ]
 
       // Signed-in read (bob follows alice, not self): 3 reads (session + article key + 1 comment query).
       let row_a1_bob = make_comment_row_249 1n "alice first" author_account (Some other_account.id)
@@ -1350,14 +1392,6 @@ suite "Conduit.Server comment follow presence without GROUP BY (#249)" {
         out_bob
       expect (List.length (Ref.get log_bob.queries), List.length (Ref.get log_bob.executes))
         |> to.equal (3, 0)
-
-      // Empty thread returns {"comments":[]} with 2 reads for guest.
-      let log_empty = make_recorder ()
-      let q_empty = Ref.make [ResId 100n, ResEmpty]
-      let out_empty = run_http (scripted_db log_empty q_empty) key (make_get url anon)
-      expect_comments_http_200 [] out_empty
-      expect (List.length (Ref.get log_empty.queries), List.length (Ref.get log_empty.executes))
-        |> to.equal (2, 0)
     )
   }
 

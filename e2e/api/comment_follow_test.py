@@ -151,11 +151,25 @@ class CommentFollowPresenceTest(unittest.TestCase):
             viewer_label="empty-signed-in",
         )
 
-    def test_guest_self_independent_readers_repeated_authors_and_missing_pairs(
+    def _follow(self, token: str, target_username: str) -> None:
+        res = self.client.follow(token, target_username)
+        self.assertEqual(res[0], 200, f"follow failed: {_safe_response_summary(res)}")
+        self.assertIs(res[1]["profile"]["following"], True)
+
+    def _unfollow(self, token: str, target_username: str) -> None:
+        res = self.client.request(
+            "DELETE",
+            f"/api/profiles/{target_username}/follow",
+            token=token,
+        )
+        self.assertEqual(res[0], 200, f"unfollow failed: {_safe_response_summary(res)}")
+        self.assertIs(res[1]["profile"]["following"], False)
+
+    def test_guest_independent_readers_repeated_authors_and_missing_pairs(
         self,
     ) -> None:
         # Authors:
-        # - author_one: populated bio/image, followed by reader_a (and later self-follows)
+        # - author_one: populated bio/image, followed by reader_a
         # - author_two: null bio/image, followed by reader_b
         # - author_unfollowed: populated bio, null image, followed by NOBODY (missing follow pairs)
         author_one, author_one_tok = self._register(
@@ -168,24 +182,17 @@ class CommentFollowPresenceTest(unittest.TestCase):
             "author3",
             bio=f"Unfollowed bio {self.run_uid}",
         )
-        reader_a, reader_a_tok = self._register("reader_a")
-        reader_b, reader_b_tok = self._register("reader_b")
+        _reader_a, reader_a_tok = self._register("reader_a")
+        _reader_b, reader_b_tok = self._register("reader_b")
         reader_c, reader_c_tok = self._register("reader_c")
 
         # Establish follow graph:
         # - reader_a -> author_one
         # - reader_b -> author_two
         # - author_one -> reader_c (reverse edge; reader_c must still see following=False)
-        for tok, target in [
-            (reader_a_tok, author_one.username),
-            (reader_b_tok, author_two.username),
-            (author_one_tok, reader_c.username),
-        ]:
-            follow_res = self.client.follow(tok, target)
-            self.assertEqual(
-                follow_res[0], 200, f"follow failed: {_safe_response_summary(follow_res)}"
-            )
-            self.assertIs(follow_res[1]["profile"]["following"], True)
+        self._follow(reader_a_tok, author_one.username)
+        self._follow(reader_b_tok, author_two.username)
+        self._follow(author_one_tok, reader_c.username)
 
         slug = self._create_article(author_one_tok, "thread")
         other_slug = self._create_article(author_one_tok, "other")
@@ -276,47 +283,6 @@ class CommentFollowPresenceTest(unittest.TestCase):
             viewer_label="reader_c",
         )
 
-        # Self-author before self-follow: all false.
-        assert_comment_list_matches(
-            self.client.list_comments(slug, token=author_one_tok),
-            [
-                self._as_viewer(c1, following=False),
-                self._as_viewer(c2, following=False),
-                self._as_viewer(c3, following=False),
-                self._as_viewer(c4, following=False),
-            ],
-            viewer_label="self-before-follow",
-        )
-
-        # Self-follow: author_one -> author_one; both POST (find_checked) and GET reflect true.
-        self_follow = self.client.follow(author_one_tok, author_one.username)
-        self.assertEqual(
-            self_follow[0],
-            200,
-            f"self follow failed: {_safe_response_summary(self_follow)}",
-        )
-        self.assertIs(self_follow[1]["profile"]["following"], True)
-
-        c5_self = self._post_comment(
-            author_one_tok,
-            slug,
-            body=f"c5 author_one self-following {self.run_uid}",
-            author=author_one,
-            expected_following=True,
-        )
-
-        assert_comment_list_matches(
-            self.client.list_comments(slug, token=author_one_tok),
-            [
-                self._as_viewer(c1, following=True),
-                self._as_viewer(c2, following=False),
-                self._as_viewer(c3, following=False),
-                self._as_viewer(c4, following=True),
-                self._as_viewer(c5_self, following=True),
-            ],
-            viewer_label="self-after-follow",
-        )
-
         # Other article remains isolated with only its own comment.
         assert_comment_list_matches(
             self.client.list_comments(other_slug, token=reader_a_tok),
@@ -329,28 +295,70 @@ class CommentFollowPresenceTest(unittest.TestCase):
             viewer_label="other-article-guest",
         )
 
-        # Unfollow flips reader_a back to following=False without dropping any comments.
-        unfollow_res = self.client.request(
-            "DELETE",
-            f"/api/profiles/{author_one.username}/follow",
-            token=reader_a_tok,
+    def test_self_follow_and_reader_unfollow_reflect_in_post_and_get(self) -> None:
+        author, author_tok = self._register(
+            "self_author",
+            bio=f"Self bio {self.run_uid}",
+            image=f"https://example.com/c249/{self.run_uid}/self.png",
         )
-        self.assertEqual(
-            unfollow_res[0],
-            200,
-            f"unfollow failed: {_safe_response_summary(unfollow_res)}",
+        peer, peer_tok = self._register("self_peer")
+        _watcher, watcher_tok = self._register("self_watcher")
+        self._follow(watcher_tok, author.username)
+
+        slug = self._create_article(author_tok, "self_toggle")
+        c1 = self._post_comment(
+            author_tok,
+            slug,
+            body=f"before self-follow {self.run_uid}",
+            author=author,
+            expected_following=False,
         )
-        self.assertIs(unfollow_res[1]["profile"]["following"], False)
+        c2 = self._post_comment(
+            peer_tok,
+            slug,
+            body=f"peer comment {self.run_uid}",
+            author=peer,
+            expected_following=False,
+        )
+
         assert_comment_list_matches(
-            self.client.list_comments(slug, token=reader_a_tok),
+            self.client.list_comments(slug, token=author_tok),
+            [
+                self._as_viewer(c1, following=False),
+                self._as_viewer(c2, following=False),
+            ],
+            viewer_label="self-before-follow",
+        )
+
+        # Self-follow: both POST (find_checked) and GET reflect following=True for own comments.
+        self._follow(author_tok, author.username)
+        c3 = self._post_comment(
+            author_tok,
+            slug,
+            body=f"after self-follow {self.run_uid}",
+            author=author,
+            expected_following=True,
+        )
+        assert_comment_list_matches(
+            self.client.list_comments(slug, token=author_tok),
+            [
+                self._as_viewer(c1, following=True),
+                self._as_viewer(c2, following=False),
+                self._as_viewer(c3, following=True),
+            ],
+            viewer_label="self-after-follow",
+        )
+
+        # Unfollow flips watcher back to following=False without dropping any comments.
+        self._unfollow(watcher_tok, author.username)
+        assert_comment_list_matches(
+            self.client.list_comments(slug, token=watcher_tok),
             [
                 self._as_viewer(c1, following=False),
                 self._as_viewer(c2, following=False),
                 self._as_viewer(c3, following=False),
-                self._as_viewer(c4, following=False),
-                self._as_viewer(c5_self, following=False),
             ],
-            viewer_label="reader_a-after-unfollow",
+            viewer_label="watcher-after-unfollow",
         )
 
 
