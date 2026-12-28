@@ -449,7 +449,10 @@ class ProfileReadSnapshotTest(unittest.TestCase):
 
         # 6. Invalid credentials -> 401 (malformed, tampered JWT, and deleted-user JWT).
         self.pg.delete_user(revoked)
-        tampered_tok = follower_tok[:-1] + ("A" if follower_tok[-1] != "A" else "B")
+        header, payload, signature = follower_tok.split(".")
+        mid = len(signature) // 2
+        flipped = "A" if signature[mid] != "A" else "B"
+        tampered_tok = f"{header}.{payload}.{signature[:mid]}{flipped}{signature[mid + 1:]}"
         for bad_token in ("not-a-valid-jwt", tampered_tok, revoked_tok):
             res_401 = self.client.get_profile(target, token=bad_token)
             self.assertEqual(
@@ -521,6 +524,8 @@ class ProfileReadSnapshotTest(unittest.TestCase):
                                 f"round {round_idx}: unexpected response {_safe_response_summary(res)}"
                             )
                         stop.set()
+                        before_ready.set()
+                        after_ready.set()
                         return
                     obs = (
                         status,
@@ -544,8 +549,9 @@ class ProfileReadSnapshotTest(unittest.TestCase):
                 try:
                     self.assertTrue(
                         before_ready.wait(timeout=10.0),
-                        f"round {round_idx}: concurrent readers never observed before-state",
+                        f"round {round_idx}: concurrent readers never observed before-state (errors={errors!r})",
                     )
+                    self.assertEqual(errors, [], f"round {round_idx} reader errors before commit: {errors!r}")
                     if end_following:
                         self.pg.commit_bio_and_insert_follow(
                             target_id=target_id,
@@ -560,7 +566,7 @@ class ProfileReadSnapshotTest(unittest.TestCase):
                         )
                     self.assertTrue(
                         after_ready.wait(timeout=10.0),
-                        f"round {round_idx}: concurrent readers never observed after-state",
+                        f"round {round_idx}: concurrent readers never observed after-state (errors={errors!r})",
                     )
                 finally:
                     stop.set()
