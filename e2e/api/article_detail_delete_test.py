@@ -38,7 +38,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 ApiResponse = tuple[int, dict[str, Any], str, str | None]
@@ -593,7 +593,7 @@ class PostgresDetailDeleteHelper:
 
     def count_tags_by_names(self, names: list[str]) -> int:
         total = 0
-        for name in names:
+        for name in dict.fromkeys(names):
             total += int(
                 self.psql(
                     "SELECT count(*) FROM tags WHERE name = :'name';",
@@ -792,6 +792,26 @@ class ArticleDetailDeleteOracleSensitivityTest(unittest.TestCase):
             )
         self.assertIn("author.bio mismatch", str(ctx.exception))
 
+        bad_image = null_expected.to_wire()
+        bad_image["article"]["author"]["image"] = ""
+        with self.assertRaises(AssertionError) as ctx:
+            assert_article_detail_response(
+                self._json_response(bad_image),
+                null_expected,
+                context="empty-string-instead-of-null-image",
+            )
+        self.assertIn("author.image mismatch", str(ctx.exception))
+
+        bad_favorited = self.expected_follower_fav.to_wire()
+        bad_favorited["article"]["favorited"] = False
+        with self.assertRaises(AssertionError) as ctx:
+            assert_article_detail_response(
+                self._json_response(bad_favorited),
+                self.expected_follower_fav,
+                context="wrong-favorited-flag",
+            )
+        self.assertIn("article.favorited mismatch", str(ctx.exception))
+
         bad_count = self.expected_follower_fav.to_wire()
         bad_count["article"]["favoritesCount"] = 1
         with self.assertRaises(AssertionError) as ctx:
@@ -820,32 +840,32 @@ class ArticleDetailDeleteOracleSensitivityTest(unittest.TestCase):
         surviving_cases = [
             (
                 "surviving_favorites",
-                DeleteCascadeSnapshot(**{**self.clean_post_delete.__dict__, "target_favorites": 1}),
+                replace(self.clean_post_delete, target_favorites=1),
                 "target favorites rows survived cascade",
             ),
             (
                 "surviving_article_tags",
-                DeleteCascadeSnapshot(**{**self.clean_post_delete.__dict__, "target_article_tags": 1}),
+                replace(self.clean_post_delete, target_article_tags=1),
                 "target article_tags rows survived cascade",
             ),
             (
                 "surviving_comments",
-                DeleteCascadeSnapshot(**{**self.clean_post_delete.__dict__, "target_comments": 1}),
+                replace(self.clean_post_delete, target_comments=1),
                 "target comments rows survived cascade",
             ),
             (
                 "surviving_article",
-                DeleteCascadeSnapshot(**{**self.clean_post_delete.__dict__, "target_articles": 1}),
+                replace(self.clean_post_delete, target_articles=1),
                 "target articles row survived",
             ),
             (
                 "deleted_tags_table_row",
-                DeleteCascadeSnapshot(**{**self.clean_post_delete.__dict__, "preserved_tags": 2}),
+                replace(self.clean_post_delete, preserved_tags=2),
                 "tags table rows not preserved",
             ),
             (
                 "deleted_sibling_favorites",
-                DeleteCascadeSnapshot(**{**self.clean_post_delete.__dict__, "sibling_favorites": 1}),
+                replace(self.clean_post_delete, sibling_favorites=1),
                 "sibling favorites count changed",
             ),
         ]
@@ -892,7 +912,8 @@ class ArticleDetailAndDeleteRegressionTest(unittest.TestCase):
         return f"d271_{label}_{self.run_uid}_{self._case_uid}"
 
     def _track_tag(self, name: str) -> str:
-        self._created_tags.append(name)
+        if name not in self._created_tags:
+            self._created_tags.append(name)
         return name
 
     def _register(

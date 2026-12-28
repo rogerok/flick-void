@@ -822,20 +822,27 @@ suite "Conduit.Server security response headers (SEC05)" {
   }
 }
 
-expect_article_get_401_zero_reads :
-  SigningKey -> String -> String ->{IO, State, Async; Test.AssertionFailed} Unit
-let expect_article_get_401_zero_reads key slug auth_header =
-  let clock_sec = Ref.make 1700000000.0
+type alias ArticleAuthCheck = {
+  slug : String
+  auth_header : String
+  outcome : AccountLookupOutcome
+  expected_reads : Int
+  redacted_token : Option (Redacted String)
+}
+
+expect_article_get_401 :
+  SigningKey -> Ref Float -> ArticleAuthCheck ->{IO, State, Async; Test.AssertionFailed} Unit
+let expect_article_get_401 key clock_sec check =
   let reads = Ref.make 0
   let writes = Ref.make 0
   let req =
-    make_server_request Http.Method.GET "http://127.0.0.1:8037/api/articles/\{slug}" [
+    make_server_request Http.Method.GET "http://127.0.0.1:8037/api/articles/\{check.slug}" [
       ("host", "127.0.0.1:8037"),
-      ("authorization", auth_header),
+      ("authorization", check.auth_header),
     ]
   match
     run_conduit_with_layers
-      (account_lookup_db reads writes (LookupFound author_account))
+      (account_lookup_db reads writes check.outcome)
       (fixed_clock clock_sec)
       key
       req
@@ -843,8 +850,11 @@ let expect_article_get_401_zero_reads key slug auth_header =
   | RouteOk resp ->
     expect_standard_invalid_token_401 resp
     expect_baseline_security_headers resp
-    expect (Ref.get reads, Ref.get writes) |> to.equal (0, 0)
-  | _ -> Test.check (Test.is_true "expected 401 response for GET /api/articles/\{slug}" false)
+    match check.redacted_token with
+    | Some tok -> expect_no_account_leak session_test_account tok (response_text resp)
+    | None -> ()
+    expect (Ref.get reads, Ref.get writes) |> to.equal (check.expected_reads, 0)
+  | _ -> Test.check (Test.is_true "expected 401 response for GET /api/articles/\{check.slug}" false)
 
 expect_empty_204_with_security_headers : ServerResponse ->{Async; Test.AssertionFailed} Unit
 let expect_empty_204_with_security_headers resp =
@@ -864,54 +874,47 @@ suite "Conduit.Server article detail auth and delete 204 responses (#271)" {
       ]
       List.each
         (fun slug ->
-          List.each (expect_article_get_401_zero_reads key slug) invalid_headers
+          List.each
+            (fun auth_header ->
+              expect_article_get_401
+                key
+                clock_sec
+                {
+                  slug
+                  auth_header
+                  outcome = LookupFound session_test_account
+                  expected_reads = 0
+                  redacted_token = None
+                }
+            )
+            invalid_headers
         )
         ["hello-world", "missing-slug"]
 
       // Revoked account (valid signature, LookupEmpty) returns 401 before 404 with only 1 account read and 0 article reads/writes.
-      let rev_reads = Ref.make 0
-      let rev_writes = Ref.make 0
-      let rev_req =
-        make_server_request
-          Http.Method.GET
-          "http://127.0.0.1:8037/api/articles/missing-slug"
-          [("host", "127.0.0.1:8037"), ("authorization", "Token " ++ Redacted.reveal token)]
-      match
-        run_conduit_with_layers
-          (account_lookup_db rev_reads rev_writes LookupEmpty)
-          (fixed_clock clock_sec)
-          key
-          rev_req
-      with
-      | RouteOk resp ->
-        expect_standard_invalid_token_401 resp
-        expect_baseline_security_headers resp
-        expect_no_account_leak session_test_account token (response_text resp)
-        expect (Ref.get rev_reads, Ref.get rev_writes) |> to.equal (1, 0)
-      | _ -> Test.check (Test.is_true "expected 401 response for revoked token on GET /api/articles/:slug" false)
+      expect_article_get_401
+        key
+        clock_sec
+        {
+          slug = "missing-slug"
+          auth_header = "Token " ++ Redacted.reveal token
+          outcome = LookupEmpty
+          expected_reads = 1
+          redacted_token = Some token
+        }
 
       // Expired JWT at exact 30-day boundary (2592000s) returns 401 with zero DB reads.
       Ref.set clock_sec (1700000000.0 + 2592000.0)
-      let expired_reads = Ref.make 0
-      let expired_writes = Ref.make 0
-      let expired_req =
-        make_server_request
-          Http.Method.GET
-          "http://127.0.0.1:8037/api/articles/missing-slug"
-          [("host", "127.0.0.1:8037"), ("authorization", "Token " ++ Redacted.reveal token)]
-      match
-        run_conduit_with_layers
-          (account_lookup_db expired_reads expired_writes (LookupFound session_test_account))
-          (fixed_clock clock_sec)
-          key
-          expired_req
-      with
-      | RouteOk resp ->
-        expect_standard_invalid_token_401 resp
-        expect_baseline_security_headers resp
-        expect_no_account_leak session_test_account token (response_text resp)
-        expect (Ref.get expired_reads, Ref.get expired_writes) |> to.equal (0, 0)
-      | _ -> Test.check (Test.is_true "expected 401 response for expired token on GET /api/articles/:slug" false)
+      expect_article_get_401
+        key
+        clock_sec
+        {
+          slug = "missing-slug"
+          auth_header = "Token " ++ Redacted.reveal token
+          outcome = LookupFound session_test_account
+          expected_reads = 0
+          redacted_token = Some token
+        }
     )
   }
 
