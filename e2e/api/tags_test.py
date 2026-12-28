@@ -627,6 +627,18 @@ class TagsApiRegressionTest(unittest.TestCase):
         self.assertTrue(slug)
         return slug
 
+    def _list_tags_across_auth_variants(self, token: str) -> dict[str, ApiResponse]:
+        return {
+            "absent": self.client.list_tags(),
+            "valid": self.client.list_tags(auth_header=f"Token {token}"),
+            "invalid_token": self.client.list_tags(
+                auth_header="Token invalid.jwt.value"
+            ),
+            "foreign_scheme": self.client.list_tags(
+                auth_header="Bearer not-a-conduit-token"
+            ),
+        }
+
     def test_01_empty_response_with_no_active_links_and_orphan_tags(self) -> None:
         p = self._prefix("empty")
         _, token = self._register("owner")
@@ -663,16 +675,7 @@ class TagsApiRegressionTest(unittest.TestCase):
 
         # 3. Absent, valid, and invalid Authorization all return exact {"tags":[]}.
         assert_tags_auth_invariance(
-            {
-                "absent": self.client.list_tags(),
-                "valid": self.client.list_tags(auth_header=f"Token {token}"),
-                "invalid_token": self.client.list_tags(
-                    auth_header="Token invalid.jwt.value"
-                ),
-                "foreign_scheme": self.client.list_tags(
-                    auth_header="Bearer not-a-conduit-token"
-                ),
-            },
+            self._list_tags_across_auth_variants(token),
             [],
             context="empty-with-orphans",
             expected_raw='{"tags":[]}',
@@ -738,16 +741,7 @@ class TagsApiRegressionTest(unittest.TestCase):
 
         expected = [top3, tie2_a, tie2_b, tie1_a, tie1_b]
         assert_tags_auth_invariance(
-            {
-                "absent": self.client.list_tags(),
-                "valid": self.client.list_tags(auth_header=f"Token {token}"),
-                "invalid_token": self.client.list_tags(
-                    auth_header="Token invalid.jwt.value"
-                ),
-                "foreign_scheme": self.client.list_tags(
-                    auth_header="Bearer not-a-conduit-token"
-                ),
-            },
+            self._list_tags_across_auth_variants(token),
             expected,
             context="ranked-dedup-auth-invariance",
         )
