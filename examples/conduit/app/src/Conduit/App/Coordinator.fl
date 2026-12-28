@@ -13,6 +13,7 @@
 /// - Comment deletion updates `ThreadStore` via `RemoveComment`.
 module Conduit.App.Coordinator exposing (
   PendingReload,
+  ColdCommitStatus(..),
   AppCommand(..),
   CoordinatorState,
   CoordinatorTransition,
@@ -20,14 +21,18 @@ module Conduit.App.Coordinator exposing (
   request_initial_snapshot,
   on_submit_msg,
   on_thread_event,
+  on_thread_retry_requested,
   on_scope_changed,
   on_delete_requested,
   on_delete_completed,
   submit_view,
   thread_view,
+  can_retry_cold_thread,
   instance_key_for,
   format_comment_error,
   format_comment_read_error,
+  format_cold_commit_read_error,
+  format_thread_read_error,
   format_comment_delete_error,
   comment_transport_config,
 )
@@ -44,6 +49,7 @@ import Conduit.Model exposing (Comment, CommentBody, NewCommentBody)
 import Conduit.Thread as Thread exposing (ThreadStore, ThreadView)
 import Conduit.ThreadContract exposing (
   ReadSettlement(..),
+  ReadState(..),
   ReadVersion,
   SnapshotState(..),
   ThreadEffect(..),
@@ -60,6 +66,7 @@ import Conduit.Transport exposing (
 import List
 import Void.Submit.Contract exposing (
   EditPolicy,
+  RecoveryAction(..),
   ReloadOutcome(..),
   SubmitEffect(..),
   SubmitModel,
@@ -82,6 +89,11 @@ type alias PendingReload = {
   target_read_version : ReadVersion
 }
 
+/// Tracks whether a write was confirmed on a `Cold` comment thread before a
+/// full server snapshot has been loaded for the active scope (`#246`, `VOID-06`).
+type ColdCommitStatus = NoColdCommit | ConfirmedOnColdThread
+  deriving Eq, Show
+
 /// Async transport commands emitted by pure coordinator transitions.
 type AppCommand = RunWrite WriteCommand | RunFetch FetchCommand | RunDelete DeleteCommand
   deriving Eq, Show
@@ -91,6 +103,7 @@ type alias CoordinatorState = {
   submit : SubmitModel ThreadScope CommentDraft CommentField CommentOperationError
   thread : ThreadStore
   pending_reloads : List PendingReload
+  cold_commit_status : ColdCommitStatus
   delete_error : Option CommentOperationError
 }
 
@@ -113,6 +126,7 @@ let init_coordinator scope_key edit_policy = {
   submit = Core.init scope_key edit_policy comment_binding
   thread = Thread.empty_store
   pending_reloads = []
+  cold_commit_status = NoColdCommit
   delete_error = None
 }
 
@@ -137,6 +151,15 @@ let record_pending_reload entry existing =
   let rest = List.filter (_.attempt != entry.attempt) existing
   List.concat [rest, [entry]]
 
+cold_commit_after_apply : ThreadScope -> ThreadStore -> CoordinatorState -> ColdCommitStatus
+let cold_commit_after_apply scope_key next_thread state =
+  if scope_key != state.submit.scope_key then
+    state.cold_commit_status
+  else
+    match Thread.snapshot_for scope_key next_thread with
+    | Cold -> ConfirmedOnColdThread
+    | Warm _ -> NoColdCommit
+
 apply_submit_effect :
   CoordinatorTransition -> SubmitEffect ThreadScope NewCommentBody Comment -> CoordinatorTransition
 let apply_submit_effect acc effect =
@@ -157,8 +180,14 @@ let apply_submit_effect acc effect =
           mutation = AppendComment info.output
         })
         acc.state.thread
+    let next_cold_commit = cold_commit_after_apply info.scope_key tr.store acc.state
     {
-      state = { ...acc.state; thread = tr.store; delete_error = None }
+      state = {
+        ...acc.state
+        thread = tr.store
+        cold_commit_status = next_cold_commit
+        delete_error = None
+      }
       commands = List.concat [acc.commands, fetch_commands_of tr.effects]
     }
   | ReloadScope info ->
@@ -169,10 +198,16 @@ let apply_submit_effect acc effect =
       attempt = info.attempt
       target_read_version = target_ver
     }
+    let next_cold_commit =
+      if info.scope_key == acc.state.submit.scope_key then
+        NoColdCommit
+      else
+        acc.state.cold_commit_status
     let next_state = {
       ...acc.state
       thread = tr.store
       pending_reloads = record_pending_reload pending acc.state.pending_reloads
+      cold_commit_status = next_cold_commit
     }
     { state = next_state; commands = List.concat [acc.commands, fetch_commands_of tr.effects] }
 
@@ -225,8 +260,12 @@ let resolve_pending_reloads thread_scope completed_ver outcome base =
 on_thread_event : ThreadEvent -> CoordinatorState -> CoordinatorTransition
 let on_thread_event event state =
   let tr = Thread.update event state.thread
+  let next_cold_commit =
+    match tr.settlement with
+    | FreshReadSucceeded info when info.thread_scope == state.submit.scope_key -> NoColdCommit
+    | _ -> state.cold_commit_status
   let base = {
-    state = { ...state; thread = tr.store }
+    state = { ...state; thread = tr.store; cold_commit_status = next_cold_commit }
     commands = fetch_commands_of tr.effects
   }
   match tr.settlement with
@@ -235,6 +274,33 @@ let on_thread_event event state =
     resolve_pending_reloads info.thread_scope info.read_version ReloadSucceeded base
   | FreshReadFailed info ->
     resolve_pending_reloads info.thread_scope info.read_version (ReloadFailed info.cause) base
+
+has_form_retry_reload : CoordinatorState -> Bool
+let has_form_retry_reload state =
+  List.any (== ActionRetryReload) (submit_view state).recovery_actions
+
+/// Whether the active scope is `Cold` + `ReadFailed` and does not already expose
+/// a form-level `ActionRetryReload` control (`#246`).
+can_retry_cold_thread : CoordinatorState -> Bool
+let can_retry_cold_thread state =
+  let tv = thread_view state
+  match tv.snapshot with
+  | Warm _ -> false
+  | Cold ->
+    match tv.read_state with
+    | ReadFailed _ -> not (has_form_retry_reload state) && List.is_empty state.pending_reloads
+    | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ -> false
+
+/// Requests a fresh server snapshot for the active `Cold` + `ReadFailed` comment
+/// thread via `Thread.request_fresh_snapshot`, preserving any form draft and
+/// emitting strictly one GET and zero writes (`#246`, `VOID-04`, `VOID-10`).
+on_thread_retry_requested : CoordinatorState -> CoordinatorTransition
+let on_thread_retry_requested state =
+  if not (can_retry_cold_thread state) then
+    ({ state; commands = [] })
+  else
+    let tr = Thread.request_fresh_snapshot state.submit.scope_key state.thread
+    { state = { ...state; thread = tr.store }; commands = fetch_commands_of tr.effects }
 
 /// Handles article navigation, logout, or session switch:
 /// evicts the old session's thread cache, resets `FormInstanceId`, drops old pending
@@ -256,6 +322,7 @@ let on_scope_changed next_scope state =
       submit = submit_tr.model
       thread = thread_after_evict
       pending_reloads = []
+      cold_commit_status = NoColdCommit
       delete_error = None
     }
     request_initial_snapshot reset_state
@@ -341,6 +408,19 @@ let format_comment_error err =
 /// Formats a comment-list load failure (`Cold` + `ReadFailed`) without implying any write occurred.
 format_comment_read_error : CommentOperationError -> String
 let format_comment_read_error err = "Could not load comments: " ++ format_comment_error err
+
+/// Formats a comment-list load failure after a confirmed post on a `Cold` thread
+/// without contradicting the confirmed save or implying write uncertainty (`#246`).
+format_cold_commit_read_error : CommentOperationError -> String
+let format_cold_commit_read_error err =
+  "Your comment was saved, but the comment list could not be loaded: " ++ format_comment_error err
+
+/// Formats the `Cold` + `ReadFailed` banner for the active `ColdCommitStatus` (`#246`).
+format_thread_read_error : ColdCommitStatus -> CommentOperationError -> String
+let format_thread_read_error status err =
+  match status with
+  | NoColdCommit -> format_comment_read_error err
+  | ConfirmedOnColdThread -> format_cold_commit_read_error err
 
 /// Formats a comment deletion failure, keeping outcome uncertainty explicit for
 /// `ServerError`, `TransportFailure`, and `UnexpectedStatus` while reusing
