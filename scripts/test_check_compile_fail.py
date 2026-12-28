@@ -34,6 +34,7 @@ class CompileFailRunnerTests(unittest.TestCase):
         path: str,
         message: str,
         related: list[dict[str, str]] | None = None,
+        diag_range: dict[str, int] | None = None,
     ) -> str:
         payload: dict[str, object] = {
             "type": "diagnostic",
@@ -43,6 +44,8 @@ class CompileFailRunnerTests(unittest.TestCase):
         }
         if related is not None:
             payload["related"] = related
+        if diag_range is not None:
+            payload["range"] = diag_range
         return json.dumps(payload)
 
     def test_accepts_exact_t003_and_t001_matches(self) -> None:
@@ -166,6 +169,77 @@ class CompileFailRunnerTests(unittest.TestCase):
             )
             self.assertTrue(any("no diagnostic matched" in e for e in wrong_arg))
 
+    def test_expected_span_text_pins_exact_diagnostic_location(self) -> None:
+        source_bytes = b"let f raw_body = Validate.ValidatedCommentText raw_body\n"
+        ctor_start = source_bytes.index(b"Validate.ValidatedCommentText")
+        ctor_end = ctor_start + len(b"Validate.ValidatedCommentText")
+        arg_start = source_bytes.rindex(b"raw_body")
+        arg_end = arg_start + len(b"raw_body")
+
+        case = runner.CompileFailCase(
+            name="private-ctor-span",
+            project_dir="tests/compile-fail/conduit-server-boundaries",
+            expected_path="tests/compile-fail/conduit-server-boundaries/src/Fixture.fl",
+            expected_code="FLICK-T001",
+            expected_message_substring="`Validate.ValidatedCommentText` is a type",
+            expected_span_text="Validate.ValidatedCommentText",
+        )
+
+        # Matches when the diagnostic range covers the constructor expression.
+        self.assertEqual(
+            runner.evaluate_diagnostics(
+                case,
+                1,
+                self._diag(
+                    "FLICK-T001",
+                    case.expected_path,
+                    "`Validate.ValidatedCommentText` is a type, not a constructor or a service",
+                    diag_range={"start": ctor_start, "end": ctor_end},
+                ),
+                source_bytes=source_bytes,
+            ),
+            [],
+        )
+
+        # Rejects when the diagnostic range points at a different span (e.g. the argument).
+        wrong_span = runner.evaluate_diagnostics(
+            case,
+            1,
+            self._diag(
+                "FLICK-T001",
+                case.expected_path,
+                "`Validate.ValidatedCommentText` is a type, not a constructor or a service",
+                diag_range={"start": arg_start, "end": arg_end},
+            ),
+            source_bytes=source_bytes,
+        )
+        self.assertTrue(any("no diagnostic matched" in e for e in wrong_span))
+
+        # Rejects when range or source bytes are missing.
+        missing_range = runner.evaluate_diagnostics(
+            case,
+            1,
+            self._diag(
+                "FLICK-T001",
+                case.expected_path,
+                "`Validate.ValidatedCommentText` is a type, not a constructor or a service",
+            ),
+            source_bytes=source_bytes,
+        )
+        self.assertTrue(any("no diagnostic matched" in e for e in missing_range))
+
+        missing_source = runner.evaluate_diagnostics(
+            case,
+            1,
+            self._diag(
+                "FLICK-T001",
+                case.expected_path,
+                "`Validate.ValidatedCommentText` is a type, not a constructor or a service",
+                diag_range={"start": ctor_start, "end": ctor_end},
+            ),
+        )
+        self.assertTrue(any("no diagnostic matched" in e for e in missing_source))
+
     def test_evaluate_positive_control(self) -> None:
         control = runner.PositiveControlCase(
             name="conduit-server-positive",
@@ -277,7 +351,7 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(controls_for_a09, ())
 
         selected_conduit = runner.select_cases(runner.CASES, ["conduit-server-"])
-        self.assertEqual(len(selected_conduit), 16)
+        self.assertEqual(len(selected_conduit), 18)
         controls_for_conduit = runner.select_positive_controls(
             runner.POSITIVE_CONTROLS, selected_conduit, ["conduit-server-"]
         )
@@ -304,8 +378,8 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "Duplicate compile-fail case names")
         t003_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T003"]
         t001_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T001"]
-        self.assertEqual(len(t003_cases), 34)
-        self.assertEqual(len(t001_cases), 14)
+        self.assertEqual(len(t003_cases), 35)
+        self.assertEqual(len(t001_cases), 15)
         for case in runner.CASES:
             self.assertTrue(
                 (repo_root / case.project_dir).is_dir(),

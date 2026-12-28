@@ -39,6 +39,7 @@ class CompileFailCase:
     expected_message_substring: str
     extra_message_substrings: tuple[str, ...] = ()
     expected_related_substrings: tuple[str, ...] = ()
+    expected_span_text: str | None = None
     target: str | None = None
     overlay_project_dir: str | None = None
 
@@ -276,7 +277,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `Option AuthToken`, found `Option String`",
     ),
-    # Conduit Server Go-target type-boundary checks (#166, #171, #179, #184, #197)
+    # Conduit Server Go-target type-boundary checks (#166, #171, #179, #184, #197, #248)
     CompileFailCase(
         name="conduit-server-people-insert-registration-fields",
         project_dir="tests/compile-fail/conduit-server-boundaries",
@@ -477,6 +478,31 @@ CASES: tuple[CompileFailCase, ...] = (
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
+    CompileFailCase(
+        name="conduit-server-comments-insert-raw-string",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerCommentsInsertRawString.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `ValidatedCommentText`, found `String`",
+        expected_related_substrings=(
+            "`Comments.insert` takes `ValidatedCommentText` as its 3rd argument",
+        ),
+        expected_span_text="raw_body",
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
+    CompileFailCase(
+        name="conduit-server-comments-insert-private-text-ctor",
+        project_dir="tests/compile-fail/conduit-server-boundaries",
+        expected_path="tests/compile-fail/conduit-server-boundaries/src/ConduitServerCommentsInsertPrivateTextCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring=(
+            "`Validate.ValidatedCommentText` is a type, not a constructor or a service"
+        ),
+        expected_span_text="Validate.ValidatedCommentText",
+        target="go",
+        overlay_project_dir="examples/conduit/server",
+    ),
 )
 
 POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (
@@ -517,9 +543,36 @@ def _matches_expected_path(
     return diag_path.replace("\\", "/") == expected_path
 
 
+def _matches_expected_span(
+    diag: dict[str, object],
+    expected_span_text: str | None,
+    source_bytes: bytes | None,
+) -> bool:
+    if expected_span_text is None:
+        return True
+    if source_bytes is None:
+        return False
+    raw_range = diag.get("range")
+    if not isinstance(raw_range, dict):
+        return False
+    start = raw_range.get("start")
+    end = raw_range.get("end")
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+    ):
+        return False
+    if start < 0 or end < start or end > len(source_bytes):
+        return False
+    return source_bytes[start:end].decode("utf-8", errors="replace") == expected_span_text
+
+
 def _matches_diagnostic_details(
     diag: dict[str, object],
     case: CompileFailCase,
+    source_bytes: bytes | None = None,
 ) -> bool:
     message = str(diag.get("message", ""))
     required_message_parts = (
@@ -527,6 +580,9 @@ def _matches_diagnostic_details(
         *case.extra_message_substrings,
     )
     if not all(part in message for part in required_message_parts):
+        return False
+
+    if not _matches_expected_span(diag, case.expected_span_text, source_bytes):
         return False
 
     if not case.expected_related_substrings:
@@ -552,6 +608,7 @@ def evaluate_diagnostics(
     combined_output: str,
     *,
     staged_path: Path | None = None,
+    source_bytes: bytes | None = None,
 ) -> list[str]:
     """Validate process exit code and JSONL diagnostics against a fixture contract."""
     errors: list[str] = []
@@ -589,14 +646,15 @@ def evaluate_diagnostics(
             case.expected_path,
             staged_path,
         )
-        and _matches_diagnostic_details(d, case)
+        and _matches_diagnostic_details(d, case, source_bytes=source_bytes)
     ]
     if not matching:
         errors.append(
             f"{case.name}: no diagnostic matched code={case.expected_code}, "
             f"path={case.expected_path}, message~={case.expected_message_substring!r}, "
             f"extra={case.extra_message_substrings!r}, "
-            f"related={case.expected_related_substrings!r}; "
+            f"related={case.expected_related_substrings!r}, "
+            f"span={case.expected_span_text!r}; "
             f"actual={diagnostics}"
         )
 
@@ -752,9 +810,11 @@ def check_case(
     if not project_path.is_dir():
         return [f"{case.name}: missing fixture directory {case.project_dir}"]
 
+    source_file = repo_root / case.expected_path
+    source_bytes = source_file.read_bytes() if source_file.is_file() else None
+
     if case.overlay_project_dir is not None:
-        source_file = repo_root / case.expected_path
-        if not source_file.is_file():
+        if source_bytes is None:
             return [f"{case.name}: missing fixture source file {case.expected_path}"]
 
         with contextlib.ExitStack() as stack:
@@ -778,14 +838,20 @@ def check_case(
             finally:
                 staged_file.unlink(missing_ok=True)
 
-        return evaluate_diagnostics(case, returncode, combined, staged_path=staged_file)
+        return evaluate_diagnostics(
+            case,
+            returncode,
+            combined,
+            staged_path=staged_file,
+            source_bytes=source_bytes,
+        )
 
     returncode, combined = _run_flick_check(
         repo_root,
         case.project_dir,
         target=case.target,
     )
-    return evaluate_diagnostics(case, returncode, combined)
+    return evaluate_diagnostics(case, returncode, combined, source_bytes=source_bytes)
 
 
 def select_cases(
