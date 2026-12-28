@@ -1363,7 +1363,7 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
     const deleteError = page.locator('[data-void-role="delete-error"]');
     await expect(deleteError).toBeVisible();
     await expect(deleteError).toContainText(
-      "Server error (503): could not confirm whether the comment was deleted.",
+      "Could not confirm whether the comment was deleted: Server error (503).",
     );
   });
 });
