@@ -480,8 +480,7 @@ class CommentChronologyAssertionSensitivityTest(unittest.TestCase):
                 id_ordered_res, self.expected_viewer, viewer_label="viewer"
             )
         msg = str(ctx.exception)
-        self.assertIn("[102, 103, 101]", msg)
-        self.assertIn("[101, 102, 103]", msg)
+        self.assertIn("expected ordered ids [102, 103, 101], got [101, 102, 103]", msg)
 
     def test_detects_reversed_tie_order(self) -> None:
         reversed_tie_res = self._response(
@@ -496,8 +495,7 @@ class CommentChronologyAssertionSensitivityTest(unittest.TestCase):
                 reversed_tie_res, self.expected_viewer, viewer_label="viewer"
             )
         msg = str(ctx.exception)
-        self.assertIn("[102, 103, 101]", msg)
-        self.assertIn("[103, 102, 101]", msg)
+        self.assertIn("expected ordered ids [102, 103, 101], got [103, 102, 101]", msg)
 
     def test_detects_dropped_viewer(self) -> None:
         dropped_viewer_res = self._response(
@@ -525,6 +523,16 @@ class CommentChronologyAssertionSensitivityTest(unittest.TestCase):
         self.assertIn("unexpected leaked ids=[104]", msg)
 
     def test_detects_mutated_timestamp_or_author_fields(self) -> None:
+        mutated_body = [item.to_wire() for item in self.expected_viewer]
+        mutated_body[0]["body"] = "wrong body"
+        with self.assertRaises(AssertionError) as ctx:
+            assert_comment_list_matches(
+                self._response(mutated_body),
+                self.expected_viewer,
+                viewer_label="viewer",
+            )
+        self.assertIn("body mismatch", str(ctx.exception))
+
         mutated_time = [item.to_wire() for item in self.expected_viewer]
         mutated_time[0]["createdAt"] = "2025-01-15T12:00:01.000Z"
         with self.assertRaises(AssertionError) as ctx:
@@ -535,6 +543,26 @@ class CommentChronologyAssertionSensitivityTest(unittest.TestCase):
             )
         self.assertIn("createdAt mismatch", str(ctx.exception))
 
+        mutated_updated = [item.to_wire() for item in self.expected_viewer]
+        mutated_updated[0]["updatedAt"] = "2025-01-15T12:00:00.000Z"
+        with self.assertRaises(AssertionError) as ctx:
+            assert_comment_list_matches(
+                self._response(mutated_updated),
+                self.expected_viewer,
+                viewer_label="viewer",
+            )
+        self.assertIn("updatedAt mismatch", str(ctx.exception))
+
+        mutated_username = [item.to_wire() for item in self.expected_viewer]
+        mutated_username[0]["author"]["username"] = "wrong_author"
+        with self.assertRaises(AssertionError) as ctx:
+            assert_comment_list_matches(
+                self._response(mutated_username),
+                self.expected_viewer,
+                viewer_label="viewer",
+            )
+        self.assertIn("author.username mismatch", str(ctx.exception))
+
         mutated_bio = [item.to_wire() for item in self.expected_viewer]
         mutated_bio[0]["author"]["bio"] = "wrong bio"
         with self.assertRaises(AssertionError) as ctx:
@@ -544,6 +572,16 @@ class CommentChronologyAssertionSensitivityTest(unittest.TestCase):
                 viewer_label="viewer",
             )
         self.assertIn("author.bio mismatch", str(ctx.exception))
+
+        mutated_image = [item.to_wire() for item in self.expected_viewer]
+        mutated_image[0]["author"]["image"] = "https://example.com/unit/wrong.png"
+        with self.assertRaises(AssertionError) as ctx:
+            assert_comment_list_matches(
+                self._response(mutated_image),
+                self.expected_viewer,
+                viewer_label="viewer",
+            )
+        self.assertIn("author.image mismatch", str(ctx.exception))
 
         mutated_guest_follow = [item.to_wire() for item in self.expected_guest]
         mutated_guest_follow[1]["author"]["following"] = True
