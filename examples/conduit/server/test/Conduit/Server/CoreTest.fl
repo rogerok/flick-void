@@ -489,7 +489,16 @@ type RouteOutcome = RouteOk ServerResponse | RouteFailed ServerResponse | RouteM
 
 type AccountLookupOutcome = LookupFound Account | LookupEmpty | LookupFailed DbError
 
-type ScriptedRow = RowAccount Account | RowId { id : BigInt } | RowComment Comments.Row
+type ScriptedRow =
+  | RowAccount Account
+  | RowId { id : BigInt }
+  | RowComment Comments.Row
+  | RowArticleDeleteTarget { id : BigInt; author_id : BigInt }
+  | RowCommentDeleteTarget {
+    article_id : BigInt
+    comment_id : Option BigInt
+    comment_author_id : Option BigInt
+  }
 
 session_test_account : Account
 let session_test_account = {
@@ -549,6 +558,8 @@ let scripted_db reads writes queue =
         | RowAccount row -> [test_db_row row]
         | RowId row -> [test_db_row row]
         | RowComment row -> [test_db_row row]
+        | RowArticleDeleteTarget row -> [test_db_row row]
+        | RowCommentDeleteTarget row -> [test_db_row row]
     run_execute = fun _q ->
       Ref.update writes (+ 1)
       0
@@ -807,6 +818,160 @@ suite "Conduit.Server security response headers (SEC05)" {
     with_signing_key "conduit-comment-preflight-secret" (fun key ->
       expect_comment_preflight key "Authorization, Content-Type"
       expect_comment_preflight key "CONTENT-TYPE, authorization"
+    )
+  }
+}
+
+expect_article_get_401_zero_reads :
+  SigningKey -> String -> String ->{IO, State, Async; Test.AssertionFailed} Unit
+let expect_article_get_401_zero_reads key slug auth_header =
+  let clock_sec = Ref.make 1700000000.0
+  let reads = Ref.make 0
+  let writes = Ref.make 0
+  let req =
+    make_server_request Http.Method.GET "http://127.0.0.1:8037/api/articles/\{slug}" [
+      ("host", "127.0.0.1:8037"),
+      ("authorization", auth_header),
+    ]
+  match
+    run_conduit_with_layers
+      (account_lookup_db reads writes (LookupFound author_account))
+      (fixed_clock clock_sec)
+      key
+      req
+  with
+  | RouteOk resp ->
+    expect_standard_invalid_token_401 resp
+    expect_baseline_security_headers resp
+    expect (Ref.get reads, Ref.get writes) |> to.equal (0, 0)
+  | _ -> Test.check (Test.is_true "expected 401 response for GET /api/articles/\{slug}" false)
+
+expect_empty_204_with_security_headers : ServerResponse ->{Async; Test.AssertionFailed} Unit
+let expect_empty_204_with_security_headers resp =
+  expect (Http.ServerResponse.status resp) |> to.equal 204
+  expect (response_text resp) |> to.equal ""
+  expect_baseline_security_headers resp
+
+suite "Conduit.Server article detail auth and delete 204 responses (#271)" {
+  test "GET /api/articles/:slug rejects invalid, expired, and revoked Authorization with 401 before 404" {
+    with_signing_key "conduit-article-get-401-secret" (fun key ->
+      let clock_sec = Ref.make 1700000000.0
+      let token = issue_test_token key (fixed_clock clock_sec) session_test_account
+      let invalid_headers = [
+        "Token invalid.jwt.value",
+        "Bearer not-a-conduit-token",
+        "Token ",
+      ]
+      List.each
+        (fun slug ->
+          List.each (expect_article_get_401_zero_reads key slug) invalid_headers
+        )
+        ["hello-world", "missing-slug"]
+
+      // Revoked account (valid signature, LookupEmpty) returns 401 before 404 with only 1 account read and 0 article reads/writes.
+      let rev_reads = Ref.make 0
+      let rev_writes = Ref.make 0
+      let rev_req =
+        make_server_request
+          Http.Method.GET
+          "http://127.0.0.1:8037/api/articles/missing-slug"
+          [("host", "127.0.0.1:8037"), ("authorization", "Token " ++ Redacted.reveal token)]
+      match
+        run_conduit_with_layers
+          (account_lookup_db rev_reads rev_writes LookupEmpty)
+          (fixed_clock clock_sec)
+          key
+          rev_req
+      with
+      | RouteOk resp ->
+        expect_standard_invalid_token_401 resp
+        expect_baseline_security_headers resp
+        expect_no_account_leak session_test_account token (response_text resp)
+        expect (Ref.get rev_reads, Ref.get rev_writes) |> to.equal (1, 0)
+      | _ -> Test.check (Test.is_true "expected 401 response for revoked token on GET /api/articles/:slug" false)
+
+      // Expired JWT at exact 30-day boundary (2592000s) returns 401 with zero DB reads.
+      Ref.set clock_sec (1700000000.0 + 2592000.0)
+      let expired_reads = Ref.make 0
+      let expired_writes = Ref.make 0
+      let expired_req =
+        make_server_request
+          Http.Method.GET
+          "http://127.0.0.1:8037/api/articles/missing-slug"
+          [("host", "127.0.0.1:8037"), ("authorization", "Token " ++ Redacted.reveal token)]
+      match
+        run_conduit_with_layers
+          (account_lookup_db expired_reads expired_writes (LookupFound session_test_account))
+          (fixed_clock clock_sec)
+          key
+          expired_req
+      with
+      | RouteOk resp ->
+        expect_standard_invalid_token_401 resp
+        expect_baseline_security_headers resp
+        expect_no_account_leak session_test_account token (response_text resp)
+        expect (Ref.get expired_reads, Ref.get expired_writes) |> to.equal (0, 0)
+      | _ -> Test.check (Test.is_true "expected 401 response for expired token on GET /api/articles/:slug" false)
+    )
+  }
+
+  test "DELETE /api/articles/:slug returns 204 with empty body and baseline security headers" {
+    with_signing_key "conduit-delete-article-204-secret" (fun key ->
+      let clock_layer = fixed_clock (Ref.make 1700000000.0)
+      let token = issue_test_token key clock_layer author_account
+      let reads = Ref.make 0
+      let writes = Ref.make 0
+      let rows =
+        Ref.make [
+          RowAccount author_account,
+          RowArticleDeleteTarget { id = 100n; author_id = author_account.id },
+        ]
+      let req =
+        make_server_request
+          Http.Method.DELETE
+          "http://127.0.0.1:8037/api/articles/hello-world"
+          [
+            ("host", "127.0.0.1:8037"),
+            ("origin", "http://localhost:3000"),
+            ("authorization", "Token " ++ Redacted.reveal token),
+          ]
+      match run_conduit_with_layers (scripted_db reads writes rows) clock_layer key req with
+      | RouteOk resp ->
+        expect_empty_204_with_security_headers resp
+        expect (Ref.get reads, Ref.get writes) |> to.equal (2, 1)
+      | _ -> Test.check (Test.is_true "expected 204 response for DELETE /api/articles/:slug" false)
+    )
+  }
+
+  test "DELETE /api/articles/:slug/comments/:id returns 204 with empty body and baseline security headers" {
+    with_signing_key "conduit-delete-comment-204-secret" (fun key ->
+      let clock_layer = fixed_clock (Ref.make 1700000000.0)
+      let token = issue_test_token key clock_layer author_account
+      let reads = Ref.make 0
+      let writes = Ref.make 0
+      let rows =
+        Ref.make [
+          RowAccount author_account,
+          RowCommentDeleteTarget {
+            article_id = 100n
+            comment_id = Some 200n
+            comment_author_id = Some author_account.id
+          },
+        ]
+      let req =
+        make_server_request
+          Http.Method.DELETE
+          "http://127.0.0.1:8037/api/articles/hello-world/comments/200"
+          [
+            ("host", "127.0.0.1:8037"),
+            ("origin", "http://localhost:3000"),
+            ("authorization", "Token " ++ Redacted.reveal token),
+          ]
+      match run_conduit_with_layers (scripted_db reads writes rows) clock_layer key req with
+      | RouteOk resp ->
+        expect_empty_204_with_security_headers resp
+        expect (Ref.get reads, Ref.get writes) |> to.equal (2, 1)
+      | _ -> Test.check (Test.is_true "expected 204 response for DELETE /api/articles/:slug/comments/:id" false)
     )
   }
 }
