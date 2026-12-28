@@ -1,0 +1,121 @@
+/// Companion unit tests for private `Conduit.Server.Main.settings` decoding
+/// under isolated synthetic `Host.Environment` layers (#259).
+module Conduit.Server.Main
+
+import Config
+import Host
+import Redacted
+import Test exposing (expect, to)
+import Void.Auth.Secret as Secret exposing (SecretError(..))
+
+synthetic_database : String
+let synthetic_database = "postgres://synthetic-user@localhost:5432/conduit_settings_test"
+
+synthetic_secret : String
+let synthetic_secret = "synthetic-conduit-settings-secret"
+
+default_static_dir : String
+let default_static_dir = "examples/conduit/app/dist"
+
+required_env : List (String, String)
+let required_env = [("DATABASE_URL", synthetic_database), ("JWT_SECRET", synthetic_secret)]
+
+env_layer : List (String, String) -> Layer none none {Host.Environment}
+let env_layer entries =
+  Layer.succeed Host.Environment {
+    env = fun key ->
+      match List.find (fun (k, _) -> k == key) entries with
+      | Some (_, value) -> Some value
+      | None -> None
+    vars = fun () -> entries
+  }
+
+eval_settings : List (String, String) -> Result String Settings
+let eval_settings entries = provide (env_layer entries) {
+  try Ok (settings ()) with
+  | Config.ConfigError message -> Err message
+}
+
+expect_loaded : List (String, String) -> Float -> String ->{; Test.AssertionFailed} Unit
+let expect_loaded entries expected_port expected_files =
+  match eval_settings entries with
+  | Err message ->
+    Test.check (Test.is_true "expected Ok settings, got ConfigError: \{message}" false)
+  | Ok config ->
+    expect config.port |> to.equal expected_port
+    expect config.files |> to.equal expected_files
+    expect config.database |> to.equal synthetic_database
+    expect (show config.secret) |> to.equal "<redacted>"
+    expect (Redacted.reveal config.secret) |> to.equal synthetic_secret
+
+expect_config_error : List (String, String) -> String ->{; Test.AssertionFailed} Unit
+let expect_config_error entries expected_key =
+  match eval_settings entries with
+  | Ok _ ->
+    Test.check
+      (Test.is_true "expected ConfigError mentioning \{expected_key}, got Ok settings" false)
+  | Err message ->
+    Test.check
+      (Test.is_true
+        "expected ConfigError mentioning \{expected_key}, got: \{message}"
+        (String.contains expected_key message))
+
+suite "Conduit.Server.Main settings" {
+  test "omitting both PORT and STATIC_DIR uses defaults 8000 and examples/conduit/app/dist" {
+    expect_loaded required_env 8000.0 default_static_dir
+  }
+
+  test "supplying both PORT and STATIC_DIR overrides both defaults" {
+    let entries = List.append required_env [("PORT", "8123"), ("STATIC_DIR", "other/static")]
+    expect_loaded entries 8123.0 "other/static"
+  }
+
+  test "overriding only PORT keeps the default STATIC_DIR" {
+    let entries = List.append required_env [("PORT", "9090")]
+    expect_loaded entries 9090.0 default_static_dir
+  }
+
+  test "overriding only STATIC_DIR keeps the default PORT" {
+    let entries = List.append required_env [("STATIC_DIR", "custom/dist")]
+    expect_loaded entries 8000.0 "custom/dist"
+  }
+
+  test.each [("1", 1.0), ("65535", 65535.0)] "accepts PORT boundary {0}" (raw, port) {
+    let entries = List.append required_env [("PORT", raw)]
+    expect_loaded entries port default_static_dir
+  }
+
+  // `Config.get` reads `ConfigProvider.from_env { preserveEmptyStrings = false }`,
+  // so empty optional env vars are treated as absent and fall back to defaults.
+  test "empty optional PORT and STATIC_DIR fall back to defaults" {
+    let entries = List.append required_env [("PORT", ""), ("STATIC_DIR", "")]
+    expect_loaded entries 8000.0 default_static_dir
+  }
+
+  test "fails with ConfigError when DATABASE_URL is missing or empty" {
+    expect_config_error [("JWT_SECRET", synthetic_secret)] "DATABASE_URL"
+    expect_config_error [("DATABASE_URL", ""), ("JWT_SECRET", synthetic_secret)] "DATABASE_URL"
+  }
+
+  test "fails with ConfigError when JWT_SECRET is missing or empty" {
+    expect_config_error [("DATABASE_URL", synthetic_database)] "JWT_SECRET"
+    expect_config_error [("DATABASE_URL", synthetic_database), ("JWT_SECRET", "")] "JWT_SECRET"
+  }
+
+  test "whitespace-only JWT_SECRET is rejected when deriving the signing key" {
+    let entries = [("DATABASE_URL", synthetic_database), ("JWT_SECRET", "   ")]
+    match eval_settings entries with
+    | Err message -> Test.check (Test.is_true "expected Ok settings, got ConfigError: \{message}" false)
+    | Ok config ->
+      expect (show config.secret) |> to.equal "<redacted>"
+      match Secret.from_redacted_string config.secret with
+      | Err EmptySecret -> ()
+      | Err other -> Test.check (Test.is_true "expected EmptySecret, got \{show other}" false)
+      | Ok _ -> Test.check (Test.is_true "expected EmptySecret for blank JWT_SECRET" false)
+  }
+
+  test.each ["not-a-port", "0", "-1", "65536", "8000.5"] "rejects invalid PORT={0}" (raw_port) {
+    let entries = List.append required_env [("PORT", raw_port)]
+    expect_config_error entries "PORT"
+  }
+}
