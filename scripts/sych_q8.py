@@ -41,6 +41,11 @@ QUOTA_ERROR_RE = re.compile(
     r"|invalid api key|unauthorized|\b(?:http|status)[ =:]+(?:401|403|429)\b)",
     re.IGNORECASE,
 )
+UNRESOLVED_QUOTA_RE = re.compile(
+    r"(quota_exhausted|rate_limited|insufficient_quota|too many requests"
+    r"|invalid api key|\b(?:http|status)[ =:]+(?:401|403|429)\b)",
+    re.IGNORECASE,
+)
 CANDIDATE_RULE_RE = re.compile(r"\bVOID-(?:0[8-9]|1[0-5])\b")
 
 
@@ -173,10 +178,12 @@ def extract_gaps(data: dict, coverage: str) -> list[str]:
     if any(p.get("gaps") or p.get("excluded") for p in packets if isinstance(p, dict)):
         gaps.add("truncated")
     outcome = result.get("execution_outcome")
-    questions = " ".join(str(q) for q in (result.get("unresolved_questions") or []))
-    if outcome in ("LIMIT_REACHED", "RETRIES_EXHAUSTED") and "timeout" in questions.lower():
-        gaps.add("timeout")
-    if outcome in ("LIMIT_REACHED", "RETRIES_EXHAUSTED") and "deadline" in questions.lower():
+    questions = " ".join(
+        str(q) for q in (result.get("unresolved_questions") or [])
+    ).lower()
+    if outcome in ("LIMIT_REACHED", "RETRIES_EXHAUSTED") and (
+        "timeout" in questions or "deadline" in questions
+    ):
         gaps.add("timeout")
     return sorted(gaps)
 
@@ -313,7 +320,7 @@ def detect_quota_error(stderr_text: str, data: dict | None) -> str | None:
             str(q)
             for q in (data.get("review_result", {}).get("unresolved_questions") or [])
         )
-        qmatch = QUOTA_ERROR_RE.search(qs)
+        qmatch = UNRESOLVED_QUOTA_RE.search(qs)
         if qmatch:
             return f"unresolved_questions matched {qmatch.group(1)}"
     return None
@@ -569,7 +576,9 @@ def cmd_run(
                 git(repo, "update-ref", "HEAD", head, env=env)
 
                 if (arm, head) in existing:
-                    if not _is_anomalous(existing[(arm, head)]["metrics"]):
+                    if _is_anomalous(existing[(arm, head)]["metrics"]):
+                        consecutive_anomalies += 1
+                    else:
                         consecutive_anomalies = 0
                     print(
                         f"[{idx}/{total}] SKIP {case['id']} {variant} {arm} ({head[:10]})"
@@ -651,8 +660,11 @@ def build_blind_bundle(
         case = cases_by_id[row["id"]]
         findings_clean = []
         raw_file = row.get("raw_file")
-        if raw_file and (raw_dir / raw_file).is_file():
-            raw = json.loads((raw_dir / raw_file).read_text(encoding="utf-8"))
+        expected_findings = row["metrics"].get("open_findings_count", 0)
+        if raw_file:
+            raw_path = raw_dir / raw_file
+            require(raw_path.is_file(), f"missing raw review file: {raw_file}")
+            raw = json.loads(raw_path.read_text(encoding="utf-8"))
             raw_findings = [
                 f
                 for f in (raw.get("review_result", {}).get("findings") or [])
@@ -688,6 +700,11 @@ def build_blind_bundle(
                         "suggested_action": redact(f.get("suggested_action")),
                     }
                 )
+        require(
+            len(findings_clean) == expected_findings,
+            f"findings count mismatch for {row['arm']}/{row['head']}: "
+            f"expected {expected_findings}, got {len(findings_clean)}",
+        )
         items.append(
             {
                 "blind_id": blind_id,

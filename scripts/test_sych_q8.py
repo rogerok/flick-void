@@ -109,6 +109,10 @@ class Q8HarnessTests(unittest.TestCase):
         info = q8.verify_catalog([good])
         self.assertEqual(info["canonical_id"], q8.EXPECTED_CANONICAL_ID)
 
+        for bad_catalog in ([], [good, good]):
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous model"):
+                q8.verify_catalog(bad_catalog)
+
         drifted = copy.deepcopy(good)
         drifted["canonical_id"] = "deepseek/deepseek-v4.1-flash-9999"
         with self.assertRaisesRegex(ValueError, "alias drift"):
@@ -290,6 +294,31 @@ class Q8HarnessTests(unittest.TestCase):
         self.assertIsNone(q8.detect_quota_error("run 429104 completed in 401ms", None))
         self.assertIsNotNone(q8.detect_quota_error("HTTP 429 Too Many Requests", None))
         self.assertIsNotNone(q8.detect_quota_error("provider quota_exhausted", None))
+        # Normal review prose mentioning "unauthorized" in unresolved_questions must not abort.
+        prose = {"review_result": {"unresolved_questions": ["Can an unauthorized caller reach delete?"]}}
+        self.assertIsNone(q8.detect_quota_error("", prose))
+        quota_q = {"review_result": {"unresolved_questions": ["Provider returned quota_exhausted"]}}
+        self.assertIsNotNone(q8.detect_quota_error("", quota_q))
+
+    def test_build_blind_bundle_rejects_missing_raw_file(self):
+        cases = {c["id"]: c for c in ev.load_cases()}
+        p1 = cases["P1"]
+        runs = [
+            {
+                "id": "P1",
+                "rule": "VOID-12",
+                "split": "development",
+                "variant": "fault",
+                "arm": "q3",
+                "head": "1" * 40,
+                "target": {"path": p1["path"], "start": 10, "end": 12},
+                "raw_file": "missing.json",
+                "metrics": {"coverage": "FULL", "gaps": [], "open_findings_count": 1},
+            }
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(ValueError, "missing raw review file"):
+                q8.build_blind_bundle(runs, Path(scratch), cases)
 
     def test_run_live_review_unlinks_stale_raw_on_failure_and_bad_json(self):
         with tempfile.TemporaryDirectory() as scratch:
