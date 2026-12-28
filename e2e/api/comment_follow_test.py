@@ -14,8 +14,9 @@ Verifies against live PostgreSQL + Go Conduit server:
 4. Repeated authors across multiple comments keep every comment row (no collapsing, no
    duplication) in creation-time / ID order, including authors with null `bio`/`image`
    and populated `bio`/`image`, and comments whose authors have zero follow rows at all.
-5. Scoped point lookup (`Comments.find` SQL semantics) isolates comments by `(article_id, id)`
-   so a comment belonging to another article is never returned under the wrong article.
+5. Post-insert point lookup (`POST /api/articles/:slug/comments` via `Comments.find_checked`)
+   and thread list (`GET /api/articles/:slug/comments` via `Comments.of_article`) agree on
+   exact wire fields and stay isolated across separate articles.
 
 Run against a live Conduit server backed by PostgreSQL:
   BASE_URL=http://127.0.0.1:8041 \
@@ -349,7 +350,17 @@ class CommentFollowPresenceTest(unittest.TestCase):
             viewer_label="self-after-follow",
         )
 
-        # Unfollow flips watcher back to following=False without dropping any comments.
+        # Confirm watcher sees following=True for author before unfollowing, then
+        # unfollow flips watcher back to following=False without dropping any comments.
+        assert_comment_list_matches(
+            self.client.list_comments(slug, token=watcher_tok),
+            [
+                self._as_viewer(c1, following=True),
+                self._as_viewer(c2, following=False),
+                self._as_viewer(c3, following=True),
+            ],
+            viewer_label="watcher-before-unfollow",
+        )
         self._unfollow(watcher_tok, author.username)
         assert_comment_list_matches(
             self.client.list_comments(slug, token=watcher_tok),
