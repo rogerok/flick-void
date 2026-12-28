@@ -10,8 +10,9 @@ Provides two bounded readiness gates with zero third-party dependencies:
   crashed child fails immediately and can never be masked by a stale listener.
 
 Diagnostics on failure are single-line stderr summaries naming only phase,
-sanitized target, elapsed time, and bounded failure reason (never environment
-variables, credentials, or raw logs).
+sanitized target, elapsed time, bounded failure reason, and optional safe
+context (`pid`/`name`, `timeout`, or controlled `last_error` token) — never
+environment variables, credentials, or raw logs.
 """
 
 from __future__ import annotations
@@ -113,7 +114,7 @@ def _validate_non_negative_float(value: float, label: str) -> float:
     return value
 
 
-def is_pid_alive(pid: int) -> bool:
+def is_pid_alive(pid: int, *, ps_timeout: float = 0.25) -> bool:
     """Return True iff `pid` exists and is not a zombie/dead process."""
     if pid <= 0:
         return False
@@ -147,6 +148,7 @@ def is_pid_alive(pid: int) -> bool:
         if exc.errno == errno.ESRCH:
             return False
 
+    bounded_ps_timeout = max(0.01, min(ps_timeout, 1.0))
     try:
         proc = subprocess.run(
             ["ps", "-o", "stat=", "-p", str(pid)],
@@ -154,7 +156,7 @@ def is_pid_alive(pid: int) -> bool:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=1.0,
+            timeout=bounded_ps_timeout,
             check=False,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
@@ -162,7 +164,7 @@ def is_pid_alive(pid: int) -> bool:
     if proc.returncode != 0:
         return False
     state = proc.stdout.strip()
-    if not state or "Z" in state or "X" in state:
+    if not state or any(ch in ZOMBIE_OR_DEAD_PROC_STATES for ch in state):
         return False
     return True
 
@@ -186,6 +188,7 @@ def _sleep_with_pid_check(
     sleep_fn: SleepFn,
 ) -> WatchedProcess | None:
     remaining_sleep = duration
+    fast_proc_checks = Path("/proc").is_dir() or pid_alive_fn is not is_pid_alive
     while remaining_sleep > 0:
         exited = _find_exited_process(watched, pid_alive_fn)
         if exited is not None:
@@ -193,7 +196,7 @@ def _sleep_with_pid_check(
         rem_phase = deadline - clock()
         if rem_phase <= 0:
             return None
-        slice_cap = PID_SLEEP_SLICE if watched else remaining_sleep
+        slice_cap = PID_SLEEP_SLICE if (watched and fast_proc_checks) else remaining_sleep
         step = min(remaining_sleep, slice_cap, rem_phase)
         if step <= 0:
             return None
@@ -426,7 +429,7 @@ def _check_container_status(
 
     if proc.returncode != 0:
         stderr_lower = (proc.stderr or "").lower()
-        if not stderr_lower.strip() or "no such" in stderr_lower:
+        if "no such object" in stderr_lower or "no such container" in stderr_lower:
             return "container_missing", None
         return "transient", "inspect_error"
     status = _clean_token(proc.stdout).lower()
@@ -557,7 +560,7 @@ def wait_pg_ready(
                             attempts=attempts,
                             reason="deadline_exceeded",
                             timeout=timeout,
-                            last_error=last_error,
+                            last_error=None,
                         )
                     post_state, post_detail = _check_container_status(
                         clean_container,
@@ -575,7 +578,7 @@ def wait_pg_ready(
                                 attempts=attempts,
                                 reason="deadline_exceeded",
                                 timeout=timeout,
-                                last_error=last_error,
+                                last_error=None,
                             )
                         return WaitResult(
                             ok=True,

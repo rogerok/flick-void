@@ -751,6 +751,47 @@ class WaitReadyPostgresTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(inspect_calls, 3)
 
+    def test_pg_empty_or_socket_no_such_stderr_is_transient_not_container_missing(self) -> None:
+        inspect_calls = 0
+
+        def fake_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            nonlocal inspect_calls
+            if cmd[:2] == ["docker", "inspect"]:
+                inspect_calls += 1
+                if inspect_calls == 1:
+                    return subprocess.CompletedProcess(cmd, -15, stdout="", stderr="")
+                if inspect_calls == 2:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout="",
+                        stderr="Cannot connect to the Docker daemon: no such file or directory",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="running\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+
+        now = [0.0]
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(dt: float) -> None:
+            now[0] += dt
+
+        result = self.wr.wait_pg_ready(
+            phase="conduit-api:postgres",
+            container="void-conduit-api-db",
+            timeout=5.0,
+            probe_timeout=1.0,
+            interval=0.1,
+            runner=fake_runner,
+            clock=fake_clock,
+            sleep_fn=fake_sleep,
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(inspect_calls, 4)
+
 
 class WaitReadyValidationTests(unittest.TestCase):
     @classmethod
