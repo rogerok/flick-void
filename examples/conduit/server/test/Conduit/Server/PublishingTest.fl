@@ -4,6 +4,7 @@ module Conduit.Server.PublishingTest
 
 import Codec
 import Conduit.ApiModel as ApiModel exposing (ArticleBody, ArticlesBody)
+import Conduit.Model as Model exposing (Comment)
 import Conduit.Problem as Problem exposing (Forbidden(..), NotFound(..), Problems, Unauthorized(..))
 import Conduit.Route as Route
 import Conduit.Server.App as ServerApp
@@ -643,6 +644,8 @@ type ScriptedResult =
   | ResPreviews (List Articles.PreviewRow)
   | ResCount BigInt
   | ResFind SyntheticFindRow
+  | ResId BigInt
+  | ResComments (List Comments.Row)
 
 type HttpOutcome = HttpOk ServerResponse | HttpFailed ServerResponse | HttpMissing
 
@@ -661,6 +664,8 @@ let scripted_db log queue =
         | ResPreviews rows -> List.map test_db_row rows
         | ResCount n -> [test_db_row { n }]
         | ResFind row -> [test_db_row row]
+        | ResId id -> [test_db_row { id }]
+        | ResComments rows -> List.map test_db_row rows
     run_execute = fun q ->
       Ref.set log.executes (Ref.get log.executes ++ [Sql.text q])
       0
@@ -692,6 +697,13 @@ make_get : String -> List (String, String) -> ServerRequest
 let make_get url headers =
   Http.ClientRequest.make Http.Method.GET url Http.ClientRequest.defaults
   |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+make_post_json : String -> List (String, String) -> String -> ServerRequest
+let make_post_json url headers json_body =
+  Http.ClientRequest.make Http.Method.POST url Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ClientRequest.body_text json_body (Some "application/json")
   |> Http.ServerRequest.from_client_request
 
 run_http :
@@ -1167,5 +1179,276 @@ suite "Conduit.Server checked comment persistence and write failure classificati
       }
     expect find_err |> to.equal (Err (DbCommandError db_err))
     expect (List.length (Ref.get find_fail_log.queries)) |> to.equal 1
+  }
+}
+
+expect_comment_read_sql : String ->{Async; Test.AssertionFailed} Unit
+let expect_comment_read_sql sql_text =
+  expect (String.contains "FROM \"comments\" AS \"c\"" sql_text) |> to.be_true
+  expect
+    (String.contains "JOIN \"users\" AS \"u\" ON (\"u\".\"id\" = \"c\".\"author_id\")" sql_text)
+  |> to.be_true
+  expect
+    (String.contains
+      "LEFT JOIN \"follows\" AS \"fol\" ON ((\"fol\".\"followed_id\" = \"u\".\"id\") AND (\"fol\".\"follower_id\" = "
+      sql_text)
+  |> to.be_true
+  expect (String.contains "\"fol\".\"follower_id\" AS \"follower_id\"" sql_text) |> to.be_true
+  expect (String.contains "\"c\".\"article_id\" =" sql_text) |> to.be_true
+  expect (String.contains "\"c\".\"id\" =" sql_text) |> to.be_true
+  expect (String.contains "ORDER BY \"c\".\"created_at\", \"c\".\"id\"" sql_text) |> to.be_true
+  expect (String.contains "GROUP BY" sql_text) |> to.equal false
+  expect (String.contains "COUNT(" sql_text) |> to.equal false
+  expect (String.contains "COUNT " sql_text) |> to.equal false
+
+make_comment_row_249 : BigInt -> String -> Account -> Option BigInt -> Comments.Row
+let make_comment_row_249 id body author follower_id = {
+  id
+  body
+  created_at = "2026-04-17T10:00:00Z"
+  updated_at = "2026-04-17T10:00:00Z"
+  author_id = author.id
+  username = author.username
+  bio = author.bio
+  image = author.image
+  follower_id
+}
+
+expect_comments_http_200 : List Comment -> HttpOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_comments_http_200 expected outcome =
+  let resp = expect_http_status 200 outcome
+  match Model.decode_comments_body_json (resp_body resp) with
+  | Ok body -> expect body.comments |> to.equal expected
+  | Err err -> Test.check (Test.is_true "expected valid CommentsBody, got \{show err}" false)
+
+expect_comment_http_201 : Comment -> HttpOutcome ->{Async; Test.AssertionFailed} Unit
+let expect_comment_http_201 expected outcome =
+  let resp = expect_http_status 201 outcome
+  match Model.decode_comment_body_json (resp_body resp) with
+  | Ok body -> expect body.comment |> to.equal expected
+  | Err err -> Test.check (Test.is_true "expected valid CommentBody, got \{show err}" false)
+
+suite "Conduit.Server comment follow presence without GROUP BY (#249)" {
+  test "of_article_query and find_query emit non-grouped LEFT JOIN SQL with follower_id and ordering" {
+    expect_comment_read_sql (Sql.template_text (Comments.of_article_query None 100n))
+    expect_comment_read_sql (Sql.template_text (Comments.of_article_query (Some 20n) 100n))
+    expect_comment_read_sql (Sql.template_text (Comments.find_query None 100n 301n))
+    expect_comment_read_sql (Sql.template_text (Comments.find_query (Some 20n) 100n 301n))
+  }
+
+  test "of_article, find, and find_checked each issue one non-grouped read with zero extra fetches" {
+    let row_followed = make_comment_row_249 301n "first" author_account (Some 20n)
+    let row_unfollowed = make_comment_row_249 302n "second" other_account None
+
+    let log_list = make_recorder ()
+    let rows =
+      provide (scripted_db log_list (Ref.make [ResComments [row_followed, row_unfollowed]])) {
+        Comments.of_article (Some 20n) 100n
+      }
+    expect rows |> to.equal [row_followed, row_unfollowed]
+    expect (List.length (Ref.get log_list.queries), List.length (Ref.get log_list.executes))
+      |> to.equal (1, 0)
+    match Ref.get log_list.queries with
+    | [sql_text] -> expect_comment_read_sql sql_text
+    | other -> Test.check (Test.is_true "expected 1 comment list query, got \{show other}" false)
+
+    let log_find = make_recorder ()
+    let found =
+      provide (scripted_db log_find (Ref.make [ResComments [row_followed]])) {
+        Comments.find (Some 20n) 100n 301n
+      }
+    expect found |> to.equal (Some row_followed)
+    expect (List.length (Ref.get log_find.queries), List.length (Ref.get log_find.executes))
+      |> to.equal (1, 0)
+    match Ref.get log_find.queries with
+    | [sql_text] -> expect_comment_read_sql sql_text
+    | other -> Test.check (Test.is_true "expected 1 comment find query, got \{show other}" false)
+
+    let log_checked = make_recorder ()
+    let found_checked =
+      provide (scripted_db log_checked (Ref.make [ResComments [row_unfollowed]])) {
+        try Ok (Comments.find_checked None 100n 302n) with
+        | DbFailure err -> Err err
+      }
+    expect found_checked |> to.equal (Ok (Some row_unfollowed))
+    expect (List.length (Ref.get log_checked.queries), List.length (Ref.get log_checked.executes))
+      |> to.equal (1, 0)
+    match Ref.get log_checked.queries with
+    | [sql_text] -> expect_comment_read_sql sql_text
+    | other -> Test.check (Test.is_true "expected 1 checked find query, got \{show other}" false)
+  }
+
+  test "GET /api/articles/:slug/comments preserves exact JSON and single comment query for guest and empty thread" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let anon = [("host", "127.0.0.1:8037")]
+
+      // Guest read: 2 SQL reads (article key + 1 comment query), all following = false.
+      let row_a1_guest = make_comment_row_249 1n "alice first" author_account None
+      let row_b_guest = make_comment_row_249 2n "bob reply" other_account None
+      let row_a2_guest = make_comment_row_249 3n "alice repeat" author_account None
+      let log_guest = make_recorder ()
+      let q_guest = Ref.make [ResId 100n, ResComments [row_a1_guest, row_b_guest, row_a2_guest]]
+      let out_guest = run_http (scripted_db log_guest q_guest) key (make_get url anon)
+      expect_comments_http_200
+        [
+          {
+            id = 1
+            body = "alice first"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = {
+              username = "alice"
+              bio = Some "Author bio"
+              image = Some "https://example.com/alice.png"
+              following = false
+            }
+          },
+          {
+            id = 2
+            body = "bob reply"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = { username = "bob"; bio = None; image = None; following = false }
+          },
+          {
+            id = 3
+            body = "alice repeat"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = {
+              username = "alice"
+              bio = Some "Author bio"
+              image = Some "https://example.com/alice.png"
+              following = false
+            }
+          },
+        ]
+        out_guest
+      expect (List.length (Ref.get log_guest.queries), List.length (Ref.get log_guest.executes))
+        |> to.equal (2, 0)
+
+      // Empty thread returns {"comments":[]} with 2 reads for guest.
+      let log_empty = make_recorder ()
+      let q_empty = Ref.make [ResId 100n, ResEmpty]
+      let out_empty = run_http (scripted_db log_empty q_empty) key (make_get url anon)
+      expect_comments_http_200 [] out_empty
+      expect (List.length (Ref.get log_empty.queries), List.length (Ref.get log_empty.executes))
+        |> to.equal (2, 0)
+    )
+  }
+
+  test "GET /api/articles/:slug/comments preserves exact JSON and single comment query for signed-in reader with repeated authors" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let bob_tok = issue_token key other_account
+      let bob_headers = [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal bob_tok),
+      ]
+
+      // Signed-in read (bob follows alice, not self): 3 reads (session + article key + 1 comment query).
+      let row_a1_bob = make_comment_row_249 1n "alice first" author_account (Some other_account.id)
+      let row_b_bob = make_comment_row_249 2n "bob reply" other_account None
+      let row_a2_bob = make_comment_row_249 3n "alice repeat" author_account (Some other_account.id)
+      let log_bob = make_recorder ()
+      let q_bob =
+        Ref.make [ResAccount other_account, ResId 100n, ResComments [row_a1_bob, row_b_bob, row_a2_bob]]
+      let out_bob = run_http (scripted_db log_bob q_bob) key (make_get url bob_headers)
+      expect_comments_http_200
+        [
+          {
+            id = 1
+            body = "alice first"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = {
+              username = "alice"
+              bio = Some "Author bio"
+              image = Some "https://example.com/alice.png"
+              following = true
+            }
+          },
+          {
+            id = 2
+            body = "bob reply"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = { username = "bob"; bio = None; image = None; following = false }
+          },
+          {
+            id = 3
+            body = "alice repeat"
+            createdAt = "2026-04-17T10:00:00Z"
+            updatedAt = "2026-04-17T10:00:00Z"
+            author = {
+              username = "alice"
+              bio = Some "Author bio"
+              image = Some "https://example.com/alice.png"
+              following = true
+            }
+          },
+        ]
+        out_bob
+      expect (List.length (Ref.get log_bob.queries), List.length (Ref.get log_bob.executes))
+        |> to.equal (3, 0)
+    )
+  }
+
+  test "POST /api/articles/:slug/comments returns exact JSON from non-grouped post-insert lookup with no extra queries" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let alice_tok = issue_token key author_account
+      let headers = [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal alice_tok),
+      ]
+      let payload = "{\"comment\":{\"body\":\"Hello without group by\"}}"
+
+      // Self-author without self-follow -> following = false.
+      let row_self0 = make_comment_row_249 401n "Hello without group by" author_account None
+      let log0 = make_recorder ()
+      let q0 = Ref.make [ResAccount author_account, ResId 100n, ResId 401n, ResComments [row_self0]]
+      let out0 = run_http (scripted_db log0 q0) key (make_post_json url headers payload)
+      expect_comment_http_201
+        {
+          id = 401
+          body = "Hello without group by"
+          createdAt = "2026-04-17T10:00:00Z"
+          updatedAt = "2026-04-17T10:00:00Z"
+          author = {
+            username = "alice"
+            bio = Some "Author bio"
+            image = Some "https://example.com/alice.png"
+            following = false
+          }
+        }
+        out0
+      expect (List.length (Ref.get log0.queries), List.length (Ref.get log0.executes))
+        |> to.equal (4, 0)
+
+      // Self-author with self-follow -> following = true.
+      let row_self1 =
+        make_comment_row_249 402n "Hello without group by" author_account (Some author_account.id)
+      let log1 = make_recorder ()
+      let q1 = Ref.make [ResAccount author_account, ResId 100n, ResId 402n, ResComments [row_self1]]
+      let out1 = run_http (scripted_db log1 q1) key (make_post_json url headers payload)
+      expect_comment_http_201
+        {
+          id = 402
+          body = "Hello without group by"
+          createdAt = "2026-04-17T10:00:00Z"
+          updatedAt = "2026-04-17T10:00:00Z"
+          author = {
+            username = "alice"
+            bio = Some "Author bio"
+            image = Some "https://example.com/alice.png"
+            following = true
+          }
+        }
+        out1
+      expect (List.length (Ref.get log1.queries), List.length (Ref.get log1.executes))
+        |> to.equal (4, 0)
+    )
   }
 }

@@ -4,6 +4,8 @@ module Conduit.Server.Comments exposing (
   DeleteTarget,
   delete_target_id,
   delete_target_author_id,
+  of_article_query,
+  find_query,
   of_article,
   find,
   find_checked,
@@ -35,7 +37,7 @@ type alias Row = {
   username : String
   bio : Option String
   image : Option String
-  following : BigInt
+  follower_id : Option BigInt
 }
 
 /// Narrow opaque nominal comment deletion target (`#183`, `VOID-03`).
@@ -50,13 +52,15 @@ let delete_target_id (CommentDeleteTarget target) = target.id
 delete_target_author_id : DeleteTarget -> BigInt
 let delete_target_author_id (CommentDeleteTarget target) = target.author_id
 
+/// Reads comment rows with typed reader-to-author follow presence (`#249`).
+/// Relies on `follows` primary key `(follower_id, followed_id)` so the `LEFT JOIN`
+/// yields at most one matching row per comment without `GROUP BY` or `COUNT`.
 rows : Option BigInt -> Option BigInt -> Option BigInt -> Sql.Template Pg {} Row
 let rows reader article id = sql {
   from c in Comments
   join u in Users on u.id == c.author_id
   left_join fol in Follows on fol.followed_id == u.id && fol.follower_id == $reader
   where (is_null $article || c.article_id == $article) && (is_null $id || c.id == $id)
-  group_by c.id, c.body, c.created_at, c.updated_at, c.author_id, u.username, u.bio, u.image
   order_by c.created_at, c.id
   select {
     id = c.id;
@@ -67,18 +71,24 @@ let rows reader article id = sql {
     username = u.username;
     bio = u.bio;
     image = u.image;
-    following = count fol.follower_id;
+    follower_id = fol.follower_id;
   }
 }
 
+of_article_query : Option BigInt -> BigInt -> Sql.Template Pg {} Row
+let of_article_query reader article = rows reader (Some article) None
+
+find_query : Option BigInt -> BigInt -> BigInt -> Sql.Template Pg {} Row
+let find_query reader article id = rows reader (Some article) (Some id)
+
 of_article : Option BigInt -> BigInt ->{Async, Database} List Row
-let of_article reader article = Db.rows (rows reader (Some article) None)
+let of_article reader article = Db.rows (of_article_query reader article)
 
 find : Option BigInt -> BigInt -> BigInt ->{Async, Database} Option Row
-let find reader article id = Db.first (rows reader (Some article) (Some id))
+let find reader article id = Db.first (find_query reader article id)
 
 find_checked : Option BigInt -> BigInt -> BigInt ->{Async, Database; DbFailure} Option Row
-let find_checked reader article id = Db.first_checked (rows reader (Some article) (Some id))
+let find_checked reader article id = Db.first_checked (find_query reader article id)
 
 type alias ScopedTargetRow = {
   article_id : BigInt
