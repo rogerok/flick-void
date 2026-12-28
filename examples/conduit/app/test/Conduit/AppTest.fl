@@ -52,6 +52,7 @@ import Conduit.Comment exposing (
 )
 import Conduit.Model exposing (Comment, CommentBody)
 import Conduit.Route as Paths
+import Conduit.Thread as Thread
 import Conduit.ThreadContract exposing (
   ReadState(..),
   SnapshotState(..),
@@ -77,6 +78,7 @@ import Void.Submit.Contract exposing (
   field_error,
 )
 import Void.Submit.Identity exposing (
+  AttemptRef,
   SessionId(..),
   initial_command_generation,
   initial_draft_revision,
@@ -148,6 +150,13 @@ let render_comment_form_html state = provide Atom.layer {
 
 noop_retry : Unit ->{Async, Atom.Write} Unit
 let noop_retry () = ()
+
+active_attempt : Conduit.App.Coordinator.CoordinatorState -> AttemptRef
+let active_attempt state = {
+  form_instance = state.submit.form_instance
+  generation = state.submit.generation
+  revision = state.submit.draft_revision
+}
 
 render_cold_thread_html : Conduit.App.Coordinator.CoordinatorState ->{Async} String
 let render_cold_thread_html state = provide Atom.layer {
@@ -779,11 +788,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           (DraftChanged { changed = SpecificFields [Body]; draft = { body = saved.body } })
           tr_init.state
       let tr_send = on_submit_msg SubmitRequested tr_edit.state
-      let attempt1 = {
-        form_instance = initial_form_instance
-        generation = next_command_generation initial_command_generation
-        revision = next_draft_revision initial_draft_revision
-      }
+      let attempt1 = active_attempt tr_send.state
       let tr_201 =
         on_submit_msg
           (WriteCompleted { attempt = attempt1; outcome = Accepted { comment = saved } })
@@ -906,11 +911,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
             (DraftChanged { changed = SpecificFields [Body]; draft = { body = saved_b.body } })
             tr_to_b.state
         let tr_b_send = on_submit_msg SubmitRequested tr_b_edit.state
-        let attempt_b = {
-          form_instance = tr_b_send.state.submit.form_instance
-          generation = tr_b_send.state.submit.generation
-          revision = tr_b_send.state.submit.draft_revision
-        }
+        let attempt_b = active_attempt tr_b_send.state
         let tr_b_201 =
           on_submit_msg
             (WriteCompleted { attempt = attempt_b; outcome = Accepted { comment = saved_b } })
@@ -928,6 +929,8 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           on_thread_event
             (SnapshotLoaded { thread_scope = scope_a; read_version = v2; comments = [saved_a] })
             tr_b_fail.state
+        expect (Thread.snapshot_for scope_a tr_late_a.state.thread) |> to.equal (Warm [saved_a])
+        expect tr_late_a.commands |> to.equal []
         expect tr_late_a.state.cold_commit_status |> to.equal ConfirmedOnColdThread
         expect (thread_view tr_late_a.state).snapshot |> to.equal Cold
 
@@ -941,6 +944,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           on_thread_event
             (SnapshotLoaded { thread_scope = scope_a; read_version = v2; comments = [saved_a] })
             tr_relogin.state
+        expect tr_late_pre_logout.commands |> to.equal []
         expect (thread_view tr_late_pre_logout.state).snapshot |> to.equal Cold
         expect tr_late_pre_logout.state.cold_commit_status |> to.equal NoColdCommit
       )
@@ -952,18 +956,24 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       let err_503 = ServerError { status = 503; detail = "down" }
       let t07_state =
         submit_and_fail_refresh ts "Uncertain cold" (UncertainOutcome (TransportFailure "drop")) err_503
+      expect (thread_view t07_state).snapshot |> to.equal Cold
+      expect (thread_view t07_state).read_state |> to.equal (ReadFailed err_503)
       expect (submit_view t07_state).recovery_actions |> to.equal [ActionRetryReload]
       expect (can_retry_cold_thread t07_state) |> to.equal false
       expect (on_thread_retry_requested t07_state).commands |> to.equal []
       let html_t07 = render_cold_thread_html t07_state
+      expect (String.contains "data-void-role=\"read-error\"" html_t07) |> to.be_true
       expect (String.contains "Retry loading comments" html_t07) |> to.equal false
       expect (String.contains "data-void-action=\"retry-thread-load\"" html_t07) |> to.equal false
 
       let t08_state = submit_and_fail_refresh ts "No body cold" CommittedWithoutPayload err_503
+      expect (thread_view t08_state).snapshot |> to.equal Cold
+      expect (thread_view t08_state).read_state |> to.equal (ReadFailed err_503)
       expect (submit_view t08_state).recovery_actions |> to.equal [ActionRetryReload]
       expect (can_retry_cold_thread t08_state) |> to.equal false
       expect (on_thread_retry_requested t08_state).commands |> to.equal []
       let html_t08 = render_cold_thread_html t08_state
+      expect (String.contains "data-void-role=\"read-error\"" html_t08) |> to.be_true
       expect (String.contains "Retry loading comments" html_t08) |> to.equal false
 
       // Warm-list path stays unchanged: Accepted appends locally and never enters ConfirmedOnColdThread.
@@ -983,11 +993,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           (DraftChanged { changed = SpecificFields [Body]; draft = { body = fresh.body } })
           tr_warm.state
       let tr_send = on_submit_msg SubmitRequested tr_edit.state
-      let attempt1 = {
-        form_instance = initial_form_instance
-        generation = next_command_generation initial_command_generation
-        revision = next_draft_revision initial_draft_revision
-      }
+      let attempt1 = active_attempt tr_send.state
       let tr_ok =
         on_submit_msg
           (WriteCompleted { attempt = attempt1; outcome = Accepted { comment = fresh } })
@@ -1030,11 +1036,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           (DraftChanged { changed = SpecificFields [Body]; draft = { body = "Second comment" } })
           tr_fail_v2.state
       let tr_send = on_submit_msg SubmitRequested tr_edit.state
-      let attempt2 = {
-        form_instance = tr_send.state.submit.form_instance
-        generation = tr_send.state.submit.generation
-        revision = tr_send.state.submit.draft_revision
-      }
+      let attempt2 = active_attempt tr_send.state
       let tr_unc =
         on_submit_msg
           (WriteCompleted {
@@ -1042,6 +1044,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
             outcome = UncertainOutcome (TransportFailure "drop")
           })
           tr_send.state
+      expect tr_unc.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v3 }]
       expect tr_unc.state.cold_commit_status |> to.equal NoColdCommit
       expect (can_retry_cold_thread tr_unc.state) |> to.equal false
     )
