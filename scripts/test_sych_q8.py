@@ -2,10 +2,13 @@
 
 import copy
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import sych_eval as ev
 import sych_q8 as q8
@@ -116,17 +119,24 @@ class Q8HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release drift"):
             q8.verify_catalog([old_date])
 
-        repriced = copy.deepcopy(good)
-        repriced["cost"]["text"]["output"]["price"] = 0.9
-        with self.assertRaisesRegex(ValueError, "price drift"):
-            q8.verify_catalog([repriced])
+        for field_path in (
+            ("input", "price"),
+            ("input", "cache", "read"),
+            ("output", "price"),
+        ):
+            repriced = copy.deepcopy(good)
+            node = repriced["cost"]["text"]
+            for key in field_path[:-1]:
+                node = node[key]
+            node[field_path[-1]] = 0.99
+            with self.assertRaisesRegex(ValueError, "price drift"):
+                q8.verify_catalog([repriced])
 
     def test_interleave_schedule_rotates_arms_deterministically(self):
         cases = [{"id": "N1"}, {"id": "R1"}]
         sched = q8.interleave_schedule(cases, ("baseline", "q3", "q3-q4"))
-        self.assertEqual(len(sched), 12)
         self.assertEqual(
-            [(c["id"], v, a) for c, v, a in sched[:6]],
+            [(c["id"], v, a) for c, v, a in sched],
             [
                 ("N1", "fault", "baseline"),
                 ("N1", "fault", "q3"),
@@ -134,6 +144,12 @@ class Q8HarnessTests(unittest.TestCase):
                 ("N1", "control", "q3"),
                 ("N1", "control", "q3-q4"),
                 ("N1", "control", "baseline"),
+                ("R1", "fault", "q3-q4"),
+                ("R1", "fault", "baseline"),
+                ("R1", "fault", "q3"),
+                ("R1", "control", "baseline"),
+                ("R1", "control", "q3"),
+                ("R1", "control", "q3-q4"),
             ],
         )
         self.assertEqual(sched, q8.interleave_schedule(cases, ("baseline", "q3", "q3-q4")))
@@ -144,10 +160,10 @@ class Q8HarnessTests(unittest.TestCase):
             "start": 11,
             "end": 12,
         }
-        when = datetime(2026, 12, 27, 16, 0, tzinfo=UTC)  # Sunday off-peak (1x)
+        off_peak = datetime(2026, 12, 27, 16, 0, tzinfo=UTC)  # Sunday off-peak (1x)
         data = _sample_review_json(ev.SOURCE_REF, "b" * 40, ev.CONFIG, "c" * 40)
         metrics = q8.checked_live_review(
-            data, ev.SOURCE_REF, "b" * 40, target, ev.CONFIG, "c" * 40, when
+            data, ev.SOURCE_REF, "b" * 40, target, ev.CONFIG, "c" * 40, off_peak
         )
         self.assertEqual(metrics["coverage"], "FULL")
         self.assertEqual(metrics["gaps"], [])
@@ -155,12 +171,19 @@ class Q8HarnessTests(unittest.TestCase):
         # 50k * $0.15/1M = 7500 + 10k * $0.60/1M = 6000 => 13500 micro-USD
         self.assertEqual(metrics["usage"]["modeled_micro_usd"], 13_500)
 
+        peak = datetime(2026, 12, 28, 7, 0, tzinfo=UTC)  # Monday 06:00-10:00 UTC (2x)
+        peak_metrics = q8.checked_live_review(
+            data, ev.SOURCE_REF, "b" * 40, target, ev.CONFIG, "c" * 40, peak
+        )
+        self.assertEqual(peak_metrics["usage"]["rate_factor"], 2)
+        self.assertEqual(peak_metrics["usage"]["modeled_micro_usd"], 27_000)
+
         fallback = _sample_review_json(
             ev.SOURCE_REF, "b" * 40, ev.CONFIG, "c" * 40, adapter="other:glm-5.3"
         )
         with self.assertRaisesRegex(ValueError, "unexpected model adapter"):
             q8.checked_live_review(
-                fallback, ev.SOURCE_REF, "b" * 40, target, ev.CONFIG, "c" * 40, when
+                fallback, ev.SOURCE_REF, "b" * 40, target, ev.CONFIG, "c" * 40, off_peak
             )
 
     def test_blind_bundle_strips_arm_policy_and_rule_id_and_scores_cleanly(self):
@@ -238,7 +261,9 @@ class Q8HarnessTests(unittest.TestCase):
             self.assertNotIn("q3-q4", blob)
             self.assertNotIn("VOID-12", blob)
             self.assertIn("Input of 1024 bytes triggers [RULE]", blob)
-            self.assertNotIn("policy_ref", blob)
+            self.assertNotIn("p" * 40, blob)
+            self.assertNotIn("sha256:pol", blob)
+            self.assertNotIn("sha256:rules", blob)
             self.assertNotIn("obligations", blob)
 
             labels = {}
@@ -265,6 +290,58 @@ class Q8HarnessTests(unittest.TestCase):
         self.assertIsNone(q8.detect_quota_error("run 429104 completed in 401ms", None))
         self.assertIsNotNone(q8.detect_quota_error("HTTP 429 Too Many Requests", None))
         self.assertIsNotNone(q8.detect_quota_error("provider quota_exhausted", None))
+
+    def test_run_live_review_unlinks_stale_raw_on_failure_and_bad_json(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            (work / "repo").mkdir()
+            raw_out = work / "raw" / "stale.json"
+            raw_out.parent.mkdir()
+            target = {"path": "a.fl", "start": 1, "end": 1}
+
+            # 1) Non-zero exit unlinks stale raw_out and reports wrote_raw=False
+            raw_out.write_text('{"stale": true}', encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"SYCH_OPENCODE_GO_KEY": "dummy"}),
+                patch.object(
+                    q8.subprocess,
+                    "run",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, b"", b""),
+                        subprocess.CompletedProcess([], 1, b"", b"boom"),
+                    ],
+                ),
+            ):
+                metrics, quota_hit, wrote_raw = q8.run_live_review(
+                    "sych", work, {}, "a" * 40, "b" * 40, target, "c" * 64, "d" * 40, raw_out
+                )
+            self.assertFalse(wrote_raw)
+            self.assertIsNone(quota_hit)
+            self.assertFalse(raw_out.exists())
+            self.assertEqual(metrics["execution_outcome"], "EXIT_1")
+            self.assertEqual(metrics["gaps"], ["failed"])
+
+            # 2) Exit 0 with invalid JSON records INVALID_JSON failure and leaves no raw file
+            raw_out.write_text('{"stale": true}', encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"SYCH_OPENCODE_GO_KEY": "dummy"}),
+                patch.object(
+                    q8.subprocess,
+                    "run",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 0, b"", b""),
+                        subprocess.CompletedProcess([], 0, b"not-json", b""),
+                    ],
+                ),
+            ):
+                metrics, quota_hit, wrote_raw = q8.run_live_review(
+                    "sych", work, {}, "a" * 40, "b" * 40, target, "c" * 64, "d" * 40, raw_out
+                )
+            self.assertFalse(wrote_raw)
+            self.assertIsNone(quota_hit)
+            self.assertFalse(raw_out.exists())
+            self.assertEqual(metrics["execution_outcome"], "INVALID_JSON")
+            self.assertEqual(metrics["gaps"], ["failed"])
 
 
 if __name__ == "__main__":

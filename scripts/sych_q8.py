@@ -319,6 +319,43 @@ def detect_quota_error(stderr_text: str, data: dict | None) -> str | None:
     return None
 
 
+def _failed_metrics(
+    outcome: str, gap: str, when_utc: datetime, started: float
+) -> dict:
+    return {
+        "execution_outcome": outcome,
+        "coverage": "NONE",
+        "gaps": [gap],
+        "usage": {
+            "model_attempts": 0,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "unknown_usage_attempts": 1,
+            "unknown_cost_attempts": 1,
+            "reference_estimate_micro_usd": 0,
+            "rate_factor": budget.multiplier(budget.DEEPSEEK, when_utc),
+            "modeled_micro_usd": 0,
+        },
+        "open_findings_count": 0,
+        "applicable_obligations": [],
+        "unknown_obligations": [],
+        "violated_obligations": [],
+        "satisfied_obligations": [],
+        "latency_ms": round(1000 * (time.monotonic() - started)),
+    }
+
+
+def _is_anomalous(metrics: dict) -> bool:
+    u = metrics["usage"]
+    return (
+        metrics["coverage"] == "NONE"
+        or u["unknown_cost_attempts"] > 0
+        or u["unknown_usage_attempts"] > 0
+    )
+
+
 def run_live_review(
     sych: str,
     work: Path,
@@ -330,10 +367,11 @@ def run_live_review(
     policy_ref: str,
     raw_out: Path,
     timeout: int = LIVE_REVIEW_TIMEOUT_SECONDS,
-) -> tuple[dict, str | None]:
+) -> tuple[dict, str | None, bool]:
     """Execute one isolated live Sych review and persist raw JSON outside Git."""
     started = time.monotonic()
     when_utc = datetime.now(UTC)
+    raw_out.unlink(missing_ok=True)
     db_url = f"sqlite://{work}/sych.db"
     run_env = {
         **env,
@@ -381,72 +419,35 @@ def run_live_review(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return (
-            {
-                "execution_outcome": "TIMEOUT",
-                "coverage": "NONE",
-                "gaps": ["timeout"],
-                "usage": {
-                    "model_attempts": 0,
-                    "input_tokens": 0,
-                    "cached_input_tokens": 0,
-                    "output_tokens": 0,
-                    "reasoning_tokens": 0,
-                    "unknown_usage_attempts": 1,
-                    "unknown_cost_attempts": 1,
-                    "reference_estimate_micro_usd": 0,
-                    "rate_factor": budget.multiplier(budget.DEEPSEEK, when_utc),
-                    "modeled_micro_usd": 0,
-                },
-                "open_findings_count": 0,
-                "applicable_obligations": [],
-                "unknown_obligations": [],
-                "violated_obligations": [],
-                "satisfied_obligations": [],
-                "latency_ms": round(1000 * (time.monotonic() - started)),
-            },
-            None,
-        )
+        return _failed_metrics("TIMEOUT", "timeout", when_utc, started), None, False
 
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
         quota_hit = detect_quota_error(stderr_text, None)
         return (
-            {
-                "execution_outcome": f"EXIT_{proc.returncode}",
-                "coverage": "NONE",
-                "gaps": ["failed"],
-                "usage": {
-                    "model_attempts": 0,
-                    "input_tokens": 0,
-                    "cached_input_tokens": 0,
-                    "output_tokens": 0,
-                    "reasoning_tokens": 0,
-                    "unknown_usage_attempts": 1,
-                    "unknown_cost_attempts": 1,
-                    "reference_estimate_micro_usd": 0,
-                    "rate_factor": budget.multiplier(budget.DEEPSEEK, when_utc),
-                    "modeled_micro_usd": 0,
-                },
-                "open_findings_count": 0,
-                "applicable_obligations": [],
-                "unknown_obligations": [],
-                "violated_obligations": [],
-                "satisfied_obligations": [],
-                "latency_ms": round(1000 * (time.monotonic() - started)),
-            },
+            _failed_metrics(f"EXIT_{proc.returncode}", "failed", when_utc, started),
             quota_hit,
+            False,
         )
 
-    raw_out.parent.mkdir(parents=True, exist_ok=True)
-    raw_out.write_bytes(proc.stdout)
-    data = json.loads(proc.stdout.decode("utf-8"))
+    try:
+        data = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        quota_hit = detect_quota_error(stderr_text, None)
+        return (
+            _failed_metrics("INVALID_JSON", "failed", when_utc, started),
+            quota_hit,
+            False,
+        )
+
     quota_hit = detect_quota_error(stderr_text, data)
     checked = checked_live_review(
         data, base, head, target, config, policy_ref, when_utc
     )
     checked["latency_ms"] = round(1000 * (time.monotonic() - started))
-    return checked, quota_hit
+    raw_out.parent.mkdir(parents=True, exist_ok=True)
+    raw_out.write_bytes(proc.stdout)
+    return checked, quota_hit, True
 
 
 def load_existing_runs(runs_path: Path) -> dict[tuple[str, str], dict]:
@@ -568,6 +569,8 @@ def cmd_run(
                 git(repo, "update-ref", "HEAD", head, env=env)
 
                 if (arm, head) in existing:
+                    if not _is_anomalous(existing[(arm, head)]["metrics"]):
+                        consecutive_anomalies = 0
                     print(
                         f"[{idx}/{total}] SKIP {case['id']} {variant} {arm} ({head[:10]})"
                     )
@@ -587,7 +590,7 @@ def cmd_run(
                     f"[{idx}/{total}] RUN  {case['id']} {variant:7s} {arm:8s} ({head[:10]}) ...",
                     flush=True,
                 )
-                metrics, quota_hit = run_live_review(
+                metrics, quota_hit, wrote_raw = run_live_review(
                     sych, work, env, base, head, target, config, policy_ref, raw_path
                 )
                 row = {
@@ -601,7 +604,7 @@ def cmd_run(
                     "policy_tree": policy_tree,
                     "head": head,
                     "target": target,
-                    "raw_file": raw_name if raw_path.is_file() else None,
+                    "raw_file": raw_name if wrote_raw else None,
                     "metrics": metrics,
                 }
                 with runs_path.open("a", encoding="utf-8") as fh:
@@ -622,11 +625,7 @@ def cmd_run(
                 if quota_hit:
                     print(f"ABORT: quota/auth signal detected: {quota_hit}")
                     return 3
-                if (
-                    metrics["coverage"] == "NONE"
-                    or u["unknown_cost_attempts"] > 0
-                    or u["unknown_usage_attempts"] > 0
-                ):
+                if _is_anomalous(metrics):
                     consecutive_anomalies += 1
                     if consecutive_anomalies > MAX_CONSECUTIVE_ANOMALIES:
                         print("ABORT: too many consecutive failures or unknown-usage runs")
