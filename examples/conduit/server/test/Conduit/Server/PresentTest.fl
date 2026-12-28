@@ -1,0 +1,373 @@
+/// Independent public-profile projection tests for `Conduit.Server.Present` (`#240`).
+/// Verifies standalone profile, article, preview, and comment author projections
+/// against independent expected `Profile` fields and wire JSON keys rather than
+/// comparing projections only against each other.
+module Conduit.Server.PresentTest
+
+import Codec
+import Conduit.Model as Model exposing (Profile)
+import Conduit.Server.Articles as Articles exposing (CountOverflow(..))
+import Conduit.Server.Comments as Comments
+import Conduit.Server.People exposing (Account)
+import Conduit.Server.Present as Present
+import Effect
+import Json
+import Test exposing (expect, to)
+
+type alias ProfileCase = {
+  username : String
+  bio : Option String
+  image : Option String
+  following : Bool
+  following_count : BigInt
+}
+
+make_account : ProfileCase -> Account
+let make_account c = {
+  id = 7n
+  email = "author@example.test"
+  username = c.username
+  password_hash = "redacted-hash"
+  bio = c.bio
+  image = c.image
+}
+
+make_narrow_source :
+  ProfileCase -> { username : String; bio : Option String; image : Option String }
+let make_narrow_source c = {
+  username = c.username
+  bio = c.bio
+  image = c.image
+}
+
+make_preview_row : ProfileCase -> Articles.PreviewRow
+let make_preview_row c = {
+  id = 11n
+  slug = "shared-profile-projection"
+  title = "Shared Profile Projection"
+  description = "Verifies independent author fields"
+  created_at = "2026-04-17T10:00:00Z"
+  updated_at = "2026-04-17T10:05:00Z"
+  author_id = 7n
+  username = c.username
+  bio = c.bio
+  image = c.image
+  favorites = 3n
+  favorited = 1n
+  following = c.following_count
+}
+
+make_article_row : ProfileCase -> Articles.Row
+let make_article_row c = {
+  id = 11n
+  slug = "shared-profile-projection"
+  title = "Shared Profile Projection"
+  description = "Verifies independent author fields"
+  body = "Full body text"
+  created_at = "2026-04-17T10:00:00Z"
+  updated_at = "2026-04-17T10:05:00Z"
+  author_id = 7n
+  username = c.username
+  bio = c.bio
+  image = c.image
+  favorites = 3n
+  favorited = 1n
+  following = c.following_count
+}
+
+make_comment_row : ProfileCase -> Comments.Row
+let make_comment_row c = {
+  id = 23n
+  body = "Comment text"
+  created_at = "2026-04-17T11:00:00Z"
+  updated_at = "2026-04-17T11:00:00Z"
+  author_id = 7n
+  username = c.username
+  bio = c.bio
+  image = c.image
+  following = c.following_count
+}
+
+expected_profile : ProfileCase -> Profile
+let expected_profile c = {
+  username = c.username
+  bio = c.bio
+  image = c.image
+  following = c.following
+}
+
+expect_profile_fields : Profile -> Profile ->{Async; Test.AssertionFailed} Unit
+let expect_profile_fields expected actual =
+  expect actual |> to.equal expected
+  expect actual.username |> to.equal expected.username
+  expect actual.bio |> to.equal expected.bio
+  expect actual.image |> to.equal expected.image
+  expect actual.following |> to.equal expected.following
+
+expect_all_author_paths : ProfileCase ->{Async; Test.AssertionFailed} Unit
+let expect_all_author_paths c =
+  let expected = expected_profile c
+  let preview_row = make_preview_row c
+  let article_row = make_article_row c
+  let comment_row = make_comment_row c
+
+  expect_profile_fields expected (Present.profile (make_account c) c.following)
+  expect_profile_fields expected (Present.profile (make_narrow_source c) c.following)
+  expect_profile_fields expected (Present.article_preview preview_row ["flick"]).author
+  expect_profile_fields expected (Present.article article_row ["flick"]).author
+  expect_profile_fields expected (Present.comment comment_row).author
+
+  expect (Result.map .author (Present.checked_article_preview preview_row ["flick"]))
+  |> to.equal (Ok expected)
+  expect (Result.map .author (Present.checked_article article_row ["flick"]))
+  |> to.equal (Ok expected)
+
+profile_cases : List (String, ProfileCase)
+let profile_cases = [
+  (
+    "distinct bio and image, following",
+    {
+      username = "ada"
+      bio = Some "Analytical engine writer"
+      image = Some "https://example.test/avatars/ada.png"
+      following = true
+      following_count = 1n
+    },
+  ),
+  (
+    "distinct bio and image, not following",
+    {
+      username = "ada"
+      bio = Some "Analytical engine writer"
+      image = Some "https://example.test/avatars/ada.png"
+      following = false
+      following_count = 0n
+    },
+  ),
+  (
+    "bio only, following",
+    {
+      username = "grace"
+      bio = Some "Compiler pioneer"
+      image = None
+      following = true
+      following_count = 1n
+    },
+  ),
+  (
+    "bio only, not following",
+    {
+      username = "grace"
+      bio = Some "Compiler pioneer"
+      image = None
+      following = false
+      following_count = 0n
+    },
+  ),
+  (
+    "image only, following",
+    {
+      username = "katherine"
+      bio = None
+      image = Some "https://example.test/avatars/katherine.png"
+      following = true
+      following_count = 1n
+    },
+  ),
+  (
+    "image only, not following",
+    {
+      username = "katherine"
+      bio = None
+      image = Some "https://example.test/avatars/katherine.png"
+      following = false
+      following_count = 0n
+    },
+  ),
+  (
+    "neither bio nor image, following",
+    {
+      username = "margaret"
+      bio = None
+      image = None
+      following = true
+      following_count = 1n
+    },
+  ),
+  (
+    "neither bio nor image, not following",
+    {
+      username = "margaret"
+      bio = None
+      image = None
+      following = false
+      following_count = 0n
+    },
+  ),
+]
+
+encode_profile_json : Profile -> Result String String
+let encode_profile_json p =
+  match Codec.encode_result Model.profile_codec p with
+  | Ok json -> Ok (Json.stringify json)
+  | Err err -> Err (show err)
+
+expect_wire_profile : List String -> Profile -> Profile ->{Async; Test.AssertionFailed} Unit
+let expect_wire_profile expected_fragments expected_value actual =
+  match encode_profile_json actual with
+  | Ok wire ->
+    List.each
+      (fun fragment ->
+        Test.check
+          (Test.is_true
+            "expected wire JSON to contain \{fragment}, got \{wire}"
+            (String.contains fragment wire))
+      )
+      expected_fragments
+    match Json.parse wire with
+    | Ok parsed ->
+      expect (Result.map_err show (Codec.decode_result Model.profile_codec parsed))
+      |> to.equal (Ok expected_value)
+    | Err err -> Test.check (Test.is_true "expected valid JSON, got \{show err}" false)
+  | Err err -> Test.check (Test.is_true "expected Profile encode Ok, got \{err}" false)
+
+suite "Conduit.Server.Present shared public profile projection (#240)" {
+  test.each profile_cases "projects all four paths independently ({0})" (_label, c) {
+    expect_all_author_paths c
+  }
+
+  test "detects bio and image swap across standalone, article, preview, and comment projections" {
+    let bio_val = "BIO-ONLY-VALUE"
+    let image_val = "https://example.test/IMAGE-ONLY-VALUE.png"
+    let c = {
+      username = "swap-guard"
+      bio = Some bio_val
+      image = Some image_val
+      following = true
+      following_count = 1n
+    }
+    let expected = {
+      username = "swap-guard"
+      bio = Some bio_val
+      image = Some image_val
+      following = true
+    }
+
+    let standalone_account = Present.profile (make_account c) true
+    let standalone_narrow = Present.profile (make_narrow_source c) true
+    let preview_author = (Present.article_preview (make_preview_row c) ["flick"]).author
+    let article_author = (Present.article (make_article_row c) ["flick"]).author
+    let comment_author = (Present.comment (make_comment_row c)).author
+
+    List.each
+      (fun projected ->
+        expect_profile_fields expected projected
+        expect (projected.bio == projected.image) |> to.equal false
+      )
+      [standalone_account, standalone_narrow, preview_author, article_author, comment_author]
+  }
+
+  test "preserves caller-selected follow/unfollow flags and BigInt following counts > 0n" {
+    let base = {
+      username = "celeb"
+      bio = Some "Public bio"
+      image = Some "https://example.test/celeb.png"
+      following = false
+      following_count = 0n
+    }
+    let account = make_account base
+
+    expect (Present.profile account true).following |> to.be_true
+    expect (Present.profile account false).following |> to.equal false
+
+    List.each
+      (fun (count, expected_following) ->
+        let c = { ...base; following = expected_following; following_count = count }
+        expect_all_author_paths c
+      )
+      [(-1n, false), (0n, false), (1n, true), (2n, true), (4294967296n, true)]
+  }
+
+  test "preserves RealWorld Profile wire JSON keys for populated and absent fields" {
+    let full_case = {
+      username = "ada"
+      bio = Some "Writer bio"
+      image = Some "https://example.test/ada.png"
+      following = true
+      following_count = 1n
+    }
+    let full_expected = expected_profile full_case
+    let full_fragments = [
+      "\"username\":\"ada\"",
+      "\"bio\":\"Writer bio\"",
+      "\"image\":\"https://example.test/ada.png\"",
+      "\"following\":true",
+    ]
+    expect_wire_profile full_fragments full_expected (Present.profile (make_account full_case) true)
+    expect_wire_profile
+      full_fragments
+      full_expected
+      (Present.article (make_article_row full_case) []).author
+    expect_wire_profile
+      full_fragments
+      full_expected
+      (Present.article_preview (make_preview_row full_case) []).author
+    expect_wire_profile full_fragments full_expected (Present.comment (make_comment_row full_case)).author
+
+    let empty_case = {
+      username = "margaret"
+      bio = None
+      image = None
+      following = false
+      following_count = 0n
+    }
+    let empty_expected = expected_profile empty_case
+    let empty_fragments = [
+      "\"username\":\"margaret\"",
+      "\"bio\":null",
+      "\"image\":null",
+      "\"following\":false",
+    ]
+    expect_wire_profile
+      empty_fragments
+      empty_expected
+      (Present.profile (make_narrow_source empty_case) false)
+    expect_wire_profile empty_fragments empty_expected (Present.comment (make_comment_row empty_case)).author
+  }
+
+  test "preserves CountOverflow checks (#190) alongside independent author projection" {
+    let base = {
+      username = "ada"
+      bio = Some "Analytical engine writer"
+      image = Some "https://example.test/avatars/ada.png"
+      following = true
+      following_count = 4294967296n
+    }
+    let expected = expected_profile base
+    let max_preview = { ...(make_preview_row base); favorites = 2147483647n }
+    let max_article = { ...(make_article_row base); favorites = 2147483647n }
+
+    match Present.checked_article_preview max_preview ["flick"] with
+    | Ok preview ->
+      expect preview.favoritesCount |> to.equal 2147483647
+      expect_profile_fields expected preview.author
+    | Err err -> Test.check (Test.is_true "expected Ok preview, got \{show err}" false)
+
+    match Present.checked_article max_article ["flick"] with
+    | Ok article ->
+      expect article.favoritesCount |> to.equal 2147483647
+      expect_profile_fields expected article.author
+    | Err err -> Test.check (Test.is_true "expected Ok article, got \{show err}" false)
+
+    let overflow_preview = { ...(make_preview_row base); favorites = 2147483648n }
+    let negative_article = { ...(make_article_row base); favorites = -1n }
+    expect (Present.checked_article_preview overflow_preview [])
+      |> to.equal (Err CountExceedsIntMax)
+    expect (Present.checked_article negative_article []) |> to.equal (Err NegativeCount)
+
+    let defect = Effect.catch_defect Err (task { Ok (Present.article_preview overflow_preview []) })
+    match defect with
+    | Err _ -> expect true |> to.be_true
+    | Ok p -> Test.check (Test.is_true "expected defect, got \{show p.favoritesCount}" false)
+  }
+}
