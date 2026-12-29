@@ -1,7 +1,22 @@
 /// Home feed page partitioned by non-secret session epoch, listing, and page (`VOID-04`).
 @when "js"
-module Conduit.App.Home exposing (Listing(..), Feed, page, tags, feeds)
+module Conduit.App.Home exposing (
+  Listing(..),
+  Feed,
+  TagListDisplay(..),
+  TagOverflow(..),
+  VisibleTags,
+  initial_visible_tags,
+  toggle_tag_list_display,
+  visible_tags,
+  render_tag_toggle,
+  render_sidebar_tags,
+  page,
+  tags,
+  feeds,
+)
 
+import Action
 import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticlesBody)
@@ -78,21 +93,111 @@ let toggle signed listing = ui {
       list (mine ++ [feed_tab (listing == Global) Route.home "Global Feed"] ++ tagged)
 }
 
-component sidebar () = ui {
-  let links =
-    match Atom.get tags with
-    | Atom.Loaded found ->
-      List.map (fun t -> View.anchor "tag-pill tag-default" (Tag t { page = None }) (text t)) found
-    | Atom.Loading -> [text "Loading tags..."]
-    | Atom.Failed _ -> [text "The tags cannot be loaded."]
-  div { class_name = "sidebar" }
-    paragraph (text "Popular Tags")
-    div { class_name = "tag-list" } links
-    div { class_name = "sidebar-note" }
-      paragraph
-        text "conduit powered by Void.Submit in Flick: "
-        text "pure MVU core, typed contracts, and explicit write outcomes."
+/// Maximum number of tags rendered initially in the Home sidebar before collapsing.
+initial_visible_tags : Int
+let initial_visible_tags = 30
+
+/// Explicit display mode for the sidebar Popular Tags list (`VOID-06`).
+type TagListDisplay = TagListCollapsed | TagListExpanded
+  deriving Eq, Show
+
+/// Overflow state derived from the total tag count and current `TagListDisplay` (`VOID-06`).
+type TagOverflow = AllTagsFit | TagsCollapsed Int | TagsExpanded Int
+  deriving Eq, Show
+
+/// Bounded sidebar tag projection ready for rendering.
+type alias VisibleTags = {
+  shown : List String
+  overflow : TagOverflow
 }
+
+/// Switches sidebar tag display between collapsed and expanded states.
+toggle_tag_list_display : TagListDisplay -> TagListDisplay
+let toggle_tag_list_display display =
+  match display with
+  | TagListCollapsed -> TagListExpanded
+  | TagListExpanded -> TagListCollapsed
+
+/// Computes the visible slice and overflow toggle state for `tags` under `display`.
+visible_tags : TagListDisplay -> List String -> VisibleTags
+let visible_tags display found =
+  let total = List.length found
+  if total <= initial_visible_tags then {
+    shown = found
+    overflow = AllTagsFit
+  } else
+    let hidden = total - initial_visible_tags
+    match display with
+    | TagListCollapsed -> {
+      shown = List.take initial_visible_tags found
+      overflow = TagsCollapsed hidden
+    }
+    | TagListExpanded -> { shown = found; overflow = TagsExpanded hidden }
+
+toggle_tags_action : Action.Action (Atom.Writable TagListDisplay, Ui.ClickSnapshot)
+let toggle_tags_action =
+  Action.exhaust (fun (display, _) -> task { Atom.update display toggle_tag_list_display })
+
+/// Renders an accessible expand/collapse button when tags overflow `initial_visible_tags`.
+render_tag_toggle : TagOverflow -> Action.Action Ui.ClickSnapshot -> Ui
+let render_tag_toggle overflow on_toggle = ui {
+  match overflow with
+  | AllTagsFit -> empty
+  | TagsCollapsed hidden ->
+    let count_text = Int.to_string hidden
+    div { class_name = "sidebar-tags-toggle" }
+      with_host
+        {
+          ...host
+          class_name = Some "btn btn-sm btn-outline-secondary"
+          aria_label = Some "Show \{count_text} more tags"
+          aria_pressed = Some false
+          data = [("sidebar-tags-toggle", "expand")]
+        }
+        button { disabled = false; on_click = on_toggle } (text "Show more tags (\{count_text})")
+  | TagsExpanded _ ->
+    div { class_name = "sidebar-tags-toggle" }
+      with_host
+        {
+          ...host
+          class_name = Some "btn btn-sm btn-outline-secondary"
+          aria_label = Some "Show fewer tags"
+          aria_pressed = Some true
+          data = [("sidebar-tags-toggle", "collapse")]
+        }
+        button { disabled = false; on_click = on_toggle } (text "Show fewer tags")
+}
+
+/// Renders the bounded `.tag-list` pills and optional overflow toggle for loaded tags.
+render_sidebar_tags : TagListDisplay -> List String -> Action.Action Ui.ClickSnapshot -> Ui
+let render_sidebar_tags display found on_toggle = ui {
+  let projection = visible_tags display found
+  let links =
+    List.map
+      (fun t -> View.anchor "tag-pill tag-default" (Tag t { page = None }) (text t))
+      projection.shown
+  div { class_name = "tag-list" } links
+  render_tag_toggle projection.overflow on_toggle
+}
+
+component sidebar () =
+  let display = Atom.fresh TagListCollapsed
+  ui {
+    let current_display = Atom.value display
+    let tag_content =
+      match Atom.get tags with
+      | Atom.Loaded found ->
+        render_sidebar_tags current_display found (Action.with toggle_tags_action display)
+      | Atom.Loading -> div { class_name = "tag-list" } (text "Loading tags...")
+      | Atom.Failed _ -> div { class_name = "tag-list" } (text "The tags cannot be loaded.")
+    div { class_name = "sidebar" }
+      paragraph (text "Popular Tags")
+      tag_content
+      div { class_name = "sidebar-note" }
+        paragraph
+          text "conduit powered by Void.Submit in Flick: "
+          text "pure MVU core, typed contracts, and explicit write outcomes."
+  }
 
 component listed (props : { listing : Listing; number : Int }) = ui {
   let feed = Atom.at feeds (Feed (Atom.value Session.epoch) props.listing props.number)

@@ -1,0 +1,330 @@
+/// Unit and SSR-markup tests for windowed `View.pagination` and bounded `Home.sidebar` tags (`#299`).
+@when "js"
+module Conduit.PaginationSidebarTest
+
+import Action
+import Atom
+import Conduit.App.Home as Home exposing (
+  TagListDisplay(..),
+  TagOverflow(..),
+  initial_visible_tags,
+  render_sidebar_tags,
+  toggle_tag_list_display,
+  visible_tags,
+)
+import Conduit.App.Route exposing (Page(..))
+import Conduit.App.View as View exposing (
+  PaginationItem(..),
+  pagination,
+  pagination_items,
+  total_pages,
+)
+import List
+import String
+import Test exposing (expect, to)
+import Ui
+import Ui.Server
+
+noop_toggle : Action.Action Ui.ClickSnapshot
+let noop_toggle = Action.exhaust (fun _ -> task { () })
+
+home_page_route : Int -> Page
+let home_page_route n = Home { feed = None; page = if n == 1 then None else Some n }
+
+count_substring : String -> String -> Int
+let count_substring needle haystack = List.length (String.split needle haystack) - 1
+
+page_numbers_of : List PaginationItem -> List Int
+let page_numbers_of items =
+  List.filter_map
+    (fun
+      | PageNumber n -> Some n
+      | PageEllipsis -> None
+    )
+    items
+
+is_strictly_increasing : List Int -> Bool
+let is_strictly_increasing nums =
+  let (_, ok) =
+    List.fold_left
+      (fun (prev, valid) n ->
+        match prev with
+        | None -> (Some n, valid)
+        | Some p -> (Some n, valid && p < n)
+      )
+      (None, true)
+      nums
+  ok
+
+type GapCheckState = GapStart | GapAfterNumber Int | GapAfterEllipsis Int | GapInvalid
+
+step_ellipsis_check : GapCheckState -> PaginationItem -> GapCheckState
+let step_ellipsis_check state item =
+  match (state, item) with
+  | (GapInvalid, _) -> GapInvalid
+  | (GapStart, PageNumber n) -> GapAfterNumber n
+  | (GapStart, PageEllipsis) -> GapInvalid
+  | (GapAfterNumber _, PageNumber n) -> GapAfterNumber n
+  | (GapAfterNumber a, PageEllipsis) -> GapAfterEllipsis a
+  | (GapAfterEllipsis _, PageEllipsis) -> GapInvalid
+  | (GapAfterEllipsis a, PageNumber b) -> if b - a > 2 then GapAfterNumber b else GapInvalid
+
+has_valid_ellipses : List PaginationItem -> Bool
+let has_valid_ellipses items =
+  match List.fold_left step_ellipsis_check GapStart items with
+  | GapAfterNumber _ -> true
+  | GapStart | GapAfterEllipsis _ | GapInvalid -> false
+
+clamped_page : Int -> Int -> Int
+let clamped_page total current =
+  if current < 1 then 1 else if current > total then total else current
+
+contains_all_neighbors : Int -> Int -> List Int -> Bool
+let contains_all_neighbors total current nums =
+  let active = clamped_page total current
+  let lo = if active - 2 < 1 then 1 else active - 2
+  let hi = if active + 2 > total then total else active + 2
+  let expected = List.range lo (hi + 1)
+  List.all (fun p -> List.any (== p) nums) expected
+
+check_window_invariants : Int -> Int -> Bool
+let check_window_invariants count current =
+  let total = total_pages count
+  let items = pagination_items count current
+  let nums = page_numbers_of items
+  let has_first = List.head items == Some (PageNumber 1)
+  let has_last = List.last items == Some (PageNumber total)
+  List.length items <= 11
+    && has_first
+    && has_last
+    && is_strictly_increasing nums
+    && has_valid_ellipses items
+    && contains_all_neighbors total current nums
+
+make_tags : Int -> List String
+let make_tags n = List.map (fun i -> "tag-\{Int.to_string i}") (List.range 1 (n + 1))
+
+render_pagination_html : Int -> Int ->{Async} String
+let render_pagination_html count current = provide Atom.layer {
+  Ui.Server.render (pagination count current home_page_route)
+}
+
+render_sidebar_html : TagListDisplay -> List String ->{Async} String
+let render_sidebar_html display found = provide Atom.layer {
+  Ui.Server.render (render_sidebar_tags display found noop_toggle)
+}
+
+suite "View.pagination windowing (#299)" {
+  test "total_pages handles non-positive, boundary, and Int.max_value counts without overflow" {
+    expect (total_pages (-10)) |> to.equal 0
+    expect (total_pages 0) |> to.equal 0
+    expect (total_pages 1) |> to.equal 1
+    expect (total_pages 10) |> to.equal 1
+    expect (total_pages 11) |> to.equal 2
+    expect (total_pages 90) |> to.equal 9
+    expect (total_pages 91) |> to.equal 10
+    expect (total_pages 100000) |> to.equal 10000
+    expect (total_pages Int.max_value) |> to.equal (((Int.max_value - 1) / 10) + 1)
+  }
+
+  test "returns empty items when total pages <= 1" {
+    expect (pagination_items (-5) 1) |> to.equal []
+    expect (pagination_items 0 1) |> to.equal []
+    expect (pagination_items 10 1) |> to.equal []
+  }
+
+  test "renders all pages directly without ellipsis when total pages <= 9" {
+    expect (pagination_items 11 1) |> to.equal [PageNumber 1, PageNumber 2]
+    expect (pagination_items 90 1) |> to.equal [
+      PageNumber 1,
+      PageNumber 2,
+      PageNumber 3,
+      PageNumber 4,
+      PageNumber 5,
+      PageNumber 6,
+      PageNumber 7,
+      PageNumber 8,
+      PageNumber 9,
+    ]
+    expect (pagination_items 90 5) |> to.equal [
+      PageNumber 1,
+      PageNumber 2,
+      PageNumber 3,
+      PageNumber 4,
+      PageNumber 5,
+      PageNumber 6,
+      PageNumber 7,
+      PageNumber 8,
+      PageNumber 9,
+    ]
+  }
+
+  test "windows 10 pages without replacing a single-page gap with ellipsis" {
+    expect (pagination_items 100 1) |> to.equal [
+      PageNumber 1,
+      PageNumber 2,
+      PageNumber 3,
+      PageEllipsis,
+      PageNumber 10,
+    ]
+    expect (pagination_items 100 5) |> to.equal [
+      PageNumber 1,
+      PageNumber 2,
+      PageNumber 3,
+      PageNumber 4,
+      PageNumber 5,
+      PageNumber 6,
+      PageNumber 7,
+      PageEllipsis,
+      PageNumber 10,
+    ]
+    expect (pagination_items 100 6) |> to.equal [
+      PageNumber 1,
+      PageEllipsis,
+      PageNumber 4,
+      PageNumber 5,
+      PageNumber 6,
+      PageNumber 7,
+      PageNumber 8,
+      PageNumber 9,
+      PageNumber 10,
+    ]
+    expect (pagination_items 100 10) |> to.equal [
+      PageNumber 1,
+      PageEllipsis,
+      PageNumber 8,
+      PageNumber 9,
+      PageNumber 10,
+    ]
+  }
+
+  test "bounds 100000 articles at page 1, 5000, and 10000 to <= 11 items" {
+    expect (pagination_items 100000 1) |> to.equal [
+      PageNumber 1,
+      PageNumber 2,
+      PageNumber 3,
+      PageEllipsis,
+      PageNumber 10000,
+    ]
+    expect (pagination_items 100000 5000) |> to.equal [
+      PageNumber 1,
+      PageEllipsis,
+      PageNumber 4998,
+      PageNumber 4999,
+      PageNumber 5000,
+      PageNumber 5001,
+      PageNumber 5002,
+      PageEllipsis,
+      PageNumber 10000,
+    ]
+    expect (pagination_items 100000 10000) |> to.equal [
+      PageNumber 1,
+      PageEllipsis,
+      PageNumber 9998,
+      PageNumber 9999,
+      PageNumber 10000,
+    ]
+  }
+
+  test "clamps non-positive and out-of-range current page safely" {
+    expect (pagination_items 100000 0) |> to.equal (pagination_items 100000 1)
+    expect (pagination_items 100000 (-42)) |> to.equal (pagination_items 100000 1)
+    expect (pagination_items 100000 999999) |> to.equal (pagination_items 100000 10000)
+  }
+
+  test.each [
+    (100, 1),
+    (100, 2),
+    (100, 4),
+    (100, 5),
+    (100, 6),
+    (100, 7),
+    (100, 10),
+    (110, 6),
+    (100000, 0),
+    (100000, 1),
+    (100000, 4),
+    (100000, 5),
+    (100000, 6),
+    (100000, 5000),
+    (100000, 9995),
+    (100000, 9996),
+    (100000, 10000),
+    (100000, 999999),
+  ] "preserves all window invariants for count={0} current={1}" (count, current) {
+    expect (check_window_invariants count current) |> to.be_true
+  }
+
+  test "rendered pagination HTML preserves selectors and uses non-interactive ellipsis" {
+    expect (render_pagination_html 10 1) |> to.equal ""
+
+    let small_html = render_pagination_html 90 5
+    expect (count_substring "class=\"page-item" small_html) |> to.equal 9
+    expect (count_substring "class=\"page-item active\"" small_html) |> to.equal 1
+    expect (count_substring "page-item disabled" small_html) |> to.equal 0
+
+    let big_html = render_pagination_html 100000 5000
+    expect (count_substring "class=\"page-item" big_html) |> to.equal 9
+    expect (count_substring "class=\"page-item active\"" big_html) |> to.equal 1
+    expect (count_substring "class=\"page-item disabled\"" big_html) |> to.equal 2
+    expect (String.contains "<span aria-hidden=\"true\" class=\"page-link\">...</span>" big_html
+      || String.contains "<span class=\"page-link\" aria-hidden=\"true\">...</span>" big_html)
+      |> to.be_true
+    expect (String.contains ">5000</a>" big_html) |> to.be_true
+    expect (String.contains ">10000</a>" big_html) |> to.be_true
+
+    let oob_html = render_pagination_html 100000 0
+    expect (count_substring "class=\"page-item" oob_html) |> to.equal 5
+    expect (count_substring "class=\"page-item active\"" oob_html) |> to.equal 0
+  }
+}
+
+suite "Home.sidebar tag bounding (#299)" {
+  test "keeps tag lists <= initial_visible_tags unchanged with AllTagsFit" {
+    expect initial_visible_tags |> to.equal 30
+    expect (visible_tags TagListCollapsed []) |> to.equal { shown = []; overflow = AllTagsFit }
+    let exact = make_tags 30
+    expect (visible_tags TagListCollapsed exact) |> to.equal { shown = exact; overflow = AllTagsFit }
+    expect (visible_tags TagListExpanded exact) |> to.equal { shown = exact; overflow = AllTagsFit }
+  }
+
+  test "caps collapsed large tag lists to initial_visible_tags and expands cleanly" {
+    let tags_31 = make_tags 31
+    let collapsed_31 = visible_tags TagListCollapsed tags_31
+    expect (List.length collapsed_31.shown) |> to.equal 30
+    expect collapsed_31.overflow |> to.equal (TagsCollapsed 1)
+
+    let tags_200 = make_tags 200
+    let collapsed = visible_tags TagListCollapsed tags_200
+    expect (List.length collapsed.shown) |> to.equal 30
+    expect (List.head collapsed.shown) |> to.equal (Some "tag-1")
+    expect (List.last collapsed.shown) |> to.equal (Some "tag-30")
+    expect collapsed.overflow |> to.equal (TagsCollapsed 170)
+
+    let expanded = visible_tags TagListExpanded tags_200
+    expect (List.length expanded.shown) |> to.equal 200
+    expect (List.last expanded.shown) |> to.equal (Some "tag-200")
+    expect expanded.overflow |> to.equal (TagsExpanded 170)
+
+    expect (toggle_tag_list_display TagListCollapsed) |> to.equal TagListExpanded
+    expect (toggle_tag_list_display TagListExpanded) |> to.equal TagListCollapsed
+  }
+
+  test "rendered sidebar HTML omits toggle for <= 30 tags and renders accessible toggle for > 30" {
+    let small_html = render_sidebar_html TagListCollapsed (make_tags 12)
+    expect (count_substring "class=\"tag-pill tag-default\"" small_html) |> to.equal 12
+    expect (String.contains "<button" small_html) |> to.equal false
+
+    let collapsed_html = render_sidebar_html TagListCollapsed (make_tags 200)
+    expect (count_substring "class=\"tag-pill tag-default\"" collapsed_html) |> to.equal 30
+    expect (String.contains "Show more tags (170)" collapsed_html) |> to.be_true
+    expect (String.contains "aria-pressed=\"false\"" collapsed_html) |> to.be_true
+    expect (String.contains "data-sidebar-tags-toggle=\"expand\"" collapsed_html) |> to.be_true
+
+    let expanded_html = render_sidebar_html TagListExpanded (make_tags 200)
+    expect (count_substring "class=\"tag-pill tag-default\"" expanded_html) |> to.equal 200
+    expect (String.contains "Show fewer tags" expanded_html) |> to.be_true
+    expect (String.contains "aria-pressed=\"true\"" expanded_html) |> to.be_true
+    expect (String.contains "data-sidebar-tags-toggle=\"collapse\"" expanded_html) |> to.be_true
+  }
+}
