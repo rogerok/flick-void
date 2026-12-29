@@ -13,10 +13,12 @@ import Conduit.App.Coordinator exposing (
   ColdCommitStatus(..),
   CommentDeletePhase(..),
   DeleteRequest,
+  ThreadListView(..),
   active_delete_error,
   can_retry_cold_thread,
   comment_delete_phase,
   comment_transport_config,
+  form_projection,
   format_cold_commit_read_error,
   format_comment_delete_error,
   format_comment_error,
@@ -31,8 +33,10 @@ import Conduit.App.Coordinator exposing (
   on_submit_msg,
   on_thread_event,
   on_thread_retry_requested,
+  pending_delete_ids,
   request_initial_snapshot,
   submit_view,
+  thread_list_view,
   thread_view,
 )
 import Conduit.App.Session as Session
@@ -1378,6 +1382,158 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
         expect (thread_view tr_stale_ok.state).snapshot |> to.equal (Warm [c1])
         expect (active_delete_error tr_stale_ok.state) |> to.equal None
         expect (is_delete_pending (comment_id 51) tr_stale_ok.state) |> to.be_true
+      )
+    )
+  }
+
+  test "#279: draft edits leave thread_list_view, pending_delete_ids, and active_delete_error equal while updating form_projection" {
+    with_scope "alice" "perf-draft-isolation" (fun ts ->
+      let c1 = sample_comment 61 "alice" "Existing one"
+      let c2 = sample_comment 62 "bob" "Existing two"
+      let tr_load = request_initial_snapshot (init_coordinator ts default_edit_policy)
+      let tr_warm =
+        on_thread_event
+          (SnapshotLoaded {
+            thread_scope = ts
+            read_version = initial_read_version
+            comments = [c1, c2]
+          })
+          tr_load.state
+
+      let list_before = thread_list_view tr_warm.state
+      let pending_before = pending_delete_ids tr_warm.state
+      let err_before = active_delete_error tr_warm.state
+      let form_before = form_projection tr_warm.state
+      expect list_before |> to.equal (ThreadWarm [c1, c2])
+      expect pending_before |> to.equal []
+      expect err_before |> to.equal None
+
+      let tr_d1 =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "a" } })
+          tr_warm.state
+      let tr_d2 =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "ab" } })
+          tr_d1.state
+      let tr_d3 =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "abc" } })
+          tr_d2.state
+
+      expect (thread_list_view tr_d1.state) |> to.equal list_before
+      expect (thread_list_view tr_d2.state) |> to.equal list_before
+      expect (thread_list_view tr_d3.state) |> to.equal list_before
+      expect (pending_delete_ids tr_d3.state) |> to.equal pending_before
+      expect (active_delete_error tr_d3.state) |> to.equal err_before
+      expect (form_projection tr_d3.state == form_before) |> to.equal false
+      expect (form_projection tr_d3.state).view.draft |> to.equal { body = "abc" }
+
+      // Even while a delete is in flight, draft edits keep both list and pending projections equal.
+      let tr_del_inflight = on_delete_requested (comment_id 61) tr_d3.state
+      expect (thread_list_view tr_del_inflight.state) |> to.equal list_before
+      expect (pending_delete_ids tr_del_inflight.state) |> to.equal [comment_id 61]
+      expect (form_projection tr_del_inflight.state) |> to.equal (form_projection tr_d3.state)
+
+      let tr_d4 =
+        on_submit_msg
+          (DraftChanged { changed = SpecificFields [Body]; draft = { body = "abcd" } })
+          tr_del_inflight.state
+      expect (thread_list_view tr_d4.state) |> to.equal list_before
+      expect (pending_delete_ids tr_d4.state) |> to.equal [comment_id 61]
+      expect (active_delete_error tr_d4.state) |> to.equal None
+    )
+  }
+
+  test "#279: projections change on append, delete lifecycle, cold-thread retry state, and scope switch" {
+    with_scope "alice" "perf-transitions-a" (fun scope_a ->
+      with_slug "perf-transitions-b" (fun slug_b ->
+        let scope_b : ThreadScope = { session = scope_a.session; article = slug_b }
+        let err_503 = ServerError { status = 503; detail = "unavailable" }
+        let c1 = sample_comment 71 "alice" "First"
+        let c2 = sample_comment 72 "alice" "Second"
+
+        // Cold loading -> Cold read failed (retryable) -> Cold commit confirmed -> Warm.
+        let s0 = init_coordinator scope_a default_edit_policy
+        expect (thread_list_view s0) |> to.equal (ThreadColdLoading NoColdCommit)
+        let tr_cold_commit_failed = reach_cold_commit_failed scope_a c1 err_503
+        expect (thread_list_view tr_cold_commit_failed) |> to.equal (
+          ThreadColdReadFailed {
+            cold_commit_status = ConfirmedOnColdThread
+            cause = err_503
+            can_retry = true
+          }
+        )
+        // Draft edits on Cold + ReadFailed keep thread_list_view identical.
+        let tr_cold_draft =
+          on_submit_msg
+            (DraftChanged { changed = SpecificFields [Body]; draft = { body = "draft while cold" } })
+            tr_cold_commit_failed
+        expect (thread_list_view tr_cold_draft.state) |> to.equal
+          (thread_list_view tr_cold_commit_failed)
+
+        // T08 CommittedWithoutPayload + 503 flips can_retry to false to avoid duplicate retry buttons.
+        let t08_failed = submit_and_fail_refresh scope_a "no-body" CommittedWithoutPayload err_503
+        expect (thread_list_view t08_failed) |> to.equal (
+          ThreadColdReadFailed {
+            cold_commit_status = NoColdCommit
+            cause = err_503
+            can_retry = false
+          }
+        )
+
+        // Warm thread: SnapshotLoaded -> AppendComment -> DeleteInFlight -> DeleteFailed -> RemoveComment -> Scope switch.
+        let tr_load = request_initial_snapshot s0
+        let tr_warm =
+          on_thread_event
+            (SnapshotLoaded {
+              thread_scope = scope_a
+              read_version = initial_read_version
+              comments = [c1]
+            })
+            tr_load.state
+        expect (thread_list_view tr_warm.state) |> to.equal (ThreadWarm [c1])
+
+        let tr_edit =
+          on_submit_msg
+            (DraftChanged { changed = SpecificFields [Body]; draft = { body = c2.body } })
+            tr_warm.state
+        let tr_send = on_submit_msg SubmitRequested tr_edit.state
+        let tr_append =
+          on_submit_msg
+            (WriteCompleted { attempt = active_attempt tr_send.state; outcome = Accepted { comment = c2 } })
+            tr_send.state
+        expect (thread_list_view tr_append.state) |> to.equal (ThreadWarm [c1, c2])
+
+        let req_c2 : DeleteRequest = {
+          form_instance = tr_append.state.submit.form_instance
+          command = { thread_scope = scope_a; comment_id = comment_id 72 }
+        }
+        let tr_del_req = on_delete_requested (comment_id 72) tr_append.state
+        expect (pending_delete_ids tr_del_req.state) |> to.equal [comment_id 72]
+        expect (thread_list_view tr_del_req.state) |> to.equal (ThreadWarm [c1, c2])
+
+        let tr_del_err = on_delete_completed req_c2 (Err err_503) tr_del_req.state
+        expect (pending_delete_ids tr_del_err.state) |> to.equal []
+        expect (active_delete_error tr_del_err.state) |> to.equal (Some err_503)
+        expect (thread_list_view tr_del_err.state) |> to.equal (ThreadWarm [c1, c2])
+
+        let tr_del_retry = on_delete_requested (comment_id 72) tr_del_err.state
+        expect (pending_delete_ids tr_del_retry.state) |> to.equal [comment_id 72]
+        expect (active_delete_error tr_del_retry.state) |> to.equal None
+
+        let tr_del_ok = on_delete_completed req_c2 (Ok Deleted) tr_del_retry.state
+        expect (pending_delete_ids tr_del_ok.state) |> to.equal []
+        expect (thread_list_view tr_del_ok.state) |> to.equal (ThreadWarm [c1])
+
+        // Scope change resets thread_list_view to ThreadColdLoading, clears pending deletes, and updates form instance_key.
+        let tr_pending_c1 = on_delete_requested (comment_id 71) tr_del_ok.state
+        let form_a = form_projection tr_pending_c1.state
+        let tr_switch = on_scope_changed scope_b tr_pending_c1.state
+        expect (thread_list_view tr_switch.state) |> to.equal (ThreadColdLoading NoColdCommit)
+        expect (pending_delete_ids tr_switch.state) |> to.equal []
+        expect ((form_projection tr_switch.state).instance_key == form_a.instance_key)
+          |> to.equal false
       )
     )
   }
