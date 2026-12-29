@@ -18,6 +18,7 @@ import Conduit.App.Session as Session exposing (
   RetryAuthPlan(..),
   SessionSyncState(..),
   SessionUser,
+  StoredTokenStatus(..),
   VerifyHttpOutcome(..),
 )
 import Conduit.App.View as View
@@ -100,38 +101,44 @@ suite "Session verified-auth token gate and read auth mode (#323)" {
   }
 
   test "live auth_token_gate and verified_auth_token block unverified stored token in AuthUnavailable, AuthLoading, and AuthUnauthenticated" {
-    provide Atom.layer {
-      Atom.set Session.token (Some alice_jwt)
+    match parse_auth_token_string alice_jwt with
+    | Err _ -> Test.check (Test.is_true "expected valid test token" false)
+    | Ok tok ->
+      let expected_fp = Session.token_fingerprint tok
+      provide Atom.layer {
+        Session.store_external_token_for_sync (Some alice_jwt)
+        expect (Session.current_stored_token_status ()) |> to.equal
+          (StoredTokenPresent expected_fp)
 
-      Atom.set Session.auth_state AuthUnavailable
-      match Session.auth_token_gate () with
-      | SessionUnavailable -> expect true |> to.be_true
-      | _ -> Test.check (Test.is_true "expected SessionUnavailable" false)
-      expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
-      expect (Session.verified_credentials ()).authorization |> to.equal None
+        Atom.set Session.auth_state AuthUnavailable
+        match Session.auth_token_gate () with
+        | SessionUnavailable -> expect true |> to.be_true
+        | _ -> Test.check (Test.is_true "expected SessionUnavailable" false)
+        expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
+        expect (Session.verified_credentials ()).authorization |> to.equal None
 
-      Atom.set Session.auth_state AuthLoading
-      match Session.auth_token_gate () with
-      | SessionLoading -> expect true |> to.be_true
-      | _ -> Test.check (Test.is_true "expected SessionLoading" false)
-      expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
-      expect (Session.verified_credentials ()).authorization |> to.equal None
+        Atom.set Session.auth_state AuthLoading
+        match Session.auth_token_gate () with
+        | SessionLoading -> expect true |> to.be_true
+        | _ -> Test.check (Test.is_true "expected SessionLoading" false)
+        expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
+        expect (Session.verified_credentials ()).authorization |> to.equal None
 
-      Atom.set Session.auth_state AuthUnauthenticated
-      match Session.auth_token_gate () with
-      | GuestSession -> expect true |> to.be_true
-      | _ -> Test.check (Test.is_true "expected GuestSession" false)
-      expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
-      expect (Session.verified_credentials ()).authorization |> to.equal None
+        Atom.set Session.auth_state AuthUnauthenticated
+        match Session.auth_token_gate () with
+        | GuestSession -> expect true |> to.be_true
+        | _ -> Test.check (Test.is_true "expected GuestSession" false)
+        expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
+        expect (Session.verified_credentials ()).authorization |> to.equal None
 
-      // Only once authenticated via accept_user does the verified gate yield the token.
-      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
-      match Session.auth_token_gate () with
-      | VerifiedToken _ -> expect true |> to.be_true
-      | _ -> Test.check (Test.is_true "expected VerifiedToken after accept_user" false)
-      expect (Option.is_some (Session.verified_auth_token ())) |> to.be_true
-      expect (Session.verified_credentials ()).authorization |> to.equal (Some "Token \{alice_jwt}")
-    }
+        // Only once authenticated via accept_user does the verified gate yield the token.
+        expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+        match Session.auth_token_gate () with
+        | VerifiedToken _ -> expect true |> to.be_true
+        | _ -> Test.check (Test.is_true "expected VerifiedToken after accept_user" false)
+        expect (Option.is_some (Session.verified_auth_token ())) |> to.be_true
+        expect (Session.verified_credentials ()).authorization |> to.equal (Some "Token \{alice_jwt}")
+      }
   }
 
   test "read_auth_mode_of and read_mode_credentials keep ReadAnonymous credential-free" {
@@ -176,7 +183,7 @@ suite "Session retry_auth_verification and Main sign_out_from_unavailable (#323)
   test "retry_auth_verification clears AuthUnavailable when token is absent or malformed and no-ops when already authenticated" {
     provide Atom.layer {
       // Missing token while AuthUnavailable -> transitions cleanly to AuthUnauthenticated.
-      Atom.set Session.token None
+      Session.store_external_token_for_sync None
       Atom.set Session.auth_state AuthUnavailable
       let e0 = Atom.current Session.epoch
       Session.retry_auth_verification ()
@@ -185,11 +192,12 @@ suite "Session retry_auth_verification and Main sign_out_from_unavailable (#323)
       expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
 
       // Malformed token while AuthUnavailable -> clears token and transitions to AuthUnauthenticated.
-      Atom.set Session.token (Some "bad\ntoken")
+      Session.store_external_token_for_sync (Some "bad\ntoken")
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMalformed
       Atom.set Session.auth_state AuthUnavailable
       let e1 = Atom.current Session.epoch
       Session.retry_auth_verification ()
-      expect (Atom.current Session.token) |> to.equal None
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
       expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
@@ -222,23 +230,23 @@ suite "Session retry_auth_verification and Main sign_out_from_unavailable (#323)
   test "Main.sign_out_from_unavailable clears token and replaces protected routes with home while keeping public routes in place" {
     provide Atom.layer {
       // Protected route (/settings) -> clears token and replaces route with home.
-      Atom.set Session.token (Some alice_jwt)
+      Session.store_external_token_for_sync (Some alice_jwt)
       Atom.set Session.auth_state AuthUnavailable
       Atom.set Route.current Settings
       let e0 = Atom.current Session.epoch
       Main.sign_out_from_unavailable ()
-      expect (Atom.current Session.token) |> to.equal None
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
       expect (Atom.current Route.current) |> to.equal Route.home
 
       // Public route (/article/demo) -> clears token and stays on the article route.
-      Atom.set Session.token (Some alice_jwt)
+      Session.store_external_token_for_sync (Some alice_jwt)
       Atom.set Session.auth_state AuthUnavailable
       Atom.set Route.current (Article "demo")
       let e1 = Atom.current Session.epoch
       Main.sign_out_from_unavailable ()
-      expect (Atom.current Session.token) |> to.equal None
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
       expect (Atom.current Route.current) |> to.equal (Article "demo")

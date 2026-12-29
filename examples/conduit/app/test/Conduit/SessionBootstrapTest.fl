@@ -11,6 +11,7 @@ import Conduit.App.Session as Session exposing (
   ClearEpochAction(..),
   SessionSyncState(..),
   SessionUser,
+  StoredTokenStatus(..),
   SyncDecision(..),
   TokenFingerprint,
   VerifyHttpOutcome(..),
@@ -212,20 +213,48 @@ suite "Conduit.App.Session pure sync decisions and generation guards (#286)" {
 }
 
 suite "Conduit.App.Session atom transitions and stale verification races (#286)" {
-  test "cold anonymous sync_auth_state None and malformed storage never bump epoch" {
+  test "current_stored_token_status distinguishes missing, malformed, and distinct token fingerprints without leaking raw tokens (VOID-04)" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      with_fingerprint bob_jwt (fun fp_bob ->
+        provide Atom.layer {
+          expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
+
+          Session.store_external_token_for_sync (Some "bad\ntoken")
+          expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMalformed
+
+          Session.store_external_token_for_sync (Some alice_jwt)
+          let alice_status = Session.current_stored_token_status ()
+          expect alice_status |> to.equal (StoredTokenPresent fp_alice)
+          expect (String.contains alice_jwt (show alice_status)) |> to.equal false
+          expect (String.contains "sig-alice-286" (show alice_status)) |> to.equal false
+
+          Session.store_external_token_for_sync (Some bob_jwt)
+          let bob_status = Session.current_stored_token_status ()
+          expect bob_status |> to.equal (StoredTokenPresent fp_bob)
+          expect (alice_status != bob_status) |> to.be_true
+
+          Session.store_external_token_for_sync None
+          expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
+        }
+      )
+    )
+  }
+
+  test "cold anonymous sync_stored_session None and malformed storage never bump epoch" {
     provide Atom.layer {
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
       expect (Atom.current Session.epoch) |> to.equal 0
 
-      Session.sync_auth_state None
+      Session.sync_stored_session ()
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
       expect (Atom.current Session.epoch) |> to.equal 0
 
-      Atom.set Session.token (Some "bad\ntoken")
-      Session.sync_auth_state (Some "bad\ntoken")
-      expect (Atom.current Session.token) |> to.equal None
+      Session.store_external_token_for_sync (Some "bad\ntoken")
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMalformed
+      Session.sync_stored_session ()
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
       expect (Atom.current Session.epoch) |> to.equal 0
@@ -235,17 +264,17 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
     }
   }
 
-  test "accept_user settles fingerprint so matching sync_auth_state is a no-op without AuthLoading or second epoch bump" {
+  test "accept_user settles fingerprint so matching sync_stored_session is a no-op without AuthLoading or second epoch bump" {
     with_fingerprint alice_jwt (fun fp_alice ->
       provide Atom.layer {
         expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
         expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
         expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_alice)
-        expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_alice)
         expect (Atom.current Session.epoch) |> to.equal 1
 
         // Watcher fires with the exact token written by accept_user -> strict no-op (no HTTP call, no AuthLoading, no epoch bump).
-        Session.sync_auth_state (Some alice_jwt)
+        Session.sync_stored_session ()
         expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
         expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_alice)
         expect (Atom.current Session.epoch) |> to.equal 1
@@ -253,7 +282,7 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
     )
   }
 
-  test "sign_out settles anonymous with single epoch bump, matching sync_auth_state None is a no-op, and repeated sign_out preserves epoch" {
+  test "sign_out settles anonymous with single epoch bump, matching sync_stored_session is a no-op, and repeated sign_out preserves epoch" {
     provide Atom.layer {
       expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
       let e_signed_in = Atom.current Session.epoch
@@ -261,11 +290,11 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
       Session.sign_out ()
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
-      expect (Atom.current Session.token) |> to.equal None
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
 
       // Watcher firing for None after sign_out must not bump epoch again.
-      Session.sync_auth_state None
+      Session.sync_stored_session ()
       expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
 
       // Repeated sign_out when already anonymous with no token does not bump epoch.
@@ -274,18 +303,20 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
     }
   }
 
-  test "cross-tab logout via sync_auth_state None transitions authenticated session to guest with single epoch bump" {
+  test "cross-tab logout via sync_stored_session transitions authenticated session to guest with single epoch bump" {
     provide Atom.layer {
       expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
       let e_signed_in = Atom.current Session.epoch
 
-      Session.sync_auth_state None
+      Session.store_external_token_for_sync None
+      Session.sync_stored_session ()
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
       expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
 
-      // Second None stays a no-op.
-      Session.sync_auth_state None
+      // Second sync with missing token stays a no-op.
+      Session.sync_stored_session ()
       expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
     }
   }
@@ -312,7 +343,7 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
 
           expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated bob_viewer)
           expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_bob)
-          expect (Atom.current Session.token) |> to.equal (Some bob_jwt)
+          expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_bob)
           expect (Atom.current Session.epoch) |> to.equal e_bob
 
           // Now start a new verification and supersede it with local sign_out.
@@ -324,7 +355,7 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
             VerifyDiscardStale
           expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
           expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
-          expect (Atom.current Session.token) |> to.equal None
+          expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
           expect (Atom.current Session.epoch) |> to.equal e_signed_out
         }
       )
@@ -334,7 +365,8 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
   test "fresh verify_auth_token settlements update sync_state, auth_state, and epoch once for Ok, Rejected, and Unavailable" {
     with_fingerprint alice_jwt (fun fp_alice ->
       provide Atom.layer {
-        // 1. VerifyOk settles authenticated and deduplicates matching sync_auth_state.
+        // 1. VerifyOk settles authenticated and deduplicates matching sync_stored_session.
+        Session.store_external_token_for_sync (Some alice_jwt)
         let gen1 = Session.begin_verify_auth_token fp_alice
         let e0 = Atom.current Session.epoch
         expect (Session.settle_verify_auth_token gen1 fp_alice (VerifyOk alice_viewer)) |> to.equal
@@ -342,20 +374,20 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
         expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
         expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_alice)
         expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
-        Session.sync_auth_state (Some alice_jwt)
+        Session.sync_stored_session ()
         expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
 
         // 2. VerifyUnavailable settles AuthUnavailable and preserves token.
-        Atom.set Session.token (Some alice_jwt)
+        Session.store_external_token_for_sync (Some alice_jwt)
         let gen2 = Session.begin_verify_auth_token fp_alice
         let e1 = Atom.current Session.epoch
         expect (Session.settle_verify_auth_token gen2 fp_alice VerifyUnavailable) |> to.equal
           (VerifyApplyUnavailable fp_alice)
         expect (Atom.current Session.auth_state) |> to.equal AuthUnavailable
         expect (Atom.current Session.sync_state) |> to.equal (SyncSettledUnavailable fp_alice)
-        expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_alice)
         expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
-        Session.sync_auth_state (Some alice_jwt)
+        Session.sync_stored_session ()
         expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
 
         // 3. VerifyRejected clears token, settles anonymous, and deduplicates subsequent None.
@@ -365,9 +397,9 @@ suite "Conduit.App.Session atom transitions and stale verification races (#286)"
           VerifyApplyRejected
         expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
         expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
-        expect (Atom.current Session.token) |> to.equal None
+        expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
         expect (Atom.current Session.epoch) |> to.equal (e2 + 1)
-        Session.sync_auth_state None
+        Session.sync_stored_session ()
         expect (Atom.current Session.epoch) |> to.equal (e2 + 1)
       }
     )

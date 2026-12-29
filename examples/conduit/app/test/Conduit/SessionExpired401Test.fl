@@ -22,8 +22,10 @@ import Conduit.App.Session as Session exposing (
   SessionInvalidation(..),
   SessionSyncState(..),
   SessionUser,
+  StoredTokenStatus(..),
 )
 import Conduit.App.Settings as Settings
+import Conduit.AuthToken exposing (parse_auth_token_string)
 import Conduit.Comment exposing (
   CommentDraft,
   CommentField,
@@ -129,59 +131,68 @@ suite "Session.should_invalidate_expired_session and live invalidation (#287)" {
   }
 
   test "invalidate_expired_session clears active authenticated session once and ignores stale or duplicate 401s (VOID-06, VOID-10)" {
-    provide Atom.layer {
-      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
-      let alice_epoch = Atom.current Session.epoch
-      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
-      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+    match (parse_auth_token_string alice_jwt, parse_auth_token_string bob_jwt) with
+    | (Ok alice_tok, Ok bob_tok) ->
+      let fp_alice = Session.token_fingerprint alice_tok
+      let fp_bob = Session.token_fingerprint bob_tok
+      provide Atom.layer {
+        expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+        let alice_epoch = Atom.current Session.epoch
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_alice)
+        expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
 
-      // Stale 401 from an older epoch leaves Alice's live session untouched.
-      expect (Session.invalidate_expired_session (alice_epoch - 1))
-        |> to.equal SessionInvalidationStale
-      expect (Atom.current Session.epoch) |> to.equal alice_epoch
-      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
-      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+        // Stale 401 from an older epoch leaves Alice's live session untouched.
+        expect (Session.invalidate_expired_session (alice_epoch - 1))
+          |> to.equal SessionInvalidationStale
+        expect (Atom.current Session.epoch) |> to.equal alice_epoch
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_alice)
+        expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
 
-      // Matching epoch 401 clears jwtToken, transitions to AuthUnauthenticated, and bumps epoch once.
-      expect (Session.invalidate_expired_session alice_epoch) |> to.equal SessionInvalidated
-      expect (Atom.current Session.token) |> to.equal None
-      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
-      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
-      expect (Atom.current Session.epoch) |> to.equal (alice_epoch + 1)
+        // Matching epoch 401 clears jwtToken, transitions to AuthUnauthenticated, and bumps epoch once.
+        expect (Session.invalidate_expired_session alice_epoch) |> to.equal SessionInvalidated
+        expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
+        expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+        expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+        expect (Atom.current Session.epoch) |> to.equal (alice_epoch + 1)
 
-      // Second concurrent 401 from the same epoch is a no-op (no double epoch bump).
-      expect (Session.invalidate_expired_session alice_epoch)
-        |> to.equal SessionInvalidationStale
-      expect (Atom.current Session.epoch) |> to.equal (alice_epoch + 1)
+        // Second concurrent 401 from the same epoch is a no-op (no double epoch bump).
+        expect (Session.invalidate_expired_session alice_epoch)
+          |> to.equal SessionInvalidationStale
+        expect (Atom.current Session.epoch) |> to.equal (alice_epoch + 1)
 
-      // Re-sign-in as Bob; a late 401 from Alice's epoch must not disturb Bob.
-      expect (Session.accept_user bob_user) |> to.equal (Ok bob_viewer)
-      let bob_epoch = Atom.current Session.epoch
-      expect (Session.invalidate_expired_session alice_epoch)
-        |> to.equal SessionInvalidationStale
-      expect (Atom.current Session.token) |> to.equal (Some bob_jwt)
-      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated bob_viewer)
-      expect (Atom.current Session.epoch) |> to.equal bob_epoch
-    }
+        // Re-sign-in as Bob; a late 401 from Alice's epoch must not disturb Bob.
+        expect (Session.accept_user bob_user) |> to.equal (Ok bob_viewer)
+        let bob_epoch = Atom.current Session.epoch
+        expect (Session.invalidate_expired_session alice_epoch)
+          |> to.equal SessionInvalidationStale
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_bob)
+        expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated bob_viewer)
+        expect (Atom.current Session.epoch) |> to.equal bob_epoch
+      }
+    | _ -> Test.check (Test.is_true "expected valid test tokens" false)
   }
 
   test "invalidate_expired_session does not alter AuthUnavailable or AuthLoading tokens" {
-    provide Atom.layer {
-      Atom.set Session.token (Some alice_jwt)
-      let start_epoch = Atom.current Session.epoch
+    match parse_auth_token_string alice_jwt with
+    | Err _ -> Test.check (Test.is_true "expected valid test token" false)
+    | Ok alice_tok ->
+      let fp_alice = Session.token_fingerprint alice_tok
+      provide Atom.layer {
+        Session.store_external_token_for_sync (Some alice_jwt)
+        let start_epoch = Atom.current Session.epoch
 
-      Atom.set Session.auth_state AuthUnavailable
-      expect (Session.invalidate_expired_session start_epoch) |> to.equal SessionAlreadyInactive
-      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
-      expect (Atom.current Session.auth_state) |> to.equal AuthUnavailable
-      expect (Atom.current Session.epoch) |> to.equal start_epoch
+        Atom.set Session.auth_state AuthUnavailable
+        expect (Session.invalidate_expired_session start_epoch) |> to.equal SessionAlreadyInactive
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_alice)
+        expect (Atom.current Session.auth_state) |> to.equal AuthUnavailable
+        expect (Atom.current Session.epoch) |> to.equal start_epoch
 
-      Atom.set Session.auth_state AuthLoading
-      expect (Session.invalidate_expired_session start_epoch) |> to.equal SessionAlreadyInactive
-      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
-      expect (Atom.current Session.auth_state) |> to.equal AuthLoading
-      expect (Atom.current Session.epoch) |> to.equal start_epoch
-    }
+        Atom.set Session.auth_state AuthLoading
+        expect (Session.invalidate_expired_session start_epoch) |> to.equal SessionAlreadyInactive
+        expect (Session.current_stored_token_status ()) |> to.equal (StoredTokenPresent fp_alice)
+        expect (Atom.current Session.auth_state) |> to.equal AuthLoading
+        expect (Atom.current Session.epoch) |> to.equal start_epoch
+      }
   }
 
   test "sign_out_and_go_login clears token, sets AuthUnauthenticated, bumps epoch once, and navigates to Login" {
@@ -192,7 +203,7 @@ suite "Session.should_invalidate_expired_session and live invalidation (#287)" {
 
       Session.sign_out_and_go_login ()
 
-      expect (Atom.current Session.token) |> to.equal None
+      expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMissing
       expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
       expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
       expect (Atom.current Session.epoch) |> to.equal (before_epoch + 1)
