@@ -148,6 +148,79 @@ let with_scope_list specs body =
   expect (List.length scopes) |> to.equal (List.length specs)
   body scopes
 
+load_scoped_entries : List (ThreadScope, Comment) -> ThreadStore -> ThreadStore
+let load_scoped_entries entries initial_store =
+  List.fold_left
+    (fun store (ts, comment) ->
+      (run_events
+        [
+          SnapshotRequested ts,
+          SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [comment] },
+        ]
+        store).store
+    )
+    initial_store
+    entries
+
+verify_coalesced_evict_relogin :
+  ThreadScope -> ThreadStore -> Comment ->{Async; Test.AssertionFailed} Unit
+let verify_coalesced_evict_relogin ts evicted c_fresh =
+  let c_stale_v0 = make_comment 901 "stale" "Pre-eviction v0"
+  let c_stale_v1 = make_comment 902 "stale" "Pre-eviction v1"
+  let t_relogin = update (SnapshotRequested ts) evicted
+  expect t_relogin.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v2 }]
+  expect (scope_view ts t_relogin.store).read_state |> to.equal (ReadLoading v2)
+
+  let t_v0_load =
+    step
+      (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c_stale_v0] })
+      t_relogin
+  expect t_v0_load.effects |> to.equal []
+  expect t_v0_load.settlement |> to.equal NoReadSettled
+  expect (snapshot_for ts t_v0_load.store) |> to.equal Cold
+  expect (scope_view ts t_v0_load.store).read_state |> to.equal (ReadLoading v2)
+
+  let t_v0_fail =
+    step
+      (SnapshotLoadFailed {
+        thread_scope = ts
+        read_version = v0
+        cause = TransportFailure "stale v0 fail"
+      })
+      t_v0_load
+  expect t_v0_fail.effects |> to.equal []
+  expect t_v0_fail.settlement |> to.equal NoReadSettled
+  expect (scope_view ts t_v0_fail.store).read_state |> to.equal (ReadLoading v2)
+
+  let t_v1_load =
+    step
+      (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c_stale_v1] })
+      t_v0_fail
+  expect t_v1_load.effects |> to.equal []
+  expect t_v1_load.settlement |> to.equal NoReadSettled
+  expect (snapshot_for ts t_v1_load.store) |> to.equal Cold
+  expect (scope_view ts t_v1_load.store).read_state |> to.equal (ReadLoading v2)
+
+  let t_v1_fail =
+    step
+      (SnapshotLoadFailed {
+        thread_scope = ts
+        read_version = v1
+        cause = ServerError { status = 502; detail = "stale v1 fail" }
+      })
+      t_v1_load
+  expect t_v1_fail.effects |> to.equal []
+  expect t_v1_fail.settlement |> to.equal NoReadSettled
+  expect (scope_view ts t_v1_fail.store).read_state |> to.equal (ReadLoading v2)
+
+  let t_v2_fresh =
+    step (SnapshotLoaded { thread_scope = ts; read_version = v2; comments = [c_fresh] }) t_v1_fail
+  expect t_v2_fresh.effects |> to.equal []
+  expect t_v2_fresh.settlement
+  |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v2 })
+  expect (snapshot_for ts t_v2_fresh.store) |> to.equal (Warm [c_fresh])
+  expect (scope_view ts t_v2_fresh.store).read_state |> to.equal ReadIdle
+
 suite "Conduit.Thread contract and initial state" {
   test "links pinned S0 contract version and preserves Cold scaffold constant" {
     expect pinned_contract_version |> to.equal contract_version
@@ -1158,6 +1231,468 @@ suite "Conduit.Thread: canonical ordering, eviction tombstones, and scaling (#28
       let tr = update (SnapshotRequested tail_scope) store_10k
       expect tr.effects |> to.equal [FetchThread { thread_scope = tail_scope; read_version = v0 }]
       expect (scope_view tail_scope tr.store).read_state |> to.equal (ReadLoading v0)
+    )
+  }
+}
+
+suite "Conduit.Thread: coalesced eviction, cold-failed writes, and multi-user ordering (#282)" {
+  test "evict_session during Authenticated ReadLoadingCoalesced retains v2 tombstone and rejects v0 and v1 replies" {
+    with_session "alice" (fun alice ->
+      with_session "bob" (fun bob ->
+        with_scope alice "coalesced-auth-evict" (fun ts_alice ->
+          with_scope bob "coalesced-auth-evict" (fun ts_bob ->
+            let c_old = make_comment 1 "alice" "Pre-logout warm comment"
+            let c_written = make_comment 2 "alice" "Write coalescing in-flight read"
+            let c_bob = make_comment 3 "bob" "Bob untouched"
+            let c_fresh = make_comment 4 "alice" "Post-relogin fresh comment"
+
+            let t_pre =
+              run_events
+                [
+                  SnapshotRequested ts_bob,
+                  SnapshotLoaded { thread_scope = ts_bob; read_version = v0; comments = [c_bob] },
+                  SnapshotRequested ts_alice,
+                  SnapshotLoaded {
+                    thread_scope = ts_alice
+                    read_version = v0
+                    comments = [c_old]
+                  },
+                  SnapshotRequested ts_alice,
+                  CommittedMutation {
+                    thread_scope = ts_alice
+                    mutation = AppendComment c_written
+                  },
+                ]
+                empty_store
+
+            expect (snapshot_for ts_alice t_pre.store) |> to.equal (Warm [c_old, c_written])
+            expect (scope_view ts_alice t_pre.store).read_version |> to.equal v1
+            expect (scope_view ts_alice t_pre.store).read_state
+              |> to.equal (ReadLoadingCoalesced v0)
+
+            let evicted = evict_session alice t_pre.store
+            expect (evict_session alice evicted) |> to.equal evicted
+            expect (snapshot_for ts_alice evicted) |> to.equal Cold
+            expect (scope_view ts_alice evicted).read_state |> to.equal ReadIdle
+            expect (scope_view ts_alice evicted).read_version |> to.equal v2
+            expect (snapshot_for ts_bob evicted) |> to.equal (Warm [c_bob])
+
+            verify_coalesced_evict_relogin ts_alice evicted c_fresh
+          )
+        )
+      )
+    )
+  }
+
+  test "evict_session Anonymous drops idle and failed scopes and retains tombstones for active and coalesced reads" {
+    with_session "bob" (fun bob ->
+      with_scope Anonymous "anon-idle" (fun s_idle ->
+        with_scope Anonymous "anon-failed" (fun s_failed ->
+          with_scope Anonymous "anon-loading" (fun s_loading ->
+            with_scope Anonymous "anon-coalesced" (fun s_coal ->
+              with_scope bob "bob-kept" (fun s_bob ->
+                let c_idle = make_comment 1 "anon" "Anon idle"
+                let c_written = make_comment 2 "anon" "Anon write while loading"
+                let c_bob = make_comment 3 "bob" "Bob kept"
+                let c_fresh = make_comment 4 "anon" "Anon post-evict fresh"
+
+                let only_bob =
+                  (run_events
+                    [
+                      SnapshotRequested s_bob,
+                      SnapshotLoaded {
+                        thread_scope = s_bob
+                        read_version = v0
+                        comments = [c_bob]
+                      },
+                    ]
+                    empty_store).store
+
+                let idle_and_failed =
+                  (run_events
+                    [
+                      SnapshotRequested s_idle,
+                      SnapshotLoaded {
+                        thread_scope = s_idle
+                        read_version = v0
+                        comments = [c_idle]
+                      },
+                      SnapshotRequested s_failed,
+                      SnapshotLoadFailed {
+                        thread_scope = s_failed
+                        read_version = v0
+                        cause = TransportFailure "offline"
+                      },
+                    ]
+                    only_bob).store
+
+                let evicted_clean = evict_session Anonymous idle_and_failed
+                expect evicted_clean |> to.equal only_bob
+                expect (show evicted_clean) |> to.equal (show only_bob)
+                expect (snapshot_for s_idle evicted_clean) |> to.equal Cold
+                expect (scope_view s_idle evicted_clean).read_version |> to.equal v0
+                expect (scope_view s_failed evicted_clean).read_state |> to.equal ReadIdle
+
+                let with_inflight =
+                  (run_events
+                    [
+                      SnapshotRequested s_loading,
+                      SnapshotRequested s_coal,
+                      CommittedMutation {
+                        thread_scope = s_coal
+                        mutation = AppendComment c_written
+                      },
+                    ]
+                    idle_and_failed).store
+
+                expect (scope_view s_coal with_inflight).read_version |> to.equal v1
+                expect (scope_view s_coal with_inflight).read_state
+                  |> to.equal (ReadLoadingCoalesced v0)
+
+                let evicted = evict_session Anonymous with_inflight
+                expect (evict_session Anonymous evicted) |> to.equal evicted
+                expect (snapshot_for s_bob evicted) |> to.equal (Warm [c_bob])
+                expect (snapshot_for s_idle evicted) |> to.equal Cold
+                expect (scope_view s_idle evicted).read_version |> to.equal v0
+                expect (snapshot_for s_loading evicted) |> to.equal Cold
+                expect (scope_view s_loading evicted).read_version |> to.equal v1
+                expect (scope_view s_loading evicted).read_state |> to.equal ReadIdle
+                expect (snapshot_for s_coal evicted) |> to.equal Cold
+                expect (scope_view s_coal evicted).read_version |> to.equal v2
+                expect (scope_view s_coal evicted).read_state |> to.equal ReadIdle
+
+                verify_coalesced_evict_relogin s_coal evicted c_fresh
+              )
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "CommittedMutation on Cold + ReadFailed clears ReadFailed and emits FetchThread at bumped ReadVersion" {
+    with_session "alice" (fun alice ->
+      with_scope alice "cold-failed-append" (fun ts_append ->
+        with_scope alice "cold-failed-remove" (fun ts_remove ->
+          let c1 = make_comment 11 "alice" "Posted after initial read failure"
+          let c_stale = make_comment 99 "ghost" "Stale v0 response"
+
+          let t_failed_append =
+            run_events
+              [
+                SnapshotRequested ts_append,
+                SnapshotLoadFailed {
+                  thread_scope = ts_append
+                  read_version = v0
+                  cause = TransportFailure "timeout"
+                },
+              ]
+              empty_store
+          expect (snapshot_for ts_append t_failed_append.store) |> to.equal Cold
+          expect (scope_view ts_append t_failed_append.store).read_state
+            |> to.equal (ReadFailed (TransportFailure "timeout"))
+
+          let t_append =
+            step
+              (CommittedMutation { thread_scope = ts_append; mutation = AppendComment c1 })
+              t_failed_append
+          expect t_append.effects |> to.equal [FetchThread { thread_scope = ts_append; read_version = v1 }]
+          expect t_append.settlement |> to.equal NoReadSettled
+          expect (snapshot_for ts_append t_append.store) |> to.equal Cold
+          expect (scope_view ts_append t_append.store).read_version |> to.equal v1
+          expect (scope_view ts_append t_append.store).read_state |> to.equal (ReadLoading v1)
+
+          let t_stale =
+            step
+              (SnapshotLoaded { thread_scope = ts_append; read_version = v0; comments = [c_stale] })
+              t_append
+          expect t_stale.effects |> to.equal []
+          expect t_stale.settlement |> to.equal NoReadSettled
+          expect (snapshot_for ts_append t_stale.store) |> to.equal Cold
+
+          let t_loaded =
+            step
+              (SnapshotLoaded { thread_scope = ts_append; read_version = v1; comments = [c1] })
+              t_stale
+          expect t_loaded.effects |> to.equal []
+          expect t_loaded.settlement
+            |> to.equal (FreshReadSucceeded { thread_scope = ts_append; read_version = v1 })
+          expect (snapshot_for ts_append t_loaded.store) |> to.equal (Warm [c1])
+          expect (scope_view ts_append t_loaded.store).read_state |> to.equal ReadIdle
+
+          let err_503 = ServerError { status = 503; detail = "unavailable" }
+          let t_failed_remove =
+            run_events
+              [
+                SnapshotRequested ts_remove,
+                SnapshotLoadFailed { thread_scope = ts_remove; read_version = v0; cause = err_503 },
+              ]
+              empty_store
+          let t_remove =
+            step
+              (CommittedMutation {
+                thread_scope = ts_remove
+                mutation = RemoveComment (comment_id 11)
+              })
+              t_failed_remove
+          expect t_remove.effects |> to.equal [FetchThread { thread_scope = ts_remove; read_version = v1 }]
+          expect t_remove.settlement |> to.equal NoReadSettled
+          expect (snapshot_for ts_remove t_remove.store) |> to.equal Cold
+          expect (scope_view ts_remove t_remove.store).read_version |> to.equal v1
+          expect (scope_view ts_remove t_remove.store).read_state |> to.equal (ReadLoading v1)
+
+          let t_remove_done =
+            step
+              (SnapshotLoaded { thread_scope = ts_remove; read_version = v1; comments = [] })
+              t_remove
+          expect t_remove_done.settlement
+            |> to.equal (FreshReadSucceeded { thread_scope = ts_remove; read_version = v1 })
+          expect (snapshot_for ts_remove t_remove_done.store) |> to.equal (Warm [])
+          expect (scope_view ts_remove t_remove_done.store).read_state |> to.equal ReadIdle
+        )
+      )
+    )
+  }
+
+  test "RemoveComment on Warm + ReadLoading deletes locally and stale SnapshotLoaded does not resurrect it" {
+    with_session "alice" (fun alice ->
+      with_scope alice "warm-remove-race" (fun ts ->
+        let c1 = make_comment 1 "alice" "To be deleted"
+        let c2 = make_comment 2 "bob" "Kept comment"
+        let c3 = make_comment 3 "charlie" "Concurrent third-party comment"
+
+        let t_loading =
+          run_events
+            [
+              SnapshotRequested ts,
+              SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c1, c2] },
+              SnapshotRequested ts,
+            ]
+            empty_store
+        expect (snapshot_for ts t_loading.store) |> to.equal (Warm [c1, c2])
+        expect (scope_view ts t_loading.store).read_state |> to.equal (ReadLoading v0)
+
+        let t_removed =
+          step
+            (CommittedMutation { thread_scope = ts; mutation = RemoveComment (comment_id 1) })
+            t_loading
+        expect t_removed.effects |> to.equal []
+        expect t_removed.settlement |> to.equal NoReadSettled
+        expect (snapshot_for ts t_removed.store) |> to.equal (Warm [c2])
+        expect (scope_view ts t_removed.store).read_version |> to.equal v1
+        expect (scope_view ts t_removed.store).read_state |> to.equal (ReadLoadingCoalesced v0)
+
+        let t_stale_reply =
+          step
+            (SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c1, c2, c3] })
+            t_removed
+        expect (snapshot_for ts t_stale_reply.store) |> to.equal (Warm [c2])
+        expect t_stale_reply.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v1 }]
+        expect t_stale_reply.settlement |> to.equal NoReadSettled
+        expect (scope_view ts t_stale_reply.store).read_state |> to.equal (ReadLoading v1)
+
+        let t_fresh_reply =
+          step
+            (SnapshotLoaded { thread_scope = ts; read_version = v1; comments = [c2, c3] })
+            t_stale_reply
+        expect t_fresh_reply.effects |> to.equal []
+        expect t_fresh_reply.settlement
+          |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v1 })
+        expect (snapshot_for ts t_fresh_reply.store) |> to.equal (Warm [c2, c3])
+        expect (scope_view ts t_fresh_reply.store).read_state |> to.equal ReadIdle
+      )
+    )
+  }
+
+  test "request_fresh_snapshot during ReadLoadingCoalesced advances ReadVersion and emits one highest-version FetchThread" {
+    with_session "alice" (fun alice ->
+      with_scope alice "fresh-double-coalesced" (fun ts_double ->
+        with_scope alice "fresh-after-write" (fun ts_after_write ->
+          let c1 = make_comment 1 "alice" "Initial"
+          let c2 = make_comment 2 "alice" "Written"
+          let c3 = make_comment 3 "bob" "Reconciled"
+
+          let t_req = update (SnapshotRequested ts_double) empty_store
+          let t_fresh_1 = request_fresh_snapshot ts_double t_req.store
+          expect t_fresh_1.effects |> to.equal []
+          expect (scope_view ts_double t_fresh_1.store).read_version |> to.equal v1
+          expect (scope_view ts_double t_fresh_1.store).read_state
+            |> to.equal (ReadLoadingCoalesced v0)
+
+          let t_fresh_2 = request_fresh_snapshot ts_double t_fresh_1.store
+          expect t_fresh_2.effects |> to.equal []
+          expect t_fresh_2.settlement |> to.equal NoReadSettled
+          expect (scope_view ts_double t_fresh_2.store).read_version |> to.equal v2
+          expect (scope_view ts_double t_fresh_2.store).read_state
+            |> to.equal (ReadLoadingCoalesced v0)
+
+          let t_v0_done =
+            step
+              (SnapshotLoaded { thread_scope = ts_double; read_version = v0; comments = [c1] })
+              t_fresh_2
+          expect t_v0_done.effects |> to.equal [FetchThread { thread_scope = ts_double; read_version = v2 }]
+          expect t_v0_done.settlement |> to.equal NoReadSettled
+          expect (snapshot_for ts_double t_v0_done.store) |> to.equal Cold
+          expect (scope_view ts_double t_v0_done.store).read_state |> to.equal (ReadLoading v2)
+
+          let t_stale_v1 =
+            step
+              (SnapshotLoaded { thread_scope = ts_double; read_version = v1; comments = [c1] })
+              t_v0_done
+          expect t_stale_v1.effects |> to.equal []
+          expect t_stale_v1.settlement |> to.equal NoReadSettled
+          expect (scope_view ts_double t_stale_v1.store).read_state |> to.equal (ReadLoading v2)
+
+          let t_v2_done =
+            step
+              (SnapshotLoaded { thread_scope = ts_double; read_version = v2; comments = [c3] })
+              t_stale_v1
+          expect t_v2_done.effects |> to.equal []
+          expect t_v2_done.settlement
+            |> to.equal (FreshReadSucceeded { thread_scope = ts_double; read_version = v2 })
+          expect (snapshot_for ts_double t_v2_done.store) |> to.equal (Warm [c3])
+          expect (scope_view ts_double t_v2_done.store).read_state |> to.equal ReadIdle
+
+          let t_warm_write =
+            run_events
+              [
+                SnapshotRequested ts_after_write,
+                SnapshotLoaded { thread_scope = ts_after_write; read_version = v0; comments = [c1] },
+                SnapshotRequested ts_after_write,
+                CommittedMutation { thread_scope = ts_after_write; mutation = AppendComment c2 },
+              ]
+              empty_store
+          expect (scope_view ts_after_write t_warm_write.store).read_version |> to.equal v1
+          expect (scope_view ts_after_write t_warm_write.store).read_state
+            |> to.equal (ReadLoadingCoalesced v0)
+
+          let t_reconcile = request_fresh_snapshot ts_after_write t_warm_write.store
+          expect t_reconcile.effects |> to.equal []
+          expect t_reconcile.settlement |> to.equal NoReadSettled
+          expect (snapshot_for ts_after_write t_reconcile.store) |> to.equal (Warm [c1, c2])
+          expect (scope_view ts_after_write t_reconcile.store).read_version |> to.equal v2
+          expect (scope_view ts_after_write t_reconcile.store).read_state
+            |> to.equal (ReadLoadingCoalesced v0)
+
+          let t_old_fail =
+            step
+              (SnapshotLoadFailed {
+                thread_scope = ts_after_write
+                read_version = v0
+                cause = TransportFailure "old read dropped"
+              })
+              t_reconcile
+          expect t_old_fail.effects
+            |> to.equal [FetchThread { thread_scope = ts_after_write; read_version = v2 }]
+          expect t_old_fail.settlement |> to.equal NoReadSettled
+          expect (snapshot_for ts_after_write t_old_fail.store) |> to.equal (Warm [c1, c2])
+          expect (scope_view ts_after_write t_old_fail.store).read_state |> to.equal (ReadLoading v2)
+
+          let t_reconciled =
+            step
+              (SnapshotLoaded {
+                thread_scope = ts_after_write
+                read_version = v2
+                comments = [c1, c2, c3]
+              })
+              t_old_fail
+          expect t_reconciled.effects |> to.equal []
+          expect t_reconciled.settlement
+            |> to.equal (FreshReadSucceeded { thread_scope = ts_after_write; read_version = v2 })
+          expect (snapshot_for ts_after_write t_reconciled.store) |> to.equal (Warm [c1, c2, c3])
+          expect (scope_view ts_after_write t_reconciled.store).read_state |> to.equal ReadIdle
+        )
+      )
+    )
+  }
+
+  test "maintains order-independent Eq and Show across multiple Anonymous slugs and distinct Authenticated viewers" {
+    with_session "alice" (fun alice ->
+      with_session "bob" (fun bob ->
+        with_session "charlie" (fun charlie ->
+          with_scope_list
+            [
+              (Anonymous, "anon-a"),
+              (Anonymous, "anon-b"),
+              (Anonymous, "статья-α"),
+              (Anonymous, "статья-β"),
+              (alice, "shared-статья"),
+              (alice, "z-unicode-🚀"),
+              (bob, "shared-статья"),
+              (bob, "m-unicode-🔥"),
+              (charlie, "shared-статья"),
+              (charlie, "a-post"),
+            ]
+            (fun scopes ->
+              match scopes with
+              | [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9] ->
+                let e0 = (s0, make_comment 10 "anon" "Anon A")
+                let e1 = (s1, make_comment 11 "anon" "Anon B")
+                let e2 = (s2, make_comment 12 "anon" "Anon Alpha")
+                let e3 = (s3, make_comment 13 "anon" "Anon Beta")
+                let e4 = (s4, make_comment 14 "alice" "Alice Shared")
+                let e5 = (s5, make_comment 15 "alice" "Alice Z")
+                let e6 = (s6, make_comment 16 "bob" "Bob Shared")
+                let e7 = (s7, make_comment 17 "bob" "Bob M")
+                let e8 = (s8, make_comment 18 "charlie" "Charlie Shared")
+                let e9 = (s9, make_comment 19 "charlie" "Charlie A")
+
+                let order_fwd = [e0, e1, e2, e3, e4, e5, e6, e7, e8, e9]
+                let order_rev = List.reverse order_fwd
+                let order_mix = [e8, e2, e5, e0, e7, e9, e3, e4, e1, e6]
+
+                let c_alice_edit = make_comment 15 "alice" "Alice Z Edited"
+                let c_anon_add = make_comment 20 "anon" "Anon Alpha Added"
+
+                let apply_updates_ab store =
+                  (run_events
+                    [
+                      CommittedMutation { thread_scope = s5; mutation = ReplaceComment c_alice_edit },
+                      CommittedMutation { thread_scope = s2; mutation = AppendComment c_anon_add },
+                    ]
+                    store).store
+
+                let apply_updates_ba store =
+                  (run_events
+                    [
+                      CommittedMutation { thread_scope = s2; mutation = AppendComment c_anon_add },
+                      CommittedMutation { thread_scope = s5; mutation = ReplaceComment c_alice_edit },
+                    ]
+                    store).store
+
+                let store_fwd = apply_updates_ab (load_scoped_entries order_fwd empty_store)
+                let store_rev = apply_updates_ba (load_scoped_entries order_rev empty_store)
+                let store_mix = apply_updates_ab (load_scoped_entries order_mix empty_store)
+                let rendered = show store_fwd
+
+                expect store_fwd |> to.equal store_rev
+                expect store_fwd |> to.equal store_mix
+                expect rendered |> to.equal (show store_rev)
+                expect rendered |> to.equal (show store_mix)
+
+                expect (snapshot_for s0 store_fwd) |> to.equal (Warm [make_comment 10 "anon" "Anon A"])
+                expect (snapshot_for s2 store_fwd)
+                  |> to.equal (Warm [make_comment 12 "anon" "Anon Alpha", c_anon_add])
+                expect (snapshot_for s4 store_fwd)
+                  |> to.equal (Warm [make_comment 14 "alice" "Alice Shared"])
+                expect (snapshot_for s5 store_fwd) |> to.equal (Warm [c_alice_edit])
+                expect (snapshot_for s6 store_fwd)
+                  |> to.equal (Warm [make_comment 16 "bob" "Bob Shared"])
+                expect (snapshot_for s8 store_fwd)
+                  |> to.equal (Warm [make_comment 18 "charlie" "Charlie Shared"])
+                expect (snapshot_for s9 store_fwd)
+                  |> to.equal (Warm [make_comment 19 "charlie" "Charlie A"])
+
+                expect (appears_before "anon-a" "anon-b" rendered) |> to.be_true
+                expect (appears_before "anon-b" "статья-α" rendered) |> to.be_true
+                expect (appears_before "статья-α" "статья-β" rendered) |> to.be_true
+                expect (appears_before "статья-β" "z-unicode-🚀" rendered) |> to.be_true
+                expect (appears_before "z-unicode-🚀" "m-unicode-🔥" rendered) |> to.be_true
+                expect (appears_before "m-unicode-🔥" "a-post" rendered) |> to.be_true
+              | _ -> expect false |> to.be_true
+            )
+        )
+      )
     )
   }
 }
