@@ -8,11 +8,14 @@ module Conduit.App.Session exposing (
   AuthState(..),
   AuthTokenGate(..),
   ClearEpochAction(..),
+  CredentialSnapshot,
+  DispatchBindingDecision(..),
   ReadAuthMode(..),
   ReadFailure(..),
   ReadOutcome(..),
   ReadView(..),
   RetryAuthPlan(..),
+  SessionBinding,
   SessionInvalidation(..),
   SessionSyncState(..),
   SessionUser,
@@ -29,7 +32,9 @@ module Conduit.App.Session exposing (
   auth_token_gate_of,
   begin_verify_auth_token,
   call,
+  capture_session_binding,
   classify_client_read_error,
+  classify_dispatch_binding,
   classify_expired_session_invalidation,
   classify_verify_error_status,
   classify_verify_settlement,
@@ -41,6 +46,7 @@ module Conduit.App.Session exposing (
   initial_auth_state,
   initial_sync_state,
   invalidate_expired_session,
+  matches_session_binding,
   parse_stored_token,
   plan_auth_sync,
   plan_retry_auth,
@@ -49,10 +55,12 @@ module Conduit.App.Session exposing (
   read_auth_mode,
   read_auth_mode_of,
   read_auth_token,
+  read_credential_snapshot,
   read_failure_message,
   read_mode_auth_token,
   read_mode_credentials,
   read_view_of,
+  reconcile_delayed_storage_change,
   recover_expired_read,
   retry_auth,
   retry_auth_verification,
@@ -198,6 +206,36 @@ type RetryAuthPlan =
 
 type ParsedStoredToken = TokenAbsent | TokenMalformed | TokenPresent AuthToken
 
+/// Non-secret session identity binding captured when queuing a comment command
+/// and verified against the atomic credential snapshot right before HTTP dispatch
+/// (`#44`, `VOID-04`). Carries only `epoch`, `storage_generation`, and
+/// `StoredTokenStatus` (`TokenFingerprint` — zero raw JWT or `AuthToken`).
+type alias SessionBinding = {
+  epoch : Int
+  storage_generation : Int
+  token_status : StoredTokenStatus
+}
+
+/// Atomic credential snapshot pairing a single live storage read's non-secret
+/// `SessionBinding` with the validated `Option AuthToken` parsed from that exact
+/// same read (`#44`, `VOID-04`, `VOID-10`). Eliminates TOCTOU between checking
+/// the session binding and attaching credentials to an outgoing HTTP request.
+type alias CredentialSnapshot = {
+  binding : SessionBinding
+  auth_token : Option AuthToken
+}
+
+/// Explicit dispatch decision when verifying a queued command's originating
+/// `SessionBinding` against a live `CredentialSnapshot` (`#44`, `VOID-06`, `VOID-10`).
+type DispatchBindingDecision =
+  | DispatchAllowed (Option AuthToken)
+  | DispatchDroppedSessionChanged
+  | DispatchDroppedDelayedStorage
+
+type LiveStatusOverride =
+  | NoLiveOverride
+  | LiveOverride { stale_atom_status : StoredTokenStatus; live_status : StoredTokenStatus }
+
 type alias BootstrapState = {
   auth : AuthState
   sync : SessionSyncState
@@ -210,6 +248,90 @@ let token = Atom.on_server None (Atom.stored "jwtToken")
 /// Non-secret monotonic epoch incremented whenever authentication state changes.
 epoch : Atom.Writable Int
 let epoch = Atom.make 0
+
+read_initial_storage_generation : Unit -> Int
+foreign pure read_initial_storage_generation from inline """
+  () => {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return 0;
+      const raw = window.localStorage.getItem("voidSessionGeneration");
+      if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) return 0;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) && n >= 0 && n < 2147483647 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+"""
+
+/// Last cross-tab `voidSessionGeneration` settled in this tab (`#44`, `VOID-04`).
+settled_storage_generation : Atom.Writable Int
+let settled_storage_generation = Atom.make (read_initial_storage_generation ())
+
+/// Transient non-secret override waking `Main.shell`'s `_sync_auth` watcher when
+/// a queued command detects a cross-tab storage change before a delayed `storage`
+/// event reaches this tab (`#44`, `VOID-04`, `VOID-06`).
+live_status_override : Atom.Writable LiveStatusOverride
+let live_status_override = Atom.make NoLiveOverride
+
+has_browser_local_storage : Unit ->{Atom.Write} Bool
+foreign has_browser_local_storage from inline """
+  () => {
+    try {
+      return typeof window !== "undefined" && Boolean(window.localStorage);
+    } catch {
+      return false;
+    }
+  }
+"""
+
+read_live_local_storage_token : Unit ->{Atom.Write} Option String
+foreign read_live_local_storage_token from inline """
+  () => {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return null;
+      const raw = window.localStorage.getItem("jwtToken");
+      if (typeof raw !== "string") return null;
+      return raw;
+    } catch {
+      return null;
+    }
+  }
+"""
+  nullable
+
+read_live_local_storage_generation : Unit ->{Atom.Write} Int
+foreign read_live_local_storage_generation from inline """
+  () => {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return 0;
+      const raw = window.localStorage.getItem("voidSessionGeneration");
+      if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) return 0;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) && n >= 0 && n < 2147483647 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+"""
+
+bump_live_local_storage_generation : Unit ->{Atom.Write} Int
+foreign bump_live_local_storage_generation from inline """
+  () => {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return 0;
+      const raw = window.localStorage.getItem("voidSessionGeneration");
+      const parsed = typeof raw === "string" && /^[0-9]+$/.test(raw) ? Number(raw) : 0;
+      const current =
+        Number.isSafeInteger(parsed) && parsed >= 0 && parsed < 2147483646 ? parsed : 0;
+      const next = current + 1;
+      window.localStorage.setItem("voidSessionGeneration", String(next));
+      return next;
+    } catch {
+      return 0;
+    }
+  }
+"""
 
 read_local_storage_token : Unit -> Option String
 foreign pure read_local_storage_token from inline """
@@ -431,6 +553,86 @@ let sign_out_epoch_action current_sync current_auth current_token =
   | (SyncSettledAnonymous, AuthUnauthenticated, None) -> ClearKeepEpoch
   | _ -> ClearBumpEpoch
 
+next_generation_int : Int -> Int
+let next_generation_int current = if current >= 0 && current < 2147483646 then current + 1 else 1
+
+advance_storage_generation : Unit ->{Atom.Write} Unit
+let advance_storage_generation () =
+  if has_browser_local_storage () then
+    let next = bump_live_local_storage_generation ()
+    Atom.set settled_storage_generation next
+  else
+    Atom.update settled_storage_generation next_generation_int
+
+read_effective_storage_generation : Unit ->{Atom.Write} Int
+let read_effective_storage_generation () =
+  if has_browser_local_storage () then
+    read_live_local_storage_generation ()
+  else
+    Atom.current settled_storage_generation
+
+read_live_stored_token_raw : Unit ->{Atom.Write} Option String
+let read_live_stored_token_raw () =
+  if has_browser_local_storage () then read_live_local_storage_token () else Atom.current token
+
+token_status_of_sync_state : SessionSyncState -> StoredTokenStatus
+let token_status_of_sync_state state =
+  match state with
+  | SyncBootPending fp -> StoredTokenPresent fp
+  | SyncPendingVerification fp -> StoredTokenPresent fp
+  | SyncSettledAuthenticated fp -> StoredTokenPresent fp
+  | SyncSettledUnavailable fp -> StoredTokenPresent fp
+  | SyncSettledAnonymous -> StoredTokenMissing
+
+/// Captures the active tab's non-secret `SessionBinding` (`epoch`,
+/// `storage_generation`, and `StoredTokenStatus`) at command enqueue time
+/// without exposing raw credentials (`#44`, `VOID-04`).
+capture_session_binding : Unit ->{Atom.Write} SessionBinding
+let capture_session_binding () = {
+  epoch = Atom.current epoch
+  storage_generation = Atom.current settled_storage_generation
+  token_status = token_status_of_sync_state (Atom.current sync_state)
+}
+
+/// Performs a single effectful read of live browser storage, parses the
+/// credential once into `Option AuthToken`, derives `StoredTokenStatus` from
+/// that exact same read, and pairs it with the active `epoch` and live
+/// `storage_generation` (`#44`, `VOID-04`, `VOID-10`).
+read_credential_snapshot : Unit ->{Atom.Write} CredentialSnapshot
+let read_credential_snapshot () =
+  let live_epoch = Atom.current epoch
+  let live_gen = read_effective_storage_generation ()
+  let live_raw = read_live_stored_token_raw ()
+  let (token_status, auth_token) =
+    match parse_sync_input live_raw with
+    | TokenAbsent -> (StoredTokenMissing, None)
+    | TokenMalformed -> (StoredTokenMalformed, None)
+    | TokenPresent tok -> (StoredTokenPresent (token_fingerprint tok), Some tok)
+  {
+    binding = { epoch = live_epoch; storage_generation = live_gen; token_status }
+    auth_token
+  }
+
+/// Purely checks whether a queued command's `origin` session binding still
+/// matches the live `SessionBinding` captured from the dispatch snapshot (`#44`).
+matches_session_binding : SessionBinding -> SessionBinding -> Bool
+let matches_session_binding origin live =
+  origin.epoch == live.epoch
+    && origin.storage_generation == live.storage_generation
+    && origin.token_status == live.token_status
+
+/// Purely classifies whether a queued command captured under `origin` may
+/// dispatch using `snap.auth_token` or must be dropped due to an already-applied
+/// session switch or a delayed cross-tab storage change (`#44`, `VOID-06`, `VOID-10`).
+classify_dispatch_binding : SessionBinding -> CredentialSnapshot -> DispatchBindingDecision
+let classify_dispatch_binding origin snap =
+  if matches_session_binding origin snap.binding then
+    DispatchAllowed snap.auth_token
+  else if origin.epoch == snap.binding.epoch then
+    DispatchDroppedDelayedStorage
+  else
+    DispatchDroppedSessionChanged
+
 /// Clears persisted credentials and transitions to `AuthUnauthenticated`,
 /// cancelling any in-flight `/api/user` verification and bumping `epoch` only
 /// when leaving a non-anonymous state (`VOID-06`, `VOID-10`).
@@ -439,10 +641,15 @@ let clear_unauthenticated () =
   ignore (advance_sync_generation ())
   let prev_sync = Atom.current sync_state
   let prev_auth = Atom.current auth_state
+  let epoch_action = clear_epoch_action prev_sync prev_auth
+  match epoch_action with
+  | ClearKeepEpoch -> ()
+  | ClearBumpEpoch -> advance_storage_generation ()
+  Atom.set live_status_override NoLiveOverride
   Atom.set sync_state SyncSettledAnonymous
   Atom.set token None
   Atom.set auth_state AuthUnauthenticated
-  match clear_epoch_action prev_sync prev_auth with
+  match epoch_action with
   | ClearKeepEpoch -> ()
   | ClearBumpEpoch -> Atom.update epoch (+ 1)
 
@@ -456,10 +663,15 @@ let sign_out () =
   let prev_sync = Atom.current sync_state
   let prev_auth = Atom.current auth_state
   let prev_token = Atom.current token
+  let epoch_action = sign_out_epoch_action prev_sync prev_auth prev_token
+  match epoch_action with
+  | ClearKeepEpoch -> ()
+  | ClearBumpEpoch -> advance_storage_generation ()
+  Atom.set live_status_override NoLiveOverride
   Atom.set sync_state SyncSettledAnonymous
   Atom.set auth_state AuthUnauthenticated
   Atom.set token None
-  match sign_out_epoch_action prev_sync prev_auth prev_token with
+  match epoch_action with
   | ClearKeepEpoch -> ()
   | ClearBumpEpoch -> Atom.update epoch (+ 1)
 
@@ -527,6 +739,8 @@ let accept_user user =
     let viewer = session_user_of user
     let fp = token_fingerprint auth_token
     ignore (advance_sync_generation ())
+    advance_storage_generation ()
+    Atom.set live_status_override NoLiveOverride
     Atom.set sync_state (SyncSettledAuthenticated fp)
     Atom.set auth_state (AuthAuthenticated viewer)
     set_token (Some auth_token)
@@ -587,7 +801,11 @@ let stored_token_status_of maybe_raw =
 /// Subscribes to `Atom.stored "jwtToken"` so `Ui.watch` detects cross-tab
 /// login, logout, user switches, and malformed writes without exposing raw token text.
 stored_token_status : Unit ->{Atom.Read} StoredTokenStatus
-let stored_token_status () = stored_token_status_of (Atom.value token)
+let stored_token_status () =
+  let atom_status = stored_token_status_of (Atom.value token)
+  match Atom.value live_status_override with
+  | NoLiveOverride -> atom_status
+  | LiveOverride ov -> if atom_status == ov.stale_atom_status then ov.live_status else atom_status
 
 /// Imperative non-secret status of browser `jwtToken` storage (`VOID-04`, `VOID-06`).
 current_stored_token_status : Unit ->{Atom.Write} StoredTokenStatus
@@ -631,6 +849,7 @@ let become_anonymous_without_storage_write () =
   ignore (advance_sync_generation ())
   let prev_sync = Atom.current sync_state
   let prev_auth = Atom.current auth_state
+  Atom.set settled_storage_generation (read_effective_storage_generation ())
   Atom.set sync_state SyncSettledAnonymous
   Atom.set auth_state AuthUnauthenticated
   match clear_epoch_action prev_sync prev_auth with
@@ -642,11 +861,13 @@ let apply_verify_settlement settlement =
   match settlement with
   | VerifyDiscardStale -> ()
   | VerifyApplyAuthenticated viewer fp ->
+    Atom.set settled_storage_generation (read_effective_storage_generation ())
     Atom.set sync_state (SyncSettledAuthenticated fp)
     Atom.set auth_state (AuthAuthenticated viewer)
     Atom.update epoch (+ 1)
   | VerifyApplyRejected -> clear_unauthenticated ()
   | VerifyApplyUnavailable fp ->
+    Atom.set settled_storage_generation (read_effective_storage_generation ())
     Atom.set sync_state (SyncSettledUnavailable fp)
     Atom.set auth_state AuthUnavailable
     Atom.update epoch (+ 1)
@@ -747,10 +968,43 @@ let sync_auth_state maybe_jwt =
     | SyncStartVerification _ -> verify_auth_token auth_token fp
     | SyncClearMalformedOnly | SyncBecomeAnonymous | SyncClearAndBecomeAnonymous -> ()
 
+clear_stale_override_if_synced : Unit ->{Atom.Write} Unit
+let clear_stale_override_if_synced () =
+  match Atom.current live_status_override with
+  | NoLiveOverride -> ()
+  | LiveOverride ov ->
+    if current_stored_token_status () != ov.stale_atom_status then
+      Atom.set live_status_override NoLiveOverride
+
 /// Synchronizes `auth_state` with the current stored `jwtToken` without
 /// exposing raw token strings outside `Conduit.App.Session` (`VOID-04`, `VOID-06`, `VOID-10`).
 sync_stored_session : Unit ->{Async, Atom.Write} Unit
-let sync_stored_session () = sync_auth_state (Atom.current token)
+let sync_stored_session () =
+  clear_stale_override_if_synced ()
+  sync_auth_state (read_live_stored_token_raw ())
+
+/// Reconciles this tab's session state synchronously when a queued command is
+/// dropped because live browser storage changed before a delayed `storage` event
+/// reached this tab (`#44`, `VOID-04`, `VOID-06`, `VOID-10`).
+/// Never awaits HTTP inside a child component's mount scope: cross-tab token
+/// switches wake `Main.shell`'s top-level watcher via `live_status_override`,
+/// while delayed logouts and same-token generation bumps settle immediately.
+reconcile_delayed_storage_change : CredentialSnapshot ->{Atom.Write} Unit
+let reconcile_delayed_storage_change snap =
+  let live_status = snap.binding.token_status
+  let atom_status = current_stored_token_status ()
+  if atom_status != live_status then
+    Atom.set live_status_override (LiveOverride { stale_atom_status = atom_status; live_status })
+  match live_status with
+  | StoredTokenMissing -> become_anonymous_without_storage_write ()
+  | StoredTokenMalformed -> clear_unauthenticated ()
+  | StoredTokenPresent live_fp ->
+    let current_sync = Atom.current sync_state
+    let settled_gen = Atom.current settled_storage_generation
+    if sync_matches_fingerprint current_sync live_fp
+      && snap.binding.storage_generation != settled_gen then
+      Atom.set settled_storage_generation snap.binding.storage_generation
+      Atom.update epoch (+ 1)
 
 /// The signed-in viewer projection (without auth token) when authenticated.
 signed_in : Unit ->{Atom.Read} Option SessionUser
