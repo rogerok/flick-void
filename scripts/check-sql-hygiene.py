@@ -5,16 +5,18 @@ Checks two independent layers:
 - Layer A (Flick source AST/token scan across `packages/` and `examples/`):
   - SQL-01: `is_null` / `is_not_null` applied to a `$capture` or `<binder>.<param>`
             inside `sql { ... }` (catch-all optional filter anti-pattern).
-  - SQL-02: `coalesce` applied to a `$capture` or `<binder>.<param>` inside a `where`
-            clause (`WHERE col = COALESCE($1, col)` bypass).
+  - SQL-02: `coalesce` applied to a `$capture` or `<binder>.<param>` inside a `where`,
+            `on`, or `having` clause (`WHERE col = COALESCE($1, col)` bypass).
   - SQL-03: `is_in` subquery querying the same table as the enclosing `from ... in T`
-            (inline or via a local module template helper such as `matching`).
+            (inline, via a local indented `let`, via a module helper, or across modules).
   - SQL-04: `Sql.unsafe_query` / `Sql.unsafe_text` outside `packages/void-query/src/`.
-  - SQL-05: 2+ `left_join` clauses combined with `group_by` and `count`/`count_all`
-            in the same `sql { ... }` block (Cartesian row multiplication hazard).
+  - SQL-05: 2+ `left_join` clauses combined with `count`/`count_all` in the same
+            `sql { ... }` block (Cartesian row multiplication hazard, with or without `group_by`).
 - Layer B (Compiled SQL inspection via `flick inspect --emit output`):
   - SQL-06: Emitted SQL string literals containing dynamic-placeholder `IS NULL` /
-            `IS NOT NULL` or `WHERE ... COALESCE($n, ...)` catch-all predicates.
+            `IS NOT NULL` or `COALESCE(...)` over a dynamic placeholder inside
+            `WHERE`, `ON`, or `HAVING` (including LHS `COALESCE` and non-`=` comparisons),
+            while allowing `SELECT COALESCE(...)` projections.
 
 Scope boundary: this script automates the mechanical `SQL-01`–`SQL-06` checks;
 semantic `VOID-07` rules (such as separating flat `Option`-field `Filter` bags into
@@ -37,7 +39,7 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 SQL_CLAUSES: frozenset[str] = frozenset(
@@ -78,47 +80,44 @@ EXCLUDED_DIRS: frozenset[str] = frozenset(
 
 # FROZEN LEGACY DEBT — DO NOT ADD ENTRIES OR INCREASE COUNTS (`VOID-07`).
 # Tracked exclusively by Issue #32 (`[Query] Typed dynamic query builder...`).
+# Keyed by `(path, enclosing_let_name, rule)` so a new violation in another
+# binding cannot hide behind a fixed legacy slot in the same file.
 # Entries may only shrink and must be deleted once #32 lands.
-LEGACY_BASELINE: dict[tuple[str, str], int] = {
-    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-01"): 5,
-    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-03"): 2,
-    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-05"): 1,
-    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-06"): 5,
-    ("examples/conduit/server/src/Conduit/Server/Comments.fl", "SQL-01"): 2,
-    ("examples/conduit/server/src/Conduit/Server/Comments.fl", "SQL-06"): 2,
+LEGACY_BASELINE: dict[tuple[str, str, str], int] = {
+    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "matching", "SQL-01"): 5,
+    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "matching", "SQL-06"): 5,
+    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "preview_rows", "SQL-03"): 1,
+    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "preview_rows", "SQL-05"): 1,
+    ("examples/conduit/server/src/Conduit/Server/Articles.fl", "total", "SQL-03"): 1,
+    ("examples/conduit/server/src/Conduit/Server/Comments.fl", "rows", "SQL-01"): 2,
+    ("examples/conduit/server/src/Conduit/Server/Comments.fl", "rows", "SQL-06"): 2,
 }
 
-# Compiled SQL patterns (Layer B) matched on decoded string literals from `flick inspect`.
-GENERATED_SQL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "dynamic-placeholder IS NULL / IS NOT NULL predicate",
-        re.compile(r"^\s*IS\s+(?:NOT\s+)?NULL\)", re.IGNORECASE),
-    ),
-    (
-        "placeholder IS NULL / IS NOT NULL predicate",
-        re.compile(
-            r"\$\d+\s*(?:AS\s+[A-Za-z0-9_ ]+\))?\s+IS\s+(?:NOT\s+)?NULL\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "WHERE equality/comparison against COALESCE over SQL placeholder",
-        re.compile(
-            r"(?:\bWHERE\b.*|(?:=|IS\s+NOT\s+DISTINCT\s+FROM)\s*\(?)\bCOALESCE\s*\(\s*(?:CAST\s*\()?\s*\$\d+",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        # Intentional end-of-literal `$` anchor: Flick splits compiled Go/JS SQL strings
-        # right before runtime `cast_open + "$N" + cast_close` concatenation, so
-        # `where col == coalesce $x col` emits a literal ending literally in `= COALESCE(`.
-        "equality comparison against COALESCE over dynamic placeholder",
-        re.compile(
-            r"(?:=|IS\s+NOT\s+DISTINCT\s+FROM)\s*\(?\s*COALESCE\s*\($",
-            re.IGNORECASE,
-        ),
-    ),
+# Compiled SQL patterns (Layer B) for dynamic-placeholder IS NULL / IS NOT NULL.
+_LEADING_DYNAMIC_IS_NULL_RE: re.Pattern[str] = re.compile(
+    r"^\s*IS\s+(?:NOT\s+)?NULL\)", re.IGNORECASE
 )
+_PLACEHOLDER_IS_NULL_RE: re.Pattern[str] = re.compile(
+    r"\$\d+\s*(?:(?:::[A-Za-z0-9_ \[\]]+)|(?:AS\s+[A-Za-z0-9_ ]+\)))?\s+IS\s+(?:NOT\s+)?NULL\b",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_LITERAL_RE: re.Pattern[str] = re.compile(r"^\$\d+$")
+_SQL_FRAGMENT_HINT_RE: re.Pattern[str] = re.compile(
+    r"\b(?:SELECT|FROM|JOIN|ON|WHERE|GROUP|HAVING|ORDER|LIMIT|OFFSET|VALUES|SET|AND|OR|COALESCE|IN)\b|[=(,]\s*$",
+    re.IGNORECASE,
+)
+_GO_FUNC_LET_RE: re.Pattern[str] = re.compile(
+    r"^func\s+F_[A-Za-z0-9_]+?__([A-Za-z_][A-Za-z0-9_]*)\s*\("
+)
+_GO_INIT_FUNC_RE: re.Pattern[str] = re.compile(r"^func\s+init_[A-Za-z0-9_]+\s*\(")
+_GO_VAL_ASSIGN_RE: re.Pattern[str] = re.compile(
+    r"^\s*V_[A-Za-z0-9_]+?__([A-Za-z_][A-Za-z0-9_]*)\s*="
+)
+_JS_TOP_LET_RE: re.Pattern[str] = re.compile(
+    r"^(?:export\s+)?(?:const|let|function)\s+([a-z_][A-Za-z0-9_]*)\b"
+)
+_SQL_COMPARISON_OPS: frozenset[str] = frozenset({"=", "!=", "<>", "<", "<=", ">", ">="})
+_FILTER_SQL_CLAUSES: frozenset[str] = frozenset({"WHERE", "ON", "HAVING"})
 
 
 @dataclass(frozen=True)
@@ -136,6 +135,7 @@ class Violation:
     line: int
     rule: str
     message: str
+    enclosing_let: str = "<module>"
 
 
 @dataclass
@@ -145,6 +145,31 @@ class SqlBlock:
     tokens: list[Token]
     children: list[SqlBlock]
     from_table: str | None = None
+    enclosing_let: str = "<module>"
+    local_helper_tables: dict[str, set[str] | None] = field(default_factory=dict)
+
+
+@dataclass
+class _DefiningLet:
+    name: str
+    col: int
+    line: int
+    paren_depth: int
+    brace_depth: int
+    saw_eq: bool = False
+    in_type_ann: bool = False
+    params: list[str] = field(default_factory=list)
+    tables: set[str] = field(default_factory=set)
+    returned_ident: str | None = None
+
+
+@dataclass(frozen=True)
+class _BoundLocal:
+    name: str
+    tables: set[str] | None
+    col: int
+    paren_depth: int
+    brace_depth: int
 
 
 def _consume_block_comment(source: str, i: int, line: int) -> tuple[int, int]:
@@ -393,6 +418,8 @@ def _parse_sql_block(
     binder: str | None,
     open_brace_idx: int,
     inherited_binder: str | None = None,
+    enclosing_let: str = "<module>",
+    local_helper_tables: dict[str, set[str] | None] | None = None,
 ) -> tuple[SqlBlock, int]:
     """Parse `sql [binder] { ... }` recursively, replacing nested subqueries with placeholders."""
     close_idx = _find_matching(tokens, open_brace_idx, "{", "}")
@@ -400,6 +427,7 @@ def _parse_sql_block(
         close_idx = len(tokens) - 1
 
     effective_binder = binder if binder is not None else inherited_binder
+    local_snapshot = dict(local_helper_tables) if local_helper_tables is not None else {}
     own_tokens: list[Token] = []
     children: list[SqlBlock] = []
 
@@ -409,7 +437,13 @@ def _parse_sql_block(
         if nested is not None:
             child_binder, child_open = nested
             child_block, child_close = _parse_sql_block(
-                tokens, i, child_binder, child_open, inherited_binder=effective_binder
+                tokens,
+                i,
+                child_binder,
+                child_open,
+                inherited_binder=effective_binder,
+                enclosing_let=enclosing_let,
+                local_helper_tables=local_snapshot,
             )
             child_idx = len(children)
             children.append(child_block)
@@ -427,64 +461,219 @@ def _parse_sql_block(
         tokens=own_tokens,
         children=children,
         from_table=_extract_from_table(own_tokens),
+        enclosing_let=enclosing_let,
+        local_helper_tables=local_snapshot,
     )
     return block, close_idx
 
 
+def _lookup_bound_local(
+    bound_locals: list[_BoundLocal], name: str
+) -> set[str] | None:
+    for entry in reversed(bound_locals):
+        if entry.name == name:
+            return entry.tables
+    return None
+
+
 def _extract_module_sql_blocks(
     tokens: list[Token],
-) -> tuple[list[SqlBlock], dict[str, str]]:
-    """Extract all top-level `sql` blocks and map `let <fn> ... = sql { from _ in T }`."""
+) -> tuple[list[SqlBlock], dict[str, set[str]]]:
+    """Extract all top-level `sql` blocks and track both module-level and local `let` SQL helpers."""
     blocks: list[SqlBlock] = []
-    helper_tables: dict[str, str] = {}
+    helper_tables: dict[str, set[str]] = {}
+    defining: list[_DefiningLet] = []
+    bound_locals: list[_BoundLocal] = []
+    top_level_let = "<module>"
+
+    def _finalize_defining(entry: _DefiningLet) -> None:
+        tables = set(entry.tables)
+        if not tables and entry.returned_ident is not None:
+            resolved = _lookup_bound_local(bound_locals, entry.returned_ident)
+            if resolved:
+                tables = set(resolved)
+        # Pop locals/params declared strictly inside this `let` RHS.
+        while bound_locals:
+            top_b = bound_locals[-1]
+            if (
+                top_b.paren_depth > entry.paren_depth
+                or top_b.brace_depth > entry.brace_depth
+                or (
+                    top_b.paren_depth == entry.paren_depth
+                    and top_b.brace_depth == entry.brace_depth
+                    and top_b.col > entry.col
+                )
+            ):
+                bound_locals.pop()
+            else:
+                break
+
+        if entry.col == 1 and entry.paren_depth == 0 and entry.brace_depth == 0:
+            if tables:
+                helper_tables.setdefault(entry.name, set()).update(tables)
+        else:
+            bound_locals.append(
+                _BoundLocal(
+                    name=entry.name,
+                    tables=tables if tables else None,
+                    col=entry.col,
+                    paren_depth=entry.paren_depth,
+                    brace_depth=entry.brace_depth,
+                )
+            )
 
     i = 0
     n = len(tokens)
-    current_let_name: str | None = None
-    saw_equals_after_let = False
     paren_depth = 0
     brace_depth = 0
 
     while i < n:
         tok = tokens[i]
+        is_line_start = i == 0 or tokens[i - 1].line < tok.line
+
+        if is_line_start:
+            # Close any defining `let` whose RHS ended via dedent.
+            while defining:
+                top_d = defining[-1]
+                if (
+                    top_d.paren_depth == paren_depth
+                    and top_d.brace_depth == brace_depth
+                    and tok.line > top_d.line
+                    and tok.col <= top_d.col
+                    and tok.text not in {"|", ")", "}", "]"}
+                ):
+                    _finalize_defining(defining.pop())
+                else:
+                    break
+            # Pop local bindings whose indentation scope ended.
+            while bound_locals:
+                top_b = bound_locals[-1]
+                if (
+                    top_b.paren_depth == paren_depth
+                    and top_b.brace_depth == brace_depth
+                    and tok.col < top_b.col
+                ):
+                    bound_locals.pop()
+                else:
+                    break
+            if (
+                tok.col == 1
+                and paren_depth == 0
+                and brace_depth == 0
+                and tok.text not in {"|", ")", "}", "]"}
+            ):
+                while defining:
+                    _finalize_defining(defining.pop())
+                bound_locals.clear()
+                if tok.kind == "ident" and tok.text != "let":
+                    top_level_let = "<module>"
+
+        # Start of a top-level or local `let <name> ... = ...`.
         if (
-            tok.col == 1
-            and paren_depth == 0
-            and brace_depth == 0
-            and tok.kind == "ident"
+            tok.kind == "ident"
             and tok.text == "let"
+            and not (i > 0 and tokens[i - 1].text == ".")
             and i + 1 < n
             and tokens[i + 1].kind == "ident"
+            and tokens[i + 1].text != "assert"
         ):
-            current_let_name = tokens[i + 1].text
-            saw_equals_after_let = False
-        elif paren_depth == 0 and brace_depth == 0 and tok.text == "=":
-            saw_equals_after_let = True
+            let_name = tokens[i + 1].text
+            if tok.col == 1 and paren_depth == 0 and brace_depth == 0:
+                top_level_let = let_name
+            defining.append(
+                _DefiningLet(
+                    name=let_name,
+                    col=tok.col,
+                    line=tok.line,
+                    paren_depth=paren_depth,
+                    brace_depth=brace_depth,
+                )
+            )
+            i += 2
+            continue
+
+        # Collect parameters between `let <name>` and `=`.
+        if (
+            defining
+            and not defining[-1].saw_eq
+            and defining[-1].paren_depth == paren_depth
+            and defining[-1].brace_depth == brace_depth
+        ):
+            cur = defining[-1]
+            if tok.text == "=":
+                cur.saw_eq = True
+                cur.in_type_ann = False
+                for param in cur.params:
+                    bound_locals.append(
+                        _BoundLocal(
+                            name=param,
+                            tables=None,
+                            col=cur.col + 1,
+                            paren_depth=paren_depth,
+                            brace_depth=brace_depth,
+                        )
+                    )
+                i += 1
+                continue
+            if tok.text == ":":
+                cur.in_type_ann = True
+            elif not cur.in_type_ann and tok.kind == "ident" and tok.text[0].islower():
+                cur.params.append(tok.text)
 
         started = _is_sql_query_start(tokens, i)
         if started is not None:
             binder, open_brace = started
-            block, close_idx = _parse_sql_block(tokens, i, binder, open_brace)
+            local_snapshot: dict[str, set[str] | None] = {}
+            for b in bound_locals:
+                local_snapshot[b.name] = set(b.tables) if b.tables is not None else None
+            block, close_idx = _parse_sql_block(
+                tokens,
+                i,
+                binder,
+                open_brace,
+                enclosing_let=top_level_let,
+                local_helper_tables=local_snapshot,
+            )
             blocks.append(block)
-            if (
-                current_let_name is not None
-                and saw_equals_after_let
-                and block.from_table is not None
-                and current_let_name not in helper_tables
-            ):
-                helper_tables[current_let_name] = block.from_table
+            if defining and defining[-1].saw_eq and block.from_table is not None:
+                defining[-1].tables.add(block.from_table)
+                defining[-1].returned_ident = None
             i = close_idx + 1
             continue
+
+        # Track a bare returned local identifier (e.g. `let q = sql { ... }\n  q`).
+        if (
+            defining
+            and defining[-1].saw_eq
+            and defining[-1].paren_depth == paren_depth
+            and defining[-1].brace_depth == brace_depth
+            and is_line_start
+            and tok.kind == "ident"
+            and tok.text[0].islower()
+            and (i + 1 >= n or tokens[i + 1].line > tok.line or tokens[i + 1].text in {")", "}"})
+        ):
+            defining[-1].returned_ident = tok.text
 
         if tok.text == "(":
             paren_depth += 1
         elif tok.text == ")":
+            while defining and defining[-1].paren_depth == paren_depth:
+                _finalize_defining(defining.pop())
+            while bound_locals and bound_locals[-1].paren_depth == paren_depth:
+                bound_locals.pop()
             paren_depth = max(0, paren_depth - 1)
         elif tok.text == "{":
             brace_depth += 1
         elif tok.text == "}":
+            while defining and defining[-1].brace_depth == brace_depth:
+                _finalize_defining(defining.pop())
+            while bound_locals and bound_locals[-1].brace_depth == brace_depth:
+                bound_locals.pop()
             brace_depth = max(0, brace_depth - 1)
         i += 1
+
+    while defining:
+        _finalize_defining(defining.pop())
 
     return blocks, helper_tables
 
@@ -569,6 +758,26 @@ def _is_dynamic_sql_value(expr: list[Token], binder: str | None) -> bool:
     return False
 
 
+def _contains_dynamic_sql_value(expr: list[Token], binder: str | None) -> bool:
+    """Return True if `expr` is or contains a `$capture` or `<binder>.<param>`."""
+    if _is_dynamic_sql_value(expr, binder):
+        return True
+    for idx, tok in enumerate(expr):
+        if tok.text == "$":
+            return True
+        if (
+            binder is not None
+            and tok.kind == "ident"
+            and tok.text == binder
+            and not (idx > 0 and expr[idx - 1].text == ".")
+            and idx + 2 < len(expr)
+            and expr[idx + 1].text == "."
+            and expr[idx + 2].kind == "ident"
+        ):
+            return True
+    return False
+
+
 def _split_clauses(tokens: list[Token]) -> list[tuple[str, list[Token]]]:
     """Split a `SqlBlock`'s own tokens into `(clause_name, body_tokens)` at bracket depth 0."""
     clauses: list[tuple[str, list[Token]]] = []
@@ -607,24 +816,137 @@ def _split_clauses(tokens: list[Token]) -> list[tuple[str, list[Token]]]:
     return clauses
 
 
-def _extract_spliced_helper_name(expr: list[Token]) -> str | None:
-    """Extract `<helper>` from `$helper` or `$(helper arg1 ...)` (not `$record.field`)."""
+def _extract_spliced_helper_ref(expr: list[Token]) -> tuple[str | None, str] | None:
+    """Extract `(module_or_alias, helper)` from `$helper`, `$(helper ...)`, `$Mod.helper`, or `$(Mod.helper ...)`.
+
+    Rejects lowercase record field accesses such as `$matching.tag_articles`.
+    """
     inner = _unwrap_parens(expr)
     if len(inner) < 2 or inner[0].text != "$":
         return None
-    if len(inner) == 2 and inner[1].kind == "ident":
-        return inner[1].text
     if inner[1].text == "(":
         body = _unwrap_parens(inner[1:])
-        if body and body[0].kind == "ident":
-            return body[0].text
+        if not body or body[0].kind != "ident":
+            return None
+        parts = [body[0].text]
+        k = 1
+        while k + 1 < len(body) and body[k].text == "." and body[k + 1].kind == "ident":
+            parts.append(body[k + 1].text)
+            k += 2
+    else:
+        if inner[1].kind != "ident":
+            return None
+        parts = [inner[1].text]
+        k = 2
+        while k + 1 < len(inner) and inner[k].text == "." and inner[k + 1].kind == "ident":
+            parts.append(inner[k + 1].text)
+            k += 2
+        if k != len(inner):
+            return None
+
+    if len(parts) == 1:
+        return (None, parts[0]) if parts[0][0].islower() else None
+
+    if all(p[0].isupper() for p in parts[:-1]) and parts[-1][0].islower():
+        return (".".join(parts[:-1]), parts[-1])
     return None
+
+
+def _parse_module_imports(
+    tokens: list[Token],
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Parse Flick `import` headers into `(alias_map, unqualified_imports, wildcard_modules)`."""
+    alias_map: dict[str, str] = {}
+    unqualified_imports: dict[str, str] = {}
+    wildcard_modules: list[str] = []
+
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if (
+            tokens[i].col == 1
+            and tokens[i].kind == "ident"
+            and tokens[i].text == "import"
+            and i + 1 < n
+            and tokens[i + 1].kind == "ident"
+        ):
+            mod_parts = [tokens[i + 1].text]
+            j = i + 2
+            while j + 1 < n and tokens[j].text == "." and tokens[j + 1].kind == "ident":
+                mod_parts.append(tokens[j + 1].text)
+                j += 2
+            mod_name = ".".join(mod_parts)
+            alias_map[mod_name] = mod_name
+
+            if j + 1 < n and tokens[j].text == "as" and tokens[j + 1].kind == "ident":
+                alias_map[tokens[j + 1].text] = mod_name
+                j += 2
+
+            if j + 1 < n and tokens[j].text == "exposing" and tokens[j + 1].text == "(":
+                end = _find_matching(tokens, j + 1, "(", ")")
+                if end is not None:
+                    exposed = tokens[j + 2 : end]
+                    depth = 0
+                    for t in exposed:
+                        if t.text == "(":
+                            depth += 1
+                        elif t.text == ")":
+                            depth = max(0, depth - 1)
+                        elif depth == 0:
+                            if t.text == "..":
+                                wildcard_modules.append(mod_name)
+                            elif t.kind == "ident" and t.text[0].islower():
+                                unqualified_imports[t.text] = mod_name
+                    i = end + 1
+                    continue
+            i = j
+            continue
+        i += 1
+
+    return alias_map, unqualified_imports, wildcard_modules
+
+
+def _resolve_spliced_helper_tables(
+    mod_ref: str | None,
+    helper_name: str,
+    local_helper_tables: dict[str, set[str] | None],
+    module_helper_tables: dict[str, set[str]],
+    alias_map: dict[str, str],
+    unqualified_imports: dict[str, str],
+    wildcard_modules: list[str],
+    workspace_helper_tables: dict[str, dict[str, set[str]]] | None,
+) -> set[str]:
+    """Resolve the set of `from` tables returned by a spliced SQL helper."""
+    if mod_ref is None:
+        if helper_name in local_helper_tables:
+            local_tbls = local_helper_tables[helper_name]
+            return set(local_tbls) if local_tbls is not None else set()
+        if helper_name in module_helper_tables:
+            return set(module_helper_tables[helper_name])
+        if workspace_helper_tables:
+            if helper_name in unqualified_imports:
+                mod = unqualified_imports[helper_name]
+                return set(workspace_helper_tables.get(mod, {}).get(helper_name, set()))
+            for mod in wildcard_modules:
+                tbls = workspace_helper_tables.get(mod, {}).get(helper_name)
+                if tbls:
+                    return set(tbls)
+        return set()
+
+    if workspace_helper_tables:
+        canonical_mod = alias_map.get(mod_ref, mod_ref)
+        return set(workspace_helper_tables.get(canonical_mod, {}).get(helper_name, set()))
+    return set()
 
 
 def _check_sql_block(
     rel_path: str,
     block: SqlBlock,
-    helper_tables: dict[str, str],
+    module_helper_tables: dict[str, set[str]],
+    alias_map: dict[str, str],
+    unqualified_imports: dict[str, str],
+    wildcard_modules: list[str],
+    workspace_helper_tables: dict[str, dict[str, set[str]]] | None,
     violations: list[Violation],
 ) -> None:
     tokens = block.tokens
@@ -651,12 +973,13 @@ def _check_sql_block(
                                 f"catch-all null check `{tok.text} {arg_preview}` on capture/param "
                                 "(branch on Option in Flick or compose active predicates via Void.Query)"
                             ),
+                            enclosing_let=block.enclosing_let,
                         )
                     )
 
-    # SQL-02: `coalesce` applied to a `$capture` or `<binder>.<param>` in `where`.
+    # SQL-02: `coalesce` applied to a `$capture` or `<binder>.<param>` in `where`, `on`, or `having`.
     for clause_name, body in clauses:
-        if clause_name != "where":
+        if clause_name not in {"where", "on", "having"}:
             continue
         for i, tok in enumerate(body):
             if (
@@ -670,23 +993,24 @@ def _check_sql_block(
                 first_tokens, next_idx = first
                 second = _consume_atom(body, next_idx)
                 second_tokens = second[0] if second is not None else []
-                if _is_dynamic_sql_value(first_tokens, block.binder) or _is_dynamic_sql_value(
-                    second_tokens, block.binder
-                ):
+                if _contains_dynamic_sql_value(
+                    first_tokens, block.binder
+                ) or _contains_dynamic_sql_value(second_tokens, block.binder):
                     violations.append(
                         Violation(
                             path=rel_path,
                             line=tok.line,
                             rule="SQL-02",
                             message=(
-                                "`coalesce` over capture/param inside `where` "
+                                f"`coalesce` over capture/param inside `{clause_name}` "
                                 "(do not bypass optional filter checks with `col == coalesce $x col`)"
                             ),
+                            enclosing_let=block.enclosing_let,
                         )
                     )
 
     # SQL-03: self-table `is_in` subquery (`from a in T ... where is_in ... (sql { from _ in T })`
-    # or `is_in ... $(helper ...)` where `helper` queries `T`).
+    # or `is_in ... $(helper ...)` via local, module-level, or cross-module helper querying `T`).
     if block.from_table is not None:
         for i, tok in enumerate(tokens):
             if (
@@ -719,41 +1043,68 @@ def _check_sql_block(
                                     f"self-table `is_in` subquery over `{block.from_table}` "
                                     "(avoid wrapping a table in `WHERE id IN (SELECT ... FROM same_table)`)"
                                 ),
+                                enclosing_let=block.enclosing_let,
                             )
                         )
                 else:
-                    helper = _extract_spliced_helper_name(rhs_tokens)
-                    if helper is not None and helper_tables.get(helper) == block.from_table:
-                        violations.append(
-                            Violation(
-                                path=rel_path,
-                                line=tok.line,
-                                rule="SQL-03",
-                                message=(
-                                    f"self-table `is_in` spliced template `{helper}` over `{block.from_table}` "
-                                    "(avoid wrapping a table in `WHERE id IN $(matching ...)`)"
-                                ),
-                            )
+                    helper_ref = _extract_spliced_helper_ref(rhs_tokens)
+                    if helper_ref is not None:
+                        mod_ref, helper_name = helper_ref
+                        resolved_tables = _resolve_spliced_helper_tables(
+                            mod_ref,
+                            helper_name,
+                            block.local_helper_tables,
+                            module_helper_tables,
+                            alias_map,
+                            unqualified_imports,
+                            wildcard_modules,
+                            workspace_helper_tables,
                         )
+                        if block.from_table in resolved_tables:
+                            display_name = (
+                                f"{mod_ref}.{helper_name}" if mod_ref is not None else helper_name
+                            )
+                            violations.append(
+                                Violation(
+                                    path=rel_path,
+                                    line=tok.line,
+                                    rule="SQL-03",
+                                    message=(
+                                        f"self-table `is_in` spliced template `{display_name}` over "
+                                        f"`{block.from_table}` "
+                                        "(avoid wrapping a table in `WHERE id IN $(matching ...)`)"
+                                    ),
+                                    enclosing_let=block.enclosing_let,
+                                )
+                            )
 
-    # SQL-05: 2+ `left_join` clauses combined with `group_by` and `count`/`count_all` aggregates.
+    # SQL-05: 2+ `left_join` clauses combined with `count`/`count_all` (with or without `group_by`).
     left_join_count = sum(1 for name, _ in clauses if name == "left_join")
-    has_group_by = any(name == "group_by" for name, _ in clauses)
-    if left_join_count >= 2 and has_group_by and _has_count_aggregate(clauses):
+    if left_join_count >= 2 and _has_count_aggregate(clauses):
         violations.append(
             Violation(
                 path=rel_path,
                 line=block.line,
                 rule="SQL-05",
                 message=(
-                    f"{left_join_count} `left_join` clauses combined with `group_by` and `count` "
+                    f"{left_join_count} `left_join` clauses combined with `count`/`count_all` "
                     "(Cartesian row multiplication corrupts aggregate counts; split aggregates or use EXISTS)"
                 ),
+                enclosing_let=block.enclosing_let,
             )
         )
 
     for child in block.children:
-        _check_sql_block(rel_path, child, helper_tables, violations)
+        _check_sql_block(
+            rel_path,
+            child,
+            module_helper_tables,
+            alias_map,
+            unqualified_imports,
+            wildcard_modules,
+            workspace_helper_tables,
+            violations,
+        )
 
 
 def _has_count_aggregate(clauses: list[tuple[str, list[Token]]]) -> bool:
@@ -831,7 +1182,13 @@ def _check_raw_sql_usage(
                 shadowed_raw.add(tokens[idx + 1].text)
         unqualified_raw -= shadowed_raw
 
+    current_let = "<module>"
     for idx, tok in enumerate(tokens):
+        if tok.col == 1 and tok.kind == "ident":
+            if tok.text == "let" and idx + 1 < n and tokens[idx + 1].kind == "ident":
+                current_let = tokens[idx + 1].text
+            elif tok.text in {"type", "opaque", "module", "import", "sql", "class", "instance"}:
+                current_let = "<module>"
         if (
             tok.kind == "ident"
             and tok.text in sql_aliases
@@ -849,6 +1206,7 @@ def _check_raw_sql_usage(
                         f"raw SQL escape hatch `{tok.text}.{tokens[idx + 2].text}` is forbidden "
                         "outside `packages/void-query/src/`"
                     ),
+                    enclosing_let=current_let,
                 )
             )
         elif (
@@ -869,6 +1227,7 @@ def _check_raw_sql_usage(
                         f"unqualified raw SQL escape hatch `{tok.text}` (imported from `Sql`) "
                         "is forbidden outside `packages/void-query/src/`"
                     ),
+                    enclosing_let=current_let,
                 )
             )
 
@@ -888,14 +1247,47 @@ def _is_inside_import_exposing(tokens: list[Token], target_idx: int) -> bool:
     return False
 
 
-def analyze_flick_source(rel_path: str, source: str) -> list[Violation]:
+def collect_workspace_helper_tables(
+    file_sources: list[tuple[str, str]],
+) -> dict[str, dict[str, set[str]]]:
+    """Build a workspace-wide `module_name -> {helper_name -> set[table_name]}` map."""
+    workspace_tables: dict[str, dict[str, set[str]]] = {}
+    for _, source in file_sources:
+        mod_name = _extract_module_name(source)
+        if mod_name is None:
+            continue
+        tokens = tokenize_flick(source)
+        _, helper_tables = _extract_module_sql_blocks(tokens)
+        if helper_tables:
+            mod_entry = workspace_tables.setdefault(mod_name, {})
+            for helper_name, tables in helper_tables.items():
+                mod_entry.setdefault(helper_name, set()).update(tables)
+    return workspace_tables
+
+
+def analyze_flick_source(
+    rel_path: str,
+    source: str,
+    *,
+    workspace_helper_tables: dict[str, dict[str, set[str]]] | None = None,
+) -> list[Violation]:
     """Run all source-level SQL hygiene checks (`SQL-01`..`SQL-05`) on one Flick source."""
     tokens = tokenize_flick(source)
     violations: list[Violation] = []
 
+    alias_map, unqualified_imports, wildcard_modules = _parse_module_imports(tokens)
     blocks, helper_tables = _extract_module_sql_blocks(tokens)
     for block in blocks:
-        _check_sql_block(rel_path, block, helper_tables, violations)
+        _check_sql_block(
+            rel_path,
+            block,
+            helper_tables,
+            alias_map,
+            unqualified_imports,
+            wildcard_modules,
+            workspace_helper_tables,
+            violations,
+        )
 
     _check_raw_sql_usage(rel_path, tokens, violations)
     return violations
@@ -924,33 +1316,357 @@ def _file_contains_sql(source: str) -> bool:
 
 def _decode_quoted_literals(generated_code: str) -> list[str]:
     """Decode double-quoted Go/JS string literals without corrupting non-ASCII UTF-8."""
-    decoded: list[str] = []
-    for match in re.finditer(r'"((?:\\.|[^"\\])*)"', generated_code):
-        raw = match.group(1)
-        try:
-            text = json.loads(f'"{raw}"')
-        except json.JSONDecodeError:
-            text = raw.replace(r'\"', '"').replace(r"\\", "\\")
-        decoded.append(text)
-    return decoded
+    return [lit for _, lit in _decode_quoted_literals_with_enclosing(generated_code)]
+
+
+def _decode_quoted_literals_with_enclosing(
+    generated_code: str,
+) -> list[tuple[str, str]]:
+    """Decode Go/JS double-quoted string literals tagged with their enclosing Flick `let` name."""
+    results: list[tuple[str, str]] = []
+    current_let = "<module>"
+    in_go_init = False
+
+    for line in generated_code.splitlines():
+        m_go_fn = _GO_FUNC_LET_RE.match(line)
+        if m_go_fn is not None:
+            current_let = m_go_fn.group(1)
+            in_go_init = False
+        elif _GO_INIT_FUNC_RE.match(line) is not None:
+            current_let = "<module>"
+            in_go_init = True
+        elif in_go_init:
+            m_go_val = _GO_VAL_ASSIGN_RE.match(line)
+            if m_go_val is not None:
+                current_let = m_go_val.group(1)
+            elif line.startswith("}"):
+                current_let = "<module>"
+                in_go_init = False
+        elif line.startswith("}"):
+            current_let = "<module>"
+        else:
+            m_js = _JS_TOP_LET_RE.match(line)
+            if m_js is not None:
+                current_let = m_js.group(1)
+
+        for match in re.finditer(r'"((?:\\.|[^"\\])*)"', line):
+            raw = match.group(1)
+            try:
+                text = json.loads(f'"{raw}"')
+            except json.JSONDecodeError:
+                text = raw.replace(r'\"', '"').replace(r"\\", "\\")
+            results.append((current_let, text))
+
+    return results
+
+
+def _is_sql_continuation(text: str) -> bool:
+    """Return True if a literal immediately following `"$N"` continues a SQL string."""
+    if not text or _PLACEHOLDER_LITERAL_RE.fullmatch(text):
+        return False
+    return text[0] in " \t\r\n),;:=<>!+-*/|"
+
+
+def _stitch_sql_literals(
+    entries: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Reassemble Flick-split `[frag, "$N", frag, ...]` SQL literal chains per binding."""
+    stitched: list[tuple[str, str]] = []
+    i = 0
+    n = len(entries)
+    while i < n:
+        let_name, text = entries[i]
+        combined = text
+        if _SQL_FRAGMENT_HINT_RE.search(combined):
+            while (
+                i + 1 < n
+                and entries[i + 1][0] == let_name
+                and _PLACEHOLDER_LITERAL_RE.fullmatch(entries[i + 1][1]) is not None
+            ):
+                combined += entries[i + 1][1]
+                i += 1
+                if (
+                    i + 1 < n
+                    and entries[i + 1][0] == let_name
+                    and _is_sql_continuation(entries[i + 1][1])
+                ):
+                    combined += entries[i + 1][1]
+                    i += 1
+                else:
+                    break
+        stitched.append((let_name, combined))
+        i += 1
+    return stitched
+
+
+def _tokenize_sql_text(sql_text: str) -> list[tuple[str, str]]:
+    """Light SQL tokenizer distinguishing keywords from quoted identifiers and string literals."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if sql_text[i] == "'":
+                    if i + 1 < n and sql_text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("str", sql_text[start:i]))
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if sql_text[i] == '"':
+                    if i + 1 < n and sql_text[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("quoted_ident", sql_text[start:i]))
+            continue
+        if ch == "$" and i + 1 < n and sql_text[i + 1].isdigit():
+            start = i
+            i += 1
+            while i < n and sql_text[i].isdigit():
+                i += 1
+            tokens.append(("param", sql_text[start:i]))
+            continue
+        if sql_text[i : i + 2] in {"<>", "!=", "<=", ">="}:
+            tokens.append(("op", sql_text[i : i + 2]))
+            i += 2
+            continue
+        if ch in {"=", "<", ">"}:
+            tokens.append(("op", ch))
+            i += 1
+            continue
+        if ch in {"(", ")", ",", ";"}:
+            tokens.append(("punct", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (sql_text[i].isalnum() or sql_text[i] == "_"):
+                i += 1
+            tokens.append(("word", sql_text[start:i].upper()))
+            continue
+        i += 1
+    return tokens
+
+
+def _has_leading_comparison(sql_tokens: list[tuple[str, str]], idx: int) -> bool:
+    """Return True if `sql_tokens[:idx]` ends with a SQL comparison operator."""
+    j = idx - 1
+    while j >= 0 and sql_tokens[j] == ("punct", "("):
+        j -= 1
+    if j < 0:
+        return False
+    if sql_tokens[j][0] == "op" and sql_tokens[j][1] in _SQL_COMPARISON_OPS:
+        return True
+    if (
+        j >= 1
+        and sql_tokens[j] == ("word", "FROM")
+        and sql_tokens[j - 1] == ("word", "DISTINCT")
+    ):
+        return True
+    return False
+
+
+def _has_trailing_comparison(sql_tokens: list[tuple[str, str]], close_idx: int) -> bool:
+    """Return True if `sql_tokens[close_idx + 1:]` starts with a SQL comparison operator."""
+    n = len(sql_tokens)
+    j = close_idx + 1
+    while j < n and sql_tokens[j] == ("punct", ")"):
+        j += 1
+    if j >= n:
+        return False
+    if sql_tokens[j][0] == "op" and sql_tokens[j][1] in _SQL_COMPARISON_OPS:
+        return True
+    if sql_tokens[j] == ("word", "IS"):
+        if (
+            j + 2 < n
+            and sql_tokens[j + 1] == ("word", "DISTINCT")
+            and sql_tokens[j + 2] == ("word", "FROM")
+        ):
+            return True
+        if (
+            j + 3 < n
+            and sql_tokens[j + 1] == ("word", "NOT")
+            and sql_tokens[j + 2] == ("word", "DISTINCT")
+            and sql_tokens[j + 3] == ("word", "FROM")
+        ):
+            return True
+    return False
+
+
+@dataclass
+class _SqlClauseFrame:
+    clause: str | None = None
+    paren_depth: int = 0
+
+
+def _find_coalesce_sql_reasons(sql_text: str) -> list[str]:
+    """Detect dynamic-placeholder `COALESCE(...)` inside `WHERE`/`ON`/`HAVING` or bare comparisons.
+
+    Valid `SELECT COALESCE(...)` projections and placeholder-free `COALESCE(col, 'lit')` are allowed.
+    """
+    if "coalesce" not in sql_text.lower():
+        return []
+
+    sql_tokens = _tokenize_sql_text(sql_text)
+    reasons: list[str] = []
+    frames: list[_SqlClauseFrame] = [_SqlClauseFrame()]
+    n = len(sql_tokens)
+
+    for idx, tok in enumerate(sql_tokens):
+        kind, text = tok
+        if kind == "punct" and text == "(":
+            if idx + 1 < n and sql_tokens[idx + 1] == ("word", "SELECT"):
+                frames.append(_SqlClauseFrame())
+            else:
+                frames[-1].paren_depth += 1
+            continue
+        if kind == "punct" and text == ")":
+            if frames[-1].paren_depth > 0:
+                frames[-1].paren_depth -= 1
+            elif len(frames) > 1:
+                frames.pop()
+            continue
+        if kind == "punct" and text == ";":
+            frames = [_SqlClauseFrame()]
+            continue
+
+        if kind == "word" and frames[-1].paren_depth == 0:
+            if text == "SELECT":
+                frames[-1].clause = "SELECT"
+            elif text == "FROM":
+                # Ignore `IS [NOT] DISTINCT FROM`.
+                if not (idx > 0 and sql_tokens[idx - 1] == ("word", "DISTINCT")):
+                    frames[-1].clause = "FROM"
+            elif text == "JOIN":
+                frames[-1].clause = "JOIN"
+            elif text == "ON":
+                # Ignore `SELECT DISTINCT ON (...)` and DDL `ON CONFLICT` / `ON DELETE` / `ON UPDATE`.
+                prev_distinct = idx > 0 and sql_tokens[idx - 1] == ("word", "DISTINCT")
+                next_ddl = idx + 1 < n and sql_tokens[idx + 1] in {
+                    ("word", "CONFLICT"),
+                    ("word", "DELETE"),
+                    ("word", "UPDATE"),
+                }
+                if not prev_distinct and not next_ddl:
+                    frames[-1].clause = "ON"
+            elif text in {"WHERE", "HAVING", "RETURNING", "SET", "VALUES"}:
+                frames[-1].clause = text
+            elif text == "GROUP" and idx + 1 < n and sql_tokens[idx + 1] == ("word", "BY"):
+                frames[-1].clause = "GROUP BY"
+            elif text == "ORDER" and idx + 1 < n and sql_tokens[idx + 1] == ("word", "BY"):
+                frames[-1].clause = "ORDER BY"
+            elif text in {"LIMIT", "OFFSET"}:
+                frames[-1].clause = "LIMIT"
+            elif text in {"UNION", "INTERSECT", "EXCEPT"}:
+                frames[-1].clause = None
+
+        if (
+            kind == "word"
+            and text == "COALESCE"
+            and idx + 1 < n
+            and sql_tokens[idx + 1] == ("punct", "(")
+        ):
+            # Find matching closing `)` for this `COALESCE(...)` call.
+            call_depth = 0
+            close_idx: int | None = None
+            for k in range(idx + 1, n):
+                if sql_tokens[k] == ("punct", "("):
+                    call_depth += 1
+                elif sql_tokens[k] == ("punct", ")"):
+                    call_depth -= 1
+                    if call_depth == 0:
+                        close_idx = k
+                        break
+
+            is_truncated = close_idx is None
+            args_slice = (
+                sql_tokens[idx + 2 : close_idx]
+                if close_idx is not None
+                else sql_tokens[idx + 2 :]
+            )
+            has_param = any(t[0] == "param" for t in args_slice)
+            if not (has_param or is_truncated):
+                continue
+
+            clause = frames[-1].clause
+            if clause in _FILTER_SQL_CLAUSES:
+                reasons.append(f"{clause} predicate using COALESCE over SQL placeholder")
+            elif clause is None:
+                leading_cmp = _has_leading_comparison(sql_tokens, idx)
+                trailing_cmp = close_idx is not None and _has_trailing_comparison(
+                    sql_tokens, close_idx
+                )
+                if leading_cmp or trailing_cmp:
+                    reasons.append("comparison against COALESCE over SQL placeholder")
+
+    return reasons
 
 
 def analyze_generated_output(rel_path: str, generated_code: str) -> list[Violation]:
     """Run Layer B (`SQL-06`) checks over compiled Go/JS backend output."""
     violations: list[Violation] = []
-    for literal in _decode_quoted_literals(generated_code):
-        for reason, pattern in GENERATED_SQL_PATTERNS:
-            if pattern.search(literal):
-                snippet = literal if len(literal) <= 96 else literal[:93] + "..."
-                violations.append(
-                    Violation(
-                        path=rel_path,
-                        line=0,
-                        rule="SQL-06",
-                        message=f"compiled SQL contains {reason}: {snippet!r}",
-                    )
+    raw_entries = _decode_quoted_literals_with_enclosing(generated_code)
+    for enclosing_let, sql_text in _stitch_sql_literals(raw_entries):
+        snippet = sql_text if len(sql_text) <= 96 else sql_text[:93] + "..."
+
+        if _LEADING_DYNAMIC_IS_NULL_RE.search(sql_text):
+            violations.append(
+                Violation(
+                    path=rel_path,
+                    line=0,
+                    rule="SQL-06",
+                    message=(
+                        "compiled SQL contains dynamic-placeholder IS NULL / IS NOT NULL "
+                        f"predicate: {snippet!r}"
+                    ),
+                    enclosing_let=enclosing_let,
                 )
-                break
+            )
+
+        for match in _PLACEHOLDER_IS_NULL_RE.finditer(sql_text):
+            start = max(0, match.start() - 24)
+            end = min(len(sql_text), match.end() + 48)
+            ctx = sql_text[start:end]
+            violations.append(
+                Violation(
+                    path=rel_path,
+                    line=0,
+                    rule="SQL-06",
+                    message=(
+                        "compiled SQL contains placeholder IS NULL / IS NOT NULL "
+                        f"predicate: {ctx!r}"
+                    ),
+                    enclosing_let=enclosing_let,
+                )
+            )
+
+        for reason in _find_coalesce_sql_reasons(sql_text):
+            violations.append(
+                Violation(
+                    path=rel_path,
+                    line=0,
+                    rule="SQL-06",
+                    message=f"compiled SQL contains {reason}: {snippet!r}",
+                    enclosing_let=enclosing_let,
+                )
+            )
+
     return violations
 
 
@@ -1045,7 +1761,7 @@ def inspect_compiled_sql(
 
 def evaluate_baseline(
     violations: list[Violation],
-    baseline: dict[tuple[str, str], int],
+    baseline: dict[tuple[str, str, str], int],
     *,
     strict: bool,
     include_generated: bool,
@@ -1057,51 +1773,57 @@ def evaluate_baseline(
     filtered = [
         v for v in violations if include_generated or v.rule != "SQL-06"
     ]
-    counts: Counter[tuple[str, str]] = Counter((v.path, v.rule) for v in filtered)
+    counts: Counter[tuple[str, str, str]] = Counter(
+        (v.path, v.enclosing_let, v.rule) for v in filtered
+    )
     failures: list[str] = []
     info: list[str] = []
 
     if strict:
         for v in filtered:
-            loc = f"{v.path}:{v.line}" if v.line > 0 else v.path
+            loc = f"{v.path}:{v.line}" if v.line > 0 else f"{v.path} ({v.enclosing_let})"
             failures.append(f"{v.rule} {loc}: {v.message}")
         return failures, info
 
     active_baseline = {
         key: expected
         for key, expected in baseline.items()
-        if include_generated or key[1] != "SQL-06"
+        if include_generated or key[2] != "SQL-06"
     }
 
-    # 1. Any violation in an unbaselined (file, rule) or exceeding the frozen count fails.
+    # 1. Any violation in an unbaselined `(file, enclosing_let, rule)` or exceeding the frozen count fails.
     for key, actual in sorted(counts.items()):
-        path, rule = key
+        path, enclosing_let, rule = key
         allowed = active_baseline.get(key, 0)
         if actual > allowed:
-            matching = [v for v in filtered if (v.path, v.rule) == key]
+            matching = [
+                v for v in filtered if (v.path, v.enclosing_let, v.rule) == key
+            ]
             if allowed == 0:
                 failures.append(
-                    f"NEW {rule} violation(s) in {path} (found {actual}, allowed 0):"
+                    f"NEW {rule} violation(s) in {path} ({enclosing_let}) (found {actual}, allowed 0):"
                 )
             else:
                 failures.append(
-                    f"REGRESSION in {path} for {rule} (found {actual}, frozen baseline {allowed}):"
+                    f"REGRESSION in {path} ({enclosing_let}) for {rule} "
+                    f"(found {actual}, frozen baseline {allowed}):"
                 )
             for v in matching:
-                loc = f"{v.path}:{v.line}" if v.line > 0 else v.path
+                loc = f"{v.path}:{v.line}" if v.line > 0 else f"{v.path} ({v.enclosing_let})"
                 failures.append(f"  - {loc}: {v.message}")
         else:
             info.append(
-                f"LEGACY (Issue #32) {path} [{rule}]: {actual}/{allowed} frozen baseline"
+                f"LEGACY (Issue #32) {path} ({enclosing_let}) [{rule}]: {actual}/{allowed} frozen baseline"
             )
 
     # 2. Ratchet check: if a legacy violation was fixed, require shrinking/removing the baseline.
     for key, expected in sorted(active_baseline.items()):
         actual = counts.get(key, 0)
         if actual < expected:
-            path, rule = key
+            path, enclosing_let, rule = key
             failures.append(
-                f"STALE LEGACY BASELINE for {path} [{rule}]: found {actual}, baseline expects {expected} "
+                f"STALE LEGACY BASELINE for {path} ({enclosing_let}) [{rule}]: "
+                f"found {actual}, baseline expects {expected} "
                 "(shrink or remove this entry from LEGACY_BASELINE in scripts/check-sql-hygiene.py)"
             )
 
@@ -1132,11 +1854,19 @@ def main(argv: list[str] | None = None) -> int:
     repo_root: Path = args.repo.resolve()
 
     fl_files = discover_flick_files(repo_root)
+    file_sources: list[tuple[str, str]] = [
+        (fl_file.relative_to(repo_root).as_posix(), fl_file.read_text(encoding="utf-8"))
+        for fl_file in fl_files
+    ]
+    workspace_helper_tables = collect_workspace_helper_tables(file_sources)
     violations: list[Violation] = []
-    for fl_file in fl_files:
-        rel_path = fl_file.relative_to(repo_root).as_posix()
+    for rel_path, source in file_sources:
         violations.extend(
-            analyze_flick_source(rel_path, fl_file.read_text(encoding="utf-8"))
+            analyze_flick_source(
+                rel_path,
+                source,
+                workspace_helper_tables=workspace_helper_tables,
+            )
         )
 
     inspect_errors: list[str] = []

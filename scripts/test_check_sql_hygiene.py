@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import sys
 import tempfile
 import unittest
@@ -96,7 +98,9 @@ let clean slug = sql {
         violations = checker.analyze_flick_source("examples/app/src/Docs.fl", source)
         self.assertEqual(violations, [])
 
-    def test_catches_coalesce_bypass_in_where_but_allows_in_select(self) -> None:
+    def test_catches_coalesce_bypass_in_where_on_and_having_but_allows_in_select(
+        self,
+    ) -> None:
         source = """
 module App.Bypass exposing (..)
 import Sql exposing (Pg)
@@ -104,6 +108,18 @@ import Sql exposing (Pg)
 let bad slug = sql {
   from a in Articles
   where a.slug == coalesce $slug a.slug
+  select a.id
+}
+
+let bad_lhs slug = sql {
+  from a in Articles
+  where coalesce $slug a.slug == a.slug
+  select a.id
+}
+
+let bad_neq slug = sql {
+  from a in Articles
+  where a.slug != coalesce $slug a.slug
   select a.id
 }
 
@@ -119,14 +135,57 @@ let bad_after_keyword_capture from slug = sql {
   select a.id
 }
 
+let bad_join_on author = sql {
+  from a in Articles
+  join u in Users on u.id == a.author_id && coalesce $author u.username == u.username
+  select a.id
+}
+
+let bad_left_join_on_rhs author = sql {
+  from a in Articles
+  left_join u in Users on u.id == a.author_id && u.username != coalesce $author u.username
+  select a.id
+}
+
+let bad_having slug = sql {
+  from a in Articles
+  group_by a.id, a.slug
+  having coalesce $slug a.slug == a.slug
+  select a.id
+}
+
 let good_select fallback = sql {
   from u in Users
   select { bio = coalesce u.bio $fallback }
 }
+
+let good_select_param_first fallback = sql {
+  from u in Users
+  select { bio = coalesce $fallback u.username }
+}
+
+let good_where_columns_only = sql {
+  from u in Users
+  where coalesce u.bio u.username == "anon"
+  select u.id
+}
 """
         violations = checker.analyze_flick_source("examples/app/src/Bypass.fl", source)
         sql02 = [v for v in violations if v.rule == "SQL-02"]
-        self.assertEqual(len(sql02), 3)
+        self.assertEqual(len(sql02), 8)
+        self.assertEqual(
+            [v.enclosing_let for v in sql02],
+            [
+                "bad",
+                "bad_lhs",
+                "bad_neq",
+                "bad_param",
+                "bad_after_keyword_capture",
+                "bad_join_on",
+                "bad_left_join_on_rhs",
+                "bad_having",
+            ],
+        )
 
     def test_catches_self_table_in_subquery_inline_and_spliced(self) -> None:
         source = """
@@ -176,6 +235,217 @@ let dotted_capture_is_not_helper matching = sql {
         violations = checker.analyze_flick_source("examples/app/src/Articles.fl", source)
         sql03 = [v for v in violations if v.rule == "SQL-03"]
         self.assertEqual(len(sql03), 2)
+
+    def test_catches_local_indented_let_self_table_is_in_with_scope_isolation(self) -> None:
+        source = """
+module App.LocalIn exposing (..)
+import Sql exposing (Pg)
+
+let local_value_bypass slug =
+  let matching = sql {
+    from a2 in Articles
+    where a2.slug == $slug
+    select a2.id
+  }
+  sql {
+    from a in Articles
+    where is_in a.id $matching
+    select a.id
+  }
+
+let local_fn_bypass slug =
+  let matching s =
+    let normalized = s
+    sql {
+      from a2 in Articles
+      where a2.slug == $normalized
+      select a2.id
+    }
+  sql {
+    from a in Articles
+    where is_in a.id $(matching slug)
+    select a.id
+  }
+
+// Scope isolation: `matching` from previous functions must NOT leak into this function.
+let isolated_param matching = sql {
+  from a in Articles
+  where is_in a.id $matching
+  select a.id
+}
+
+// Local non-self-table binding must NOT trigger SQL-03 (even if a module-level helper exists).
+let local_cross_table tag =
+  let matching = sql {
+    from at in ArticleTags
+    where at.tag == $tag
+    select at.article_id
+  }
+  sql {
+    from a in Articles
+    where is_in a.id $matching
+    select a.id
+  }
+"""
+        violations = checker.analyze_flick_source("examples/app/src/LocalIn.fl", source)
+        sql03 = [v for v in violations if v.rule == "SQL-03"]
+        self.assertEqual(
+            [v.enclosing_let for v in sql03],
+            ["local_value_bypass", "local_fn_bypass"],
+        )
+
+    def test_local_let_does_not_leak_across_match_arms(self) -> None:
+        source = """
+module App.MatchScope exposing (..)
+import Sql exposing (Pg)
+
+let by_opt opt external_ids =
+  match opt with
+  | Some s ->
+    let ids = sql {
+      from a2 in Articles
+      where a2.slug == $s
+      select a2.id
+    }
+    sql {
+      from a in Articles
+      where is_in a.id $ids
+      select a.id
+    }
+  | None ->
+    sql {
+      from a in Articles
+      where is_in a.id $ids && is_in a.id $external_ids
+      select a.id
+    }
+"""
+        violations = checker.analyze_flick_source("examples/app/src/MatchScope.fl", source)
+        sql03 = [v for v in violations if v.rule == "SQL-03"]
+        self.assertEqual(len(sql03), 1)
+        self.assertEqual(sql03[0].enclosing_let, "by_opt")
+
+    def test_catches_cross_module_self_table_is_in_and_allows_cross_table(self) -> None:
+        helper_src = """
+module App.SqlHelper exposing (ids, tag_ids)
+import Sql exposing (Pg)
+
+let ids slug = sql {
+  from a in Articles
+  where a.slug == $slug
+  select a.id
+}
+
+let tag_ids tag = sql {
+  from at in ArticleTags
+  where at.tag == $tag
+  select at.article_id
+}
+"""
+        caller_src = """
+module App.Articles exposing (..)
+import App.SqlHelper as H
+import App.SqlHelper exposing (ids, tag_ids)
+import Sql exposing (Pg)
+
+let via_alias slug = sql {
+  from a in Articles
+  where is_in a.id $(H.ids slug)
+  select a.id
+}
+
+let via_qualified slug = sql {
+  from a in Articles
+  where is_in a.id $(App.SqlHelper.ids slug)
+  select a.id
+}
+
+let via_exposed slug = sql {
+  from a in Articles
+  where is_in a.id $(ids slug)
+  select a.id
+}
+
+let ok_cross_table_alias tag = sql {
+  from a in Articles
+  where is_in a.id $(H.tag_ids tag)
+  select a.id
+}
+
+let ok_cross_table_exposed tag = sql {
+  from a in Articles
+  where is_in a.id $(tag_ids tag)
+  select a.id
+}
+
+let ok_local_shadow_cross_table tag =
+  let ids t = sql {
+    from at in ArticleTags
+    where at.tag == $t
+    select at.article_id
+  }
+  sql {
+    from a in Articles
+    where is_in a.id $(ids tag)
+    select a.id
+  }
+"""
+        sources = [
+            ("examples/app/src/SqlHelper.fl", helper_src),
+            ("examples/app/src/Articles.fl", caller_src),
+        ]
+        workspace_helpers = checker.collect_workspace_helper_tables(sources)
+        violations = checker.analyze_flick_source(
+            "examples/app/src/Articles.fl",
+            caller_src,
+            workspace_helper_tables=workspace_helpers,
+        )
+        sql03 = [v for v in violations if v.rule == "SQL-03"]
+        self.assertEqual(
+            [v.enclosing_let for v in sql03],
+            ["via_alias", "via_qualified", "via_exposed"],
+        )
+
+    def test_catches_cross_module_wildcard_and_returned_local_helper_via_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_src = root / "examples" / "app" / "src"
+            pkg_src.mkdir(parents=True)
+            (pkg_src / "SqlHelper.fl").write_text(
+                """
+module App.SqlHelper exposing (..)
+import Sql exposing (Pg)
+
+let ids slug =
+  let q = sql {
+    from a in Articles
+    where a.slug == $slug
+    select a.id
+  }
+  q
+""",
+                encoding="utf-8",
+            )
+            (pkg_src / "Caller.fl").write_text(
+                """
+module App.Caller exposing (..)
+import App.SqlHelper exposing (..)
+import Sql exposing (Pg)
+
+let via_wildcard slug = sql {
+  from a in Articles
+  where is_in a.id $(ids slug)
+  select a.id
+}
+""",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = checker.main(["--repo", str(root), "--no-generated", "--strict"])
+            output = buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("SQL-03 examples/app/src/Caller.fl:", output)
+            self.assertIn("`ids` over `Articles`", output)
 
     def test_catches_raw_sql_outside_void_query_including_alias_and_unqualified(self) -> None:
         qualified = """
@@ -315,6 +585,41 @@ let q reader = sql {
         v_both = checker.analyze_flick_source("examples/app/src/LabelAndAgg.fl", label_and_agg)
         self.assertEqual([v.rule for v in v_both], ["SQL-05"])
 
+        # Ungrouped query with 2+ `left_join`s + `count` / `count_all` must also trigger SQL-05.
+        ungrouped_count = """
+module App.UngroupedStats exposing (..)
+import Sql exposing (Pg)
+
+let bad_count reader = sql {
+  from a in Articles
+  left_join fav in Favorites on fav.article_id == a.id
+  left_join fol in Follows on fol.followed_id == a.author_id && fol.follower_id == $reader
+  select { favs = count fav.user_id }
+}
+
+let bad_count_all reader = sql {
+  from a in Articles
+  left_join fav in Favorites on fav.article_id == a.id
+  left_join fol in Follows on fol.followed_id == a.author_id && fol.follower_id == $reader
+  select { total = count_all }
+}
+
+// 1:1 `join` + single `left_join` remains allowed (matches Comments.fl / Articles.find_for_reader).
+let ok_join_plus_one_left_join reader = sql {
+  from c in Comments
+  join u in Users on u.id == c.author_id
+  left_join fol in Follows on fol.followed_id == u.id && fol.follower_id == $reader
+  select { total = count_all }
+}
+"""
+        v_ungrouped = checker.analyze_flick_source(
+            "examples/app/src/UngroupedStats.fl", ungrouped_count
+        )
+        self.assertEqual(
+            [(v.enclosing_let, v.rule) for v in v_ungrouped],
+            [("bad_count", "SQL-05"), ("bad_count_all", "SQL-05")],
+        )
+
 
 class SqlHygieneGeneratedTests(unittest.TestCase):
     def test_catches_generated_catch_all_sql_and_allows_column_null_check(self) -> None:
@@ -327,14 +632,120 @@ var s4 = "SELECT id FROM articles WHERE slug = COALESCE("
         violations = checker.analyze_generated_output("examples/app/src/A.fl", generated_bad)
         self.assertEqual([v.rule for v in violations], ["SQL-06", "SQL-06", "SQL-06", "SQL-06"])
 
+        generated_coalesce_bypasses = r'''
+func F_App_Bypass__lhs_where() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (COALESCE("
+  var b = "$1"
+  var c = ", \"a\".\"slug\") = \"a\".\"slug\")"
+}
+func F_App_Bypass__neq_where() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" != COALESCE($1, \"a\".\"slug\"))"
+}
+func F_App_Bypass__lt_where() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" < COALESCE("
+  var b = "$1"
+  var c = ", \"a\".\"slug\"))"
+}
+func F_App_Bypass__distinct_where() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" IS DISTINCT FROM COALESCE($1, \"a\".\"slug\"))"
+}
+func F_App_Bypass__join_on_lhs() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" JOIN \"users\" AS \"u\" ON ((\"u\".\"id\" = \"a\".\"author_id\") AND (COALESCE("
+  var b = "$1"
+  var c = ", \"u\".\"username\") = \"u\".\"username\"))"
+}
+func F_App_Bypass__having_lhs() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" GROUP BY \"a\".\"id\", \"a\".\"slug\" HAVING (COALESCE("
+  var b = "$1"
+  var c = ", \"a\".\"slug\") <> \"a\".\"slug\")"
+}
+func F_App_Bypass__after_param_lhs() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE ((\"a\".\"author_id\" = "
+  var b = "$1"
+  var c = ") AND (COALESCE("
+  var d = "$2"
+  var e = ", \"a\".\"slug\") = \"a\".\"slug\"))"
+}
+func F_App_Bypass__after_param_col_first() {
+  var a = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE ((\"a\".\"author_id\" = "
+  var b = "$1"
+  var c = ") AND (COALESCE(\"a\".\"slug\", "
+  var d = "$2"
+  var e = ") >= \"a\".\"slug\"))"
+}
+'''
+        v_coalesce = checker.analyze_generated_output(
+            "examples/app/src/Bypass.fl", generated_coalesce_bypasses
+        )
+        self.assertEqual(
+            [(v.enclosing_let, v.rule) for v in v_coalesce],
+            [
+                ("lhs_where", "SQL-06"),
+                ("neq_where", "SQL-06"),
+                ("lt_where", "SQL-06"),
+                ("distinct_where", "SQL-06"),
+                ("join_on_lhs", "SQL-06"),
+                ("having_lhs", "SQL-06"),
+                ("after_param_lhs", "SQL-06"),
+                ("after_param_col_first", "SQL-06"),
+            ],
+        )
+
         generated_ok = r'''
 var ok1 = "SELECT \"u\".\"id\" FROM \"users\" AS \"u\" WHERE (\"u\".\"deleted_at\" IS NULL)"
 var ok2 = "SELECT COALESCE(\"u\".\"bio\", $1) AS \"bio\" FROM \"users\" AS \"u\""
 var ok3 = "SELECT COALESCE($1, 'anon') AS \"label\" FROM \"users\" AS \"u\""
 var ok4 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" = $1)"
+var ok5 = "SELECT COALESCE(\"u\".\"bio\", "
+var ok5p = "$2"
+var ok5t = ") AS \"bio\" FROM \"users\" AS \"u\" WHERE (\"u\".\"username\" = "
+var ok5p2 = "$1"
+var ok5e = ")"
+var ok6 = "SELECT COALESCE("
+var ok6p = "$2"
+var ok6t = ", \"u\".\"username\") AS \"bio\" FROM \"users\" AS \"u\" WHERE (\"u\".\"username\" = "
+var ok6p2 = "$1"
+var ok6e = ")"
+var ok7 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE COALESCE(\"a\".\"title\", \"a\".\"slug\") = 'hello'"
 '''
         violations_ok = checker.analyze_generated_output("examples/app/src/B.fl", generated_ok)
         self.assertEqual(violations_ok, [])
+
+    def test_generated_tracks_js_and_go_init_enclosing_lets_and_bare_fragments(self) -> None:
+        js_code = r'''
+export const lhs_neq = (slug) => {
+  const $t0 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (COALESCE(" + "$1" + ", \"a\".\"slug\") <> \"a\".\"slug\")";
+  return $t0;
+};
+export const ok_proj = (fb) => {
+  const $t1 = "SELECT COALESCE(" + "$1" + ", \"u\".\"username\") AS \"bio\" FROM \"users\" AS \"u\"";
+  return $t1;
+};
+'''
+        v_js = checker.analyze_generated_output("examples/app/src/JsMod.fl", js_code)
+        self.assertEqual([(v.enclosing_let, v.rule) for v in v_js], [("lhs_neq", "SQL-06")])
+
+        go_init_code = r'''
+func init_Probe() {
+  {
+    V_Probe__val_query = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (($1 IS NULL) OR (\"a\".\"slug\" = $1))"
+  }
+}
+'''
+        v_go_init = checker.analyze_generated_output("examples/app/src/Probe.fl", go_init_code)
+        self.assertEqual(
+            [(v.enclosing_let, v.rule) for v in v_go_init],
+            [("val_query", "SQL-06")],
+        )
+
+        bare_fragments = r'''
+var f1 = "COALESCE($1, a.slug) != a.slug"
+var f2 = "a.slug IS NOT DISTINCT FROM COALESCE($1, a.slug)"
+var f3 = "COALESCE($1, a.slug) IS DISTINCT FROM a.slug"
+var f4 = "SELECT (SELECT count(*) FROM favs f WHERE COALESCE($1, f.slug) = f.slug) FROM articles a"
+'''
+        v_bare = checker.analyze_generated_output("examples/app/src/Bare.fl", bare_fragments)
+        self.assertEqual([v.rule for v in v_bare], ["SQL-06", "SQL-06", "SQL-06", "SQL-06"])
 
     def test_decode_quoted_literals_preserves_utf8(self) -> None:
         code = r'var s = "Привет, \"мир\" — проверка UTF-8"'
@@ -366,10 +777,10 @@ var ok4 = "SELECT \"a\".\"id\" FROM \"articles\" AS \"a\" WHERE (\"a\".\"slug\" 
 
 class SqlHygieneRatchetTests(unittest.TestCase):
     def test_ratchet_passes_exact_baseline_and_fails_new_or_stale(self) -> None:
-        baseline = {("a.fl", "SQL-01"): 2}
+        baseline = {("a.fl", "matching", "SQL-01"): 2}
         two = [
-            checker.Violation("a.fl", 10, "SQL-01", "x"),
-            checker.Violation("a.fl", 11, "SQL-01", "y"),
+            checker.Violation("a.fl", 10, "SQL-01", "x", "matching"),
+            checker.Violation("a.fl", 11, "SQL-01", "y", "matching"),
         ]
         fails, info = checker.evaluate_baseline(
             two, baseline, strict=False, include_generated=True
@@ -377,15 +788,15 @@ class SqlHygieneRatchetTests(unittest.TestCase):
         self.assertEqual(fails, [])
         self.assertEqual(len(info), 1)
 
-        # Adding a 3rd violation fails immediately.
-        three = two + [checker.Violation("a.fl", 12, "SQL-01", "z")]
+        # Adding a 3rd violation in the same binding fails immediately.
+        three = two + [checker.Violation("a.fl", 12, "SQL-01", "z", "matching")]
         fails_more, _ = checker.evaluate_baseline(
             three, baseline, strict=False, include_generated=True
         )
         self.assertTrue(any("REGRESSION" in f for f in fails_more))
 
         # New file fails immediately.
-        new_file = two + [checker.Violation("b.fl", 5, "SQL-01", "new")]
+        new_file = two + [checker.Violation("b.fl", 5, "SQL-01", "new", "other")]
         fails_new, _ = checker.evaluate_baseline(
             new_file, baseline, strict=False, include_generated=True
         )
@@ -405,12 +816,73 @@ class SqlHygieneRatchetTests(unittest.TestCase):
         self.assertEqual(len(fails_strict), 2)
 
         # include_generated=False ignores SQL-06 in both baseline and counts.
-        with_gen = two + [checker.Violation("a.fl", 0, "SQL-06", "gen")]
-        gen_baseline = {("a.fl", "SQL-01"): 2, ("a.fl", "SQL-06"): 1}
+        with_gen = two + [checker.Violation("a.fl", 0, "SQL-06", "gen", "matching")]
+        gen_baseline = {
+            ("a.fl", "matching", "SQL-01"): 2,
+            ("a.fl", "matching", "SQL-06"): 1,
+        }
         fails_no_gen, _ = checker.evaluate_baseline(
             with_gen, gen_baseline, strict=False, include_generated=False
         )
         self.assertEqual(fails_no_gen, [])
+
+    def test_ratchet_blocks_same_file_count_swap_between_let_bindings(self) -> None:
+        baseline = {
+            ("Articles.fl", "matching", "SQL-01"): 2,
+            ("Articles.fl", "matching", "SQL-06"): 2,
+        }
+        # Remove 1 legacy violation from `matching` and sneak 1 new violation into `other_query`:
+        # file-level count is unchanged (2), but binding-scoped baseline MUST fail loudly!
+        swapped = [
+            checker.Violation("Articles.fl", 10, "SQL-01", "legacy", "matching"),
+            checker.Violation("Articles.fl", 80, "SQL-01", "new bypass", "other_query"),
+            checker.Violation("Articles.fl", 0, "SQL-06", "legacy gen", "matching"),
+            checker.Violation("Articles.fl", 0, "SQL-06", "new gen", "other_query"),
+        ]
+        fails, _ = checker.evaluate_baseline(
+            swapped, baseline, strict=False, include_generated=True
+        )
+        self.assertTrue(any("NEW SQL-01" in f and "other_query" in f for f in fails))
+        self.assertTrue(any("NEW SQL-06" in f and "other_query" in f for f in fails))
+        self.assertTrue(
+            any("STALE LEGACY BASELINE" in f and "matching" in f and "SQL-01" in f for f in fails)
+        )
+        self.assertTrue(
+            any("STALE LEGACY BASELINE" in f and "matching" in f and "SQL-06" in f for f in fails)
+        )
+
+    def test_source_parsed_count_swap_fails_and_frozen_baseline_total_unchanged(self) -> None:
+        # Verify LEGACY_BASELINE is keyed by (path, enclosing_let, rule) with frozen total 17.
+        self.assertTrue(
+            all(isinstance(k, tuple) and len(k) == 3 for k in checker.LEGACY_BASELINE)
+        )
+        self.assertEqual(sum(checker.LEGACY_BASELINE.values()), 17)
+
+        # End-to-end source parsing count-swap: 1 legacy hit removed from `matching`,
+        # 1 brand-new hit added to `extra_filter` in the same file.
+        source = """
+module App.Articles exposing (..)
+import Sql exposing (Pg)
+
+let matching slug = sql {
+  from a in Articles
+  where is_null $slug || a.slug == $slug
+  select a.id
+}
+
+let extra_filter tag = sql {
+  from a in Articles
+  where is_null $tag || a.slug == $tag
+  select a.id
+}
+"""
+        violations = checker.analyze_flick_source("Articles.fl", source)
+        baseline = {("Articles.fl", "matching", "SQL-01"): 2}
+        fails, _ = checker.evaluate_baseline(
+            violations, baseline, strict=False, include_generated=False
+        )
+        self.assertTrue(any("NEW SQL-01" in f and "extra_filter" in f for f in fails))
+        self.assertTrue(any("STALE LEGACY BASELINE" in f and "matching" in f for f in fails))
 
 
 if __name__ == "__main__":
