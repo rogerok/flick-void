@@ -16,6 +16,11 @@ install-locked:
 verify:
     flick run verify
 
+# Verify that Void packages install, lock, build, and execute cleanly in an isolated external consumer outside the workspace.
+check-external-consumer:
+    python3 scripts/test_check_external_consumer.py
+    python3 scripts/check-external-consumer.py
+
 # Check public `///` fenced Flick examples across Void packages on VM, Go, and JS.
 doc-check:
     flick run doc-check

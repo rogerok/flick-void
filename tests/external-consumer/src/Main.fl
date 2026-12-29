@@ -1,0 +1,139 @@
+/// External consumer fixture proving `void-policy`, `void-auth-http`, and
+/// transitive `void-auth` install, lock, build, and execute outside the Void workspace.
+module Main exposing (
+  Method(..),
+  DenyReason(..),
+  Outcome(..),
+  User,
+  Doc,
+  Request,
+  check_request,
+  check_scoped_request,
+  optional_viewer_label,
+  credential_is_redacted,
+  format_outcome,
+  main,
+)
+
+import Console
+import Host
+import Redacted
+import Void.Auth as Auth exposing (Attempt, AuthError(..), Viewer(..))
+import Void.Auth.Http as AuthHttp exposing (HeaderExtraction(..))
+import Void.Auth.Session exposing (SessionError(..))
+import Void.Policy as Policy exposing (Access(..), MissingTarget(..), Policy, ScopedLookup(..))
+
+type Method = AuthHeader
+  deriving Eq, Show
+
+type DenyReason = NotOwner
+  deriving Eq, Show
+
+type Outcome =
+  | GrantedDoc Int
+  | DeniedAccess DenyReason
+  | MissingAuth
+  | RejectedAuth SessionError
+  | MissingParentScope
+  | MissingDoc
+  deriving Eq, Show
+
+type alias User = { id : Int }
+
+type alias Doc = { id : Int; owner_id : Int }
+
+type alias Request = { authorization : Option String }
+
+doc_policy : Policy User Doc DenyReason
+let doc_policy = Policy.owner .id .owner_id NotOwner
+
+matches_token : String -> Redacted String -> Bool
+let matches_token expected candidate = Redacted.equivalent (==) (Redacted.make expected) candidate
+
+verify_token : Redacted String -> Result SessionError User
+let verify_token token =
+  if matches_token "owner-token" token then
+    Ok { id = 1 }
+  else if matches_token "other-token" token then
+    Ok { id = 2 }
+  else if matches_token "expired-token" token then
+    Err Expired
+  else
+    Err Tampered
+
+auth_method : Request -> Attempt Method User SessionError
+let auth_method =
+  AuthHttp.with_session_header
+    {
+      schemes = AuthHttp.token_or_bearer
+      tag = AuthHeader
+      header = fun (req : Request) -> req.authorization
+    }
+    verify_token
+
+map_access : Access Doc DenyReason -> Outcome
+let map_access access =
+  match access with
+  | Granted permit -> GrantedDoc (Policy.permitted permit).id
+  | Denied reason -> DeniedAccess reason
+  | Missing MissingParent -> MissingParentScope
+  | Missing MissingResource -> MissingDoc
+
+check_request : Doc -> Request -> Outcome
+let check_request doc req =
+  match Auth.resolve_required [auth_method] req with
+  | Err MissingCredentials -> MissingAuth
+  | Err (RejectedCredentials reason) -> RejectedAuth reason
+  | Ok identity -> map_access (Policy.authorize doc_policy (Auth.subject identity) (Some doc))
+
+check_scoped_request : ScopedLookup Doc -> Request -> Outcome
+let check_scoped_request lookup req =
+  match Auth.resolve_required [auth_method] req with
+  | Err MissingCredentials -> MissingAuth
+  | Err (RejectedCredentials reason) -> RejectedAuth reason
+  | Ok identity -> map_access (Policy.authorize_scoped doc_policy (Auth.subject identity) lookup)
+
+optional_viewer_label : Request -> String
+let optional_viewer_label req =
+  match Auth.resolve_optional [auth_method] req with
+  | Ok Guest -> "guest"
+  | Ok (Authenticated identity) -> "user:" ++ show (Auth.subject identity).id
+  | Err reason -> "rejected:" ++ show reason
+
+credential_is_redacted : Option String -> Bool
+let credential_is_redacted header =
+  match AuthHttp.extract_authorization AuthHttp.token_or_bearer header with
+  | HeaderAccepted cred -> show (AuthHttp.credential_token cred) == "<redacted>"
+  | HeaderAbsent -> false
+  | HeaderMalformed -> false
+
+format_outcome : Outcome -> String
+let format_outcome outcome =
+  match outcome with
+  | GrantedDoc doc_id -> "granted:" ++ show doc_id
+  | DeniedAccess reason -> "denied:" ++ show reason
+  | MissingAuth -> "missing_credentials"
+  | RejectedAuth reason -> "rejected:" ++ show reason
+  | MissingParentScope -> "missing_parent"
+  | MissingDoc -> "missing_doc"
+
+main : Unit ->{Host.Console} Unit
+let main () =
+  let doc = { id = 42; owner_id = 1 }
+  let owner_req = { authorization = Some "Bearer owner-token" }
+  let other_req = { authorization = Some "Token other-token" }
+  let missing_req = { authorization = None }
+  let malformed_req = { authorization = Some "Basic unsupported" }
+  let invalid_req = { authorization = Some "Bearer bad-token" }
+  let expired_req = { authorization = Some "Bearer expired-token" }
+  let redacted_label = if credential_is_redacted owner_req.authorization then "ok" else "leaked"
+  Console.log ("owner=" ++ format_outcome (check_request doc owner_req))
+  Console.log ("other=" ++ format_outcome (check_request doc other_req))
+  Console.log ("missing=" ++ format_outcome (check_request doc missing_req))
+  Console.log ("malformed=" ++ format_outcome (check_request doc malformed_req))
+  Console.log ("invalid=" ++ format_outcome (check_request doc invalid_req))
+  Console.log ("expired=" ++ format_outcome (check_request doc expired_req))
+  Console.log ("optional_guest=" ++ optional_viewer_label missing_req)
+  Console.log
+    ("scoped_missing_parent=" ++ format_outcome (check_scoped_request ParentMissing other_req))
+  Console.log ("redacted=" ++ redacted_label)

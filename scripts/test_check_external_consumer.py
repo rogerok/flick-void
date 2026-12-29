@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Offline unit tests for `scripts/check-external-consumer.py`."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType
+
+
+def _load_runner() -> ModuleType:
+    script_path = Path(__file__).resolve().parent / "check-external-consumer.py"
+    spec = importlib.util.spec_from_file_location("check_external_consumer", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["check_external_consumer"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+runner = _load_runner()
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_SAMPLE_REV = "a" * 40
+_SAMPLE_VOID_HASH = "1" * 64
+_SAMPLE_STD_HASH = "2" * 64
+_SAMPLE_GO_SHA256 = "3" * 64
+_SAMPLE_GIT_URL = "file:///tmp/void-external-test/void-source"
+_SAMPLE_TAG = "v0.1.0-test"
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _make_valid_store(store_dir: Path) -> None:
+    _write_text(
+        store_dir / _SAMPLE_STD_HASH / "packages/std/flick.toml",
+        '[package]\nname = "std"\nversion = "0.5.0"\n',
+    )
+    _write_text(
+        store_dir / _SAMPLE_VOID_HASH / "packages/void-policy/flick.toml",
+        '[package]\nname = "void-policy"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
+    )
+    _write_text(
+        store_dir / _SAMPLE_VOID_HASH / "packages/void-auth/flick.toml",
+        '[package]\nname = "void-auth"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
+    )
+    _write_text(
+        store_dir / _SAMPLE_VOID_HASH / "packages/void-auth-http/flick.toml",
+        '[package]\nname = "void-auth-http"\nversion = "0.1.0"\n'
+        '[dependencies]\nstd = "0.5.0"\nvoid-auth = { path = "../void-auth" }\n',
+    )
+
+
+def _sample_lock(
+    *,
+    std_source: str = runner.STD_SOURCE_PREFIX,
+    void_policy_rev: str = _SAMPLE_REV,
+    void_auth_http_rev: str = _SAMPLE_REV,
+    void_policy_hash: str = _SAMPLE_VOID_HASH,
+    void_auth_http_hash: str = _SAMPLE_VOID_HASH,
+    backend_id: str = "flick/go",
+) -> str:
+    return f"""\
+# Written by `flick install`; do not edit it by hand.
+version = 1
+
+[[package]]
+name = "std"
+version = "0.5.0"
+source = "{std_source}"
+checksum = "sha256:{_SAMPLE_STD_HASH}"
+
+[[package]]
+name = "void-auth-http"
+version = "0.1.0"
+source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-auth-http#{void_auth_http_rev}"
+checksum = "sha256:{void_auth_http_hash}"
+
+[[package]]
+name = "void-policy"
+version = "0.1.0"
+source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-policy#{void_policy_rev}"
+checksum = "sha256:{void_policy_hash}"
+
+[[backend]]
+id = "{backend_id}"
+version = "0.5.0"
+sha256 = "{_SAMPLE_GO_SHA256}"
+url = "https://github.com/bondiano/flick-lang/releases/download/backend-go-v0.5.0/component.wasm"
+"""
+
+
+class ExternalConsumerUnitTests(unittest.TestCase):
+    def test_real_fixture_is_outside_root_workspace(self) -> None:
+        runner.ensure_fixture_outside_workspace(REPO_ROOT)
+
+    def test_rejects_fixture_listed_in_workspace_members(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            _write_text(
+                root / "flick.toml",
+                'schema-version = 1\n[workspace]\nmembers = ["packages/void-policy", "tests/external-consumer"]\n',
+            )
+            with self.assertRaises(runner.VerificationError):
+                runner.ensure_fixture_outside_workspace(root)
+
+    def test_render_consumer_manifest_from_real_template(self) -> None:
+        template_text = (
+            REPO_ROOT / "tests/external-consumer/flick.toml.template"
+        ).read_text(encoding="utf-8")
+        rendered = runner.render_consumer_manifest(
+            template_text,
+            git_url=_SAMPLE_GIT_URL,
+            git_tag=_SAMPLE_TAG,
+        )
+        self.assertIn(_SAMPLE_GIT_URL, rendered)
+        self.assertIn(_SAMPLE_TAG, rendered)
+        self.assertNotIn("{{", rendered)
+
+    def test_render_consumer_manifest_rejects_direct_void_auth_dep(self) -> None:
+        bad_template = (
+            '[dependencies]\nstd = "0.5.0"\n'
+            'void-policy = { git = "{{VOID_GIT_URL}}", tag = "{{VOID_GIT_TAG}}", subdir = "packages/void-policy" }\n'
+            'void-auth-http = { git = "{{VOID_GIT_URL}}", tag = "{{VOID_GIT_TAG}}", subdir = "packages/void-auth-http" }\n'
+            'void-auth = { git = "{{VOID_GIT_URL}}", tag = "{{VOID_GIT_TAG}}", subdir = "packages/void-auth" }\n'
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.render_consumer_manifest(
+                bad_template, git_url=_SAMPLE_GIT_URL, git_tag=_SAMPLE_TAG
+            )
+
+    def test_build_isolated_env_drops_ambient_flick_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            base = Path(raw_tmp)
+            ambient = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/home/real-user",
+                "FLICK_STORE": "/home/real-user/.cache/flick/pkg",
+                "FLICK_STORE_DIR": "/home/real-user/.cache/flick/pkg",
+                "FLICK_STD_PATH": "/tmp/leaked-std",
+                "FLICK_BACKENDS_PATH": "/tmp/leaked-backends",
+                "FLICK_SEED_DIR": "/home/real-user/.local/share/flick/seed",
+                "XDG_CACHE_HOME": "/home/real-user/.cache",
+                "GOPROXY": "https://proxy.golang.org",
+            }
+            env_online = runner.build_isolated_env(
+                ambient,
+                home_dir=base / "home",
+                tmp_dir=base / "tmp",
+                xdg_cache_dir=base / "xdg-cache",
+                xdg_data_dir=base / "xdg-data",
+                xdg_config_dir=base / "xdg-config",
+                store_dir=base / "store",
+                go_cache_dir=base / "gocache",
+                go_path_dir=base / "gopath",
+                go_mod_cache_dir=base / "gomodcache",
+                disable_seed=False,
+            )
+            self.assertEqual(env_online["FLICK_STORE"], str(base / "store"))
+            self.assertEqual(env_online["FLICK_STORE_DIR"], str(base / "store"))
+            self.assertEqual(env_online["HOME"], str(base / "home"))
+            self.assertEqual(env_online["XDG_CACHE_HOME"], str(base / "xdg-cache"))
+            self.assertEqual(env_online["XDG_DATA_HOME"], str(base / "xdg-data"))
+            self.assertEqual(env_online["XDG_CONFIG_HOME"], str(base / "xdg-config"))
+            self.assertEqual(env_online["FLICK_CONFIG_DIR"], str(base / "xdg-config" / "flick"))
+            self.assertEqual(
+                env_online["FLICK_WASMTIME_CACHE_DIR"], str(base / "xdg-cache" / "wasmtime")
+            )
+            self.assertEqual(env_online["GOPROXY"], "off")
+            self.assertNotIn("FLICK_STD_PATH", env_online)
+            self.assertNotIn("FLICK_BACKENDS_PATH", env_online)
+            self.assertNotIn("FLICK_SEED_DIR", env_online)
+
+            env_offline = runner.build_isolated_env(
+                ambient,
+                home_dir=base / "home",
+                tmp_dir=base / "tmp",
+                xdg_cache_dir=base / "xdg-cache",
+                xdg_data_dir=base / "xdg-data",
+                xdg_config_dir=base / "xdg-config",
+                store_dir=base / "store",
+                go_cache_dir=base / "gocache",
+                go_path_dir=base / "gopath",
+                go_mod_cache_dir=base / "gomodcache",
+                disable_seed=True,
+            )
+            self.assertEqual(env_offline["FLICK_SEED_DIR"], str(base / "tmp" / "disabled-seed"))
+
+    def test_verify_lockfile_accepts_seed_and_git_cloned_std_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            store_dir = Path(raw_tmp) / "store"
+            _make_valid_store(store_dir)
+
+            # Seed-sourced std (without #commit)
+            audit_seed = runner.verify_lockfile(
+                _sample_lock(std_source=runner.STD_SOURCE_PREFIX),
+                expected_git_url=_SAMPLE_GIT_URL,
+                expected_tag=_SAMPLE_TAG,
+                expected_rev=_SAMPLE_REV,
+                store_dir=store_dir,
+            )
+            self.assertEqual(audit_seed.void_tree_hash, _SAMPLE_VOID_HASH)
+            self.assertEqual(audit_seed.std_tree_hash, _SAMPLE_STD_HASH)
+
+            # GitHub-cloned std (with 40-char #commit)
+            audit_git = runner.verify_lockfile(
+                _sample_lock(std_source=f"{runner.STD_SOURCE_PREFIX}#{'b' * 40}"),
+                expected_git_url=_SAMPLE_GIT_URL,
+                expected_tag=_SAMPLE_TAG,
+                expected_rev=_SAMPLE_REV,
+                store_dir=store_dir,
+            )
+            self.assertEqual(audit_git.void_revision, _SAMPLE_REV)
+
+    def test_verify_lockfile_rejects_mismatched_revision_and_missing_transitive_void_auth(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            store_dir = Path(raw_tmp) / "store"
+            _make_valid_store(store_dir)
+
+            with self.assertRaises(runner.VerificationError):
+                runner.verify_lockfile(
+                    _sample_lock(void_policy_rev="f" * 40),
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
+
+            # Removing transitive packages/void-auth/flick.toml must fail lock/store audit.
+            (store_dir / _SAMPLE_VOID_HASH / "packages/void-auth/flick.toml").unlink()
+            with self.assertRaises(runner.VerificationError):
+                runner.verify_lockfile(
+                    _sample_lock(),
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
+
+    def test_assert_no_forbidden_origins_detects_checkout_and_user_cache_leaks(self) -> None:
+        forbidden = runner.collect_forbidden_origin_paths(
+            Path("/workspace/flick-void"),
+            {
+                "HOME": "/home/alice",
+                "FLICK_STORE": "/home/alice/.cache/flick/pkg",
+            },
+        )
+        runner.assert_no_forbidden_origins(
+            {"flick.lock": f'source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"'},
+            forbidden,
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_no_forbidden_origins(
+                {"flick.lock": 'path = "/workspace/flick-void/packages/void-policy"'},
+                forbidden,
+            )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_no_forbidden_origins(
+                {"flick deps": "/home/alice/.cache/flick/pkg/abcd"},
+                forbidden,
+            )
+
+    def test_assert_expected_behavior_checks_lines_and_redaction(self) -> None:
+        good_stdout = "\n".join(runner.EXPECTED_STDOUT_LINES) + "\n"
+        runner.assert_expected_behavior(good_stdout, "", label="ok")
+
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_expected_behavior("owner=denied:NotOwner\n", "", label="wrong")
+
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_expected_behavior(
+                good_stdout,
+                "debug: leaked owner-token in stderr",
+                label="leaked",
+            )
+
+    def test_assert_missing_artifact_failure_checks_exit_code_and_diagnostic(self) -> None:
+        # Zero exit code must fail even when diagnostic text contains an expected token.
+        ok_with_token = runner.CommandResult(
+            cmd=("flick", "install"),
+            returncode=0,
+            stdout="FLICK-P034 not in the package store",
+            stderr="",
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_missing_artifact_failure(
+                ok_with_token,
+                expected_tokens=("FLICK-P034",),
+                label="unexpected-zero-exit",
+            )
+
+        # Non-zero exit code with empty diagnostic output must fail.
+        empty_fail = runner.CommandResult(
+            cmd=("flick", "install", "--locked", "--offline"),
+            returncode=1,
+            stdout="",
+            stderr="",
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_missing_artifact_failure(
+                empty_fail,
+                expected_tokens=("FLICK-P034",),
+                label="empty-diagnostic",
+            )
+
+        # Non-zero exit code with an unrelated diagnostic must fail token matching.
+        unrelated_fail = runner.CommandResult(
+            cmd=("flick", "install", "--locked", "--offline"),
+            returncode=1,
+            stdout="",
+            stderr="error[FLICK-S001]: unrelated syntax error",
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_missing_artifact_failure(
+                unrelated_fail,
+                expected_tokens=("FLICK-P034", "not in the package store"),
+                label="wrong-diagnostic",
+            )
+
+        expected_fail = runner.CommandResult(
+            cmd=("flick", "install", "--locked", "--offline"),
+            returncode=1,
+            stdout="",
+            stderr="error[FLICK-P034]: `void-auth-http` is not in the package store, and `--offline` fetches nothing",
+        )
+        runner.assert_missing_artifact_failure(
+            expected_fail,
+            expected_tokens=("FLICK-P034", "not in the package store"),
+            label="expected-fail",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
