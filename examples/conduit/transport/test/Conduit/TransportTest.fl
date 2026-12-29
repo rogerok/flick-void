@@ -15,7 +15,7 @@ import Conduit.Comment exposing (
   comment_id,
   parse_article_slug,
 )
-import Conduit.Model exposing (Comment, CommentBody)
+import Conduit.Model exposing (Comment, CommentBody, ErrorBody)
 import Conduit.Transport exposing (
   DeleteOutcome(..),
   RawHttpResponse,
@@ -28,6 +28,7 @@ import Conduit.Transport exposing (
   classify_write_response,
   comment_url,
   comments_url,
+  default_validation_mapper,
   pinned_contract_version,
   transport_config,
 )
@@ -73,8 +74,8 @@ let base_config = transport_config "http://localhost:8037/api/"
 injected_config : TransportConfig
 let injected_config = {
   base_url = "http://localhost:8037/api"
-  map_validation = fun problems ->
-    match problems with
+  map_validation = fun error_body ->
+    match error_body.errors with
     | [("body", msgs)] ->
       ValidationRejected {
         field_errors = List.map (field_error Body) msgs
@@ -172,6 +173,19 @@ suite "Conduit.Transport raw write status classification" {
       expect (classify_write_response base_config slug empty_422) |> to.equal
         (ConfirmedFailure (OperationRejected (ResponseDecodeFailure "invalid 422 error payload")))
     )
+  }
+
+  test "#312: default_validation_mapper accepts ErrorBody directly and preserves all entries" {
+    let populated : ErrorBody = {
+      errors = [("body", ["can't be blank"]), ("article", ["is locked"])]
+    }
+    let empty : ErrorBody = { errors = [] }
+    expect (default_validation_mapper populated) |> to.equal
+      (OperationRejected (
+        UnmappedValidation [("body", ["can't be blank"]), ("article", ["is locked"])]
+      ))
+    expect (default_validation_mapper empty) |> to.equal
+      (OperationRejected (UnmappedValidation []))
   }
 
   test.each [500, 502, 503, 504] "5xx status {0} yields UncertainOutcome ServerError" (status) {
