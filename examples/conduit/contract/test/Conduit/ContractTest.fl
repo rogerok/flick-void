@@ -91,6 +91,71 @@ suite "Conduit.Comment paths and identifiers" {
     | Err _ -> expect false |> to.be_true
   }
 
+  test.each [
+    ("nbsp only", "\u{00a0}"),
+    ("em space only", "\u{2003}"),
+    ("ideographic space only", "\u{3000}"),
+    ("bom only", "\u{feff}"),
+  ] "rejects unicode whitespace-only slug ({0}) with BlankSlug" (_label, raw) {
+    expect (parse_article_slug raw) |> to.equal (Err BlankSlug)
+  }
+
+  test.each [
+    ("NUL control", "a\u{0000}b"),
+    ("VT control", "a\u{000b}b"),
+    ("FF control", "a\u{000c}b"),
+    ("US control 0x1f", "a\u{001f}b"),
+    ("DEL 0x7f", "a\u{007f}b"),
+    ("NBSP 0x00a0", "a\u{00a0}b"),
+    ("OGHAM SPACE 0x1680", "a\u{1680}b"),
+    ("EN QUAD 0x2000", "a\u{2000}b"),
+    ("EM SPACE 0x2003", "a\u{2003}b"),
+    ("HAIR SPACE 0x200a", "a\u{200a}b"),
+    ("LINE SEPARATOR 0x2028", "a\u{2028}b"),
+    ("PARAGRAPH SEPARATOR 0x2029", "a\u{2029}b"),
+    ("NARROW NBSP 0x202f", "a\u{202f}b"),
+    ("MEDIUM MATH SPACE 0x205f", "a\u{205f}b"),
+    ("IDEOGRAPHIC SPACE 0x3000", "a\u{3000}b"),
+    ("BOM 0xfeff", "a\u{feff}b"),
+  ] "rejects control, DEL, and unicode whitespace inside slug ({0})" (_label, raw) {
+    expect (parse_article_slug raw) |> to.equal (Err InvalidSlugCharacters)
+  }
+
+  test.each [
+    ("surrounding ASCII spaces", " valid-slug ", "valid-slug"),
+    ("surrounding unicode whitespace", "\u{00a0}valid-slug\u{3000}", "valid-slug"),
+    ("visible ASCII boundaries", "!~", "!~"),
+    ("triple dot", "...", "..."),
+    ("BMP non-ASCII", "caf\u{00e9}-slug", "caf\u{00e9}-slug"),
+    ("NEL 0x0085 non-JS-whitespace", "a\u{0085}b", "a\u{0085}b"),
+    ("U+1FFF adjacent to 0x2000", "a\u{1fff}b", "a\u{1fff}b"),
+    ("U+200B adjacent to 0x200A", "a\u{200b}b", "a\u{200b}b"),
+    ("astral emoji in slug", "rocket-\u{1f680}-post", "rocket-\u{1f680}-post"),
+    ("pure astral emoji", "\u{1f600}\u{1f680}", "\u{1f600}\u{1f680}"),
+  ] "accepts valid unicode and boundary slugs ({0})" (_label, raw, expected) {
+    match parse_article_slug raw with
+    | Ok slug -> expect (article_slug_text slug) |> to.equal expected
+    | Err err -> Test.check (Test.is_true "expected Ok slug for \{show raw}, got \{show err}" false)
+  }
+
+  test "parses and rejects 4096-code-unit ASCII and astral emoji slugs without stack overflow" {
+    let ascii_4096 = String.repeat 4096 "a"
+    let emoji_4096 = String.repeat 2048 "\u{1f600}"
+
+    match parse_article_slug ascii_4096 with
+    | Ok slug -> expect (article_slug_text slug) |> to.equal ascii_4096
+    | Err err -> Test.check (Test.is_true "expected Ok ascii_4096, got \{show err}" false)
+
+    match parse_article_slug emoji_4096 with
+    | Ok slug -> expect (article_slug_text slug) |> to.equal emoji_4096
+    | Err err -> Test.check (Test.is_true "expected Ok emoji_4096, got \{show err}" false)
+
+    expect (parse_article_slug ("/" ++ String.repeat 4095 "a"))
+      |> to.equal (Err InvalidSlugCharacters)
+    expect (parse_article_slug (String.repeat 4095 "a" ++ "\u{00a0}x"))
+      |> to.equal (Err InvalidSlugCharacters)
+  }
+
   test "exports single canonical api_prefix and resolve_api_url never doubles it" {
     expect api_prefix |> to.equal "/api"
     let path = "/api/articles/hello/comments"
