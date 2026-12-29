@@ -301,6 +301,49 @@ let local_cross_table tag =
             ["local_value_bypass", "local_fn_bypass"],
         )
 
+    def test_catches_top_level_and_local_alias_to_module_sql_helper(self) -> None:
+        source = """
+module App.AliasIn exposing (..)
+import Sql exposing (Pg)
+
+let base_ids slug = sql {
+  from a in Articles
+  where a.slug == $slug
+  select a.id
+}
+
+let top_alias = base_ids
+
+let via_top_alias slug = sql {
+  from a in Articles
+  where is_in a.id $(top_alias slug)
+  select a.id
+}
+
+let via_local_alias slug =
+  let local_alias = base_ids
+  sql {
+    from a in Articles
+    where is_in a.id $(local_alias slug)
+    select a.id
+  }
+
+// Parameter shadowing `base_ids` must prevent aliasing the module helper.
+let ok_param_shadow base_ids slug =
+  let local_alias = base_ids
+  sql {
+    from a in Articles
+    where is_in a.id $(local_alias slug)
+    select a.id
+  }
+"""
+        violations = checker.analyze_flick_source("examples/app/src/AliasIn.fl", source)
+        sql03 = [v for v in violations if v.rule == "SQL-03"]
+        self.assertEqual(
+            [v.enclosing_let for v in sql03],
+            ["via_top_alias", "via_local_alias"],
+        )
+
     def test_local_let_does_not_leak_across_match_arms(self) -> None:
         source = """
 module App.MatchScope exposing (..)

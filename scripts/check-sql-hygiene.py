@@ -469,11 +469,11 @@ def _parse_sql_block(
 
 def _lookup_bound_local(
     bound_locals: list[_BoundLocal], name: str
-) -> set[str] | None:
+) -> tuple[bool, set[str] | None]:
     for entry in reversed(bound_locals):
         if entry.name == name:
-            return entry.tables
-    return None
+            return True, entry.tables
+    return False, None
 
 
 def _extract_module_sql_blocks(
@@ -489,7 +489,9 @@ def _extract_module_sql_blocks(
     def _finalize_defining(entry: _DefiningLet) -> None:
         tables = set(entry.tables)
         if not tables and entry.returned_ident is not None:
-            resolved = _lookup_bound_local(bound_locals, entry.returned_ident)
+            found_local, resolved = _lookup_bound_local(bound_locals, entry.returned_ident)
+            if not found_local:
+                resolved = helper_tables.get(entry.returned_ident)
             if resolved:
                 tables = set(resolved)
         # Pop locals/params declared strictly inside this `let` RHS.
@@ -641,13 +643,13 @@ def _extract_module_sql_blocks(
             i = close_idx + 1
             continue
 
-        # Track a bare returned local identifier (e.g. `let q = sql { ... }\n  q`).
+        # Track a bare returned identifier (e.g. `let q = sql { ... }\n  q` or `let b = a`).
         if (
             defining
             and defining[-1].saw_eq
             and defining[-1].paren_depth == paren_depth
             and defining[-1].brace_depth == brace_depth
-            and is_line_start
+            and (is_line_start or (i > 0 and tokens[i - 1].text == "="))
             and tok.kind == "ident"
             and tok.text[0].islower()
             and (i + 1 >= n or tokens[i + 1].line > tok.line or tokens[i + 1].text in {")", "}"})
