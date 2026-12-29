@@ -1,13 +1,19 @@
 /// Profile page partitioned by non-secret session epoch and username (`VOID-04`).
 @when "js"
-module Conduit.App.Profile exposing (page)
+module Conduit.App.Profile exposing (page, render_profile_failure, render_articles_failure)
 
+import Action
 import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticlesBody, ProfileBody)
 import Conduit.App.Article as Article
 import Conduit.App.Route as Route exposing (Page(..), Tab(..))
-import Conduit.App.Session as Session exposing (SessionUser)
+import Conduit.App.Session as Session exposing (
+  ReadFailure(..),
+  ReadOutcome(..),
+  ReadView(..),
+  SessionUser,
+)
 import Conduit.App.Social as Social
 import Conduit.App.View as View
 import Conduit.Model exposing (Profile)
@@ -22,42 +28,111 @@ type Key = Key Int String
 type Listed = Listed Int String Bool
   deriving Eq, Hash, Show
 
-profiles :
-  Atom.Family Key (Atom.Atom (Atom.Async ProfileBody {HttpApi.ClientError, NotFound, Unauthorized}))
+fetch_profile : String ->{Async} ReadOutcome ProfileBody
+let fetch_profile name =
+  match Paths.Username.parse name with
+  | Err _ -> ReadFailed ReadNotFound
+  | Ok username ->
+    let jwt = Session.read_auth_token ()
+    try
+      ReadReady (Session.call (Session.at jwt { username } ()) Api.Users.endpoints.get_profile)
+    with
+    | NotFound _ -> ReadFailed ReadNotFound
+    | Unauthorized _ -> ReadFailed ReadUnauthorized
+    | HttpApi.ClientError e ->
+      ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
+
+profiles : Atom.Family Key (Atom.Atom (Atom.Async (ReadOutcome ProfileBody) none))
 let profiles =
   Atom.family (fun
-    | Key _epoch_id name ->
-      Atom.query
-        ["profiles"]
-        (task {
-          match Paths.Username.parse name with
-          | Ok username ->
-            let jwt = Session.read_auth_token ()
-            Session.call (Session.at jwt { username } ()) Api.Users.endpoints.get_profile
-          | Err _ -> Fail.fail (NotFound [("profile", ["not found"])])
-        })
+    | Key _epoch_id name -> Atom.query ["profiles"] (task { fetch_profile name })
   )
 
-listed :
-  Atom.Family Listed (Atom.Atom (Atom.Async ArticlesBody {HttpApi.ClientError, Unauthorized}))
+fetch_listed : String -> Bool ->{Async} ReadOutcome ArticlesBody
+let fetch_listed name favorites =
+  let query = {
+    tag = None
+    author = if favorites then None else Some name
+    favorited = if favorites then Some name else None
+    limit = Some 10
+    offset = None
+  }
+  try
+    ReadReady
+      (Session.call
+        { path = (); query; headers = Session.current_credentials (); payload = () }
+        Api.Articles.endpoints.list_articles)
+  with
+  | Unauthorized _ -> ReadFailed ReadUnauthorized
+  | HttpApi.ClientError e -> ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
+
+listed : Atom.Family Listed (Atom.Atom (Atom.Async (ReadOutcome ArticlesBody) none))
 let listed =
   Atom.family (fun
     | Listed _epoch_id name favorites ->
-      Atom.query
-        ["articles"]
-        (task {
-          let query = {
-            tag = None
-            author = if favorites then None else Some name
-            favorited = if favorites then Some name else None
-            limit = Some 10
-            offset = None
-          }
-          Session.call
-            { path = (); query; headers = Session.current_credentials (); payload = () }
-            Api.Articles.endpoints.list_articles
-        })
+      Atom.query ["articles"] (task { fetch_listed name favorites })
   )
+
+retry_profile : Action.Action (Key, Ui.ClickSnapshot)
+let retry_profile = Action.exhaust (fun (key, _) -> task { Atom.refresh (Atom.at profiles key) })
+
+retry_listed : Action.Action (Listed, Ui.ClickSnapshot)
+let retry_listed = Action.exhaust (fun (key, _) -> task { Atom.refresh (Atom.at listed key) })
+
+/// Renders the profile header/page failure state: plain 404 copy for `ReadNotFound`,
+/// or a `role="alert"` load-failure banner with a Retry button for all other failures.
+render_profile_failure : ReadFailure -> Action.Action Ui.ClickSnapshot -> Ui
+let render_profile_failure failure on_retry = ui {
+  match failure with
+  | ReadNotFound ->
+    div { class_name = "profile-page" }
+      div { class_name = "container" } (text (Session.read_failure_message "profile" ReadNotFound))
+  | _ ->
+    div { class_name = "profile-page" }
+      div { class_name = "container" }
+        with_host
+          {
+            ...host
+            class_name = Some "error-messages"
+            role = Some "alert"
+            aria_live = Some Ui.Assertive
+            data = [("void-role", "profile-read-error")]
+          }
+          div { class_name = "error-messages" }
+            text (Session.read_failure_message "profile" failure)
+        with_host
+          {
+            ...host
+            class_name = Some "btn btn-sm btn-outline-secondary"
+            aria_label = Some "Retry loading profile"
+            data = [("void-action", "retry-profile-load")]
+          }
+          button { disabled = false; on_click = on_retry } (text "Retry")
+}
+
+/// Renders the profile articles list failure state with `role="alert"` and a Retry button.
+render_articles_failure : ReadFailure -> Action.Action Ui.ClickSnapshot -> Ui
+let render_articles_failure failure on_retry = ui {
+  div { class_name = "article-preview" }
+    with_host
+      {
+        ...host
+        class_name = Some "error-messages"
+        role = Some "alert"
+        aria_live = Some Ui.Assertive
+        data = [("void-role", "profile-articles-read-error")]
+      }
+      div { class_name = "error-messages" }
+        text (Session.read_failure_message "articles" failure)
+    with_host
+      {
+        ...host
+        class_name = Some "btn btn-sm btn-outline-secondary"
+        aria_label = Some "Retry loading articles"
+        data = [("void-action", "retry-profile-articles-load")]
+      }
+      button { disabled = false; on_click = on_retry } (text "Retry")
+}
 
 profile_tab : Bool -> Page -> String -> Ui
 let profile_tab active target label = ui {
@@ -77,10 +152,10 @@ let article_tabs name favorites = ui {
 }
 
 component articles (key : Listed) = ui {
-  match Atom.get (Atom.at listed key) with
-  | Atom.Loaded body -> View.articles body.articles
-  | Atom.Loading -> div { class_name = "article-preview" } (text "Loading articles...")
-  | Atom.Failed _ -> div { class_name = "article-preview" } (text "The articles cannot be loaded.")
+  match Session.read_view_of (Atom.get (Atom.at listed key)) with
+  | ReadViewReady body -> View.articles body.articles
+  | ReadViewLoading -> div { class_name = "article-preview" } (text "Loading articles...")
+  | ReadViewFailed failure -> render_articles_failure failure (Action.with retry_listed key)
 }
 
 action : Profile -> Option SessionUser -> Ui
@@ -108,8 +183,9 @@ component user_info (props : { profile : Profile; reader : Option SessionUser })
 
 component page (props : { name : String; favorites : Bool }) = ui {
   let epoch_id = Atom.value Session.epoch
-  match Atom.get (Atom.at profiles (Key epoch_id props.name)) with
-  | Atom.Loaded body ->
+  let key = Key epoch_id props.name
+  match Session.read_view_of (Atom.get (Atom.at profiles key)) with
+  | ReadViewReady body ->
     let profile = body.profile
     div { class_name = "profile-page" }
       render user_info { profile; reader = Session.signed_in () }
@@ -118,10 +194,8 @@ component page (props : { name : String; favorites : Bool }) = ui {
           div { class_name = "col-xs-12 col-md-10 offset-md-1" }
             article_tabs profile.username props.favorites
             render articles (Listed epoch_id profile.username props.favorites)
-  | Atom.Loading ->
+  | ReadViewLoading ->
     div { class_name = "profile-page" }
       div { class_name = "container" } (text "Loading profile...")
-  | Atom.Failed _ ->
-    div { class_name = "profile-page" }
-      div { class_name = "container" } (text "The profile cannot be found.")
+  | ReadViewFailed failure -> render_profile_failure failure (Action.with retry_profile key)
 }
