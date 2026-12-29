@@ -1,4 +1,11 @@
-import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
+import {
+  test,
+  expect,
+  type APIRequestContext,
+  type Page,
+  type Request,
+  type Response,
+} from "@playwright/test";
 
 const BASE_URL = process.env.BASE_URL ?? "http://127.0.0.1:8039";
 const HARNESS_URL = process.env.HARNESS_URL ?? "http://127.0.0.1:8040";
@@ -992,46 +999,100 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
 
     const gatePostA = deferred<void>();
     const postASeen = deferred<void>();
+    const postARouteReleased = deferred<void>();
+    const postASettled = deferred<
+      { kind: "response"; response: Response } | { kind: "aborted"; errorText: string | undefined }
+    >();
+
+    const isPostA = (url: string, method: string): boolean => {
+      if (method !== "POST") return false;
+      try {
+        return new URL(url).pathname === `/api/articles/${slugA}/comments`;
+      } catch {
+        return false;
+      }
+    };
+
+    const onResponse = (response: Response) => {
+      if (isPostA(response.url(), response.request().method())) {
+        postASettled.resolve({ kind: "response", response });
+      }
+    };
+    const onRequestFailed = (failedRequest: Request) => {
+      if (isPostA(failedRequest.url(), failedRequest.method())) {
+        postASettled.resolve({ kind: "aborted", errorText: failedRequest.failure()?.errorText });
+      }
+    };
 
     await page.route(`**/api/articles/${slugA}/comments`, async (route) => {
       if (route.request().method() === "POST") {
         postASeen.resolve();
         await gatePostA.promise;
-        await route.continue();
+        try {
+          await route.continue();
+        } catch {
+          // Request may already be aborted when Comments.panel unmounts on navigation.
+        } finally {
+          postARouteReleased.resolve();
+        }
         return;
       }
       await route.continue();
     });
 
-    await signInBrowser(page, user);
-    await openArticle(page, slugA);
-    await page.fill('textarea[name="comment"]', "Alpha private draft");
+    page.on("response", onResponse);
+    page.on("requestfailed", onRequestFailed);
 
-    // Second tab on the same article must NOT receive Tab 1's draft.
-    const tab2 = await context.newPage();
-    await openArticle(tab2, slugA);
-    await expect(tab2.locator('textarea[name="comment"]')).toHaveValue("");
-    await tab2.close();
+    try {
+      await signInBrowser(page, user);
+      await openArticle(page, slugA);
+      await page.fill('textarea[name="comment"]', "Alpha private draft");
 
-    // Start POST on Article A, navigate client-side to Article B before A finishes.
-    await page.click('button:has-text("Post Comment")');
-    await postASeen.promise;
+      // Second tab on the same article must NOT receive Tab 1's draft.
+      const tab2 = await context.newPage();
+      await openArticle(tab2, slugA);
+      await expect(tab2.locator('textarea[name="comment"]')).toHaveValue("");
+      await tab2.close();
 
-    await page.click('a.navbar-brand');
-    await expect(page.locator(`.preview-link[href="/article/${slugB}"]`)).toBeVisible();
-    await page.click(`.preview-link[href="/article/${slugB}"]`);
-    await expect(page).toHaveURL(`/article/${slugB}`);
-    await expect(page.locator('textarea[name="comment"]')).toHaveValue("");
-    await page.fill('textarea[name="comment"]', "Beta clean draft");
+      // Start POST on Article A, navigate client-side to Article B before A finishes.
+      await page.click('button:has-text("Post Comment")');
+      await postASeen.promise;
 
-    // Release delayed POST for Article A: Article B's draft and list must remain untouched.
-    gatePostA.resolve();
-    await page.waitForTimeout(300);
+      await page.click("a.navbar-brand");
+      await expect(page.locator(`.preview-link[href="/article/${slugB}"]`)).toBeVisible();
+      await page.click(`.preview-link[href="/article/${slugB}"]`);
+      await expect(page).toHaveURL(`/article/${slugB}`);
+      await expect(page.locator('textarea[name="comment"]')).toHaveValue("");
+      await page.fill('textarea[name="comment"]', "Beta clean draft");
 
-    await expect(page.locator('textarea[name="comment"]')).toHaveValue("Beta clean draft");
-    await expect(
-      page.locator('.card:not(.comment-form) .card-block:has-text("Alpha private draft")'),
-    ).toHaveCount(0);
+      // Release delayed POST for Article A and deterministically await its terminal
+      // network outcome (either a late HTTP 201 response or unmount-triggered abort)
+      // before asserting Article B's draft and list remain untouched.
+      gatePostA.resolve();
+      await postARouteReleased.promise;
+      const postAOutcome = await postASettled.promise;
+      if (postAOutcome.kind === "response") {
+        expect(postAOutcome.response.status()).toBe(201);
+        await postAOutcome.response.finished();
+      } else {
+        expect(postAOutcome.errorText).toBe("net::ERR_ABORTED");
+      }
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())),
+          ),
+      );
+
+      await expect(page.locator('textarea[name="comment"]')).toHaveValue("Beta clean draft");
+      await expect(
+        page.locator('.card:not(.comment-form) .card-block:has-text("Alpha private draft")'),
+      ).toHaveCount(0);
+    } finally {
+      gatePostA.resolve();
+      page.off("response", onResponse);
+      page.off("requestfailed", onRequestFailed);
+    }
   });
 
   test("T10 & T11: stale in-flight GET never rolls back confirmed POST, coalesced reload merges foreign comment, and delete removes by key", async ({
