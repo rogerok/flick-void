@@ -18,7 +18,12 @@ import String
 import Test exposing (expect, to)
 import Ui
 import Ui.Server
-import Void.Submit.Identity exposing (initial_form_instance, next_form_instance)
+import Void.Submit.Identity exposing (
+  initial_command_generation,
+  initial_form_instance,
+  next_command_generation,
+  next_form_instance,
+)
 
 with_slug :
   String -> (Paths.Slug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
@@ -36,13 +41,21 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
     )
   }
 
-  test "can_publish permits Publish only for CreateMode or matching ReadyToEdit while SubmitIdle (VOID-06)" {
+  test "can_edit_fields and can_publish permit editing and publishing only for CreateMode or matching ReadyToEdit (VOID-06, VOID-10)" {
+    expect (Editor.can_edit_fields CreateArticle CreateMode) |> to.be_true
     expect (Editor.can_publish CreateArticle CreateMode SubmitIdle) |> to.be_true
     expect (Editor.can_publish CreateArticle CreateMode Submitting) |> to.equal false
 
     with_slug "article-a" (fun slug_a ->
       with_slug "article-b" (fun slug_b ->
         let failed = LoadFailed slug_a "Unable to load this article right now. Please try again."
+        expect (Editor.can_edit_fields CreateArticle (LoadingArticle slug_a)) |> to.equal false
+        expect (Editor.can_edit_fields (EditArticle slug_a) (LoadingArticle slug_a))
+          |> to.equal false
+        expect (Editor.can_edit_fields (EditArticle slug_a) failed) |> to.equal false
+        expect (Editor.can_edit_fields (EditArticle slug_a) (ReadyToEdit slug_b)) |> to.equal false
+        expect (Editor.can_edit_fields (EditArticle slug_a) (ReadyToEdit slug_a)) |> to.be_true
+
         expect (Editor.can_publish CreateArticle (LoadingArticle slug_a) SubmitIdle)
           |> to.equal false
         expect (Editor.can_publish CreateArticle (ReadyToEdit slug_a) SubmitIdle) |> to.equal false
@@ -106,6 +119,8 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
   test "matches_active_load rejects stale attempt token, stale mount, epoch change, and route drift (VOID-10)" {
     let inst1 = next_form_instance initial_form_instance
     let inst2 = next_form_instance inst1
+    let attempt1 = next_command_generation initial_command_generation
+    let attempt2 = next_command_generation attempt1
 
     with_slug "article-a" (fun slug_a ->
       let active_settlement = {
@@ -114,14 +129,14 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
         started_epoch = 2
         started_target = EditArticle slug_a
         active_epoch = 2
-        active_page = Editor (Some "article-a")
+        active_page = Editor (Some (Paths.Slug.value slug_a))
       }
 
       expect
         (Editor.matches_active_load {
           settlement = active_settlement
-          started_attempt = 2
-          active_attempt = 2
+          started_attempt = attempt2
+          active_attempt = attempt2
         })
         |> to.be_true
 
@@ -129,8 +144,8 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
       expect
         (Editor.matches_active_load {
           settlement = active_settlement
-          started_attempt = 1
-          active_attempt = 2
+          started_attempt = attempt1
+          active_attempt = attempt2
         })
         |> to.equal false
 
@@ -138,36 +153,36 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
       expect
         (Editor.matches_active_load {
           settlement = { ...active_settlement; active_mount = inst2 }
-          started_attempt = 2
-          active_attempt = 2
+          started_attempt = attempt2
+          active_attempt = attempt2
         })
         |> to.equal false
       expect
         (Editor.matches_active_load {
           settlement = { ...active_settlement; started_mount = EditorMounting }
-          started_attempt = 2
-          active_attempt = 2
+          started_attempt = attempt2
+          active_attempt = attempt2
         })
         |> to.equal false
       expect
         (Editor.matches_active_load {
           settlement = { ...active_settlement; active_epoch = 3 }
-          started_attempt = 2
-          active_attempt = 2
+          started_attempt = attempt2
+          active_attempt = attempt2
         })
         |> to.equal false
       expect
         (Editor.matches_active_load {
           settlement = { ...active_settlement; active_page = Editor (Some "article-b") }
-          started_attempt = 2
-          active_attempt = 2
+          started_attempt = attempt2
+          active_attempt = attempt2
         })
         |> to.equal false
       expect
         (Editor.matches_active_load {
           settlement = { ...active_settlement; active_page = Editor None }
-          started_attempt = 2
-          active_attempt = 2
+          started_attempt = attempt2
+          active_attempt = attempt2
         })
         |> to.equal false
     )
@@ -197,17 +212,22 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
     expect (Editor.canonical_editor_redirect (Some "my-article")) |> to.equal None
   }
 
-  test "Editor.page enables Publish immediately in CreateMode and disables Publish with loading status on EditArticle" {
+  test "Editor.page enables inputs and Publish immediately in CreateMode and withholds editable inputs with disabled Publish while LoadingArticle" {
     let html_create =
       provide Atom.layer {
         Ui.Server.to_html
           (Ui.keyed (Editor.instance_key 0 CreateArticle) (Ui.render Editor.page CreateArticle))
       }
 
-    expect (String.contains "Publish Article" html_create) |> to.be_true
+    expect (String.contains "name=\"title\"" html_create) |> to.be_true
+    expect
+      (String.contains
+        "type=\"button\" class=\"btn btn-lg pull-xs-right btn-primary\">Publish Article</button>"
+        html_create)
+      |> to.be_true
     expect (String.contains "Loading article..." html_create) |> to.equal false
     expect (String.contains "role=\"alert\"" html_create) |> to.equal false
-    expect (String.contains "disabled=\"\"" html_create) |> to.equal false
+    expect (String.contains "disabled" html_create) |> to.equal false
 
     with_slug "article-a" (fun slug_a ->
       let target_a = EditArticle slug_a
@@ -219,8 +239,16 @@ suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicaliz
 
       expect (String.contains "Loading article..." html_edit) |> to.be_true
       expect (String.contains "role=\"status\"" html_edit) |> to.be_true
-      expect (String.contains "Publish Article" html_edit) |> to.be_true
-      expect (String.contains "disabled" html_edit) |> to.be_true
+      expect (String.contains "name=\"title\"" html_edit) |> to.equal false
+      expect (String.contains "name=\"tags\"" html_edit) |> to.equal false
+      expect
+        (String.contains
+          "type=\"button\" disabled=\"\" class=\"btn btn-lg pull-xs-right btn-primary\">Publish Article</button>"
+          html_edit
+          || String.contains
+            "type=\"button\" disabled class=\"btn btn-lg pull-xs-right btn-primary\">Publish Article</button>"
+            html_edit)
+        |> to.be_true
     )
   }
 }

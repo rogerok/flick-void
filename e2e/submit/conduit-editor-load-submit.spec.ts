@@ -97,10 +97,13 @@ async function signInBrowser(page: Page, user: CreatedUser): Promise<void> {
 }
 
 async function triggerArticleFormRequestSubmit(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const titleInput = document.querySelector<HTMLInputElement>('input[name="title"]');
-    titleInput?.form?.requestSubmit();
+  const submitted = await page.evaluate(() => {
+    const form = document.querySelector<HTMLFormElement>(".editor-page form");
+    if (!form) return false;
+    form.requestSubmit();
+    return true;
   });
+  expect(submitted).toBe(true);
 }
 
 async function flushFrames(page: Page): Promise<void> {
@@ -158,20 +161,23 @@ test.describe("Issue #292: Editor load guard, unified submit lock, and /editor/ 
     await page.goto(`/editor/${article.slug}`, { waitUntil: "load" });
     await firstGetStarted.promise;
 
-    // While LoadingArticle: loading status is visible, Publish is disabled, and requestSubmit fires 0 PUTs.
+    // While LoadingArticle: loading status is visible, editable inputs are withheld,
+    // Publish is disabled, and requestSubmit fires 0 PUTs.
     await expect(page.locator('[role="status"]')).toContainText("Loading article");
+    await expect(page.locator('input[name="title"]')).toHaveCount(0);
     const publishButton = page.locator('button:has-text("Publish Article")');
     await expect(publishButton).toBeDisabled();
     await triggerArticleFormRequestSubmit(page);
     await flushFrames(page);
     expect(putCount).toBe(0);
 
-    // Release GET 500 -> LoadFailed with sanitized role="alert" and working Retry.
+    // Release GET 500 -> LoadFailed with sanitized role="alert", withheld inputs, and working Retry.
     releaseFirstGet.resolve();
     const alert = page.locator('[role="alert"]');
     await expect(alert).toBeVisible();
     await expect(alert).not.toContainText("RAW_INTERNAL_500_TOKEN_LEAK");
     await expect(alert).not.toContainText("<html>");
+    await expect(page.locator('input[name="title"]')).toHaveCount(0);
     await expect(publishButton).toBeDisabled();
 
     // Even programmatic form.requestSubmit() must fire 0 PUTs in LoadFailed.
@@ -228,6 +234,7 @@ test.describe("Issue #292: Editor load guard, unified submit lock, and /editor/ 
     const alert = page.locator('[role="alert"]');
     await expect(alert).toBeVisible();
     await expect(alert).toContainText(/not be found/i);
+    await expect(page.locator('input[name="title"]')).toHaveCount(0);
 
     const publishButton = page.locator('button:has-text("Publish Article")');
     await expect(publishButton).toBeDisabled();
@@ -392,13 +399,15 @@ test.describe("Issue #292: Editor load guard, unified submit lock, and /editor/ 
     await page.fill('input[name="title"]', title);
     await page.fill('input[name="description"]', "Canonical description");
     await page.fill('textarea[name="body"]', "Canonical markdown body");
+    expect(articleGets).toEqual([]);
 
     await Promise.all([
       page.waitForURL(/\/article\/.+/),
       page.click('button:has-text("Publish Article")'),
     ]);
     expect(postCount).toBe(1);
-    expect(articleGets.filter((u) => u.endsWith("/api/articles/"))).toEqual([]);
+    const createdSlug = page.url().split("/article/")[1];
+    expect(articleGets.every((u) => u.endsWith(`/api/articles/${createdSlug}`))).toBe(true);
   });
 
   test("pressing Enter in input[name=tags] adds tags without submitting the article", async ({
