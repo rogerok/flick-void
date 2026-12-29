@@ -6,6 +6,7 @@
 @when "js"
 module Conduit.App.Session exposing (..)
 
+import Action
 import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (User)
@@ -21,6 +22,7 @@ import Conduit.Model exposing (decode_error_body_json)
 import Conduit.Problem exposing (Problems, Unauthorized(..))
 import HttpApi
 import Redacted
+import Ui
 import Void.Submit.Identity exposing (
   CommandGeneration,
   SessionId(..),
@@ -95,6 +97,23 @@ type VerifySettlement =
   | VerifyApplyRejected
   | VerifyApplyUnavailable TokenFingerprint
   deriving Eq, Show
+
+/// Explicit verified-auth token gate separating verified credentials from
+/// loading, unavailable, and unauthenticated sessions (`VOID-06`).
+type AuthTokenGate = VerifiedToken AuthToken | SessionLoading | SessionUnavailable | GuestSession
+
+/// Explicit non-secret read-query auth mode projected from `auth_state` (`VOID-04`, `VOID-06`).
+/// Partitioning `Atom.query` keys by `ReadAuthMode` guarantees that queries launched in
+/// `AuthUnavailable`, `AuthLoading`, or `AuthUnauthenticated` execute anonymously without
+/// ever reading or attaching unverified `localStorage.jwtToken`.
+type ReadAuthMode = ReadAnonymous | ReadAuthenticated
+  deriving Eq, Hash, Show
+
+/// Explicit retry plan for `retry_auth_verification` (`VOID-06`, `VOID-10`).
+type RetryAuthPlan =
+  | RetryNoop
+  | RetryClearMissingOrMalformed
+  | RetryVerifyToken AuthToken TokenFingerprint
 
 type ParsedStoredToken = TokenAbsent | TokenMalformed | TokenPresent AuthToken
 
@@ -195,6 +214,52 @@ let sync_generation = Atom.make initial_command_generation
 read_auth_token : Unit -> Option AuthToken
 let read_auth_token () = parse_stored_token (read_local_storage_token ())
 
+read_stored_token_raw : Unit ->{Atom.Write} Option String
+let read_stored_token_raw () =
+  match Atom.current token with
+  | Some raw -> Some raw
+  | None -> read_local_storage_token ()
+
+/// Purely resolves the verified token gate from authoritative `AuthState` and
+/// a parsed optional stored token (`VOID-06`). Only grants `VerifiedToken` when
+/// `auth` is `AuthAuthenticated _`.
+auth_token_gate_of : AuthState -> Option AuthToken -> AuthTokenGate
+let auth_token_gate_of auth maybe_token =
+  match auth with
+  | AuthAuthenticated _ ->
+    match maybe_token with
+    | Some tok -> VerifiedToken tok
+    | None -> GuestSession
+  | AuthLoading -> SessionLoading
+  | AuthUnavailable -> SessionUnavailable
+  | AuthUnauthenticated -> GuestSession
+
+/// Reads the verified auth token gate from the live `auth_state` atom (`VOID-06`).
+/// Short-circuits before reading browser storage unless `auth_state` is
+/// `AuthAuthenticated _`, preventing unverified tokens from being attached in
+/// `AuthUnavailable`, `AuthLoading`, or `AuthUnauthenticated`.
+auth_token_gate : Unit ->{Atom.Write} AuthTokenGate
+let auth_token_gate () =
+  match Atom.current auth_state with
+  | AuthAuthenticated _ ->
+    match parse_stored_token (read_stored_token_raw ()) with
+    | Some tok -> VerifiedToken tok
+    | None -> GuestSession
+  | AuthLoading -> SessionLoading
+  | AuthUnavailable -> SessionUnavailable
+  | AuthUnauthenticated -> GuestSession
+
+/// Extracts an optional `AuthToken` from an `AuthTokenGate`.
+verified_token_of_gate : AuthTokenGate -> Option AuthToken
+let verified_token_of_gate gate =
+  match gate with
+  | VerifiedToken tok -> Some tok
+  | SessionLoading | SessionUnavailable | GuestSession -> None
+
+/// Returns `Some tok` only when `auth_state` is `AuthAuthenticated _` (`VOID-06`).
+verified_auth_token : Unit ->{Atom.Write} Option AuthToken
+let verified_auth_token () = verified_token_of_gate (auth_token_gate ())
+
 /// Updates stored credentials and advances the non-secret session epoch.
 set_token : Option AuthToken ->{Atom.Write} Unit
 let set_token next_token =
@@ -209,6 +274,33 @@ let credentials_of auth_token = { authorization = Option.map auth_token_header_v
 /// Builds request credentials from the current browser token at the HTTP edge.
 current_credentials : Unit -> Credentials
 let current_credentials () = credentials_of (read_auth_token ())
+
+/// Builds request credentials from `verified_auth_token ()` (`VOID-06`).
+verified_credentials : Unit ->{Atom.Write} Credentials
+let verified_credentials () = credentials_of (verified_auth_token ())
+
+/// Purely projects `ReadAuthMode` from `AuthState` (`VOID-06`).
+read_auth_mode_of : AuthState -> ReadAuthMode
+let read_auth_mode_of auth =
+  match auth with
+  | AuthAuthenticated _ -> ReadAuthenticated
+  | AuthLoading | AuthUnauthenticated | AuthUnavailable -> ReadAnonymous
+
+/// Reactive `ReadAuthMode` for view components constructing `Atom.query` keys (`VOID-06`).
+read_auth_mode : Unit ->{Atom.Read} ReadAuthMode
+let read_auth_mode () = read_auth_mode_of (Atom.value auth_state)
+
+/// Resolves an optional `AuthToken` for a read query based on its explicit `ReadAuthMode`.
+/// Returns `None` for `ReadAnonymous` without touching browser storage (`VOID-06`).
+read_mode_auth_token : ReadAuthMode -> Option AuthToken
+let read_mode_auth_token mode =
+  match mode with
+  | ReadAnonymous -> None
+  | ReadAuthenticated -> read_auth_token ()
+
+/// Builds read-query `Credentials` from an explicit `ReadAuthMode` (`VOID-06`).
+read_mode_credentials : ReadAuthMode -> Credentials
+let read_mode_credentials mode = credentials_of (read_mode_auth_token mode)
 
 /// Unauthenticated request carrying no headers or payload.
 public_asking : Api.PublicRequest Unit Unit Unit
@@ -426,6 +518,15 @@ let settle_verify_auth_token started_gen fp outcome =
   apply_verify_settlement settlement
   settlement
 
+/// Classifies an HTTP/transport failure status from `GET /api/user` verification
+/// (`VOID-06`): any `4xx` (`400 <= status < 500`, including `400`, `401`, `403`,
+/// `404`) rejects and clears the stored token, while transport (`0`), `5xx`,
+/// decode (`200`), or other unexpected failures preserve the token under
+/// `AuthUnavailable`.
+classify_verify_error_status : Int -> VerifyHttpOutcome
+let classify_verify_error_status status =
+  if status >= 400 && status < 500 then VerifyRejected else VerifyUnavailable
+
 fetch_verify_outcome : AuthToken ->{Async} VerifyHttpOutcome
 let fetch_verify_outcome auth_token =
   let outcome =
@@ -434,13 +535,41 @@ let fetch_verify_outcome auth_token =
     | HttpApi.ClientError e -> Err e.status
   match outcome with
   | Ok me -> VerifyOk (session_user_of me)
-  | Err status -> if status == 401 || status == 403 then VerifyRejected else VerifyUnavailable
+  | Err status -> classify_verify_error_status status
 
 verify_auth_token : AuthToken -> TokenFingerprint ->{Async, Atom.Write} Unit
 let verify_auth_token auth_token fp =
   let started_gen = begin_verify_auth_token fp
   let outcome = fetch_verify_outcome auth_token
   ignore (settle_verify_auth_token started_gen fp outcome)
+
+/// Purely plans how `retry_auth_verification` should react given the current
+/// `AuthState` and observed raw stored token (`VOID-06`, `VOID-10`).
+/// No-ops if the session is already `AuthAuthenticated _` or already `AuthLoading`.
+plan_retry_auth : AuthState -> Option String -> RetryAuthPlan
+let plan_retry_auth current_auth maybe_raw =
+  match current_auth with
+  | AuthAuthenticated _ | AuthLoading -> RetryNoop
+  | AuthUnavailable | AuthUnauthenticated ->
+    match parse_sync_input maybe_raw with
+    | TokenAbsent | TokenMalformed -> RetryClearMissingOrMalformed
+    | TokenPresent auth_token -> RetryVerifyToken auth_token (token_fingerprint auth_token)
+
+/// Retries `GET /api/user` verification for the currently stored `jwtToken`
+/// without a full page reload (`#323`, `VOID-06`, `VOID-10`). Clears the session
+/// cleanly if storage is missing or malformed; otherwise advances
+/// `sync_generation`, enters `AuthLoading`, and settles via `verify_auth_token`.
+retry_auth_verification : Unit ->{Async, Atom.Write} Unit
+let retry_auth_verification () =
+  match plan_retry_auth (Atom.current auth_state) (read_stored_token_raw ()) with
+  | RetryNoop -> ()
+  | RetryClearMissingOrMalformed -> clear_unauthenticated ()
+  | RetryVerifyToken auth_token fp -> verify_auth_token auth_token fp
+
+/// UI click action retrying `/api/user` verification (`Action.exhaust` prevents
+/// overlapping retry clicks while verification is in flight).
+retry_auth : Action.Action Ui.ClickSnapshot
+let retry_auth = Action.exhaust (fun _ -> task { retry_auth_verification () })
 
 /// Synchronizes `auth_state` with external boot or cross-tab `storage` changes
 /// without re-verifying or double-bumping `epoch` after authoritative local

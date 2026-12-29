@@ -25,7 +25,12 @@ import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticlesBody)
 import Conduit.App.Route as Route exposing (Page(..), PageNumber)
-import Conduit.App.Session as Session exposing (ReadFailure(..), ReadOutcome(..), ReadView(..))
+import Conduit.App.Session as Session exposing (
+  ReadAuthMode,
+  ReadFailure(..),
+  ReadOutcome(..),
+  ReadView(..),
+)
 import Conduit.App.View as View
 import Conduit.Problem exposing (BadRequest(..), Unauthorized(..))
 import HttpApi
@@ -34,33 +39,34 @@ import Ui exposing (Ui, plugin component, plugin ui)
 type Listing = Global | Following | Tagged String
   deriving Eq, Hash, Show
 
-/// Non-secret feed key (`epoch`, `listing`, `page`).
-type Feed = Feed Int Listing PageNumber
+/// Non-secret feed key (`epoch`, `auth_mode`, `listing`, `page`).
+type Feed = Feed Int ReadAuthMode Listing PageNumber
   deriving Eq, Hash, Show
 
 listing_of :
+  ReadAuthMode ->
   Option String ->
   Option String ->{Async; HttpApi.ClientError, Unauthorized, BadRequest}
   ArticlesBody
-let listing_of tag offset =
+let listing_of auth_mode tag offset =
   let query = { tag; author = None; favorited = None; limit = Some "10"; offset }
   Session.call
-    { path = (); query; headers = Session.current_credentials (); payload = () }
+    { path = (); query; headers = Session.read_mode_credentials auth_mode; payload = () }
     Api.Articles.endpoints.list_articles
 
 load_feed_body : Feed ->{Async; HttpApi.ClientError, Unauthorized, BadRequest} ArticlesBody
 let load_feed_body feed =
   match feed with
-  | Feed _epoch_id listing page_num ->
+  | Feed _epoch_id auth_mode listing page_num ->
     let offset = Some (Route.page_offset_string page_num)
     match listing with
     | Following ->
       let query = { limit = Some "10"; offset }
       Session.call
-        { path = (); query; headers = Session.current_credentials (); payload = () }
+        { path = (); query; headers = Session.read_mode_credentials auth_mode; payload = () }
         Api.Articles.endpoints.feed
-    | Global -> listing_of None offset
-    | Tagged t -> listing_of (Some t) offset
+    | Global -> listing_of auth_mode None offset
+    | Tagged t -> listing_of auth_mode (Some t) offset
 
 load : Feed -> Eff {Async} none (ReadOutcome ArticlesBody)
 let load feed = task {
@@ -294,7 +300,7 @@ let render_feed_ready listing page_num body = ui {
 }
 
 component listed (props : { listing : Listing; page : PageNumber }) = ui {
-  let key = Feed (Atom.value Session.epoch) props.listing props.page
+  let key = Feed (Atom.value Session.epoch) (Session.read_auth_mode ()) props.listing props.page
   let feed = Atom.at feeds key
   match Session.read_view_of (Atom.get feed) with
   | ReadViewReady body -> render_feed_ready props.listing props.page body

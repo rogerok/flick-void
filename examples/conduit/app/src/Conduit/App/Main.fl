@@ -1,7 +1,14 @@
 /// Browser entrypoint for the autonomous Conduit SPA powered by `Void.Submit`.
 @when "js"
-module Conduit.App.Main exposing (main)
+module Conduit.App.Main exposing (
+  main,
+  RouteAccess(..),
+  route_access,
+  sign_out_from_unavailable,
+  render_shell,
+)
 
+import Action
 import App
 import Atom
 import Conduit.App.Article as Article
@@ -66,11 +73,58 @@ let render_page epoch page user = ui {
   | Article slug -> render Article.page slug
 }
 
-body : Int -> Page -> Option SessionUser -> Ui
-let body epoch page user = ui {
+/// Explicit route protection classification for `AuthUnavailable` rendering (`VOID-06`).
+type RouteAccess = PublicRoute | ProtectedRoute
+  deriving Eq, Show
+
+/// Classifies whether `page` requires an authenticated viewer.
+route_access : Page -> RouteAccess
+let route_access page =
+  match page with
+  | Settings | Editor _ -> ProtectedRoute
+  | Home listing -> if listing.feed == Some "following" then ProtectedRoute else PublicRoute
+  | Tag _ _ | Login | Register | Profile _ _ _ | Article _ -> PublicRoute
+
+/// Explicitly signs out from `AuthUnavailable`, clearing `jwtToken` and
+/// replacing protected routes with `/` so history stays clean (`#323`).
+sign_out_from_unavailable : Unit ->{Atom.Write} Unit
+let sign_out_from_unavailable () =
+  let current_page = Atom.current Route.current
+  Session.sign_out ()
+  match route_access current_page with
+  | ProtectedRoute -> Route.replace Route.home
+  | PublicRoute -> ()
+
+sign_out_unavailable_action : Action.Action Ui.ClickSnapshot
+let sign_out_unavailable_action = Action.exhaust (fun _ -> task { sign_out_from_unavailable () })
+
+body : Int -> Page -> Session.AuthState -> Action.Action Ui.ClickSnapshot -> Ui
+let body epoch page auth on_sign_out = ui {
   match Route.canonical_empty_segment_redirect page with
   | Some canonical -> render redirect canonical
-  | None -> render_page epoch page user
+  | None ->
+    match auth with
+    | Session.AuthAuthenticated me -> render_page epoch page (Some me)
+    | Session.AuthUnauthenticated -> render_page epoch page None
+    | Session.AuthUnavailable ->
+      match route_access page with
+      | ProtectedRoute -> View.auth_unavailable_panel Session.retry_auth on_sign_out
+      | PublicRoute ->
+        fragment
+          View.auth_unavailable_banner Session.retry_auth on_sign_out
+          render_page epoch page None
+    | Session.AuthLoading -> div { class_name = "container page" } (text "Loading...")
+}
+
+/// Composes the full application shell for a given `(epoch, page, auth)` state (`#323`).
+render_shell : Int -> Page -> Session.AuthState -> Ui
+let render_shell epoch page auth = ui {
+  View.navbar auth sign_out_unavailable_action
+  match auth with
+  | Session.AuthLoading -> div { class_name = "container page" } (text "Loading...")
+  | Session.AuthAuthenticated _ | Session.AuthUnauthenticated | Session.AuthUnavailable ->
+    body epoch page auth sign_out_unavailable_action
+  View.page_footer
 }
 
 component shell () =
@@ -84,16 +138,7 @@ component shell () =
     let epoch = Atom.value Session.epoch
     let page = Atom.value Route.current
     let auth = Atom.value Session.auth_state
-    let user =
-      match auth with
-      | Session.AuthAuthenticated me -> Some me
-      | Session.AuthLoading | Session.AuthUnauthenticated | Session.AuthUnavailable -> None
-    View.navbar user
-    match auth with
-    | Session.AuthLoading -> div { class_name = "container page" } (text "Loading...")
-    | Session.AuthAuthenticated _ | Session.AuthUnauthenticated | Session.AuthUnavailable ->
-      body epoch page user
-    View.page_footer
+    render_shell epoch page auth
   }
 
 main : Unit ->{IO, Host.Clock, Host.Console, Host.Random, Async; AppError} Unit
