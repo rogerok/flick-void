@@ -363,11 +363,19 @@ let classify_write_status_without_body slug status detail =
   else if status == 404 then
     ConfirmedFailure (OperationRejected (ArticleNotFound slug))
   else if status == 422 then
-    ConfirmedFailure (OperationRejected (ResponseDecodeFailure detail))
+    ConfirmedFailure (OperationRejected (UnexpectedStatus { status = 422; detail }))
   else if is_server_error status then
     UncertainOutcome (ServerError { status; detail })
   else
     UncertainOutcome (UnexpectedStatus { status; detail })
+
+classify_write_body_error :
+  ArticleSlug -> Int -> String -> SubmitOutcome CommentBody CommentField CommentOperationError
+let classify_write_body_error slug status detail =
+  if status == 422 then
+    ConfirmedFailure (OperationRejected (ResponseDecodeFailure detail))
+  else
+    classify_write_status_without_body slug status detail
 
 /// Classifies a raw HTTP response to `POST /api/articles/{slug}/comments`.
 /// Keeps `Accepted` payloads as `CommentBody` so `S2` owns `extract_comment`.
@@ -410,12 +418,9 @@ let classify_write_error slug (HttpClientError reason) =
   | StatusCodeError d ->
     classify_write_status_without_body slug d.status (detail_or "unexpected status" d.description)
   | DecodeError d ->
-    classify_write_status_without_body
-      slug
-      d.status
-      (detail_or "response body decode failed" d.description)
+    classify_write_body_error slug d.status (detail_or "response body decode failed" d.description)
   | EmptyBodyError d ->
-    classify_write_status_without_body slug d.status (detail_or "empty response body" d.description)
+    classify_write_body_error slug d.status (detail_or "empty response body" d.description)
 
 classify_read_status_without_body : ArticleSlug -> Int -> String -> CommentOperationError
 let classify_read_status_without_body slug status detail =
@@ -425,8 +430,6 @@ let classify_read_status_without_body slug status detail =
     ForbiddenAction "forbidden"
   else if status == 404 then
     ArticleNotFound slug
-  else if status == 422 then
-    ResponseDecodeFailure detail
   else if is_server_error status then
     ServerError { status; detail }
   else
@@ -454,7 +457,7 @@ let classify_read_response slug response =
 
 classify_read_body_error : ArticleSlug -> Int -> String -> CommentOperationError
 let classify_read_body_error slug status detail =
-  if status == 200 then
+  if status == 200 || status == 422 then
     ResponseDecodeFailure detail
   else
     classify_read_status_without_body slug status detail
