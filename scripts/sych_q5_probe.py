@@ -27,6 +27,7 @@ import re
 import socketserver
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import urllib.request
@@ -107,6 +108,35 @@ def verify_archive_digest(archive_path: Path, expected_sha256: str) -> str:
         f"archive digest mismatch for {archive_path.name}: expected {expected}, got {actual}",
     )
     return actual
+
+
+def verify_binary_matches_archive(archive_path: Path, sych_bin: Path) -> str:
+    """Verify that `sych_bin` matches the `sych` executable inside the verified tar.gz archive."""
+    _require(sych_bin.is_file(), f"sych binary not found: {sych_bin}")
+    bin_sha = sha256_file(sych_bin)
+    with tarfile.open(archive_path, "r:gz") as tf:
+        sych_members = [
+            m
+            for m in tf.getmembers()
+            if m.isfile() and Path(m.name).name == "sych"
+        ]
+        _require(
+            len(sych_members) == 1,
+            f"expected 1 `sych` binary inside {archive_path.name}, found {len(sych_members)}",
+        )
+        extracted = tf.extractfile(sych_members[0])
+        _require(extracted is not None, "failed to read `sych` member from archive")
+        assert extracted is not None
+        h = hashlib.sha256()
+        for chunk in iter(lambda: extracted.read(65536), b""):
+            h.update(chunk)
+        archive_bin_sha = h.hexdigest()
+    _require(
+        bin_sha == archive_bin_sha,
+        f"sych binary digest mismatch against verified archive {archive_path.name}: "
+        f"archive has {archive_bin_sha}, binary has {bin_sha}",
+    )
+    return bin_sha
 
 
 def strip_reasoning_text(obj: Any) -> Any:
@@ -556,6 +586,16 @@ def evaluate_probe_outcome(
             "ok": False,
             "reason": "attempt recorded non-null failure",
         }
+    resolved_model = last.get("resolved_model")
+    allowed_resolved = {expected_model}
+    if expected_model == EXPECTED_MODEL_ID:
+        allowed_resolved.add(EXPECTED_CANONICAL_ID)
+    if not isinstance(resolved_model, str) or resolved_model not in allowed_resolved:
+        return {
+            "status": "MODEL_MISMATCH",
+            "ok": False,
+            "reason": "resolved_model does not match expected model or canonical revision",
+        }
 
     billed_to_subscription = True
 
@@ -959,7 +999,7 @@ def _render_loopback_config(
     extra_profile_effort: str | None = "max",
     glm_verifier_arm: bool = False,
 ) -> str:
-    efforts = {role: "max" for role in ALL_ROLES}
+    efforts: dict[str, str | None] = {role: "max" for role in ALL_ROLES}
     if role_efforts:
         efforts.update(role_efforts)
 
@@ -1732,24 +1772,44 @@ def run_live_probe(sych_bin: str, config_path: Path = CANDIDATE_CONFIG) -> dict[
             **os.environ,
             "SYCH_DATABASE_URL": f"sqlite://{tmp}/sych-live-probe.db",
         }
-        proc = subprocess.run(
-            [
-                sych_bin,
-                "doctor",
-                "--config",
-                str(config_path),
-                "--repo",
-                str(ROOT),
-                "--probe-model",
-                "cheap_go",
-            ],
+        val_proc = subprocess.run(
+            [sych_bin, "config", "validate", "--config", str(config_path), "--repo", str(ROOT)],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
-            timeout=180,
+            timeout=30,
         )
+        _require(val_proc.returncode == 0, "candidate config failed `sych config validate`")
+        val_doc = json.loads(val_proc.stdout)
+        cheap_profile = val_doc["server"]["models"]["profiles"].get("cheap_go") or {}
+        _require(
+            cheap_profile.get("model") == EXPECTED_MODEL_ID
+            and cheap_profile.get("reasoning_effort") == "max",
+            "candidate config cheap_go profile must pin deepseek-v4.1-flash with reasoning_effort: max",
+        )
+        try:
+            proc = subprocess.run(
+                [
+                    sych_bin,
+                    "doctor",
+                    "--config",
+                    str(config_path),
+                    "--repo",
+                    str(ROOT),
+                    "--probe-model",
+                    "cheap_go",
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise Q5VerificationError("live OpenCode Go probe timed out after 180s") from exc
         parsed = extract_doctor_probe_json(proc.stdout)
         outcome = evaluate_probe_outcome(
             exit_code=proc.returncode,
@@ -1814,6 +1874,10 @@ def main(argv: list[str]) -> int:
         output["verified_archive_sha256"] = verify_archive_digest(
             args.verify_archive, args.expected_sha256
         )
+        if args.loopback_suite or args.live_probe:
+            output["verified_binary_sha256"] = verify_binary_matches_archive(
+                args.verify_archive, Path(args.sych_bin)
+            )
     if args.check_catalog:
         items = fetch_catalog()
         output["catalog"] = verify_deepseek_catalog(items)

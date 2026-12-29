@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import tarfile
 import tempfile
 import unittest
 import urllib.error
@@ -238,6 +239,14 @@ class WireAndNegativeControlTests(unittest.TestCase):
         self.assertTrue(res["independently_confirmed"]["zero_marginal_charge"])
         self.assertNotIn("billing_source", res["independently_confirmed"])
 
+        # Missing or mismatched resolved_model must be rejected.
+        for bad_resolved in (None, "deepseek/other-model-9999"):
+            bad_res_rep = copy.deepcopy(_valid_probe_report())
+            bad_res_rep["attempts"][0]["resolved_model"] = bad_resolved
+            res_mod = q5.evaluate_probe_outcome(exit_code=0, probe_report=bad_res_rep)
+            self.assertFalse(res_mod["ok"])
+            self.assertEqual(res_mod["status"], "MODEL_MISMATCH")
+
         # Missing or non-subscription billing source or non-zero marginal charge must be rejected.
         for bad_source in (None, "balance"):
             balance_rep = copy.deepcopy(_valid_probe_report())
@@ -393,6 +402,22 @@ class WireAndNegativeControlTests(unittest.TestCase):
                 q5.verify_archive_digest(blob, "0" * 64)
             with self.assertRaises(q5.Q5VerificationError):
                 q5.verify_archive_digest(blob, "not-a-digest")
+
+            # Verify binary-to-archive binding rejects tampered binaries.
+            bin_bytes = b"#!/bin/sh\necho sych 0.5.0\n"
+            sych_bin = Path(tmp) / "sych"
+            sych_bin.write_bytes(bin_bytes)
+            tar_path = Path(tmp) / "sych-0.5.0.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                tf.add(sych_bin, arcname="sych-0.5.0/sych")
+            self.assertEqual(
+                q5.verify_binary_matches_archive(tar_path, sych_bin),
+                hashlib.sha256(bin_bytes).hexdigest(),
+            )
+            tampered_bin = Path(tmp) / "sych-tampered"
+            tampered_bin.write_bytes(b"different-binary")
+            with self.assertRaises(q5.Q5VerificationError):
+                q5.verify_binary_matches_archive(tar_path, tampered_bin)
 
     def test_candidate_config_boundary_does_not_alter_live_ci(self):
         candidate_lines = [

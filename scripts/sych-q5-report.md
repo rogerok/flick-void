@@ -152,7 +152,7 @@ printed or retained.
 | Reasoning effort | Literal `"reasoning_effort": "max"` | Accepted without error; provider does not echo effort in response body |
 | Structured output | Sych `probe@1` JSON contract (`{"echo": "owl-probe"}`) | `structured_json_valid: true`, `echo_matches: true` |
 | Usage accounting | `stream: true`, `stream_options.include_usage: true` | `input_tokens: 207`, `output_tokens: 9`, `reasoning_tokens: 0`, `generation_id_present: true` |
-| Billing & overage | `subscription_quota` / `subscription_observable`, `overage_disabled: true` | Matched `SUBSCRIPTION_SOURCES`, zero marginal balance charge, `allowance_micro_usd: 88` |
+| Billing & overage | `subscription_quota` / `subscription_observable`, `overage_disabled: true` | Matched `SUBSCRIPTION_SOURCES`, zero marginal balance charge, single-request allowance debit `88` micro-USD (~`$0.000088`) |
 
 ---
 
