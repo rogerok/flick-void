@@ -40,6 +40,14 @@ function trackErrors(page: Page): { pageErrors: string[]; consoleErrors: string[
   return { pageErrors, consoleErrors };
 }
 
+async function expectRootUrl(page: Page): Promise<void> {
+  await expect(page).toHaveURL(/^https?:\/\/[^/]+\/$/);
+  const pathAndQuery = await page.evaluate(
+    () => window.location.pathname + window.location.search,
+  );
+  expect(pathAndQuery).toBe("/");
+}
+
 async function mockFeedApi(
   page: Page,
   options: {
@@ -251,7 +259,7 @@ test.describe("Issue #295: Clamp non-positive ?page= queries and redirect empty 
     await mockFeedApi(page, { listRequests });
 
     await page.goto("/tag/", { waitUntil: "load" });
-    await expect(page).toHaveURL(/\/$/);
+    await expectRootUrl(page);
     await expect(page.locator(".feed-toggle .nav-link.active")).toHaveText("Global Feed");
     await expect(page.locator(".feed-toggle .nav-link")).toHaveText(["Global Feed"]);
     await expect(page.locator(".article-preview h1")).toHaveText("Global Feed Page 1");
@@ -279,14 +287,22 @@ test.describe("Issue #295: Clamp non-positive ?page= queries and redirect empty 
     await mockFeedApi(page, { listRequests, articleDetailRequests, profileRequests });
 
     await page.goto("/article/", { waitUntil: "load" });
-    await expect(page).toHaveURL(/\/$/);
+    await expectRootUrl(page);
     await expect(page.locator(".feed-toggle .nav-link.active")).toHaveText("Global Feed");
     await expect(page.locator(".article-preview h1")).toHaveText("Global Feed Page 1");
     expect(articleDetailRequests).toEqual([]);
 
     listRequests.length = 0;
     await page.goto("/profile/", { waitUntil: "load" });
-    await expect(page).toHaveURL(/\/$/);
+    await expectRootUrl(page);
+    await expect(page.locator(".feed-toggle .nav-link.active")).toHaveText("Global Feed");
+    await expect(page.locator(".article-preview h1")).toHaveText("Global Feed Page 1");
+    expect(profileRequests).toEqual([]);
+    expect(listRequests.some((r) => r.author !== null || r.favorited !== null)).toBe(false);
+
+    listRequests.length = 0;
+    await page.goto("/profile//favorites", { waitUntil: "load" });
+    await expectRootUrl(page);
     await expect(page.locator(".feed-toggle .nav-link.active")).toHaveText("Global Feed");
     await expect(page.locator(".article-preview h1")).toHaveText("Global Feed Page 1");
     expect(profileRequests).toEqual([]);
