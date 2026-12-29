@@ -16,11 +16,19 @@ import Conduit.Comment exposing (
   comment_item_path,
   comments_path,
   empty_comment_draft,
+  is_non_empty_segment,
+  is_valid_slug_segment,
   parse_article_slug,
   resolve_api_url,
 )
 import Conduit.Model exposing (
   Comment,
+  CommentBody,
+  CommentsBody,
+  Profile,
+  comment_body_codec,
+  comment_codec,
+  comments_body_codec,
   decode_comment_body_json,
   decode_comments_body_json,
   decode_error_body_json,
@@ -29,6 +37,7 @@ import Conduit.Model exposing (
   new_comment_body,
   new_comment_body_codec,
   new_comment_codec,
+  profile_codec,
 )
 import Conduit.ThreadContract exposing (
   SnapshotState(..),
@@ -92,7 +101,90 @@ let decode_new_comment_body_json text =
   | Ok raw -> Codec.decode_result new_comment_body raw
   | Err err -> Err err
 
+encode_wire : PureCodec Json a -> a -> Result SchemaError String
+let encode_wire wire value =
+  match Codec.encode_result wire value with
+  | Ok json -> Ok (Json.stringify json)
+  | Err err -> Err err
+
+decode_wire : PureCodec Json a -> String -> Result SchemaError a
+let decode_wire wire text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result wire raw
+  | Err err -> Err err
+
 suite "Conduit.Model JSON wire contract" {
+  test "profile_codec, comment_codec, comment_body_codec, and comments_body_codec match independent JSON across None/Some bio and image (#308)" {
+    let null_profile : Profile = { username = "alice"; bio = None; image = None; following = false }
+    let null_profile_json = "{\"bio\":null,\"following\":false,\"image\":null,\"username\":\"alice\"}"
+    let null_profile_realworld_order =
+      "{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}"
+    expect (encode_wire profile_codec null_profile) |> to.equal (Ok null_profile_json)
+    expect (decode_wire profile_codec null_profile_json) |> to.equal (Ok null_profile)
+    expect (decode_wire profile_codec null_profile_realworld_order) |> to.equal (Ok null_profile)
+
+    let populated_profile : Profile = {
+      username = "bob"
+      bio = Some "Writer"
+      image = Some "https://img.example/bob.png"
+      following = true
+    }
+    let populated_profile_json =
+      "{\"bio\":\"Writer\",\"following\":true,\"image\":\"https://img.example/bob.png\",\"username\":\"bob\"}"
+    expect (encode_wire profile_codec populated_profile) |> to.equal (Ok populated_profile_json)
+    expect (decode_wire profile_codec populated_profile_json) |> to.equal (Ok populated_profile)
+
+    let mixed_profile : Profile = {
+      username = "carol"
+      bio = Some "Bio only"
+      image = None
+      following = false
+    }
+    let mixed_profile_json =
+      "{\"bio\":\"Bio only\",\"following\":false,\"image\":null,\"username\":\"carol\"}"
+    expect (encode_wire profile_codec mixed_profile) |> to.equal (Ok mixed_profile_json)
+    expect (decode_wire profile_codec mixed_profile_json) |> to.equal (Ok mixed_profile)
+
+    expect_decode_err_with "a missing key"
+      (decode_wire profile_codec "{\"username\":\"alice\",\"following\":false}")
+    expect_decode_err_with "extra"
+      (decode_wire
+        profile_codec
+        "{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false,\"extra\":1}")
+    expect_decode_err_with "path = \"bio\""
+      (decode_wire profile_codec "{\"username\":\"alice\",\"bio\":7,\"image\":null,\"following\":false}")
+    expect_decode_err_with "path = \"image\""
+      (decode_wire
+        profile_codec
+        "{\"username\":\"alice\",\"bio\":null,\"image\":[],\"following\":false}")
+
+    let sample_comment_json =
+      "{\"author\":{\"bio\":null,\"following\":false,\"image\":null,\"username\":\"alice\"},\"body\":\"First comment\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"id\":42,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}"
+    expect (encode_wire comment_codec sample_comment) |> to.equal (Ok sample_comment_json)
+    expect (decode_wire comment_codec sample_comment_json) |> to.equal (Ok sample_comment)
+
+    let populated_comment_json =
+      "{\"author\":{\"bio\":\"Writer\",\"following\":true,\"image\":\"https://img.example/bob.png\",\"username\":\"bob\"},\"body\":\"Second comment\",\"createdAt\":\"2026-02-02T10:00:00.000Z\",\"id\":99,\"updatedAt\":\"2026-02-02T11:00:00.000Z\"}"
+    expect (encode_wire comment_codec populated_comment) |> to.equal (Ok populated_comment_json)
+    expect (decode_wire comment_codec populated_comment_json) |> to.equal (Ok populated_comment)
+
+    let comment_body : CommentBody = { comment = sample_comment }
+    let comment_body_json = "{\"comment\":\{sample_comment_json}}"
+    expect (encode_wire comment_body_codec comment_body) |> to.equal (Ok comment_body_json)
+    expect (decode_wire comment_body_codec comment_body_json) |> to.equal (Ok comment_body)
+
+    let comments_body : CommentsBody = { comments = [sample_comment, populated_comment] }
+    let comments_body_json = "{\"comments\":[\{sample_comment_json},\{populated_comment_json}]}"
+    expect (encode_wire comments_body_codec comments_body) |> to.equal (Ok comments_body_json)
+    expect (decode_wire comments_body_codec comments_body_json) |> to.equal (Ok comments_body)
+    expect (encode_wire comments_body_codec { comments = [] }) |> to.equal (Ok "{\"comments\":[]}")
+
+    expect (Result.is_ok (Codec.json_schema "Profile" profile_codec)) |> to.be_true
+    expect (Result.is_ok (Codec.json_schema "Comment" comment_codec)) |> to.be_true
+    expect (Result.is_ok (Codec.json_schema "CommentBody" comment_body_codec)) |> to.be_true
+    expect (Result.is_ok (Codec.json_schema "CommentsBody" comments_body_codec)) |> to.be_true
+  }
+
   test "encodes and decodes NewCommentBody with Some, omitted, and explicit null body" {
     let with_body = { comment = { body = Some "First comment" } }
     let with_body_json = "{\"comment\":{\"body\":\"First comment\"}}"
@@ -363,6 +455,38 @@ suite "Conduit.Comment paths and identifiers" {
     expect empty_comment_draft.body |> to.equal ""
     expect (show Body) |> to.equal "Body"
     expect (comment_id_value (comment_id_of sample_comment)) |> to.equal 42
+  }
+
+  test "is_non_empty_segment and is_valid_slug_segment stay single-sourced with parse_article_slug (#308)" {
+    expect (is_non_empty_segment "") |> to.equal false
+    expect (is_non_empty_segment " ") |> to.be_true
+    expect (is_non_empty_segment "hello-world") |> to.be_true
+
+    List.each
+      (fun candidate ->
+        expect (is_valid_slug_segment candidate) |> to.be_true
+        expect (Result.map article_slug_text (parse_article_slug candidate))
+          |> to.equal (Ok candidate)
+      )
+      ["how-to-train-your-dragon", "v2.0", "...", "caf\u{00e9}-slug", "rocket-\u{1f680}-post"]
+
+    List.each
+      (fun invalid -> expect (is_valid_slug_segment invalid) |> to.equal false)
+      [
+        "",
+        "   ",
+        " valid-slug ",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a?x=1",
+        "a#frag",
+        "a%2fb",
+        "a b",
+        "a\u{00a0}b",
+        "a\u{007f}b",
+      ]
   }
 }
 

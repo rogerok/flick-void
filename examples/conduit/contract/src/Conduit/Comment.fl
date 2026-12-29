@@ -4,6 +4,8 @@
 /// zero `http` import).
 module Conduit.Comment exposing (
   api_prefix,
+  is_non_empty_segment,
+  is_valid_slug_segment,
   SlugError(..),
   ArticleSlug,
   parse_article_slug,
@@ -21,6 +23,7 @@ module Conduit.Comment exposing (
   resolve_api_url,
 )
 
+import Checks
 import Conduit.Model exposing (Comment, ErrorProblems)
 
 /// Validation errors when constructing an `ArticleSlug`.
@@ -31,7 +34,10 @@ type SlugError = BlankSlug | InvalidSlugCharacters
 opaque unboxed type ArticleSlug = ArticleSlug String
   deriving Eq, Show
 
-/// Opaque server-assigned comment identifier.
+/// Opaque server-assigned numeric comment identifier (`Int`) decoded from
+/// `Comment` wire payloads (`comment_id_of`) and used in pure comment state
+/// and path builders. Distinct from `Conduit.Route.CommentId`, which is the
+/// raw non-empty URL path-segment `String` (`refined type`) on HTTP routes.
 opaque unboxed type CommentId = CommentId Int
   deriving Eq, Ord, Show
 
@@ -94,17 +100,31 @@ let rec scan_forbidden_slug_char text index =
 has_forbidden_slug_char : String -> Bool
 let has_forbidden_slug_char = scan_forbidden_slug_char _ 0
 
-/// Validates and wraps an `ArticleSlug`, rejecting blank values, dot-segments (`.` / `..`),
-/// whitespace, control characters, and reserved URL delimiters.
+/// Returns `true` iff `text` is a non-empty URL path segment (`Checks.non_empty`),
+/// matching the minimum wire-level invariant enforced by `Conduit.Route`
+/// (`Username`, `Slug`, `CommentId`) for OpenAPI 3.1 JSON Schema export.
+is_non_empty_segment : String -> Bool
+let is_non_empty_segment = Checks.non_empty
+
+/// Returns `true` iff `text` is a canonical single-segment article slug:
+/// non-empty, not a dot-segment (`.` / `..`), and free of whitespace,
+/// control characters, DEL, and reserved URL delimiters (`/`, `?`, `#`, `%`, `\`).
+is_valid_slug_segment : String -> Bool
+let is_valid_slug_segment text =
+  is_non_empty_segment text && text != "." && text != ".." && not (has_forbidden_slug_char text)
+
+/// Validates and wraps an `ArticleSlug`, trimming outer whitespace first and
+/// rejecting blank values, dot-segments (`.` / `..`), inner whitespace,
+/// control characters, and reserved URL delimiters.
 parse_article_slug : String -> Result SlugError ArticleSlug
 let parse_article_slug text =
   let trimmed = String.trim text
-  if trimmed == "" then
-    Err BlankSlug
-  else if trimmed == "." || trimmed == ".." || has_forbidden_slug_char trimmed then
+  if is_valid_slug_segment trimmed then
+    Ok (ArticleSlug trimmed)
+  else if is_non_empty_segment trimmed then
     Err InvalidSlugCharacters
   else
-    Ok (ArticleSlug trimmed)
+    Err BlankSlug
 
 /// Extracts the raw slug segment text.
 article_slug_text : ArticleSlug -> String
