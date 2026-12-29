@@ -52,7 +52,7 @@ def _extract_unbuffered_fd(stream: IO[bytes] | int) -> int:
         return stream
     if isinstance(stream, (io.TextIOBase, io.BufferedIOBase)):
         raise TypeError(
-            "wait_for_marker requires an unbuffered binary stream (bufsize=0) or file descriptor"
+            "unbuffered binary stream (bufsize=0) or integer file descriptor required"
         )
     return stream.fileno()
 
@@ -64,17 +64,17 @@ def wait_for_marker(
 ) -> tuple[bool, bytes, bool]:
     """Read unbuffered bytes from `stream` until a complete line equals `marker`, EOF, or timeout.
 
+    Each complete newline-terminated line (and any trailing non-empty line at EOF) is stripped of
+    surrounding ASCII whitespace/CR before comparing to `marker`.
     Returns `(found, accumulated_output, hit_eof)`.
     Bounds total wall-clock elapsed time strictly to `timeout_s` via `select.select` + `os.read`.
     """
-    if not marker or b"\n" in marker or b"\r" in marker:
-        raise ValueError("marker must be a non-empty single-line bytes value")
+    if not marker or b"\n" in marker or b"\r" in marker or marker != marker.strip():
+        raise ValueError(
+            "marker must be a non-empty single-line bytes value without leading/trailing whitespace"
+        )
     if timeout_s < 0:
         raise ValueError("timeout_s must be non-negative")
-
-    expected = marker.strip()
-    if not expected:
-        raise ValueError("marker must not be whitespace-only")
 
     fd = _extract_unbuffered_fd(stream)
     buf = bytearray()
@@ -88,7 +88,7 @@ def wait_for_marker(
                 break
             line = bytes(buf[scan_pos:nl]).strip()
             scan_pos = nl + 1
-            if line == expected:
+            if line == marker:
                 return True, bytes(buf), False
 
         remaining = deadline - time.monotonic()
@@ -110,7 +110,7 @@ def wait_for_marker(
 
         if not chunk:
             trailing = bytes(buf[scan_pos:]).strip()
-            if trailing == expected:
+            if trailing == marker:
                 return True, bytes(buf), True
             return False, bytes(buf), True
 
@@ -124,7 +124,11 @@ def read_available_bytes(
     max_bytes: int = 16384,
 ) -> bytes:
     """Drain up to `max_bytes` from an unbuffered stream within `timeout_s` without blocking."""
-    if stream is None or max_bytes <= 0 or timeout_s < 0:
+    if timeout_s < 0:
+        raise ValueError("timeout_s must be non-negative")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if stream is None:
         return b""
     fd = _extract_unbuffered_fd(stream)
     buf = bytearray()
@@ -334,8 +338,6 @@ class PostgresPsqlHelper:
         holder_stdin = holder.stdin
         holder_stdout = holder.stdout
         released = False
-        locked = False
-        setup_attempted = False
 
         def release() -> None:
             nonlocal released
@@ -344,7 +346,7 @@ class PostgresPsqlHelper:
             released = True
             unlocked = False
             try:
-                if locked and holder_stdin is not None and holder_stdout is not None:
+                if holder_stdin is not None and holder_stdout is not None:
                     holder_stdin.write(
                         (
                             f"SELECT pg_advisory_unlock({lock_class}, {lock_obj});\n"
@@ -355,10 +357,9 @@ class PostgresPsqlHelper:
                     unlocked, _, _ = wait_for_marker(
                         holder_stdout, b"UNLOCKED", timeout_s=unlock_timeout_s
                     )
-                    if unlocked:
-                        holder_stdin.write(b"\\q\n")
-                        holder_stdin.flush()
-            except (BrokenPipeError, OSError):
+                    holder_stdin.write(b"\\q\n")
+                    holder_stdin.flush()
+            except OSError:
                 pass
             finally:
                 for stream in (holder.stdin, holder.stdout, holder.stderr):
@@ -367,7 +368,7 @@ class PostgresPsqlHelper:
                             stream.close()
                         except OSError:
                             pass
-                if locked and unlocked:
+                if unlocked:
                     try:
                         holder.wait(timeout=10)
                     except subprocess.TimeoutExpired:
@@ -410,19 +411,17 @@ class PostgresPsqlHelper:
             locked, output, hit_eof = wait_for_marker(
                 holder_stdout, b"LOCKED", timeout_s=lock_timeout_s
             )
+            if hit_eof:
+                err = read_available_bytes(holder.stderr).decode(
+                    "utf-8", errors="replace"
+                )
+                raise RuntimeError(f"barrier holder exited early: {err}")
             if not locked:
-                if hit_eof:
-                    err = read_available_bytes(holder.stderr, timeout_s=0.5).decode(
-                        "utf-8", errors="replace"
-                    )
-                    raise RuntimeError(f"barrier holder exited early: {err}")
                 seen = output.decode("utf-8", errors="replace").splitlines()
                 raise RuntimeError(f"timed out waiting for barrier lock; saw {seen}")
 
-            setup_attempted = True
             self.psql(setup_sql)
             yield BarrierHandle(_wait_for_waiters=wait_for_waiters, _release=release)
         finally:
             release()
-            if setup_attempted:
-                self.psql(teardown_sql)
+            self.psql(teardown_sql)

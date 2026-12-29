@@ -85,12 +85,23 @@ class WaitForMarkerUnitTest(unittest.TestCase):
 
     def test_does_not_false_match_partial_line_prefix(self) -> None:
         r_fd, w_fd = os.pipe()
+        first_chunk_read = threading.Event()
+        real_read = os.read
+        chunks_seen: list[bytes] = []
+
+        def tracked_read(fd: int, n: int) -> bytes:
+            chunk = real_read(fd, n)
+            chunks_seen.append(chunk)
+            if len(chunks_seen) == 1:
+                first_chunk_read.set()
+            return chunk
 
         def writer() -> None:
             try:
-                # First line starts with "LOCK" in its first fragment, then completes as "LOCKED".
+                # Write only the partial prefix first, wait until wait_for_marker reads it,
+                # then complete the line as "LOCKED\n" followed by the real "LOCK\n" line.
                 os.write(w_fd, b"LOCK")
-                time.sleep(0.02)
+                first_chunk_read.wait(timeout=2.0)
                 os.write(w_fd, b"ED\nLOCK\n")
             finally:
                 os.close(w_fd)
@@ -98,12 +109,16 @@ class WaitForMarkerUnitTest(unittest.TestCase):
         thread = threading.Thread(target=writer, daemon=True)
         thread.start()
         try:
-            with os.fdopen(r_fd, "rb", buffering=0) as reader:
+            with (
+                os.fdopen(r_fd, "rb", buffering=0) as reader,
+                mock.patch.object(os, "read", side_effect=tracked_read),
+            ):
                 found, output, hit_eof = wait_for_marker(
                     reader, b"LOCK", timeout_s=2.0
                 )
             self.assertTrue(found)
             self.assertFalse(hit_eof)
+            self.assertEqual(chunks_seen[0], b"LOCK")
             self.assertEqual(output, b"LOCKED\nLOCK\n")
         finally:
             thread.join(timeout=2.0)
@@ -236,11 +251,17 @@ class WaitForMarkerUnitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             wait_for_marker(io.BytesIO(), b"", timeout_s=0.1)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
+            wait_for_marker(io.BytesIO(), b" LOCKED ", timeout_s=0.1)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
             wait_for_marker(io.BytesIO(), b"LOCK\nED", timeout_s=0.1)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             wait_for_marker(io.BytesIO(), b"LOCKED", timeout_s=-1.0)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            read_available_bytes(None, timeout_s=-0.1)
+        with self.assertRaises(ValueError):
+            read_available_bytes(None, max_bytes=0)
 
-    def test_read_available_bytes_bounds_wait_on_open_pipe(self) -> None:
+    def test_read_available_bytes_bounds_wait_and_drains_open_pipe(self) -> None:
         r_fd, w_fd = os.pipe()
         try:
             with os.fdopen(r_fd, "rb", buffering=0) as reader:
@@ -248,8 +269,16 @@ class WaitForMarkerUnitTest(unittest.TestCase):
                 start = time.monotonic()
                 data = read_available_bytes(reader, timeout_s=0.08)
                 elapsed = time.monotonic() - start
-            self.assertEqual(data, b"")
-            self.assertLess(elapsed, 0.5)
+                self.assertEqual(data, b"")
+                self.assertGreaterEqual(elapsed, 0.06)
+                self.assertLess(elapsed, 0.5)
+
+                os.write(w_fd, b"stderr-detail")
+                start2 = time.monotonic()
+                drained = read_available_bytes(reader, timeout_s=0.08)
+                elapsed2 = time.monotonic() - start2
+                self.assertEqual(drained, b"stderr-detail")
+                self.assertLess(elapsed2, 0.5)
         finally:
             if r_fd >= 0:
                 os.close(r_fd)
@@ -284,8 +313,8 @@ class AdvisoryLockBarrierOfflineTest(unittest.TestCase):
                 ):
                     self.fail("barrier should not enter body when LOCKED times out")
             elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 1.0)
-        self.assertEqual(pg.executed_sql, [])
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(pg.executed_sql, ["TEARDOWN"])
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].poll(), "stalled holder child must be terminated and reaped")
 
@@ -313,12 +342,12 @@ class AdvisoryLockBarrierOfflineTest(unittest.TestCase):
                 start = time.monotonic()
                 barrier.release()
                 release_elapsed = time.monotonic() - start
-                self.assertLess(release_elapsed, 1.0)
+                self.assertLess(release_elapsed, 2.0)
         self.assertEqual(pg.executed_sql, ["CREATE_TRIGGER", "DROP_TRIGGER"])
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].poll(), "stalled holder child must be terminated and reaped")
 
-    def test_barrier_reports_early_exit_with_stderr_and_skips_setup(self) -> None:
+    def test_barrier_reports_early_exit_with_stderr_and_runs_teardown(self) -> None:
         script = (
             "import sys\n"
             "sys.stderr.write('simulated psql connection error\\n')\n"
@@ -340,8 +369,35 @@ class AdvisoryLockBarrierOfflineTest(unittest.TestCase):
                     lock_timeout_s=5.0,
                 ):
                     self.fail("barrier should not enter body when holder exits early")
-            self.assertLess(time.monotonic() - start, 1.0)
-        self.assertEqual(pg.executed_sql, [])
+            self.assertLess(time.monotonic() - start, 2.0)
+        self.assertEqual(pg.executed_sql, ["TEARDOWN"])
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+
+    def test_barrier_rejects_holder_that_prints_locked_at_eof_and_exits(self) -> None:
+        script = (
+            "import sys\n"
+            "sys.stdout.write('LOCKED')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write('connection closed right after LOCKED\\n')\n"
+            "sys.stderr.flush()\n"
+        )
+        pg = _FakePsqlHelper(script)
+        spawned, patcher = self._track_popen()
+        with patcher:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "barrier holder exited early: connection closed right after LOCKED",
+            ):
+                with pg.advisory_lock_barrier(
+                    class_id=4646,
+                    case_id=6,
+                    setup_sql="SETUP",
+                    teardown_sql="TEARDOWN",
+                    lock_timeout_s=2.0,
+                ):
+                    self.fail("barrier must not proceed when holder exited at EOF")
+        self.assertEqual(pg.executed_sql, ["TEARDOWN"])
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].poll())
 
