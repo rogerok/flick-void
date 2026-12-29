@@ -446,13 +446,16 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
 
     await expect.poll(() => login500Count).toBe(1);
     await expect(page.locator(".error-messages")).toBeVisible();
-    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server");
+    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server (status 500)");
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.locator('button[type="submit"]')).toBeEnabled();
 
     await page.unroute("**/api/users/login", failLogin500);
 
-    // 2. Network abort on POST /api/users/login
+    // 2. Network abort on POST /api/users/login (fresh /login reload guarantees no stale 500 banner)
+    await page.goto("/login", { waitUntil: "load" });
+    await expect(page.locator(".error-messages")).toHaveCount(0);
+
     let loginAbortCount = 0;
     const abortLogin = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
       if (route.request().method() === "POST") {
@@ -464,11 +467,13 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
     };
     await page.route("**/api/users/login", abortLogin);
 
+    await page.fill('input[name="email"]', user.email);
+    await page.fill('input[name="password"]', user.password);
     await page.click('button[type="submit"]');
 
     await expect.poll(() => loginAbortCount).toBe(1);
     await expect(page.locator(".error-messages")).toBeVisible();
-    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server");
+    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server (status 0)");
     await expect(page).toHaveURL(/\/login$/);
 
     // 3. After removing the mock, the same form submits cleanly and signs in.

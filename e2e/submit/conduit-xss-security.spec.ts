@@ -86,12 +86,13 @@ async function postCommentApi(
 
 /**
  * Installs execution detectors (`dialog`, `pageerror`, and `window.__xssTriggered` canary)
- * and deterministically aborts external non-local network requests so broken image URLs
- * immediately attempt error dispatch without relying on external DNS.
+ * and deterministically fulfills external non-app HTTP(S) requests with 404 so broken
+ * image URLs immediately settle and attempt error dispatch without relying on external DNS.
  */
 async function installXssWatch(page: Page): Promise<XssWatch> {
   const dialogs: string[] = [];
   const pageErrors: string[] = [];
+  const localOrigin = new URL(BASE_URL).origin;
 
   await page.addInitScript(() => {
     delete (window as unknown as Record<string, unknown>).__xssTriggered;
@@ -108,9 +109,8 @@ async function installXssWatch(page: Page): Promise<XssWatch> {
 
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
-    const isLocalHost = url.hostname === "127.0.0.1" || url.hostname === "localhost";
     const isNetworkScheme = url.protocol === "http:" || url.protocol === "https:";
-    if (isNetworkScheme && !isLocalHost) {
+    if (isNetworkScheme && url.origin !== localOrigin) {
       await route.fulfill({ status: 404, body: "" });
       return;
     }
@@ -196,6 +196,19 @@ async function auditContainerForXssDom(container: Locator, label: string): Promi
   expect(audit.iframeCount, `${label}: injected <iframe> elements`).toBe(0);
   expect(audit.eventHandlerAttrs, `${label}: injected on* event handlers`).toEqual([]);
   expect(audit.dangerousUrls, `${label}: dangerous URL attributes`).toEqual([]);
+}
+
+/**
+ * Waits for an `<img>` element to settle its load/error lifecycle so any injected
+ * `onload`/`onerror` handler would have fired before assertions run.
+ */
+async function waitForImageSettled(img: Locator, label: string): Promise<void> {
+  await expect(img, `${label}: avatar visible`).toBeVisible();
+  await expect
+    .poll(() => img.evaluate((el) => (el as HTMLImageElement).complete), {
+      message: `${label}: avatar image load/error did not settle`,
+    })
+    .toBe(true);
 }
 
 const MARKDOWN_XSS_PAYLOADS = [
@@ -302,18 +315,10 @@ test.describe("Issue #326: Browser XSS security regressions (CI fullstack covera
 
     await auditContainerForXssDom(articleContent, "article Markdown body");
 
-    // Verify markdown-parsed link labels rendered without dangerous hrefs.
+    // Verify markdown-parsed dangerous link labels rendered as inert text (href checks covered by auditContainerForXssDom).
     await expect(articleContent).toContainText("md-js-link");
     await expect(articleContent).toContainText("md-mixed-js-link");
     await expect(articleContent).toContainText("md-data-link");
-    const renderedLinks = articleContent.locator("a");
-    const linkCount = await renderedLinks.count();
-    for (let i = 0; i < linkCount; i += 1) {
-      const href = (await renderedLinks.nth(i).getAttribute("href")) ?? "";
-      const normalized = href.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
-      expect(normalized.startsWith("javascript:")).toBe(false);
-      expect(normalized.startsWith("data:text/html")).toBe(false);
-    }
 
     await watch.assertClean("Markdown article body");
   });
@@ -414,17 +419,6 @@ test.describe("Issue #326: Browser XSS security regressions (CI fullstack covera
 
       await signInBrowser(page, user);
 
-      // Wait for an image element to settle its load/error lifecycle so any injected
-      // onload/onerror handler would have fired before assertions run.
-      const waitForImageSettled = async (img: Locator, label: string): Promise<void> => {
-        await expect(img, `${label}: avatar visible`).toBeVisible();
-        await expect
-          .poll(() => img.evaluate((el) => (el as HTMLImageElement).complete), {
-            message: `${label}: avatar image load/error did not settle`,
-          })
-          .toBe(true);
-      };
-
       // 1. Navbar user avatar
       const navbar = page.locator("nav.navbar");
       const navAvatar = navbar.locator("img.user-pic");
@@ -442,6 +436,7 @@ test.describe("Issue #326: Browser XSS security regressions (CI fullstack covera
         await expect(homePreviewAvatar).toHaveAttribute("src", "/default-avatar.svg");
       }
       await auditContainerForXssDom(homePreview, `home preview avatar (${name})`);
+      await watch.assertClean(`navbar and home preview avatar (${name})`);
 
       // 3. Article banner author avatar, comment form avatar, and comment author avatar
       await page.goto(`/article/${slug}`, { waitUntil: "load" });
@@ -460,6 +455,7 @@ test.describe("Issue #326: Browser XSS security regressions (CI fullstack covera
       }
 
       await auditContainerForXssDom(page.locator(".article-page"), `article page avatars (${name})`);
+      await watch.assertClean(`article page avatars (${name})`);
 
       // 4. Profile page user avatar
       await page.goto(`/profile/${user.username}`, { waitUntil: "load" });
@@ -473,7 +469,7 @@ test.describe("Issue #326: Browser XSS security regressions (CI fullstack covera
         `profile avatar (${name})`,
       );
 
-      await watch.assertClean(`avatar URL (${name})`);
+      await watch.assertClean(`profile avatar (${name})`);
     });
   }
 });
