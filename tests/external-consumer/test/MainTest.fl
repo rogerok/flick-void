@@ -1,0 +1,48 @@
+module MainTest
+
+import Main exposing (DenyReason(..), Outcome(..))
+import Test exposing (expect, to)
+import Void.Auth.Session exposing (SessionError(..))
+import Void.Policy exposing (ScopedLookup(..))
+
+sample_doc : Main.Doc
+let sample_doc = { id = 42; owner_id = 1 }
+
+suite "external consumer integration" {
+  test "grants access to the owner via Bearer and Token headers" {
+    let bearer_outcome =
+      Main.check_request sample_doc { authorization = Some "Bearer owner-token" }
+    let token_outcome = Main.check_request sample_doc { authorization = Some "Token owner-token" }
+    expect bearer_outcome |> to.equal (GrantedDoc 42)
+    expect token_outcome |> to.equal (GrantedDoc 42)
+  }
+
+  test "denies another authenticated user" {
+    let outcome = Main.check_request sample_doc { authorization = Some "Token other-token" }
+    expect outcome |> to.equal (DeniedAccess NotOwner)
+  }
+
+  test "distinguishes missing credentials from malformed, invalid, and expired credentials" {
+    let missing = Main.check_request sample_doc { authorization = None }
+    let malformed = Main.check_request sample_doc { authorization = Some "Basic unsupported" }
+    let invalid = Main.check_request sample_doc { authorization = Some "Bearer bad-token" }
+    let expired = Main.check_request sample_doc { authorization = Some "Bearer expired-token" }
+    expect missing |> to.equal MissingAuth
+    expect malformed |> to.equal (RejectedAuth Malformed)
+    expect invalid |> to.equal (RejectedAuth Tampered)
+    expect expired |> to.equal (RejectedAuth Expired)
+  }
+
+  test "maps optional missing credentials to guest and fails fast on malformed headers" {
+    expect (Main.optional_viewer_label { authorization = None }) |> to.equal "guest"
+    expect (Main.optional_viewer_label { authorization = Some "Bearer two words" })
+      |> to.equal "rejected:Malformed"
+  }
+
+  test "reports missing parent scope before denying non-owner and redacts parsed credentials" {
+    let scoped =
+      Main.check_scoped_request ParentMissing { authorization = Some "Token other-token" }
+    expect scoped |> to.equal MissingParentScope
+    expect (Main.credential_is_redacted (Some "Bearer owner-token")) |> to.be_true
+  }
+}
