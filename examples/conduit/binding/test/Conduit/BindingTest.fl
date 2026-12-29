@@ -42,8 +42,29 @@ suite "T01: comment draft validation" {
     expect draft.body |> to.equal raw
   }
 
+  test.each [
+    ("nbsp", "\u{00a0}"),
+    ("ideographic space", "\u{3000}"),
+    ("bom", "\u{feff}"),
+    ("mixed unicode whitespace", " \u{00a0}\t\u{3000}\n\u{feff} "),
+  ] "rejects unicode whitespace-only draft ({0})" (_label, raw) {
+    let draft = { body = raw }
+    expect (parse_comment draft) |> to.equal (Err [field_error Body "can't be blank"])
+    expect draft.body |> to.equal raw
+  }
+
   test "preserves raw text with surrounding whitespace when non-blank" {
     let raw = "  First comment\n  "
+    match parse_comment { body = raw } with
+    | Ok valid -> expect (validated_comment_text valid) |> to.equal raw
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test.each [
+    ("nbsp padded", "\u{00a0}Hello\u{00a0}"),
+    ("ideographic space padded", "\u{3000}Hello\u{3000}"),
+    ("bom prefixed", "\u{feff}Hello"),
+  ] "preserves surrounding unicode whitespace when non-blank ({0})" (_label, raw) {
     match parse_comment { body = raw } with
     | Ok valid -> expect (validated_comment_text valid) |> to.equal raw
     | Err _ -> expect false |> to.be_true
@@ -132,6 +153,32 @@ suite "T04: RealWorld 422 error mapping" {
         ]
         operation_error = Some (UnmappedValidation [(" body ", ["leading space key"])])
       })
+  }
+
+  test "preserves empty string body error messages without dropping them" {
+    expect (map_error_body { errors = [("body", [""])] }) |> to.equal
+      (ValidationRejected {
+        field_errors = [field_error Body ""]
+        operation_error = None
+      })
+    expect (map_error_body { errors = [("body", ["first", "", "last"])] }) |> to.equal
+      (ValidationRejected {
+        field_errors = [
+          field_error Body "first",
+          field_error Body "",
+          field_error Body "last",
+        ]
+        operation_error = None
+      })
+    let wire = "{\"errors\":{\"body\":[\"\",\"too short\"]}}"
+    match decode_error_body_json wire with
+    | Ok error_body ->
+      expect (map_error_body error_body) |> to.equal
+        (ValidationRejected {
+          field_errors = [field_error Body "", field_error Body "too short"]
+          operation_error = None
+        })
+    | Err _ -> expect false |> to.be_true
   }
 
   test "moves empty body message list to UnmappedValidation" {

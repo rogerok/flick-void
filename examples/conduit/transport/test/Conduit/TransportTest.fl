@@ -413,6 +413,69 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
   }
 
   test.each [
+    ("none", None),
+    ("empty string", Some ""),
+    ("ascii spaces", Some "   "),
+    ("mixed ascii whitespace", Some " \t\r\n "),
+    ("unicode whitespace", Some "\u{00a0}\u{3000}\u{feff}"),
+  ] "falls back to default error detail when description is blank ({0})" (_label, desc) {
+    with_slug "hello-world" (fun slug ->
+      let url = "http://localhost:8037/api/articles/hello-world/comments"
+      let write_invalid = HttpClientError (InvalidUrlError (req_details Http.Method.POST url desc))
+      let write_encode = HttpClientError (EncodeError (req_details Http.Method.POST url desc))
+      let write_transport =
+        HttpClientError (TransportError (req_details Http.Method.POST url desc))
+      let read_status = HttpClientError (StatusCodeError (resp_details Http.Method.GET 418 desc))
+      let read_decode = HttpClientError (DecodeError (resp_details Http.Method.GET 200 desc))
+      let del_empty = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 200 desc))
+      expect (classify_write_error slug write_invalid) |> to.equal
+        (ConfirmedFailure (OperationRejected (TransportFailure "invalid request url")))
+      expect (classify_write_error slug write_encode) |> to.equal
+        (ConfirmedFailure (OperationRejected (TransportFailure "request encode failed")))
+      expect (classify_write_error slug write_transport) |> to.equal
+        (UncertainOutcome (TransportFailure "transport failure"))
+      expect (classify_read_error slug read_status) |> to.equal
+        (UnexpectedStatus { status = 418; detail = "unexpected status" })
+      expect (classify_read_error slug read_decode) |> to.equal
+        (ResponseDecodeFailure "response body decode failed")
+      expect (classify_delete_error slug del_empty) |> to.equal
+        (ResponseDecodeFailure "empty response body")
+    )
+  }
+
+  test "preserves non-blank error description verbatim when surrounded by whitespace" {
+    with_slug "hello-world" (fun slug ->
+      let padded = "  gateway timeout  "
+      let err =
+        HttpClientError (
+          TransportError (
+            req_details Http.Method.GET "http://localhost:8037" (Some padded)
+          )
+        )
+      expect (classify_read_error slug err) |> to.equal (TransportFailure padded)
+    )
+  }
+
+  test "classifies DELETE 422 valid and malformed payloads" {
+    with_slug "hello-world" (fun slug ->
+      let multi_422 : RawHttpResponse = {
+        status = 422
+        body = "{\"errors\":{\"comment\":[\"cannot delete\"],\"reason\":[\"locked\"]}}"
+      }
+      expect (classify_delete_response slug multi_422) |> to.equal
+        (Err (UnmappedValidation [("comment", ["cannot delete"]), ("reason", ["locked"])]))
+      expect (classify_delete_response slug { status = 422; body = "" }) |> to.equal
+        (Err (ResponseDecodeFailure "invalid 422 error payload"))
+      expect (classify_delete_response slug { status = 422; body = "   " }) |> to.equal
+        (Err (ResponseDecodeFailure "invalid 422 error payload"))
+      expect (classify_delete_response slug { status = 422; body = "{}" }) |> to.equal
+        (Err (ResponseDecodeFailure "invalid 422 error payload"))
+      expect (classify_delete_response slug { status = 422; body = "{broken" }) |> to.equal
+        (Err (ResponseDecodeFailure "invalid 422 error payload"))
+    )
+  }
+
+  test.each [
     ("empty body", ""),
     ("whitespace body", "   \n "),
     ("invalid json", "{broken"),
