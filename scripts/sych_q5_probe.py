@@ -344,6 +344,10 @@ def evaluate_wire_request(
         return False, f"STREAM_NOT_ENABLED: got {redacted.get('stream')!r}"
     if redacted.get("include_usage") is not True:
         return False, f"USAGE_NOT_REQUESTED: got {redacted.get('include_usage')!r}"
+    if redacted.get("has_response_format") is not False:
+        return False, "UNEXPECTED_RESPONSE_FORMAT_FIELD"
+    if redacted.get("has_max_tokens") is not False:
+        return False, "UNEXPECTED_MAX_TOKENS_FIELD"
     if not redacted.get("has_opencode_session"):
         return False, "MISSING_OPENCODE_SESSION_HEADER"
     if not redacted.get("has_bearer_auth"):
@@ -353,18 +357,17 @@ def evaluate_wire_request(
 
 def extract_doctor_probe_json(stdout_text: str) -> dict[str, Any] | None:
     """Extract the trailing JSON report printed by `sych doctor --probe-model`."""
-    marker = stdout_text.find("\n{")
-    if marker != -1:
-        candidate = stdout_text[marker + 1 :]
-    elif stdout_text.lstrip().startswith("{"):
-        candidate = stdout_text.lstrip()
-    else:
-        return None
-    try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    positions = [m.start() + 1 for m in re.finditer(r"\n\{", stdout_text)]
+    if stdout_text.lstrip().startswith("{"):
+        positions.insert(0, stdout_text.find("{"))
+    for pos in reversed(positions):
+        try:
+            parsed = json.loads(stdout_text[pos:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 def evaluate_probe_outcome(
@@ -457,7 +460,7 @@ def evaluate_probe_outcome(
         return {
             "status": "INVALID_STRUCTURED_REPLY",
             "ok": False,
-            "reason": f"non-null failure={failure!r}",
+            "reason": "non-null probe failure",
         }
 
     if exit_code != 0:
@@ -468,11 +471,16 @@ def evaluate_probe_outcome(
         }
 
     route = safe_report.get("route") or {}
-    if route.get("model") != expected_model or route.get("adapter") != "opencode_go":
+    if (
+        route.get("model") != expected_model
+        or route.get("adapter") != "opencode_go"
+        or route.get("billing") != "subscription_quota"
+        or route.get("enforcement") != "subscription_observable"
+    ):
         return {
             "status": "ROUTE_MISMATCH",
             "ok": False,
-            "reason": f"unexpected route {route!r}",
+            "reason": "route model, adapter, billing, or enforcement mismatch",
         }
 
     if safe_report.get("valid") is not True or safe_report.get("echo_matches") is not True:
@@ -481,60 +489,79 @@ def evaluate_probe_outcome(
             "ok": False,
             "reason": (
                 f"structured probe validation failed: "
-                f"valid={safe_report.get('valid')!r}, "
-                f"echo_matches={safe_report.get('echo_matches')!r}"
+                f"valid={safe_report.get('valid') is True}, "
+                f"echo_matches={safe_report.get('echo_matches') is True}"
             ),
         }
 
     attempts = safe_report.get("attempts") or []
-    if not isinstance(attempts, list) or not attempts:
+    if not isinstance(attempts, list) or not attempts or not all(
+        isinstance(a, dict) for a in attempts
+    ):
         return {
             "status": "MISSING_USAGE_ACCOUNTING",
             "ok": False,
-            "reason": "no attempt accounting records returned",
+            "reason": "no valid attempt accounting records returned",
         }
-    last = attempts[-1] if isinstance(attempts[-1], dict) else {}
+
+    # Check every attempt for unexpected charges or non-subscription billing sources.
+    for attempt in attempts:
+        charge = attempt.get("charge")
+        if charge is not None and (type(charge) is not int or charge != 0):
+            return {
+                "status": "UNEXPECTED_OVERAGE_CHARGE",
+                "ok": False,
+                "reason": "non-zero or non-integer marginal charge reported on subscription route",
+            }
+        raw_billing_source = attempt.get("billing_source")
+        if raw_billing_source is not None and raw_billing_source not in ("go", "go-plus"):
+            return {
+                "status": "UNEXPECTED_BILLING_SOURCE",
+                "ok": False,
+                "reason": "billing_source is outside OpenCode Go subscription sources",
+            }
+
+    last = attempts[-1]
     usage = last.get("usage") or {}
     in_tok = usage.get("input_tokens")
     out_tok = usage.get("output_tokens")
-    if not isinstance(in_tok, int) or in_tok <= 0 or not isinstance(out_tok, int) or out_tok <= 0:
+    if (
+        type(in_tok) is not int
+        or in_tok <= 0
+        or type(out_tok) is not int
+        or out_tok <= 0
+    ):
         return {
             "status": "MISSING_USAGE_ACCOUNTING",
             "ok": False,
-            "reason": f"missing positive token counters: {usage!r}",
+            "reason": "missing positive integer token counters",
         }
-    finish = str(last.get("finish") or "").lower()
-    if finish and finish != "complete":
+    if "finish" in last:
+        finish = str(last.get("finish") or "").lower()
+        if finish != "complete":
+            return {
+                "status": "INVALID_STRUCTURED_REPLY",
+                "ok": False,
+                "reason": f"incomplete finish state: {finish!r}",
+            }
+    if last.get("charge_state") != "SETTLED":
         return {
             "status": "INVALID_STRUCTURED_REPLY",
             "ok": False,
-            "reason": f"incomplete finish state: {finish!r}",
+            "reason": "attempt charge_state is not SETTLED",
         }
     if last.get("failure") is not None:
         return {
             "status": "INVALID_STRUCTURED_REPLY",
             "ok": False,
-            "reason": f"attempt recorded failure: {last.get('failure')!r}",
+            "reason": "attempt recorded non-null failure",
         }
-    charge = last.get("charge")
-    if isinstance(charge, int) and charge > 0:
-        return {
-            "status": "UNEXPECTED_OVERAGE_CHARGE",
-            "ok": False,
-            "reason": f"non-zero marginal charge reported on subscription route: {charge}",
-        }
-    raw_billing_source = last.get("billing_source")
+
     billed_to_subscription = (
-        raw_billing_source in ("go", "go-plus")
-        if isinstance(raw_billing_source, str)
+        last.get("billing_source") in ("go", "go-plus")
+        if isinstance(last.get("billing_source"), str)
         else None
     )
-    if billed_to_subscription is False:
-        return {
-            "status": "UNEXPECTED_BILLING_SOURCE",
-            "ok": False,
-            "reason": "billing_source is outside OpenCode Go subscription sources",
-        }
 
     return {
         "status": "MAX_SUCCESS",
@@ -552,7 +579,7 @@ def evaluate_probe_outcome(
             "resolved_model": last.get("resolved_model"),
             "generation_id_present": bool(last.get("generation_id")),
             "charge_state": last.get("charge_state"),
-            "zero_marginal_charge": charge in (None, 0),
+            "zero_marginal_charge": True,
             "billed_to_subscription": billed_to_subscription,
             "attempts_count": len(attempts),
             "usage": {
@@ -714,10 +741,18 @@ class LoopbackReceiver:
     def __init__(self, fault: FaultSpec | None = None) -> None:
         self.fault = fault or FaultSpec()
         self._lock = threading.Lock()
-        self.records: list[dict[str, Any]] = []
+        self._records: list[dict[str, Any]] = []
         self._emitted_candidate_once = False
         self._server: _ThreadingServer | None = None
         self._thread: threading.Thread | None = None
+
+    def record_count(self) -> int:
+        with self._lock:
+            return len(self._records)
+
+    def records_since(self, index: int = 0) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._records[index:])
 
     @property
     def base_url(self) -> str:
@@ -749,14 +784,21 @@ class LoopbackReceiver:
                 headers_dict = {k: v for k, v in self.headers.items()}
                 redacted = redact_wire_request(self.path, headers_dict, parsed)
 
-                with receiver._lock:
-                    receiver.records.append(redacted)
-                    allow_candidate = (
-                        not receiver._emitted_candidate_once
-                        and self.path in receiver.fault.emit_candidate_paths
-                    )
-
                 fault = receiver.fault
+                reply_obj: dict[str, Any] | None = None
+                with receiver._lock:
+                    receiver._records.append(redacted)
+                    if fault.http_status == 200 and fault.raw_content is None:
+                        allow_candidate = (
+                            not receiver._emitted_candidate_once
+                            and self.path in fault.emit_candidate_paths
+                        )
+                        reply_obj, emitted = _detect_schema_reply(
+                            parsed, emit_candidate=allow_candidate
+                        )
+                        if emitted:
+                            receiver._emitted_candidate_once = True
+
                 if fault.http_status != 200:
                     err = fault.error_body or {
                         "error": {
@@ -772,16 +814,11 @@ class LoopbackReceiver:
                     self.wfile.write(payload)
                     return
 
-                if fault.raw_content is not None:
-                    content = fault.raw_content
-                else:
-                    reply_obj, emitted = _detect_schema_reply(
-                        parsed, emit_candidate=allow_candidate
-                    )
-                    if emitted:
-                        with receiver._lock:
-                            receiver._emitted_candidate_once = True
-                    content = json.dumps(reply_obj)
+                content = (
+                    fault.raw_content
+                    if fault.raw_content is not None
+                    else json.dumps(reply_obj)
+                )
 
                 chunk = {
                     "id": "gen-q5-loopback",
@@ -1127,7 +1164,7 @@ def _check_publisher_compatibility(report_path: Path, head_sha: str) -> dict[str
 def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
     """Run full isolated loopback wire-level proofs & negative controls with real `sych 0.5.0`."""
     version_out = subprocess.check_output([sych_bin, "--version"], text=True).strip()
-    _require("0.5.0" in version_out, f"expected sych 0.5.0, got {version_out!r}")
+    _require(version_out == "sych 0.5.0", f"expected 'sych 0.5.0', got {version_out!r}")
 
     results: dict[str, Any] = {
         "sych_version": version_out,
@@ -1301,7 +1338,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
 
             # 4a. Probe every single role profile (`prof_reviewer` .. `prof_followup`).
             for role in ALL_ROLES:
-                before = len(recv.records)
+                before = recv.record_count()
                 proc = subprocess.run(
                     [
                         sych_bin,
@@ -1320,7 +1357,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                     check=False,
                 )
                 probe_json = extract_doctor_probe_json(proc.stdout)
-                new_recs = recv.records[before:]
+                new_recs = recv.records_since(before)
                 _require(len(new_recs) == 1, f"expected 1 wire call for prof_{role}, got {len(new_recs)}")
                 _require(
                     new_recs[0]["path"] == f"/{role}/chat/completions",
@@ -1339,7 +1376,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 }
 
             # 4b. Change review (`--models roles`): proves reviewer, risk_auditor, and verifier live.
-            before_rev = len(recv.records)
+            before_rev = recv.record_count()
             out_dir = tmp / "review-out"
             rev_proc = subprocess.run(
                 [
@@ -1368,7 +1405,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 text=True,
                 check=True,
             )
-            rev_recs = recv.records[before_rev:]
+            rev_recs = recv.records_since(before_rev)
             rev_paths = sorted({r["path"] for r in rev_recs})
             for required_role in ("reviewer", "risk_auditor", "verifier"):
                 expected_path = f"/{required_role}/chat/completions"
@@ -1395,7 +1432,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
 
             # 4c. Whole-project review (`--project --models roles`): proves explainer live.
             recv.reset_candidate_gate()
-            before_proj = len(recv.records)
+            before_proj = recv.record_count()
             subprocess.run(
                 [
                     sych_bin,
@@ -1422,7 +1459,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 text=True,
                 check=True,
             )
-            proj_recs = recv.records[before_proj:]
+            proj_recs = recv.records_since(before_proj)
             explainer_calls = [r for r in proj_recs if r["path"] == "/explainer/chat/completions"]
             _require(
                 len(explainer_calls) >= 1,
@@ -1434,7 +1471,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 _require(ok, f"bad wire request on /explainer/chat/completions: {reason}")
 
             # 4d. Tour (`sych tour --models roles`) and follow-up (`sych ask --models roles`).
-            before_tour = len(recv.records)
+            before_tour = recv.record_count()
             tour_proc = subprocess.run(
                 [
                     sych_bin,
@@ -1456,47 +1493,46 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 text=True,
                 check=True,
             )
-            tour_recs = recv.records[before_tour:]
+            tour_recs = recv.records_since(before_tour)
             _require(len(tour_recs) >= 1, "sych tour made no model request")
             for call in tour_recs:
                 ok, reason = evaluate_wire_request(call)
                 _require(ok, f"bad wire request in sych tour: {reason}")
             tour_json = json.loads(tour_proc.stdout)
             tour_steps = (tour_json.get("tour") or {}).get("steps") or []
-            ask_recs: list[dict[str, Any]] = []
-            if tour_steps:
-                step_id = tour_steps[0]["id"]
-                before_ask = len(recv.records)
-                subprocess.run(
-                    [
-                        sych_bin,
-                        "ask",
-                        "--run",
-                        run_id,
-                        "--step",
-                        step_id,
-                        "--question",
-                        "Why was this synthetic change flagged?",
-                        "--config",
-                        str(loop_cfg),
-                        "--repo",
-                        str(repo),
-                        "--models",
-                        "roles",
-                        "--format",
-                        "json",
-                    ],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    check=True,
-                )
-                ask_recs = recv.records[before_ask:]
-                _require(len(ask_recs) >= 1, "sych ask made no model request")
-                for call in ask_recs:
-                    ok, reason = evaluate_wire_request(call)
-                    _require(ok, f"bad wire request in sych ask: {reason}")
+            _require(bool(tour_steps), "sych tour produced no steps; cannot exercise sych ask")
+            step_id = tour_steps[0]["id"]
+            before_ask = recv.record_count()
+            subprocess.run(
+                [
+                    sych_bin,
+                    "ask",
+                    "--run",
+                    run_id,
+                    "--step",
+                    step_id,
+                    "--question",
+                    "Why was this synthetic change flagged?",
+                    "--config",
+                    str(loop_cfg),
+                    "--repo",
+                    str(repo),
+                    "--models",
+                    "roles",
+                    "--format",
+                    "json",
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            ask_recs = recv.records_since(before_ask)
+            _require(len(ask_recs) >= 1, "sych ask made no model request")
+            for call in ask_recs:
+                ok, reason = evaluate_wire_request(call)
+                _require(ok, f"bad wire request in sych ask: {reason}")
 
             results["roles_workflow_wire_proof"] = {
                 "change_review_paths": sorted({r["path"] for r in rev_recs}),
@@ -1512,7 +1548,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
             }
 
             # 4e. Single-profile pinning (`--models cheap_go`) routes ALL review calls to `/cheap_go`.
-            before_pin = len(recv.records)
+            before_pin = recv.record_count()
             subprocess.run(
                 [
                     sych_bin,
@@ -1540,7 +1576,7 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 text=True,
                 check=True,
             )
-            pin_recs = recv.records[before_pin:]
+            pin_recs = recv.records_since(before_pin)
             _require(len(pin_recs) >= 1, "--models cheap_go made no model request")
             pin_paths = sorted({r["path"] for r in pin_recs})
             _require(
@@ -1580,11 +1616,12 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 text=True,
                 check=False,
             )
-            _require(len(omit_recv.records) == 1, "expected 1 call for omitted-effort test")
+            omit_recs = omit_recv.records_since(0)
+            _require(len(omit_recs) == 1, "expected 1 call for omitted-effort test")
             omit_outcome = evaluate_probe_outcome(
                 exit_code=p_omit.returncode,
                 probe_report=extract_doctor_probe_json(p_omit.stdout),
-                wire_request=omit_recv.records[0],
+                wire_request=omit_recs[0],
             )
             _require(
                 not omit_outcome["ok"] and omit_outcome["status"] == "WIRE_EFFORT_MISMATCH",
@@ -1649,11 +1686,12 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                     text=True,
                     check=False,
                 )
+                f_recs = f_recv.records_since(0)
                 parsed_out = extract_doctor_probe_json(f_proc.stdout)
                 outcome = evaluate_probe_outcome(
                     exit_code=f_proc.returncode,
                     probe_report=parsed_out,
-                    wire_request=f_recv.records[0] if f_recv.records else None,
+                    wire_request=f_recs[0] if f_recs else None,
                 )
                 _require(
                     not outcome["ok"] and outcome["status"] == expected_status,
@@ -1661,19 +1699,19 @@ def run_loopback_suite(sych_bin: str) -> dict[str, Any]:
                 )
                 if name == "http_429_quota":
                     _require(
-                        len(f_recv.records) == 1
-                        and f_recv.records[0]["path"] == "/cheap_go/chat/completions",
-                        f"429 triggered unexpected fallback/retry: {f_recv.records}",
+                        len(f_recs) == 1
+                        and f_recs[0]["path"] == "/cheap_go/chat/completions",
+                        f"429 triggered unexpected fallback/retry: {f_recs}",
                     )
                     results["zero_fallback_proof"] = {
-                        "attempts_on_429": len(f_recv.records),
-                        "paths_called": [r["path"] for r in f_recv.records],
+                        "attempts_on_429": len(f_recs),
+                        "paths_called": [r["path"] for r in f_recs],
                         "switched_profile": False,
                     }
                 neg_results[name] = {
                     "exit_code": f_proc.returncode,
                     "classified_status": outcome["status"],
-                    "wire_calls": len(f_recv.records),
+                    "wire_calls": len(f_recs),
                 }
         results["provider_negative_controls"] = neg_results
 
@@ -1686,6 +1724,8 @@ def run_live_probe(sych_bin: str, config_path: Path = CANDIDATE_CONFIG) -> dict[
         bool(os.environ.get("SYCH_OPENCODE_GO_KEY", "").strip()),
         "SYCH_OPENCODE_GO_KEY is not set; refusing live probe",
     )
+    version_out = subprocess.check_output([sych_bin, "--version"], text=True).strip()
+    _require(version_out == "sych 0.5.0", f"expected 'sych 0.5.0', got {version_out!r}")
     catalog_items = fetch_catalog()
     catalog_verified = verify_deepseek_catalog(catalog_items)
     glm_meta = extract_glm_catalog_metadata(catalog_items)

@@ -1,8 +1,9 @@
 """Offline & loopback tests for Q5 (#209) DeepSeek V4.1 Flash 1214 `max` verification.
 
-Runs completely offline with zero network calls and zero real credentials.
-When `SYCH_050_BIN` points to a verified `sych 0.5.0` binary, also executes the
-full real-binary loopback wire proof across all five roles and negative controls.
+Runs completely offline with zero external network calls and zero real credentials
+(local 127.0.0.1 loopback only). When `SYCH_050_BIN` points to a verified `sych 0.5.0`
+binary, also executes the full real-binary loopback wire proof across all five roles
+and negative controls.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import sych_budget as budget
 import sych_q5_probe as q5
 
 
@@ -121,7 +123,9 @@ def _valid_probe_report() -> dict:
             {
                 "resolved_model": "deepseek/deepseek-v4.1-flash-1214",
                 "generation_id": "gen-1",
-                "finish": "complete",
+                "charge_state": "SETTLED",
+                "failure": None,
+                "charge": None,
                 "usage": {
                     "input_tokens": 110,
                     "output_tokens": 45,
@@ -244,6 +248,64 @@ class WireAndNegativeControlTests(unittest.TestCase):
         self.assertFalse(res_ov["ok"])
         self.assertEqual(res_ov["status"], "UNEXPECTED_OVERAGE_CHARGE")
 
+        # Earlier attempt with positive charge or float charge must not be hidden by clean last attempt.
+        prior_charge_rep = copy.deepcopy(_valid_probe_report())
+        prior_charge_rep["attempts"].insert(0, {"charge": 10, "billing_source": "go"})
+        res_prior = q5.evaluate_probe_outcome(exit_code=0, probe_report=prior_charge_rep)
+        self.assertFalse(res_prior["ok"])
+        self.assertEqual(res_prior["status"], "UNEXPECTED_OVERAGE_CHARGE")
+
+        float_charge_rep = copy.deepcopy(_valid_probe_report())
+        float_charge_rep["attempts"][0]["charge"] = 0.5
+        res_float = q5.evaluate_probe_outcome(exit_code=0, probe_report=float_charge_rep)
+        self.assertFalse(res_float["ok"])
+        self.assertEqual(res_float["status"], "UNEXPECTED_OVERAGE_CHARGE")
+
+        # Wrong billing/enforcement contour on route must fail loudly.
+        for field_name, bad_val in (("billing", "api_usage"), ("enforcement", "api_hard")):
+            bad_route = copy.deepcopy(_valid_probe_report())
+            bad_route["route"][field_name] = bad_val
+            res_route = q5.evaluate_probe_outcome(exit_code=0, probe_report=bad_route)
+            self.assertFalse(res_route["ok"])
+            self.assertEqual(res_route["status"], "ROUTE_MISMATCH")
+
+        # Non-SETTLED charge_state or empty/None explicit finish must fail loudly.
+        unsettled = copy.deepcopy(_valid_probe_report())
+        unsettled["attempts"][0]["charge_state"] = "UNKNOWN"
+        res_unsettled = q5.evaluate_probe_outcome(exit_code=0, probe_report=unsettled)
+        self.assertFalse(res_unsettled["ok"])
+        self.assertEqual(res_unsettled["status"], "INVALID_STRUCTURED_REPLY")
+
+        for bad_finish in ("", None, "truncated"):
+            bad_fin_rep = copy.deepcopy(_valid_probe_report())
+            bad_fin_rep["attempts"][0]["finish"] = bad_finish
+            res_fin = q5.evaluate_probe_outcome(exit_code=0, probe_report=bad_fin_rep)
+            self.assertFalse(res_fin["ok"])
+            self.assertEqual(res_fin["status"], "INVALID_STRUCTURED_REPLY")
+
+        # Free-text failure strings must never leak secrets/reasoning into returned reason.
+        secret_fail = copy.deepcopy(_valid_probe_report())
+        secret_fail["failure"] = "Bearer TOPSECRET_CANARY reasoning text"
+        res_secret = q5.evaluate_probe_outcome(exit_code=2, probe_report=secret_fail)
+        self.assertFalse(res_secret["ok"])
+        self.assertNotIn("TOPSECRET_CANARY", json.dumps(res_secret))
+
+        attempt_fail = copy.deepcopy(_valid_probe_report())
+        attempt_fail["attempts"][0]["failure"] = "Bearer ATTEMPT_SECRET_CANARY"
+        res_afail = q5.evaluate_probe_outcome(exit_code=0, probe_report=attempt_fail)
+        self.assertFalse(res_afail["ok"])
+        self.assertNotIn("ATTEMPT_SECRET_CANARY", json.dumps(res_afail))
+
+        # Wire check rejects unexpected response_format or max_tokens fields.
+        for bad_wire_field in ("has_response_format", "has_max_tokens"):
+            bad_wire = dict(_valid_wire_request(), **{bad_wire_field: True})
+            ok_w, _ = q5.evaluate_wire_request(bad_wire)
+            self.assertFalse(ok_w)
+
+        # extract_doctor_probe_json picks the trailing JSON object even with earlier `{` noise.
+        noisy = 'ok   note: {not json\nok   config: valid\n{"probe": "cheap_go", "valid": true}\n'
+        self.assertEqual(q5.extract_doctor_probe_json(noisy), {"probe": "cheap_go", "valid": True})
+
     def test_negative_controls_never_report_max_success(self):
         # 1. Unsupported effort enum
         ok_enum, reason_enum = q5.evaluate_wire_request(_valid_wire_request(), expected_effort="extreme")
@@ -317,16 +379,19 @@ class WireAndNegativeControlTests(unittest.TestCase):
                 q5.verify_archive_digest(blob, "not-a-digest")
 
     def test_candidate_config_boundary_does_not_alter_live_ci(self):
-        candidate_text = q5.CANDIDATE_CONFIG.read_text(encoding="utf-8")
-        live_text = (q5.ROOT / "scripts/sych-ci.yaml").read_text(encoding="utf-8")
-        self.assertIn("reasoning_effort: max", candidate_text)
-        self.assertIn("model: deepseek-v4.1-flash", candidate_text)
-        self.assertIn("overage_disabled: true", candidate_text)
-        self.assertIn("wait_for_usage_reset: false", candidate_text)
-        self.assertIn("raw_prompts: false", candidate_text)
-        self.assertIn("raw_responses: false", candidate_text)
-        # Live production config remains untouched until #214 (Q10).
-        self.assertNotIn("reasoning_effort:", live_text)
+        candidate_lines = [
+            line.strip() for line in q5.CANDIDATE_CONFIG.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertIn("reasoning_effort: max", candidate_lines)
+        self.assertIn("model: deepseek-v4.1-flash", candidate_lines)
+        self.assertIn("overage_disabled: true", candidate_lines)
+        self.assertIn("wait_for_usage_reset: false", candidate_lines)
+        self.assertIn("raw_prompts: false", candidate_lines)
+        self.assertIn("raw_responses: false", candidate_lines)
+        # Live production config remains byte-for-byte identical to the Q6 baseline until #214 (Q10).
+        live_bytes = (q5.ROOT / "scripts/sych-ci.yaml").read_bytes()
+        self.assertEqual(hashlib.sha256(live_bytes).hexdigest(), budget.BASE_SHA)
+        self.assertNotIn(b"reasoning_effort:", live_bytes)
 
     def test_loopback_receiver_http_roundtrip_and_fault_injection(self):
         with q5.LoopbackReceiver() as recv:
@@ -354,10 +419,11 @@ class WireAndNegativeControlTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 body = resp.read().decode("utf-8")
             self.assertIn("owl-probe", body)
-            self.assertEqual(len(recv.records), 1)
-            ok, reason = q5.evaluate_wire_request(recv.records[0])
+            records = recv.records_since(0)
+            self.assertEqual(len(records), 1)
+            ok, reason = q5.evaluate_wire_request(records[0])
             self.assertTrue(ok, reason)
-            self.assertNotIn("dummy-test-token", json.dumps(recv.records[0]))
+            self.assertNotIn("dummy-test-token", json.dumps(records[0]))
 
         with q5.LoopbackReceiver(q5.FaultSpec(http_status=403)) as recv_403:
             req_403 = urllib.request.Request(
