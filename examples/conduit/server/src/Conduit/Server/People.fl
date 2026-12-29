@@ -38,18 +38,6 @@ let classify_conflict (DbError err) =
   else
     None
 
-record_account_write_failure : DbFailureKind ->{Diagnostics} a
-let record_account_write_failure failure =
-  let outcome =
-    match failure with
-    | DbCommandError err -> Diagnostics.account_write_outcome err
-    | DbEncodeFailed -> AccountWriteOutcomeUncertain
-    | DbDecodeFailed -> AccountWriteOutcomeUncertain
-    | DbUnexpectedRowCount -> AccountWriteOutcomeUncertain
-  Diagnostics.record_and_die
-    (AccountWriteFailure outcome)
-    "unexpected database error during account write"
-
 capture_conflict :
   (Unit ->{Async, Database; DbFailure} a) ->{Async, Database, Diagnostics} Result AccountConflict a
 let capture_conflict action =
@@ -57,10 +45,10 @@ let capture_conflict action =
   | DbFailure (DbCommandError e) ->
     match classify_conflict e with
     | Some conflict -> Err conflict
-    | None -> record_account_write_failure (DbCommandError e)
-  | DbFailure other -> record_account_write_failure other
+    | None -> Diagnostics.record_account_write_failure (DbCommandError e)
+  | DbFailure other -> Diagnostics.record_account_write_failure other
 
-by_id : BigInt ->{Async, Database} Option Account
+by_id : BigInt ->{Async, Database; DbFailure} Option Account
 let by_id id =
   let q = sql {
     from u in Users
@@ -76,13 +64,10 @@ let email_query email = sql {
   select u
 }
 
-by_email : String ->{Async, Database} Option Account
+by_email : String ->{Async, Database; DbFailure} Option Account
 let by_email email = Db.first (email_query email)
 
-by_email_checked : String ->{Async, Database; DbFailure} Option Account
-let by_email_checked email = Db.first_checked (email_query email)
-
-by_username : String ->{Async, Database} Option Account
+by_username : String ->{Async, Database; DbFailure} Option Account
 let by_username username =
   let q = sql {
     from u in Users
@@ -108,11 +93,11 @@ let id_by_email_query email = sql {
 }
 
 /// Looks up only the owning user ID for a username.
-id_by_username : String ->{Async, Database} Option BigInt
+id_by_username : String ->{Async, Database; DbFailure} Option BigInt
 let id_by_username username = Option.map .id (Db.first (id_by_username_query username))
 
 /// Looks up only the owning user ID for an email address.
-id_by_email : String ->{Async, Database} Option BigInt
+id_by_email : String ->{Async, Database; DbFailure} Option BigInt
 let id_by_email email = Option.map .id (Db.first (id_by_email_query email))
 
 /// Narrow ID-only lookup pair used by preliminary availability checks.
@@ -121,8 +106,17 @@ type alias AvailabilityLookup r = {
   email_id : String ->{r} Option BigInt
 }
 
-availability_lookup : AvailabilityLookup {Async, Database}
-let availability_lookup = { username_id = id_by_username; email_id = id_by_email }
+guard_availability_read : (Unit ->{Async, Database; DbFailure} a) ->{Async, Database, Diagnostics} a
+let guard_availability_read =
+  Diagnostics.guard_db_read
+    (AccountWriteFailure AccountAvailabilityCheckFailed)
+    "account availability check failed"
+
+availability_lookup : AvailabilityLookup {Async, Database, Diagnostics}
+let availability_lookup = {
+  username_id = fun username -> guard_availability_read (fun () -> id_by_username username)
+  email_id = fun email -> guard_availability_read (fun () -> id_by_email email)
+}
 
 other_id : Option BigInt -> Option BigInt -> Bool
 let other_id = fun
@@ -152,7 +146,11 @@ let taken_using lookup except username email =
   conflicts_for_owners except username_owner email_owner
 
 /// Preliminary typed availability check over narrow ID-only lookups (#164, #167).
-taken : Option BigInt -> Option String -> Option String ->{Async, Database} List AccountConflict
+taken :
+  Option BigInt ->
+  Option String ->
+  Option String ->{Async, Database, Diagnostics}
+  List AccountConflict
 let taken except username email = taken_using availability_lookup except username email
 
 /// Typed `INSERT ... RETURNING` query returning the full stored `Account` row (#163).
@@ -178,7 +176,7 @@ let insert_query registration password_hash =
 
 insert : Registration -> String ->{Async, Database, Diagnostics} Result AccountConflict Account
 let insert registration password_hash =
-  capture_conflict (fun () -> Db.insert_row_checked (insert_query registration password_hash))
+  capture_conflict (fun () -> Db.insert_row (insert_query registration password_hash))
 
 /// Persists a validated profile update derived strictly from `current` and an opaque
 /// `Validate.Change`, invoking `hash_password` only when a new password was supplied (#179).
@@ -211,7 +209,7 @@ let save hash_password current parsed_change =
     }
     where Users.id == $current.id
   }
-  Result.map (fun () -> updated) (capture_conflict (fun () -> Db.run_checked q))
+  Result.map (fun () -> updated) (capture_conflict (fun () -> Db.run q))
 
 /// Narrow public profile row for unauthenticated reads (omits `email` and `password_hash`, `#241`).
 type alias GuestProfileRow = {
@@ -261,14 +259,14 @@ let profile_for_viewer_query viewer_id username =
   }
 
 /// Reads a public profile for a guest without querying `follows` (`#241`).
-profile_for_guest : Username ->{Async, Database} Option GuestProfileRow
+profile_for_guest : Username ->{Async, Database; DbFailure} Option GuestProfileRow
 let profile_for_guest username = Db.first (profile_for_guest_query username)
 
 /// Reads a public profile and viewer follow state in a single query (`#241`).
-profile_for_viewer : BigInt -> Username ->{Async, Database} Option ViewerProfileRow
+profile_for_viewer : BigInt -> Username ->{Async, Database; DbFailure} Option ViewerProfileRow
 let profile_for_viewer viewer_id username = Db.first (profile_for_viewer_query viewer_id username)
 
-follow : BigInt -> BigInt ->{Async, Database} Unit
+follow : BigInt -> BigInt ->{Async, Database; DbFailure} Unit
 let follow reader author =
   let q = sql {
     insert_into Follows
@@ -276,7 +274,7 @@ let follow reader author =
   }
   Db.run_once q
 
-unfollow : BigInt -> BigInt ->{Async, Database} Unit
+unfollow : BigInt -> BigInt ->{Async, Database; DbFailure} Unit
 let unfollow reader author =
   let q = sql {
     delete_from Follows

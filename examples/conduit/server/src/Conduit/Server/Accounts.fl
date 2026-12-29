@@ -12,11 +12,15 @@ import Conduit.Problem as Problem exposing (
   Unprocessable(..),
 )
 import Conduit.Route exposing (Username)
-import Conduit.Server.Db exposing (DbFailure(..))
 import Conduit.Server.Diagnostics as Diagnostics exposing (
+  AccountWriteOutcome(..),
   Diagnostics,
   FailureEvent(..),
+  FollowFailureOutcome(..),
+  FollowOp(..),
   LoginFailureStage(..),
+  ReadFailureCause(..),
+  ReadOp(..),
 )
 import Conduit.Server.People as People exposing (Account, AccountConflict(..))
 import Conduit.Server.Present as Present
@@ -58,30 +62,46 @@ hash : Validate.NewPassword ->{Async, Crypto.Crypto} String
 let hash password =
   Validate.with_new_password password (fun raw -> Effect.or_die (Crypto.hash_password raw))
 
-signed : Account ->{Async, Keys, Crypto.Crypto, Host.Clock} UserBody
-let signed account = { user = Present.user account (Auth.issue account) }
+hash_for_account_write : Validate.NewPassword ->{Async, Crypto.Crypto, Diagnostics} String
+let hash_for_account_write password =
+  Validate.with_new_password password (fun raw ->
+    try Crypto.hash_password raw with
+    | Crypto.CryptoError _ ->
+      Diagnostics.record_and_die
+        (AccountWriteFailure AccountPasswordHashFailed)
+        "account password hashing failed"
+  )
+
+issue_account_session :
+  FailureEvent -> String -> Account ->{Async, Keys, Crypto.Crypto, Host.Clock, Diagnostics} UserBody
+let issue_account_session event message account =
+  match Auth.try_issue account with
+  | Ok token -> { user = Present.user account token }
+  | Err _ -> Diagnostics.record_and_die event message
 
 register_with :
   People.AvailabilityLookup {Async, Database | r} ->
-  PublicRequest Unit Unit NewUserBody ->{...Signing, Diagnostics | r; Conflict, Unprocessable}
+  PublicRequest Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable}
   UserBody
 let register_with lookup request =
   let parsed = valid (Validate.registration request.payload.user)
   let given = Validate.registration_fields parsed
   unique (People.taken_using lookup None (Some given.username) (Some given.email))
-  let account = written (People.insert parsed (hash given.password))
-  signed account
+  let account = written (People.insert parsed (hash_for_account_write given.password))
+  issue_account_session
+    (AccountWriteFailure AccountSessionIssueFailed)
+    "registration session issuance failed"
+    account
 
-register :
-  PublicRequest Unit Unit NewUserBody ->{...Signing, Diagnostics | r; Conflict, Unprocessable}
-  UserBody
+register : PublicRequest Unit Unit NewUserBody ->{...Signing | r; Conflict, Unprocessable} UserBody
 let register request = register_with People.availability_lookup request
 
 read_login_account : String ->{Async, Database, Diagnostics} Option Account
 let read_login_account email =
-  try People.by_email_checked email with
-  | DbFailure _ ->
-    Diagnostics.record_and_die (LoginFailure LoginAccountReadFailed) "login account read failed"
+  Diagnostics.guard_db_read
+    (LoginFailure LoginAccountReadFailed)
+    "login account read failed"
+    (fun () -> People.by_email email)
 
 verify_login_password :
   Validate.LoginPassword ->
@@ -96,23 +116,16 @@ let verify_login_password password candidate =
         "login password verification failed"
   )
 
-issue_login_session : Account ->{Async, Keys, Crypto.Crypto, Host.Clock, Diagnostics} UserBody
-let issue_login_session account =
-  match Auth.try_issue account with
-  | Ok token -> { user = Present.user account token }
-  | Err _ ->
-    Diagnostics.record_and_die
-      (LoginFailure LoginSessionIssueFailed)
-      "login session issuance failed"
-
-login :
-  PublicRequest Unit Unit LoginBody ->{...Signing, Diagnostics | r; Unauthorized, Unprocessable}
-  UserBody
+login : PublicRequest Unit Unit LoginBody ->{...Signing | r; Unauthorized, Unprocessable} UserBody
 let login request =
   let given = Validate.credentials_fields (valid (Validate.credentials request.payload.user))
   let candidate = Option.map (_1, _1.password_hash) (read_login_account given.email)
   match verify_login_password given.password candidate with
-  | Ok account -> issue_login_session account
+  | Ok account ->
+    issue_account_session
+      (LoginFailure LoginSessionIssueFailed)
+      "login session issuance failed"
+      account
   | Err InvalidCredentials -> Fail.fail (Unauthorized (Problem.problem "credentials" "invalid"))
 
 current_user : Request Unit Unit Unit ->{Session | r; Unauthorized} UserBody
@@ -145,7 +158,7 @@ let apply_user_update_with lookup current token input =
   | PersistUserChange change ->
     let fields = Validate.change_fields change
     unique (People.taken_using lookup (Some current.id) fields.username fields.email)
-    let account = written (People.save hash current change)
+    let account = written (People.save hash_for_account_write current change)
     { user = Present.user account (Redacted.reveal token) }
 
 update_user :
@@ -159,34 +172,46 @@ let update_user request =
     (Auth.signed_token me)
     request.payload.user
 
-named : String ->{Async, Database; NotFound} Account
-let named username =
-  match People.by_username username with
+named_for_follow : FollowOp -> String ->{Async, Database, Diagnostics; NotFound} Account
+let named_for_follow op username =
+  let found =
+    Diagnostics.guard_db_read
+      (FollowFailure { op; outcome = FollowBeforeMutationFailed })
+      "follow target lookup failed"
+      (fun () -> People.by_username username)
+  match found with
   | Some account -> account
   | None -> Fail.fail (NotFound (Problem.problem "profile" "not found"))
 
-get_profile : Request ProfilePath Unit Unit ->{...Authorized | r; NotFound} ProfileBody
+get_profile : Request ProfilePath Unit Unit ->{...Authorized, Diagnostics | r; NotFound} ProfileBody
 let get_profile request =
   let username = request.path.username
   let found =
-    match Auth.reader () with
-    | None -> Option.map (Present.profile _ false) (People.profile_for_guest username)
-    | Some viewer_id ->
-      Option.map
-        (fun row -> Present.profile row (Option.is_some row.follower_id))
-        (People.profile_for_viewer viewer_id username)
+    Diagnostics.guard_db_read
+      (ReadFailure { op = ProfileGet; cause = PrimaryReadFailed })
+      "profile read failed"
+      (fun () ->
+        match Auth.reader () with
+        | None -> Option.map (Present.profile _ false) (People.profile_for_guest username)
+        | Some viewer_id ->
+          Option.map
+            (fun row -> Present.profile row (Option.is_some row.follower_id))
+            (People.profile_for_viewer viewer_id username)
+      )
   match found with
   | Some profile -> { profile }
   | None -> Fail.fail (NotFound (Problem.problem "profile" "not found"))
 
-follow : Request ProfilePath Unit Unit ->{...Authorized | r; NotFound} ProfileBody
+follow : Request ProfilePath Unit Unit ->{...Authorized, Diagnostics | r; NotFound} ProfileBody
 let follow request =
-  let account = named (Username.value request.path.username)
-  People.follow (Auth.signed_account (Auth.signed_in ())).id account.id
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let account = named_for_follow ProfileFollow (Username.value request.path.username)
+  Diagnostics.guard_follow_write ProfileFollow (fun () -> People.follow actor.id account.id)
   { profile = Present.profile account true }
 
-unfollow : Request ProfilePath Unit Unit ->{...Authorized | r; NotFound} ProfileBody
+unfollow : Request ProfilePath Unit Unit ->{...Authorized, Diagnostics | r; NotFound} ProfileBody
 let unfollow request =
-  let account = named (Username.value request.path.username)
-  People.unfollow (Auth.signed_account (Auth.signed_in ())).id account.id
+  let actor = Auth.signed_account (Auth.signed_in ())
+  let account = named_for_follow ProfileUnfollow (Username.value request.path.username)
+  Diagnostics.guard_follow_write ProfileUnfollow (fun () -> People.unfollow actor.id account.id)
   { profile = Present.profile account false }

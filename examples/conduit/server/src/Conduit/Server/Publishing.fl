@@ -28,12 +28,14 @@ import Conduit.Route as Route
 import Conduit.Server.Accounts as Accounts
 import Conduit.Server.Articles as Articles
 import Conduit.Server.Comments as Comments
-import Conduit.Server.Db as Db exposing (DbFailure(..), TxAdapter)
+import Conduit.Server.Db as Db exposing (DbFailure, TxAdapter)
 import Conduit.Server.Diagnostics as Diagnostics exposing (
   Diagnostics,
   FailureEvent(..),
   PublishingFailureOutcome(..),
   PublishingOp(..),
+  ReadFailureCause(..),
+  ReadOp(..),
 )
 import Conduit.Server.People exposing (Account)
 import Conduit.Server.Present as Present
@@ -43,7 +45,6 @@ import Conduit.Server.Validate as Validate
 import Crypto
 import Database exposing (Database)
 import DateTime
-import Effect
 import Host
 import Void.Policy as Policy exposing (
   Access(..),
@@ -106,75 +107,83 @@ let require_access target access =
 now : Unit ->{Host.Clock} String
 let now () = DateTime.format_iso (DateTime.now ())
 
-fail_count_overflow : String -> Articles.CountOverflow -> a
-let fail_count_overflow label err = Effect.die (Articles.count_overflow_message label err)
-
 guard_publishing_read :
   PublishingOp ->
   PublishingFailureOutcome ->
   (Unit ->{Async, Database | r; DbFailure} a) ->{Async, Database, Diagnostics | r}
   a
-let guard_publishing_read op outcome read =
-  try read () with
-  | DbFailure _ ->
-    Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing read failed"
+let guard_publishing_read op outcome =
+  Diagnostics.guard_db_read (PublishingFailure { op; outcome }) "publishing read failed"
 
-guard_publishing_write :
-  PublishingOp -> (Unit ->{Async, Database | r; DbFailure} a) ->{Async, Database, Diagnostics | r} a
-let guard_publishing_write op write =
-  try write () with
-  | DbFailure failure ->
-    let outcome = Diagnostics.publishing_db_failure_outcome failure
-    Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing write failed"
-
-present_article : Articles.Row -> List String -> Article
-let present_article row tags =
+present_article_or : FailureEvent -> Articles.Row -> List String ->{Diagnostics} Article
+let present_article_or event row tags =
   match Present.checked_article row tags with
   | Ok item -> item
-  | Err err -> fail_count_overflow "favoritesCount" err
+  | Err err ->
+    Diagnostics.record_and_die event (Articles.count_overflow_message "favoritesCount" err)
 
-shown : Articles.Row ->{Async, Database} Article
-let shown row = present_article row (Articles.tags_of row.id)
+present_preview_or :
+  FailureEvent -> Articles.PreviewRow -> List String ->{Diagnostics} ArticlePreview
+let present_preview_or event row tags =
+  match Present.checked_article_preview row tags with
+  | Ok preview -> preview
+  | Err err ->
+    Diagnostics.record_and_die event (Articles.count_overflow_message "favoritesCount" err)
+
+shown_for_read : ReadOp -> Articles.Row ->{Async, Database, Diagnostics} Article
+let shown_for_read op row =
+  let tags =
+    Diagnostics.guard_db_read
+      (ReadFailure { op; cause = HydrationReadFailed })
+      "article tags read failed"
+      (fun () -> Articles.tags_of row.id)
+  present_article_or (ReadFailure { op; cause = CountOverflowFailed }) row tags
+
+shown_preview_for_read :
+  ReadOp -> Articles.PreviewRow ->{Async, Database, Diagnostics} ArticlePreview
+let shown_preview_for_read op row =
+  let tags =
+    Diagnostics.guard_db_read
+      (ReadFailure { op; cause = HydrationReadFailed })
+      "article preview tags read failed"
+      (fun () -> Articles.tags_of row.id)
+  present_preview_or (ReadFailure { op; cause = CountOverflowFailed }) row tags
 
 shown_for_publishing :
   PublishingOp -> PublishingFailureOutcome -> Articles.Row ->{Async, Database, Diagnostics} Article
 let shown_for_publishing op outcome row =
-  let tags = guard_publishing_read op outcome (fun () -> Articles.tags_of_checked row.id)
-  present_article row tags
+  let tags = guard_publishing_read op outcome (fun () -> Articles.tags_of row.id)
+  present_article_or (PublishingFailure { op; outcome }) row tags
 
-shown_preview : Articles.PreviewRow ->{Async, Database} ArticlePreview
-let shown_preview row =
-  match Present.checked_article_preview row (Articles.tags_of row.id) with
-  | Ok preview -> preview
-  | Err err -> fail_count_overflow "favoritesCount" err
-
-found : String ->{...InSession; NotFound} Articles.Row
-let found slug =
-  match Articles.find (Auth.reader ()) slug with
+found : FailureEvent -> String ->{...InSession, Diagnostics; NotFound} Articles.Row
+let found event slug =
+  match
+    Diagnostics.guard_db_read event "article lookup failed" (fun () ->
+      Articles.find (Auth.reader ()) slug
+    )
+  with
   | Some row -> row
   | None -> not_found ArticleResource
 
-found_key : String ->{...InSession; NotFound} Articles.ArticleKey
-let found_key slug =
-  match Articles.find_key slug with
+found_key : FailureEvent -> String ->{...InSession, Diagnostics; NotFound} Articles.ArticleKey
+let found_key event slug =
+  match
+    Diagnostics.guard_db_read event "article key lookup failed" (fun () -> Articles.find_key slug)
+  with
   | Some key -> key
   | None -> not_found ArticleResource
 
 found_key_for_publishing :
   PublishingOp -> String ->{...InSession, Diagnostics; NotFound} Articles.ArticleKey
 let found_key_for_publishing op slug =
-  match
-    guard_publishing_read op BeforeMutationFailed (fun () -> Articles.find_key_checked slug)
-  with
-  | Some key -> key
-  | None -> not_found ArticleResource
+  found_key (PublishingFailure { op; outcome = BeforeMutationFailed }) slug
 
 authorize_article : String ->{...Reading, Diagnostics | r; Forbidden} Permit Articles.Row
 let authorize_article slug =
   let actor = Auth.signed_account (Auth.signed_in ())
   let maybe_row =
     guard_publishing_read ArticleEdit BeforeMutationFailed (fun () ->
-      Articles.find_checked (Auth.reader ()) slug
+      Articles.find (Auth.reader ()) slug
     )
   let access = Policy.authorize article_owner_policy actor maybe_row
   require_access ArticleResource access
@@ -185,7 +194,7 @@ let authorize_article_delete slug =
   let actor = Auth.signed_account (Auth.signed_in ())
   let maybe_target =
     guard_publishing_read ArticleDelete BeforeMutationFailed (fun () ->
-      Articles.find_delete_target_checked slug
+      Articles.find_delete_target slug
     )
   let access = Policy.authorize article_delete_policy actor maybe_target
   require_access ArticleResource access
@@ -203,7 +212,8 @@ let parse_comment_id raw =
   | None -> None
   | Some id -> if id >= pg_bigint_min && id <= pg_bigint_max then Some id else None
 
-find_scoped_comment : String -> String ->{Async, Database} ScopedLookup Comments.DeleteTarget
+find_scoped_comment :
+  String -> String ->{Async, Database; DbFailure} ScopedLookup Comments.DeleteTarget
 let find_scoped_comment slug raw_id =
   match parse_comment_id raw_id with
   | Some id -> Comments.find_scoped_delete_target slug id
@@ -212,63 +222,100 @@ let find_scoped_comment slug raw_id =
     | None -> ParentMissing
     | Some _ -> ResourceMissing
 
-find_scoped_comment_checked :
-  String -> String ->{Async, Database; DbFailure} ScopedLookup Comments.DeleteTarget
-let find_scoped_comment_checked slug raw_id =
-  match parse_comment_id raw_id with
-  | Some id -> Comments.find_scoped_delete_target_checked slug id
-  | None ->
-    match Articles.find_key_checked slug with
-    | None -> ParentMissing
-    | Some _ -> ResourceMissing
-
-listed : Articles.Filter -> Option Float -> Option Float ->InSession ArticlesBody
-let listed filter limit offset =
+listed :
+  ReadOp ->
+  Articles.Filter ->
+  Option Float ->
+  Option Float ->{...InSession, Diagnostics}
+  ArticlesBody
+let listed op filter limit offset =
   let bounds = Slug.page limit offset
-  match Articles.checked_page (Auth.reader ()) filter bounds with
-  | Ok (rows, total) -> { articles = List.map shown_preview rows; articlesCount = total }
-  | Err err -> fail_count_overflow "articlesCount" err
+  let page_result =
+    Diagnostics.guard_db_read
+      (ReadFailure { op; cause = PrimaryReadFailed })
+      "articles page read failed"
+      (fun () -> Articles.checked_page (Auth.reader ()) filter bounds)
+  match page_result with
+  | Ok (rows, total) -> {
+    articles = List.map (shown_preview_for_read op) rows
+    articlesCount = total
+  }
+  | Err err ->
+    Diagnostics.record_and_die
+      (ReadFailure { op; cause = CountOverflowFailed })
+      (Articles.count_overflow_message "articlesCount" err)
 
-list_articles : Request Unit ListQuery Unit ->{...Authorized | r} ArticlesBody
+list_articles : Request Unit ListQuery Unit ->{...Authorized, Diagnostics | r} ArticlesBody
 let list_articles request =
   let q = request.query
   listed
+    ArticleList
     { ...Articles.everything; tag = q.tag; author = q.author; favorited = q.favorited }
     q.limit
     q.offset
 
-feed : Request Unit Page Unit ->{...Authorized | r} ArticlesBody
+feed : Request Unit Page Unit ->{...Authorized, Diagnostics | r} ArticlesBody
 let feed request =
   let me = (Auth.signed_account (Auth.signed_in ())).id
-  listed { ...Articles.everything; feed = Some me } request.query.limit request.query.offset
+  listed
+    ArticleFeed
+    { ...Articles.everything; feed = Some me }
+    request.query.limit
+    request.query.offset
 
-get_article : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
-let get_article request = { article = shown (found (Route.Slug.value request.path.slug)) }
+get_article : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r} ArticleBody
+let get_article request =
+  let row =
+    found
+      (ReadFailure { op = ArticleGet; cause = PrimaryReadFailed })
+      (Route.Slug.value request.path.slug)
+  { article = shown_for_read ArticleGet row }
 
-create_article :
-  Request Unit Unit NewArticleBody ->{Host.Clock, ...Authorized, Crypto.Crypto | r; Unprocessable}
+generate_article_slug : String ->{Async, Crypto.Crypto, Diagnostics} String
+let generate_article_slug title =
+  let uuid =
+    try Crypto.random_uuid_v4 () with
+    | Crypto.CryptoError _ ->
+      Diagnostics.record_and_die
+        (PublishingFailure { op = ArticleCreate; outcome = BeforeMutationFailed })
+        "article slug generation failed"
+  Slug.slug title (String.slice 0 8 uuid)
+
+create_article_with :
+  TxAdapter r ->
+  Request Unit Unit NewArticleBody ->{Host.Clock, ...Authorized, Crypto.Crypto, Diagnostics | r; Unprocessable}
   ArticleBody
-let create_article request =
+let create_article_with tx request =
   let author_id = (Auth.signed_account (Auth.signed_in ())).id
   let parsed_draft = Accounts.valid (Validate.draft request.payload.article)
   let draft = Validate.draft_fields parsed_draft
-  let suffix = String.slice 0 8 (Effect.or_die (Crypto.random_uuid_v4 ()))
-  let slug = Slug.slug draft.title suffix
-  let _id = Articles.create author_id slug parsed_draft (now ())
-  match Articles.find (Auth.reader ()) slug with
-  | Some row -> { article = shown row }
-  | None -> Effect.die "a new article is not there"
-
-reload_updated_article : String ->{...InSession, Diagnostics; NotFound} ArticleBody
-let reload_updated_article slug =
-  let reloaded =
-    guard_publishing_read ArticleEdit PostCommitReadFailed (fun () ->
-      Articles.find_checked (Auth.reader ()) slug
+  let slug = generate_article_slug draft.title
+  Diagnostics.guard_publishing_write ArticleCreate (fun () ->
+    Articles.create_with tx { author = author_id; slug; draft = parsed_draft; now = now () }
+  )
+  let created =
+    guard_publishing_read ArticleCreate PostCommitReadFailed (fun () ->
+      Articles.find (Auth.reader ()) slug
     )
+  match created with
+  | Some row -> { article = shown_for_publishing ArticleCreate PostCommitReadFailed row }
+  | None ->
+    Diagnostics.record_and_die
+      (PublishingFailure { op = ArticleCreate; outcome = PostCommitReadFailed })
+      "a new article is not there"
+
+create_article :
+  Request Unit Unit NewArticleBody ->{Host.Clock, ...Authorized, Crypto.Crypto, Diagnostics | r; Unprocessable}
+  ArticleBody
+let create_article request = create_article_with Db.pg_tx request
+
+reload_published_article :
+  PublishingOp -> String ->{...InSession, Diagnostics; NotFound} ArticleBody
+let reload_published_article op slug =
+  let reloaded =
+    guard_publishing_read op PostCommitReadFailed (fun () -> Articles.find (Auth.reader ()) slug)
   match reloaded with
-  | Some updated_row -> {
-    article = shown_for_publishing ArticleEdit PostCommitReadFailed updated_row
-  }
+  | Some updated_row -> { article = shown_for_publishing op PostCommitReadFailed updated_row }
   | None -> not_found ArticleResource
 
 update_article_with :
@@ -281,7 +328,7 @@ let update_article_with tx request =
   let parsed_edit = Accounts.valid (Validate.edit request.payload.article)
   match Articles.apply_edit_with tx permit parsed_edit (now ()) with
   | Articles.Unchanged -> { article = shown_for_publishing ArticleEdit BeforeMutationFailed row }
-  | Articles.Updated -> reload_updated_article row.slug
+  | Articles.Updated -> reload_published_article ArticleEdit row.slug
 
 update_article :
   Request ArticlePath Unit UpdateArticleBody ->{Host.Clock, ...Reading, Diagnostics | r; Forbidden, Unprocessable}
@@ -292,29 +339,38 @@ delete_article : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r; F
 let delete_article request =
   Articles.delete (authorize_article_delete (Route.Slug.value request.path.slug))
 
-favorite : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
+favorite : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r} ArticleBody
 let favorite request =
   let actor = Auth.signed_account (Auth.signed_in ())
   let slug = Route.Slug.value request.path.slug
-  let key = found_key slug
-  Articles.favorite actor.id (Articles.article_key_id key)
-  { article = shown (found slug) }
+  let key = found_key_for_publishing ArticleFavorite slug
+  Diagnostics.guard_publishing_write ArticleFavorite (fun () ->
+    Articles.favorite actor.id (Articles.article_key_id key)
+  )
+  reload_published_article ArticleFavorite slug
 
-unfavorite : Request ArticlePath Unit Unit ->{...Reading | r} ArticleBody
+unfavorite : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r} ArticleBody
 let unfavorite request =
   let actor = Auth.signed_account (Auth.signed_in ())
   let slug = Route.Slug.value request.path.slug
-  let key = found_key slug
-  Articles.unfavorite actor.id (Articles.article_key_id key)
-  { article = shown (found slug) }
+  let key = found_key_for_publishing ArticleUnfavorite slug
+  Diagnostics.guard_publishing_write ArticleUnfavorite (fun () ->
+    Articles.unfavorite actor.id (Articles.article_key_id key)
+  )
+  reload_published_article ArticleUnfavorite slug
 
-list_comments : Request ArticlePath Unit Unit ->{...Reading | r} CommentsBody
+list_comments : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r} CommentsBody
 let list_comments request =
-  let key = found_key (Route.Slug.value request.path.slug)
-  {
-    comments =
-      List.map Present.comment (Comments.of_article (Auth.reader ()) (Articles.article_key_id key))
-  }
+  let key =
+    found_key
+      (ReadFailure { op = CommentList; cause = PrimaryReadFailed })
+      (Route.Slug.value request.path.slug)
+  let rows =
+    Diagnostics.guard_db_read
+      (ReadFailure { op = CommentList; cause = HydrationReadFailed })
+      "article comments read failed"
+      (fun () -> Comments.of_article (Auth.reader ()) (Articles.article_key_id key))
+  { comments = List.map Present.comment rows }
 
 add_comment :
   Request ArticlePath Unit NewCommentBody ->{Host.Clock, ...Reading, Diagnostics | r; Unprocessable}
@@ -325,12 +381,12 @@ let add_comment request =
   let article_id = Articles.article_key_id key
   let body = Accounts.valid (Validate.comment request.payload.comment.body)
   let id =
-    guard_publishing_write CommentCreate (fun () ->
+    Diagnostics.guard_publishing_write CommentCreate (fun () ->
       Comments.insert_checked article_id actor.id body (now ())
     )
   let created =
     guard_publishing_read CommentCreate PostCommitReadFailed (fun () ->
-      Comments.find_checked (Auth.reader ()) article_id id
+      Comments.find (Auth.reader ()) article_id id
     )
   match created with
   | Some comment -> { comment = Present.comment comment }
@@ -344,12 +400,18 @@ let delete_comment request =
   let actor = Auth.signed_account (Auth.signed_in ())
   let lookup =
     guard_publishing_read CommentDelete BeforeMutationFailed (fun () ->
-      find_scoped_comment_checked
+      find_scoped_comment
         (Route.Slug.value request.path.slug)
         (Route.CommentId.value request.path.comment_id)
     )
   let access = Policy.authorize_scoped comment_owner_policy actor lookup
   Comments.delete (require_access CommentResource access)
 
-tags : PublicRequest Unit Unit Unit ->{Async, Database | r} TagsBody
-let tags _ = { tags = Articles.all_tags () }
+tags : PublicRequest Unit Unit Unit ->{Async, Database, Diagnostics | r} TagsBody
+let tags _ =
+  let names =
+    Diagnostics.guard_db_read
+      (ReadFailure { op = TagsList; cause = PrimaryReadFailed })
+      "tags read failed"
+      Articles.all_tags
+  { tags = names }

@@ -23,6 +23,11 @@ module Conduit.Server.Session exposing (
 import BigInt
 import Conduit.Input exposing (Credentials)
 import Conduit.Problem as Problem exposing (Unauthorized(..))
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  Diagnostics,
+  FailureEvent(..),
+  SessionFailureStage(..),
+)
 import Conduit.Server.People as People exposing (Account)
 import Crypto
 import Database exposing (Database)
@@ -67,7 +72,7 @@ type alias InSession = {Async, Session, Database}
 
 type alias Authorized = {...InSession; Unauthorized}
 
-type alias Signing = {Async, Database, Keys, Crypto.Crypto, Host.Clock}
+type alias Signing = {Async, Database, Keys, Crypto.Crypto, Host.Clock, Diagnostics}
 
 service Keys =
   signing_key : Unit -> SigningKey
@@ -106,8 +111,9 @@ let issue account =
 refuse : String ->{; Unauthorized} a
 let refuse reason = Fail.fail (Unauthorized (Problem.problem "token" reason))
 
-/// Collapses every `SessionError` into a single opaque 401 response (`SESS08`, no oracle).
-refuse_session_error : SessionError ->{; Unauthorized} a
+/// Collapses every `SessionError` into a single opaque 401 response (`SESS08`, no oracle),
+/// recording a bounded operator diagnostic event on `CryptoUnavailable` (`#118`, `#276`).
+refuse_session_error : SessionError ->{Diagnostics; Unauthorized} a
 let refuse_session_error err =
   match err with
   | Malformed -> refuse "is invalid"
@@ -115,7 +121,9 @@ let refuse_session_error err =
   | Expired -> refuse "is invalid"
   | Revoked -> refuse "is invalid"
   | Superseded -> refuse "is invalid"
-  | CryptoUnavailable -> refuse "is invalid"
+  | CryptoUnavailable ->
+    Diagnostics.record (SessionFailure SessionCryptoUnavailable)
+    refuse "is invalid"
 
 verify_token_id :
   Redacted String ->{Async, Keys, Crypto.Crypto, Host.Clock} Result SessionError BigInt
@@ -126,7 +134,12 @@ let verify_credential token =
   match verify_token_id token with
   | Err err -> Err err
   | Ok id ->
-    match People.by_id id with
+    let found =
+      Diagnostics.guard_db_read
+        (SessionFailure SessionAccountReadFailed)
+        "session account lookup failed"
+        (fun () -> People.by_id id)
+    match found with
     | Some account -> Ok (Signed { account; token })
     | None -> Err Revoked
 
