@@ -5,7 +5,16 @@
 module Conduit.InputTest
 
 import Codec
-import Conduit.ApiModel exposing (Article, ArticleBody, TagsBody)
+import Conduit.ApiModel as ApiModel exposing (
+  Article,
+  ArticleBody,
+  ArticlePreview,
+  ArticlesBody,
+  ProfileBody,
+  TagsBody,
+  User,
+  UserBody,
+)
 import Conduit.Input as Input exposing (
   ArticlePath,
   CommentPath,
@@ -15,13 +24,34 @@ import Conduit.Input as Input exposing (
   NewArticle,
   NewUser,
   Page,
+  ProfilePath,
   UpdateArticle,
+  UpdateArticleBody,
   UpdateUser,
+  UpdateUserBody,
 )
-import Conduit.Problem as Problem exposing (Unprocessable(..))
-import Conduit.Route as Route exposing (CommentId, Slug)
+import Conduit.Model exposing (Profile)
+import Conduit.Problem as Problem exposing (
+  Conflict(..),
+  Forbidden(..),
+  NotFound(..),
+  Unauthorized(..),
+  Unprocessable(..),
+)
+import Conduit.Route as ConduitRoute exposing (
+  ApiRoute(..),
+  ArticleAction(..),
+  ArticleRoute(..),
+  CommentId,
+  ProfileAction(..),
+  Slug,
+  UserAction(..),
+  Username,
+)
 import Effect
+import HttpApi.Derive
 import Json
+import Route as UrlRoute
 import Test exposing (expect, to)
 
 decode : PureCodec Json a -> String -> Result String a
@@ -50,15 +80,27 @@ let expect_err_with expected_fragment res =
   | Ok _ ->
     Test.check (Test.is_true "expected decode error containing \{expected_fragment}, got Ok" false)
 
+expect_err : Result String a ->{Async; Test.AssertionFailed} Unit
+let expect_err res =
+  match res with
+  | Err _ -> expect true |> to.be_true
+  | Ok _ -> Test.check (Test.is_true "expected decode error, got Ok" false)
+
+parse_username : String -> Username
+let parse_username raw =
+  match ConduitRoute.Username.parse raw with
+  | Ok username -> username
+  | Err err -> Effect.die "expected valid test Username \{raw}, got \{show err}"
+
 parse_slug : String -> Slug
 let parse_slug raw =
-  match Route.Slug.parse raw with
+  match ConduitRoute.Slug.parse raw with
   | Ok slug -> slug
   | Err err -> Effect.die "expected valid test Slug \{raw}, got \{show err}"
 
 parse_comment_id : String -> CommentId
 let parse_comment_id raw =
-  match Route.CommentId.parse raw with
+  match ConduitRoute.CommentId.parse raw with
   | Ok id -> id
   | Err err -> Effect.die "expected valid test CommentId \{raw}, got \{show err}"
 
@@ -124,6 +166,40 @@ suite "Conduit.Api UpdateUser tri-state JSON fixtures" {
     expect_err_with "path = \"user.bio\"" (decode Input.update_user_body "{\"user\":{\"bio\":[]}}")
     expect_err_with "path = \"user.image\"" (decode Input.update_user_body "{\"user\":{\"image\":{}}}")
   }
+
+  test "encodes UpdateUserBody omitting None, writing explicit null for Some None, and preserving Some Some" {
+    let empty_body : UpdateUserBody = { user = {} }
+    expect (encode Input.update_user_body empty_body) |> to.equal "{\"user\":{}}"
+    expect (decode Input.update_user_body "{\"user\":{}}") |> to.equal (Ok empty_body)
+
+    let mixed_body : UpdateUserBody = {
+      user = {
+        email = Some (Some "a@b.c")
+        username = None
+        password = Some (Some "  secret  ")
+        bio = Some None
+        image = Some None
+      }
+    }
+    let mixed_json = encode Input.update_user_body mixed_body
+    expect (String.contains "\"username\"" mixed_json) |> to.equal false
+    expect (String.contains "\"email\":\"a@b.c\"" mixed_json) |> to.be_true
+    expect (String.contains "\"password\":\"  secret  \"" mixed_json) |> to.be_true
+    expect (String.contains "\"bio\":null" mixed_json) |> to.be_true
+    expect (String.contains "\"image\":null" mixed_json) |> to.be_true
+    expect (decode Input.update_user_body mixed_json) |> to.equal (Ok mixed_body)
+
+    let clear_credentials : UpdateUserBody = {
+      user = { email = Some None; username = Some None; password = Some None }
+    }
+    let cleared_json = encode Input.update_user_body clear_credentials
+    expect (String.contains "\"bio\"" cleared_json) |> to.equal false
+    expect (String.contains "\"image\"" cleared_json) |> to.equal false
+    expect (String.contains "\"email\":null" cleared_json) |> to.be_true
+    expect (String.contains "\"username\":null" cleared_json) |> to.be_true
+    expect (String.contains "\"password\":null" cleared_json) |> to.be_true
+    expect (decode Input.update_user_body cleared_json) |> to.equal (Ok clear_credentials)
+  }
 }
 
 suite "Conduit.Api article payload JSON fixtures" {
@@ -171,6 +247,38 @@ suite "Conduit.Api article payload JSON fixtures" {
     expect_err_with "path = \"article.title\"" (decode Input.update_article_body "{\"article\":{\"title\":123}}")
     expect_err_with "path = \"article.tagList\"" (decode Input.update_article_body "{\"article\":{\"tagList\":\"not-a-list\"}}")
     expect_err_with "path = \"article.tagList" (decode Input.update_article_body "{\"article\":{\"tagList\":[42]}}")
+  }
+
+  test "encodes UpdateArticleBody distinguishing None omitted, Some None as null, Some Some [] and values" {
+    let empty_body : UpdateArticleBody = { article = {} }
+    expect (encode Input.update_article_body empty_body) |> to.equal "{\"article\":{}}"
+    expect (decode Input.update_article_body "{\"article\":{}}") |> to.equal (Ok empty_body)
+
+    let clear_tags : UpdateArticleBody = { article = { tagList = Some None } }
+    expect (encode Input.update_article_body clear_tags)
+      |> to.equal "{\"article\":{\"tagList\":null}}"
+    expect (decode Input.update_article_body "{\"article\":{\"tagList\":null}}")
+      |> to.equal (Ok clear_tags)
+
+    let empty_tags : UpdateArticleBody = { article = { tagList = Some (Some []) } }
+    expect (encode Input.update_article_body empty_tags)
+      |> to.equal "{\"article\":{\"tagList\":[]}}"
+    expect (decode Input.update_article_body "{\"article\":{\"tagList\":[]}}")
+      |> to.equal (Ok empty_tags)
+
+    let partial_edit : UpdateArticleBody = {
+      article = {
+        title = Some "Updated title"
+        body = Some "Updated body"
+        tagList = Some (Some ["alpha", "beta"])
+      }
+    }
+    let partial_json = encode Input.update_article_body partial_edit
+    expect (String.contains "\"description\"" partial_json) |> to.equal false
+    expect (String.contains "\"title\":\"Updated title\"" partial_json) |> to.be_true
+    expect (String.contains "\"body\":\"Updated body\"" partial_json) |> to.be_true
+    expect (String.contains "\"tagList\":[\"alpha\",\"beta\"]" partial_json) |> to.be_true
+    expect (decode Input.update_article_body partial_json) |> to.equal (Ok partial_edit)
   }
 }
 
@@ -421,5 +529,297 @@ suite "Conduit.Api ArticleBody and path wire JSON fixtures (#271)" {
     expect_err_with "a missing key" (decode Input.comment_path "{\"comment_id\":\"42\"}")
     expect_err_with "path = \"slug\"" (decode Input.comment_path "{\"slug\":null,\"comment_id\":\"42\"}")
     expect_err_with "path = \"comment_id\"" (decode Input.comment_path "{\"slug\":\"hello\",\"comment_id\":42}")
+  }
+
+  test "Input.profile_path encodes and decodes valid Username and rejects empty, missing, and non-string values" {
+    let simple : ProfilePath = { username = parse_username "jake" }
+    expect (encode Input.profile_path simple) |> to.equal "{\"username\":\"jake\"}"
+    expect (decode Input.profile_path "{\"username\":\"jake\"}") |> to.equal (Ok simple)
+
+    let encoded : ProfilePath = { username = parse_username "ada%20lovelace_1" }
+    expect (encode Input.profile_path encoded) |> to.equal "{\"username\":\"ada%20lovelace_1\"}"
+    expect (decode Input.profile_path "{\"username\":\"ada%20lovelace_1\"}")
+      |> to.equal (Ok encoded)
+
+    let unicode : ProfilePath = { username = parse_username "кириллица" }
+    expect (encode Input.profile_path unicode) |> to.equal "{\"username\":\"кириллица\"}"
+    expect (decode Input.profile_path "{\"username\":\"кириллица\"}") |> to.equal (Ok unicode)
+
+    expect_err (decode Input.profile_path "{not-json")
+    expect_err_with "path = \"username\"" (decode Input.profile_path "{\"username\":\"\"}")
+    expect_err_with "a missing key" (decode Input.profile_path "{}")
+    expect_err_with "path = \"username\"" (decode Input.profile_path "{\"username\":null}")
+    expect_err_with "path = \"username\"" (decode Input.profile_path "{\"username\":123}")
+    expect_err_with "path = \"username\"" (decode Input.profile_path "{\"username\":true}")
+  }
+}
+
+populated_preview_expected : ArticlePreview
+let populated_preview_expected = {
+  slug = "how-to-train-your-dragon-abc12345"
+  title = "How to train your dragon"
+  description = "Ever wonder how?"
+  tagList = ["zeta", "alpha", "dragons"]
+  createdAt = "2026-04-18T10:00:00.000Z"
+  updatedAt = "2026-04-18T11:30:00.000Z"
+  favorited = true
+  favoritesCount = 2
+  author = {
+    username = "jake"
+    bio = Some "I work at statefarm"
+    image = Some "https://i.stack.imgur.com/N4VcG.jpg"
+    following = true
+  }
+}
+
+minimal_preview_expected : ArticlePreview
+let minimal_preview_expected = {
+  slug = "empty-tags-null-profile"
+  title = "Minimal"
+  description = "Null author fields"
+  tagList = []
+  createdAt = "2026-04-18T12:00:00.000Z"
+  updatedAt = "2026-04-18T12:00:00.000Z"
+  favorited = false
+  favoritesCount = 0
+  author = { username = "guest-author"; bio = None; image = None; following = false }
+}
+
+populated_user_sample : User
+let populated_user_sample = {
+  email = "jake@jake.jake"
+  token = "jwt.token.here"
+  username = "jake"
+  bio = Some "I work at statefarm"
+  image = Some "https://i.stack.imgur.com/N4VcG.jpg"
+}
+
+minimal_user_sample : User
+let minimal_user_sample = {
+  email = "guest@example.com"
+  token = "guest.token"
+  username = "guest"
+  bio = None
+  image = None
+}
+
+populated_profile_sample : Profile
+let populated_profile_sample = {
+  username = "jake"
+  bio = Some "I work at statefarm"
+  image = Some "https://i.stack.imgur.com/N4VcG.jpg"
+  following = true
+}
+
+minimal_profile_sample : Profile
+let minimal_profile_sample = {
+  username = "guest"
+  bio = None
+  image = None
+  following = false
+}
+
+suite "Conduit.ApiModel preview and response envelope codecs (#309)" {
+  test "ApiModel.preview preserves every field including tagList and both favorited booleans while omitting body" {
+    let p_true = ApiModel.preview populated_article_sample
+    expect p_true |> to.equal populated_preview_expected
+    expect p_true.slug |> to.equal "how-to-train-your-dragon-abc12345"
+    expect p_true.title |> to.equal "How to train your dragon"
+    expect p_true.description |> to.equal "Ever wonder how?"
+    expect p_true.tagList |> to.equal ["zeta", "alpha", "dragons"]
+    expect p_true.createdAt |> to.equal "2026-04-18T10:00:00.000Z"
+    expect p_true.updatedAt |> to.equal "2026-04-18T11:30:00.000Z"
+    expect p_true.favorited |> to.equal true
+    expect p_true.favoritesCount |> to.equal 2
+    expect p_true.author |> to.equal populated_article_sample.author
+
+    let p_false = ApiModel.preview minimal_article_sample
+    expect p_false |> to.equal minimal_preview_expected
+    expect p_false.tagList |> to.equal []
+    expect p_false.favorited |> to.equal false
+    expect p_false.favoritesCount |> to.equal 0
+    expect p_false.author |> to.equal minimal_article_sample.author
+
+    let preview_json = encode (Codec.json ArticlePreview.schema) p_true
+    expect (String.contains "\"body\"" preview_json) |> to.equal false
+  }
+
+  test "UserBody encodes and decodes populated and null-bio/image users and rejects invalid JSON" {
+    let wire = Codec.json UserBody.schema
+    let populated : UserBody = { user = populated_user_sample }
+    let populated_json =
+      "{\"user\":{\"bio\":\"I work at statefarm\",\"email\":\"jake@jake.jake\",\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\",\"token\":\"jwt.token.here\",\"username\":\"jake\"}}"
+    let realworld_order =
+      "{\"user\":{\"email\":\"jake@jake.jake\",\"token\":\"jwt.token.here\",\"username\":\"jake\",\"bio\":\"I work at statefarm\",\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\"}}"
+    expect (encode wire populated) |> to.equal populated_json
+    expect (decode wire populated_json) |> to.equal (Ok populated)
+    expect (decode wire realworld_order) |> to.equal (Ok populated)
+
+    let minimal : UserBody = { user = minimal_user_sample }
+    let minimal_json =
+      "{\"user\":{\"bio\":null,\"email\":\"guest@example.com\",\"image\":null,\"token\":\"guest.token\",\"username\":\"guest\"}}"
+    expect (encode wire minimal) |> to.equal minimal_json
+    expect (decode wire minimal_json) |> to.equal (Ok minimal)
+
+    expect_err (decode wire "{bad")
+    expect_err_with "object" (decode wire "null")
+    expect_err_with "a missing key" (decode wire "{}")
+    expect_err_with "extra" (decode wire "{\"user\":{\"email\":\"a\",\"token\":\"t\",\"username\":\"u\",\"bio\":null,\"image\":null},\"extra\":1}")
+    expect_err_with "a missing key" (decode wire "{\"user\":{\"token\":\"t\",\"username\":\"u\",\"bio\":null,\"image\":null}}")
+    expect_err_with "path = \"user.email\"" (decode wire "{\"user\":{\"email\":123,\"token\":\"t\",\"username\":\"u\",\"bio\":null,\"image\":null}}")
+    expect_err_with "path = \"user.token\"" (decode wire "{\"user\":{\"email\":\"a\",\"token\":null,\"username\":\"u\",\"bio\":null,\"image\":null}}")
+    expect_err_with "path = \"user.bio\"" (decode wire "{\"user\":{\"email\":\"a\",\"token\":\"t\",\"username\":\"u\",\"bio\":[],\"image\":null}}")
+  }
+
+  test "ProfileBody encodes and decodes populated and minimal profiles and rejects invalid JSON" {
+    let wire = Codec.json ProfileBody.schema
+    let populated : ProfileBody = { profile = populated_profile_sample }
+    let populated_json =
+      "{\"profile\":{\"bio\":\"I work at statefarm\",\"following\":true,\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\",\"username\":\"jake\"}}"
+    let realworld_order =
+      "{\"profile\":{\"username\":\"jake\",\"bio\":\"I work at statefarm\",\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\",\"following\":true}}"
+    expect (encode wire populated) |> to.equal populated_json
+    expect (decode wire populated_json) |> to.equal (Ok populated)
+    expect (decode wire realworld_order) |> to.equal (Ok populated)
+
+    let minimal : ProfileBody = { profile = minimal_profile_sample }
+    let minimal_json =
+      "{\"profile\":{\"bio\":null,\"following\":false,\"image\":null,\"username\":\"guest\"}}"
+    expect (encode wire minimal) |> to.equal minimal_json
+    expect (decode wire minimal_json) |> to.equal (Ok minimal)
+
+    expect_err (decode wire "{bad")
+    expect_err_with "object" (decode wire "[]")
+    expect_err_with "a missing key" (decode wire "{}")
+    expect_err_with "extra" (decode wire "{\"profile\":{\"username\":\"u\",\"bio\":null,\"image\":null,\"following\":false},\"extra\":true}")
+    expect_err_with "a missing key" (decode wire "{\"profile\":{\"username\":\"u\",\"bio\":null,\"image\":null}}")
+    expect_err_with "path = \"profile.username\"" (decode wire "{\"profile\":{\"username\":42,\"bio\":null,\"image\":null,\"following\":false}}")
+    expect_err_with "path = \"profile.following\"" (decode wire "{\"profile\":{\"username\":\"u\",\"bio\":null,\"image\":null,\"following\":\"true\"}}")
+    expect_err_with "path = \"profile.image\"" (decode wire "{\"profile\":{\"username\":\"u\",\"bio\":null,\"image\":{},\"following\":false}}")
+  }
+
+  test "ArticlesBody encodes and decodes empty and populated preview lists and rejects invalid JSON" {
+    let wire = Codec.json ArticlesBody.schema
+    let empty : ArticlesBody = { articles = []; articlesCount = 0 }
+    expect (encode wire empty) |> to.equal "{\"articles\":[],\"articlesCount\":0}"
+    expect (decode wire "{\"articles\":[],\"articlesCount\":0}") |> to.equal (Ok empty)
+
+    let populated : ArticlesBody = {
+      articles = [
+        ApiModel.preview populated_article_sample,
+        ApiModel.preview minimal_article_sample,
+      ]
+      articlesCount = 2
+    }
+    let populated_json =
+      "{\"articles\":[{\"author\":{\"bio\":\"I work at statefarm\",\"following\":true,\"image\":\"https://i.stack.imgur.com/N4VcG.jpg\",\"username\":\"jake\"},\"createdAt\":\"2026-04-18T10:00:00.000Z\",\"description\":\"Ever wonder how?\",\"favorited\":true,\"favoritesCount\":2,\"slug\":\"how-to-train-your-dragon-abc12345\",\"tagList\":[\"zeta\",\"alpha\",\"dragons\"],\"title\":\"How to train your dragon\",\"updatedAt\":\"2026-04-18T11:30:00.000Z\"},{\"author\":{\"bio\":null,\"following\":false,\"image\":null,\"username\":\"guest-author\"},\"createdAt\":\"2026-04-18T12:00:00.000Z\",\"description\":\"Null author fields\",\"favorited\":false,\"favoritesCount\":0,\"slug\":\"empty-tags-null-profile\",\"tagList\":[],\"title\":\"Minimal\",\"updatedAt\":\"2026-04-18T12:00:00.000Z\"}],\"articlesCount\":2}"
+    expect (encode wire populated) |> to.equal populated_json
+    expect (decode wire populated_json) |> to.equal (Ok populated)
+
+    expect_err (decode wire "{bad")
+    expect_err_with "object" (decode wire "null")
+    expect_err_with "a missing key" (decode wire "{}")
+    expect_err_with "a missing key" (decode wire "{\"articles\":[]}")
+    expect_err_with "a missing key" (decode wire "{\"articlesCount\":0}")
+    expect_err_with "extra" (decode wire "{\"articles\":[],\"articlesCount\":0,\"extra\":1}")
+    expect_err_with "path = \"articles\"" (decode wire "{\"articles\":null,\"articlesCount\":0}")
+    expect_err_with "path = \"articlesCount\"" (decode wire "{\"articles\":[],\"articlesCount\":\"0\"}")
+    expect_err_with "an unknown key" (decode wire "{\"articles\":[{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"body\":\"unexpected\",\"tagList\":[],\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":false,\"favoritesCount\":0,\"author\":{\"username\":\"a\",\"bio\":null,\"image\":null,\"following\":false}}],\"articlesCount\":1}")
+    expect_err_with "path = \"articles" (decode wire "{\"articles\":[{\"slug\":\"s\",\"title\":\"t\",\"description\":\"d\",\"tagList\":null,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"favorited\":false,\"favoritesCount\":0,\"author\":{\"username\":\"a\",\"bio\":null,\"image\":null,\"following\":false}}],\"articlesCount\":1}")
+  }
+}
+
+suite "Conduit.Problem HTTP status codes and wire codecs (#309)" {
+  test "Problem instances bind exact HTTP status codes 401, 403, 404, 409, and 422" {
+    let unauth : { status : Int; body : PureCodec Json Unauthorized } = HttpApi.Derive.problem
+    let forbid : { status : Int; body : PureCodec Json Forbidden } = HttpApi.Derive.problem
+    let missing : { status : Int; body : PureCodec Json NotFound } = HttpApi.Derive.problem
+    let conflict : { status : Int; body : PureCodec Json Conflict } = HttpApi.Derive.problem
+    let unproc : { status : Int; body : PureCodec Json Unprocessable } = HttpApi.Derive.problem
+
+    expect unauth.status |> to.equal 401
+    expect forbid.status |> to.equal 403
+    expect missing.status |> to.equal 404
+    expect conflict.status |> to.equal 409
+    expect unproc.status |> to.equal 422
+  }
+
+  test "Problem codecs encode and decode all five typed error envelopes and reject malformed payloads" {
+    let unauth : { status : Int; body : PureCodec Json Unauthorized } = HttpApi.Derive.problem
+    let forbid : { status : Int; body : PureCodec Json Forbidden } = HttpApi.Derive.problem
+    let missing : { status : Int; body : PureCodec Json NotFound } = HttpApi.Derive.problem
+    let conflict : { status : Int; body : PureCodec Json Conflict } = HttpApi.Derive.problem
+    let unproc : { status : Int; body : PureCodec Json Unprocessable } = HttpApi.Derive.problem
+
+    let p401 = Unauthorized (Problem.problem "token" "is missing")
+    let w401 = "{\"errors\":{\"token\":[\"is missing\"]}}"
+    expect (encode unauth.body p401) |> to.equal w401
+    expect (decode unauth.body w401) |> to.equal (Ok p401)
+
+    let p403 = Forbidden (Problem.problem "article" "forbidden")
+    let w403 = "{\"errors\":{\"article\":[\"forbidden\"]}}"
+    expect (encode forbid.body p403) |> to.equal w403
+    expect (decode forbid.body w403) |> to.equal (Ok p403)
+
+    let p404 = NotFound (Problem.problem "profile" "not found")
+    let w404 = "{\"errors\":{\"profile\":[\"not found\"]}}"
+    expect (encode missing.body p404) |> to.equal w404
+    expect (decode missing.body w404) |> to.equal (Ok p404)
+
+    let p409 = Conflict (Problem.problem "email" "has already been taken")
+    let w409 = "{\"errors\":{\"email\":[\"has already been taken\"]}}"
+    expect (encode conflict.body p409) |> to.equal w409
+    expect (decode conflict.body w409) |> to.equal (Ok p409)
+
+    let p422 = Unprocessable [("title", ["can't be blank", "is too short"])]
+    let w422 = "{\"errors\":{\"title\":[\"can't be blank\",\"is too short\"]}}"
+    expect (encode unproc.body p422) |> to.equal w422
+    expect (decode unproc.body w422) |> to.equal (Ok p422)
+
+    expect (decode Problem.unauthorized "{\"errors\":{}}") |> to.equal (Ok (Unauthorized []))
+    expect_err (decode Problem.not_found "{bad")
+    expect_err_with "a missing key" (decode Problem.forbidden "{}")
+    expect_err_with "path = \"errors\"" (decode Problem.conflict "{\"errors\":null}")
+    expect_err_with "path = \"errors" (decode Problem.unprocessable "{\"errors\":{\"email\":\"bad\"}}")
+  }
+}
+
+suite "Conduit.Route ApiRoute.url print and parse (#309)" {
+  test.each [
+    ("users root", Users None, "/users"),
+    ("users login", Users (Some Login), "/users/login"),
+    ("current user", User, "/user"),
+    ("profile", Profiles (parse_username "jake") None, "/profiles/jake"),
+    ("profile follow", Profiles (parse_username "jake") (Some Follow), "/profiles/jake/follow"),
+    ("profile encoded space", Profiles (parse_username "ada lovelace") None, "/profiles/ada%20lovelace"),
+    ("articles root", Articles None, "/articles"),
+    ("articles feed", Articles (Some Feed), "/articles/feed"),
+    ("article detail", Articles (Some (Index (parse_slug "how-to-train-your-dragon") None)), "/articles/how-to-train-your-dragon"),
+    ("article favorite", Articles (Some (Index (parse_slug "how-to-train-your-dragon") (Some Favorite))), "/articles/how-to-train-your-dragon/favorite"),
+    ("article comments", Articles (Some (Index (parse_slug "how-to-train-your-dragon") (Some (Comments None)))), "/articles/how-to-train-your-dragon/comments"),
+    ("article comment item", Articles (Some (Index (parse_slug "how-to-train-your-dragon") (Some (Comments (Some (parse_comment_id "42")))))), "/articles/how-to-train-your-dragon/comments/42"),
+    ("tags", Tags, "/tags"),
+  ] "roundtrips ApiRoute.url ({0})" (_label, route, expected_path) {
+    expect (UrlRoute.print ConduitRoute.ApiRoute.url route) |> to.equal expected_path
+    expect (UrlRoute.parse ConduitRoute.ApiRoute.url expected_path) |> to.equal (Some route)
+  }
+
+  test.each [
+    ("empty string", ""),
+    ("root slash", "/"),
+    ("unknown top-level", "/unknown"),
+    ("unknown user action", "/users/register"),
+    ("trailing segment on login", "/users/login/extra"),
+    ("trailing segment on user", "/user/extra"),
+    ("missing profile username", "/profiles"),
+    ("empty profile username", "/profiles/"),
+    ("unknown profile action", "/profiles/jake/unfollow"),
+    ("trailing segment on follow", "/profiles/jake/follow/extra"),
+    ("trailing segment on feed", "/articles/feed/extra"),
+    ("unknown article action", "/articles/my-slug/unknown"),
+    ("trailing segment on comment", "/articles/my-slug/comments/42/extra"),
+    ("trailing segment on tags", "/tags/extra"),
+  ] "rejects invalid ApiRoute path ({0})" (_label, raw_path) {
+    expect (UrlRoute.parse ConduitRoute.ApiRoute.url raw_path) |> to.equal None
   }
 }

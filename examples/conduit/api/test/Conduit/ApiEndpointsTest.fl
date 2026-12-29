@@ -1,0 +1,565 @@
+/// Go/JS tests for `Conduit.Api.{Public,Users,Articles}` derived `HttpApi` endpoints (`#309`).
+/// Separated under `@when "go || js"` because Flick `0.5.0` VM lowering does not support
+/// `flick:http-api/HttpApi` foreign operations (`httpApiEndpoint`, `httpApiUrl`, `httpApiRoute`,
+/// `httpApiInject`).
+@when "go || js"
+module Conduit.ApiEndpointsTest
+
+import Conduit.Api as Api
+import Conduit.ApiModel exposing (
+  Article,
+  ArticleBody,
+  ArticlesBody,
+  ProfileBody,
+  TagsBody,
+  User,
+  UserBody,
+)
+import Conduit.Comment exposing (api_prefix)
+import Conduit.Input exposing (Credentials, ListQuery, Page)
+import Conduit.Model exposing (Comment, CommentBody, CommentsBody, Profile)
+import Conduit.Problem as Problem exposing (
+  Conflict(..),
+  Forbidden(..),
+  NotFound(..),
+  Unauthorized(..),
+  Unprocessable(..),
+)
+import Conduit.Route as ConduitRoute exposing (CommentId, Slug, Username)
+import Effect
+import Fail
+import Http.Method as Method
+import Http.Router
+import Http.ServerRequest
+import Http.ServerResponse
+import HttpApi
+import HttpApi.Inject
+import HttpApi.Mount
+import Ref
+import Test exposing (expect, to)
+
+service TestSession =
+  id : Unit -> String
+
+type alias CallRecord = {
+  method : Method.Method
+  url : String
+  status : Int
+}
+
+type ErrorProbe = ProbeOk | Probe401 | Probe403 | Probe404 | Probe409 | Probe422 | ProbeOther
+  deriving Eq, Show
+
+parse_username : String -> Username
+let parse_username raw =
+  match ConduitRoute.Username.parse raw with
+  | Ok username -> username
+  | Err err -> Effect.die "expected valid test Username \{raw}, got \{show err}"
+
+parse_slug : String -> Slug
+let parse_slug raw =
+  match ConduitRoute.Slug.parse raw with
+  | Ok slug -> slug
+  | Err err -> Effect.die "expected valid test Slug \{raw}, got \{show err}"
+
+parse_comment_id : String -> CommentId
+let parse_comment_id raw =
+  match ConduitRoute.CommentId.parse raw with
+  | Ok id -> id
+  | Err err -> Effect.die "expected valid test CommentId \{raw}, got \{show err}"
+
+sample_profile : Profile
+let sample_profile = { username = "jake"; bio = None; image = None; following = false }
+
+sample_user : User
+let sample_user = {
+  email = "jake@example.com"
+  token = "tok"
+  username = "jake"
+  bio = None
+  image = None
+}
+
+sample_article : Article
+let sample_article = {
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  body = "Body"
+  tagList = ["flick"]
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  favorited = false
+  favoritesCount = 0
+  author = sample_profile
+}
+
+sample_comment : Comment
+let sample_comment = {
+  id = 42
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  body = "Nice"
+  author = sample_profile
+}
+
+sample_user_body : UserBody
+let sample_user_body = { user = sample_user }
+
+sample_profile_body : ProfileBody
+let sample_profile_body = { profile = sample_profile }
+
+sample_article_body : ArticleBody
+let sample_article_body = { article = sample_article }
+
+sample_articles_body : ArticlesBody
+let sample_articles_body = { articles = []; articlesCount = 0 }
+
+sample_tags_body : TagsBody
+let sample_tags_body = { tags = ["flick"] }
+
+sample_comment_body : CommentBody
+let sample_comment_body = { comment = sample_comment }
+
+sample_comments_body : CommentsBody
+let sample_comments_body = { comments = [sample_comment] }
+
+authed_headers : Credentials
+let authed_headers = { authorization = Some "Token valid" }
+
+anon_headers : Credentials
+let anon_headers = {}
+
+auth_check : HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} TestSession.Impl
+let auth_check req =
+  match req.headers.authorization with
+  | Some _ -> { id = fun () -> "user" }
+  | None -> Fail.fail (Unauthorized (Problem.problem "token" "is missing"))
+
+optional_auth_check : HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} TestSession.Impl
+let optional_auth_check _req = { id = fun () -> "guest" }
+
+let make_conduit_api =
+  let token = HttpApi.api_key "token" { key = "authorization"; location = HttpApi.InHeader }
+  HttpApi.api "conduit"
+  |> HttpApi.add_group Api.Public.api
+  |> HttpApi.add_group (Api.Users.api token TestSession auth_check optional_auth_check)
+  |> HttpApi.add_group (Api.Articles.api token TestSession auth_check optional_auth_check)
+  |> HttpApi.Mount.under api_prefix
+
+let make_stub_handlers = {
+  public = {
+    register = fun req ->
+      match req.payload.user.email with
+      | Some "conflict@example.com" -> Fail.fail (Conflict (Problem.problem "email" "taken"))
+      | Some "invalid@example.com" -> Fail.fail (Unprocessable (Problem.problem "email" "invalid"))
+      | _ -> sample_user_body
+    login = fun _ -> sample_user_body
+    tags = fun _ -> sample_tags_body
+  }
+  users = {
+    current_user = fun _ -> sample_user_body
+    update_user = fun _ -> sample_user_body
+    get_profile = fun req ->
+      if req.path.username == parse_username "missing" then
+        Fail.fail (NotFound (Problem.problem "profile" "not found"))
+      else
+        sample_profile_body
+    follow = fun _ -> sample_profile_body
+    unfollow = fun _ -> sample_profile_body
+  }
+  articles = {
+    list_articles = fun _ -> sample_articles_body
+    feed = fun _ -> sample_articles_body
+    get_article = fun _ -> sample_article_body
+    create_article = fun _ -> sample_article_body
+    update_article = fun req ->
+      if req.path.slug == parse_slug "forbidden" then
+        Fail.fail (Forbidden (Problem.problem "article" "forbidden"))
+      else
+        sample_article_body
+    delete_article = fun _ -> ()
+    favorite = fun _ -> sample_article_body
+    unfavorite = fun _ -> sample_article_body
+    list_comments = fun _ -> sample_comments_body
+    add_comment = fun _ -> sample_comment_body
+    delete_comment = fun _ -> ()
+  }
+}
+
+let make_recorded_app () =
+  let route = HttpApi.route (api_prefix ++ "/*") make_conduit_api make_stub_handlers
+  let app = Http.Router.router Http.Router.config [route]
+  let last_call = Ref.make { method = Method.GET; url = ""; status = 0 }
+  let recorded req =
+    let resp = app req
+    let _ =
+      Ref.set last_call {
+        method = Http.ServerRequest.method req
+        url = Http.ServerRequest.url req
+        status = Http.ServerResponse.status resp
+      }
+    resp
+  (recorded, last_call)
+
+suite "Conduit.Api derived endpoint URLs (Go/JS)" {
+  test "Api.Public.endpoints build exact URLs for register, login, and tags" {
+    let base = "http://example.test/api"
+    expect (HttpApi.url base Api.Public.endpoints.register () ())
+      |> to.equal (Ok "http://example.test/api/users")
+    expect (HttpApi.url base Api.Public.endpoints.login () ())
+      |> to.equal (Ok "http://example.test/api/users/login")
+    expect (HttpApi.url base Api.Public.endpoints.tags () ())
+      |> to.equal (Ok "http://example.test/api/tags")
+  }
+
+  test "Api.Users.endpoints build exact URLs with typed profile path parameters" {
+    let base = "http://example.test/api"
+    let profile = { username = parse_username "jake" }
+    let encoded_profile = { username = parse_username "ada lovelace" }
+    expect (HttpApi.url base Api.Users.endpoints.current_user () ())
+      |> to.equal (Ok "http://example.test/api/user")
+    expect (HttpApi.url base Api.Users.endpoints.update_user () ())
+      |> to.equal (Ok "http://example.test/api/user")
+    expect (HttpApi.url base Api.Users.endpoints.get_profile profile ())
+      |> to.equal (Ok "http://example.test/api/profiles/jake")
+    expect (HttpApi.url base Api.Users.endpoints.get_profile encoded_profile ())
+      |> to.equal (Ok "http://example.test/api/profiles/ada%20lovelace")
+    expect (HttpApi.url base Api.Users.endpoints.follow profile ())
+      |> to.equal (Ok "http://example.test/api/profiles/jake/follow")
+    expect (HttpApi.url base Api.Users.endpoints.unfollow profile ())
+      |> to.equal (Ok "http://example.test/api/profiles/jake/follow")
+  }
+
+  test "Api.Articles.endpoints build exact URLs with path and query parameters" {
+    let base = "http://example.test/api"
+    let slug = parse_slug "how-to-train-your-dragon"
+    let article = { slug }
+    let comment = { slug; comment_id = parse_comment_id "42" }
+    let empty_list : ListQuery = {}
+    let filtered_list : ListQuery = {
+      tag = Some "dragons"
+      author = Some "jake"
+      favorited = Some "alice"
+      limit = Some 5
+      offset = Some 10
+    }
+    let empty_page : Page = {}
+    let paged : Page = { limit = Some 20; offset = Some 0 }
+
+    expect (HttpApi.url base Api.Articles.endpoints.list_articles () empty_list)
+      |> to.equal (Ok "http://example.test/api/articles")
+    match HttpApi.url base Api.Articles.endpoints.list_articles () filtered_list with
+    | Ok url ->
+      expect (String.starts_with "http://example.test/api/articles?" url) |> to.be_true
+      expect (String.contains "tag=dragons" url) |> to.be_true
+      expect (String.contains "author=jake" url) |> to.be_true
+      expect (String.contains "favorited=alice" url) |> to.be_true
+      expect (String.contains "limit=5" url) |> to.be_true
+      expect (String.contains "offset=10" url) |> to.be_true
+    | Err err -> Test.check (Test.is_true "expected Ok url, got \{show err}" false)
+
+    expect (HttpApi.url base Api.Articles.endpoints.feed () empty_page)
+      |> to.equal (Ok "http://example.test/api/articles/feed")
+    match HttpApi.url base Api.Articles.endpoints.feed () paged with
+    | Ok url ->
+      expect (String.starts_with "http://example.test/api/articles/feed?" url) |> to.be_true
+      expect (String.contains "limit=20" url) |> to.be_true
+      expect (String.contains "offset=0" url) |> to.be_true
+    | Err err -> Test.check (Test.is_true "expected Ok url, got \{show err}" false)
+
+    expect (HttpApi.url base Api.Articles.endpoints.get_article article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon")
+    expect (HttpApi.url base Api.Articles.endpoints.create_article () ())
+      |> to.equal (Ok "http://example.test/api/articles")
+    expect (HttpApi.url base Api.Articles.endpoints.update_article article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon")
+    expect (HttpApi.url base Api.Articles.endpoints.delete_article article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon")
+    expect (HttpApi.url base Api.Articles.endpoints.favorite article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon/favorite")
+    expect (HttpApi.url base Api.Articles.endpoints.unfavorite article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon/favorite")
+    expect (HttpApi.url base Api.Articles.endpoints.list_comments article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon/comments")
+    expect (HttpApi.url base Api.Articles.endpoints.add_comment article ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon/comments")
+    expect (HttpApi.url base Api.Articles.endpoints.delete_comment comment ())
+      |> to.equal (Ok "http://example.test/api/articles/how-to-train-your-dragon/comments/42")
+  }
+}
+
+suite "Conduit.Api derived endpoint HTTP methods, paths, and statuses via Inject (Go/JS)" {
+  test "dispatches Public and Users endpoints with expected methods, paths, and status codes" {
+    let (app, last) = make_recorded_app ()
+    let profile = { username = parse_username "jake" }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Public.endpoints.register
+        { path = (); query = (); headers = (); payload = { user = {} } }
+    expect (Ref.get last) |> to.equal { method = Method.POST; url = "/api/users"; status = 201 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Public.endpoints.login
+        { path = (); query = (); headers = (); payload = { user = {} } }
+    expect (Ref.get last)
+      |> to.equal { method = Method.POST; url = "/api/users/login"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Public.endpoints.tags
+        { path = (); query = (); headers = (); payload = () }
+    expect (Ref.get last) |> to.equal { method = Method.GET; url = "/api/tags"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Users.endpoints.current_user
+        { path = (); query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last) |> to.equal { method = Method.GET; url = "/api/user"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Users.endpoints.update_user
+        { path = (); query = (); headers = authed_headers; payload = { user = {} } }
+    expect (Ref.get last) |> to.equal { method = Method.PUT; url = "/api/user"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Users.endpoints.get_profile
+        { path = profile; query = (); headers = anon_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.GET; url = "/api/profiles/jake"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Users.endpoints.follow
+        { path = profile; query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.POST; url = "/api/profiles/jake/follow"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Users.endpoints.unfollow
+        { path = profile; query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.DELETE; url = "/api/profiles/jake/follow"; status = 200 }
+  }
+
+  test "dispatches Articles list, feed, and CRUD endpoints with expected methods, paths, and statuses" {
+    let (app, last) = make_recorded_app ()
+    let slug = parse_slug "hello-world"
+    let article = { slug }
+    let empty_list : ListQuery = {}
+    let empty_page : Page = {}
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.list_articles
+        { path = (); query = empty_list; headers = anon_headers; payload = () }
+    expect (Ref.get last) |> to.equal { method = Method.GET; url = "/api/articles"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.feed
+        { path = (); query = empty_page; headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.GET; url = "/api/articles/feed"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.get_article
+        { path = article; query = (); headers = anon_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.GET; url = "/api/articles/hello-world"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.create_article
+        { path = (); query = (); headers = authed_headers; payload = { article = {} } }
+    expect (Ref.get last) |> to.equal { method = Method.POST; url = "/api/articles"; status = 201 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.update_article
+        { path = article; query = (); headers = authed_headers; payload = { article = {} } }
+    expect (Ref.get last)
+      |> to.equal { method = Method.PUT; url = "/api/articles/hello-world"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.delete_article
+        { path = article; query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.DELETE; url = "/api/articles/hello-world"; status = 204 }
+  }
+
+  test "dispatches Articles favorite and comment endpoints with expected methods, paths, and statuses" {
+    let (app, last) = make_recorded_app ()
+    let slug = parse_slug "hello-world"
+    let article = { slug }
+    let comment = { slug; comment_id = parse_comment_id "42" }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.favorite
+        { path = article; query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.POST; url = "/api/articles/hello-world/favorite"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.unfavorite
+        { path = article; query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.DELETE; url = "/api/articles/hello-world/favorite"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.list_comments
+        { path = article; query = (); headers = anon_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.GET; url = "/api/articles/hello-world/comments"; status = 200 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.add_comment
+        { path = article; query = (); headers = authed_headers; payload = { comment = { body = Some "hi" } } }
+    expect (Ref.get last)
+      |> to.equal { method = Method.POST; url = "/api/articles/hello-world/comments"; status = 201 }
+
+    let _ =
+      HttpApi.Inject.call
+        app
+        api_prefix
+        Api.Articles.endpoints.delete_comment
+        { path = comment; query = (); headers = authed_headers; payload = () }
+    expect (Ref.get last)
+      |> to.equal { method = Method.DELETE; url = "/api/articles/hello-world/comments/42"; status = 204 }
+  }
+
+  test "roundtrips Problem HTTP statuses 401, 403, and 404 over HttpApi.Inject" {
+    let (app, last) = make_recorded_app ()
+
+    let got_401 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Users.endpoints.current_user
+            { path = (); query = (); headers = anon_headers; payload = () }
+        ProbeOk
+      with
+      | Unauthorized _ -> Probe401
+      | _ -> ProbeOther
+    expect got_401 |> to.equal Probe401
+    expect (Ref.get last).status |> to.equal 401
+
+    let got_403 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Articles.endpoints.update_article
+            {
+              path = { slug = parse_slug "forbidden" }
+              query = ()
+              headers = authed_headers
+              payload = { article = {} }
+            }
+        ProbeOk
+      with
+      | Forbidden _ -> Probe403
+      | _ -> ProbeOther
+    expect got_403 |> to.equal Probe403
+    expect (Ref.get last).status |> to.equal 403
+
+    let got_404 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Users.endpoints.get_profile
+            { path = { username = parse_username "missing" }; query = (); headers = anon_headers; payload = () }
+        ProbeOk
+      with
+      | NotFound _ -> Probe404
+      | _ -> ProbeOther
+    expect got_404 |> to.equal Probe404
+    expect (Ref.get last).status |> to.equal 404
+  }
+
+  test "roundtrips Problem HTTP statuses 409 and 422 over HttpApi.Inject" {
+    let (app, last) = make_recorded_app ()
+
+    let got_409 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Public.endpoints.register
+            { path = (); query = (); headers = (); payload = { user = { email = Some "conflict@example.com" } } }
+        ProbeOk
+      with
+      | Conflict _ -> Probe409
+      | _ -> ProbeOther
+    expect got_409 |> to.equal Probe409
+    expect (Ref.get last).status |> to.equal 409
+
+    let got_422 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Public.endpoints.register
+            { path = (); query = (); headers = (); payload = { user = { email = Some "invalid@example.com" } } }
+        ProbeOk
+      with
+      | Unprocessable _ -> Probe422
+      | _ -> ProbeOther
+    expect got_422 |> to.equal Probe422
+    expect (Ref.get last).status |> to.equal 422
+  }
+}
