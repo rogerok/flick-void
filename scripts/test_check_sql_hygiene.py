@@ -274,16 +274,23 @@ let isolated_param matching = sql {
   select a.id
 }
 
-// Local non-self-table binding must NOT trigger SQL-03 (even if a module-level helper exists).
+// Module-level self-table helper to verify local shadowing below.
+let shadowed_helper slug = sql {
+  from a in Articles
+  where a.slug == $slug
+  select a.id
+}
+
+// Local non-self-table binding must NOT trigger SQL-03 even when shadowing a module-level helper.
 let local_cross_table tag =
-  let matching = sql {
+  let shadowed_helper = sql {
     from at in ArticleTags
     where at.tag == $tag
     select at.article_id
   }
   sql {
     from a in Articles
-    where is_in a.id $matching
+    where is_in a.id $shadowed_helper
     select a.id
   }
 """
@@ -585,6 +592,7 @@ let q reader = sql {
         v_both = checker.analyze_flick_source("examples/app/src/LabelAndAgg.fl", label_and_agg)
         self.assertEqual([v.rule for v in v_both], ["SQL-05"])
 
+    def test_catches_multiplying_left_joins_without_group_by(self) -> None:
         # Ungrouped query with 2+ `left_join`s + `count` / `count_all` must also trigger SQL-05.
         ungrouped_count = """
 module App.UngroupedStats exposing (..)
@@ -743,9 +751,14 @@ var f1 = "COALESCE($1, a.slug) != a.slug"
 var f2 = "a.slug IS NOT DISTINCT FROM COALESCE($1, a.slug)"
 var f3 = "COALESCE($1, a.slug) IS DISTINCT FROM a.slug"
 var f4 = "SELECT (SELECT count(*) FROM favs f WHERE COALESCE($1, f.slug) = f.slug) FROM articles a"
+var f5 = "select a.id from articles a where coalesce($1, a.slug) = a.slug"
+var f6 = "select a.id from articles a join users u on u.id = a.author_id and coalesce($1, u.username) != u.username"
 '''
         v_bare = checker.analyze_generated_output("examples/app/src/Bare.fl", bare_fragments)
-        self.assertEqual([v.rule for v in v_bare], ["SQL-06", "SQL-06", "SQL-06", "SQL-06"])
+        self.assertEqual(
+            [v.rule for v in v_bare],
+            ["SQL-06", "SQL-06", "SQL-06", "SQL-06", "SQL-06", "SQL-06"],
+        )
 
     def test_decode_quoted_literals_preserves_utf8(self) -> None:
         code = r'var s = "Привет, \"мир\" — проверка UTF-8"'
@@ -852,11 +865,26 @@ class SqlHygieneRatchetTests(unittest.TestCase):
         )
 
     def test_source_parsed_count_swap_fails_and_frozen_baseline_total_unchanged(self) -> None:
-        # Verify LEGACY_BASELINE is keyed by (path, enclosing_let, rule) with frozen total 17.
+        # Verify LEGACY_BASELINE is keyed by (path, enclosing_let, rule) with exact frozen #32 slots.
         self.assertTrue(
             all(isinstance(k, tuple) and len(k) == 3 for k in checker.LEGACY_BASELINE)
         )
+        self.assertEqual(len(checker.LEGACY_BASELINE), 7)
         self.assertEqual(sum(checker.LEGACY_BASELINE.values()), 17)
+        by_file_rule: dict[tuple[str, str], int] = {}
+        for (path, _, rule), count in checker.LEGACY_BASELINE.items():
+            by_file_rule[(path, rule)] = by_file_rule.get((path, rule), 0) + count
+        self.assertEqual(
+            by_file_rule,
+            {
+                ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-01"): 5,
+                ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-03"): 2,
+                ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-05"): 1,
+                ("examples/conduit/server/src/Conduit/Server/Articles.fl", "SQL-06"): 5,
+                ("examples/conduit/server/src/Conduit/Server/Comments.fl", "SQL-01"): 2,
+                ("examples/conduit/server/src/Conduit/Server/Comments.fl", "SQL-06"): 2,
+            },
+        )
 
         # End-to-end source parsing count-swap: 1 legacy hit removed from `matching`,
         # 1 brand-new hit added to `extra_filter` in the same file.
