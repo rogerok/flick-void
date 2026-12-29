@@ -1366,4 +1366,83 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
       "Could not confirm whether the comment was deleted: Server error (503).",
     );
   });
+
+  test("#278: author comment delete button exposes accessible name, hides decorative icon, and deletes via role locator while absent on other authors' comments", async ({
+    page,
+    request,
+  }) => {
+    const userA = await registerUserApi(request, "t278a");
+    const userB = await registerUserApi(request, "t278b");
+    const slug = await createArticleApi(request, userA.token, "Issue 278 Delete Button Aria");
+
+    const ownResp = await request.post(`${BASE_URL}/api/articles/${slug}/comments`, {
+      headers: { Authorization: `Token ${userA.token}` },
+      data: { comment: { body: "Author own comment" } },
+    });
+    expect(ownResp.status()).toBe(201);
+
+    const otherResp = await request.post(`${BASE_URL}/api/articles/${slug}/comments`, {
+      headers: { Authorization: `Token ${userB.token}` },
+      data: { comment: { body: "Other author comment" } },
+    });
+    expect(otherResp.status()).toBe(201);
+
+    const deleteSeen = deferred<void>();
+    const releaseDelete = deferred<void>();
+    let deleteCount = 0;
+
+    await page.route(`**/api/articles/${slug}/comments/*`, async (route) => {
+      if (route.request().method() === "DELETE") {
+        deleteCount += 1;
+        deleteSeen.resolve();
+        await releaseDelete.promise;
+      }
+      await route.continue();
+    });
+
+    await signInBrowser(page, userA);
+    await openArticle(page, slug);
+
+    const ownCard = page.locator(".card:not(.comment-form)", {
+      has: page.locator('text="Author own comment"'),
+    });
+    const otherCard = page.locator(".card:not(.comment-form)", {
+      has: page.locator('text="Other author comment"'),
+    });
+    await expect(ownCard).toBeVisible();
+    await expect(otherCard).toBeVisible();
+
+    // Author's own comment card exposes the delete button by accessible role & name,
+    // preserves RealWorld DOM structure, and marks the decorative trash icon aria-hidden.
+    const ownDeleteBtn = ownCard.getByRole("button", { name: "Delete comment" });
+    await expect(ownDeleteBtn).toHaveCount(1);
+    await expect(ownDeleteBtn).toBeVisible();
+    await expect(ownDeleteBtn).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Delete comment" })).toHaveCount(1);
+
+    const trashIcon = ownCard.locator("span.mod-options > button > i.ion-trash-a");
+    await expect(trashIcon).toHaveCount(1);
+    await expect(trashIcon).toBeVisible();
+    await expect(trashIcon).toHaveAttribute("aria-hidden", "true");
+
+    // Another author's comment card has no Delete comment button.
+    await expect(otherCard.getByRole("button", { name: "Delete comment" })).toHaveCount(0);
+    await expect(otherCard.locator("span.mod-options")).toHaveCount(0);
+
+    // Activating via accessible role disables the button while pending and removes the comment.
+    await ownDeleteBtn.click();
+    await deleteSeen.promise;
+    await expect(ownDeleteBtn).toBeDisabled();
+    expect(deleteCount).toBe(1);
+
+    releaseDelete.resolve();
+    await expect(ownCard).toHaveCount(0);
+    await expect(otherCard).toBeVisible();
+    await expect(page.getByRole("button", { name: "Delete comment" })).toHaveCount(0);
+
+    await page.reload({ waitUntil: "load" });
+    await expect(ownCard).toHaveCount(0);
+    await expect(otherCard).toBeVisible();
+    await expect(otherCard.getByRole("button", { name: "Delete comment" })).toHaveCount(0);
+  });
 });
