@@ -1,26 +1,24 @@
 /// Portable pure transport tests for `examples/conduit/transport` (`S3`, VM/Go/JS).
 /// Covers `T02`–`T05` and `T07`–`T09` URL construction, raw status classification
-/// (`POST`, `GET`, `DELETE`), `HttpClientError` mapping, and `ReloadResult` conversion.
-/// Tests that construct or inspect `Http.ClientRequest` / `Http.Client.make` live in
-/// `Conduit.TransportHttpTest` (`@when "go || js"`) because Flick `0.5.0` VM lowering
-/// does not yet support `flick:http/HttpClientRequest.{flickHeaders, flickMethod, post}`,
-/// `flick:http/HttpClient.make`, or `flick:http/HttpBody.flickToText` (`FLICK-P012`).
+/// (`POST`, `GET`, `DELETE`), and `HttpClientError` mapping.
+/// Tests that construct or inspect `Http.ClientRequest` / `Http.FetchClient.layer`,
+/// execute commands, or check auth-token redaction live in `Conduit.TransportHttpTest`
+/// (`@when "go || js"`) because Flick `0.5.0` VM lowering does not yet support
+/// `flick:http/HttpClientRequest.{flickHeaders, flickMethod, post}`,
+/// `flick:http/FetchHttpClient.flickLayer`, or `flick:http/HttpBody.flickToText` (`FLICK-P012`).
 module Conduit.TransportTest
 
 import Conduit.Comment exposing (
   ArticleSlug,
-  CommentDraft,
   CommentField(..),
   CommentOperationError(..),
   comment_id,
   parse_article_slug,
 )
 import Conduit.Model exposing (Comment, CommentBody)
-import Conduit.ThreadContract exposing (ThreadScope)
 import Conduit.Transport exposing (
   DeleteOutcome(..),
   RawHttpResponse,
-  ReloadResult,
   TransportConfig,
   classify_delete_error,
   classify_delete_response,
@@ -30,9 +28,7 @@ import Conduit.Transport exposing (
   classify_write_response,
   comment_url,
   comments_url,
-  has_response_status,
   pinned_contract_version,
-  to_reload_completed,
   transport_config,
 )
 import Http.ClientError exposing (ClientErrorReason(..), HttpClientError(..))
@@ -40,24 +36,9 @@ import Http.Method
 import Test exposing (expect, to)
 import Void.Submit.Contract exposing (
   FailureKind(..),
-  ReloadOutcome(..),
-  SubmitMsg(..),
   SubmitOutcome(..),
   field_error,
 )
-import Void.Submit.Identity exposing (
-  AttemptRef,
-  SessionId(..),
-  initial_command_generation,
-  initial_draft_revision,
-  initial_form_instance,
-  next_command_generation,
-  next_draft_revision,
-  parse_viewer_key,
-)
-
-type alias TestMsg =
-  SubmitMsg ThreadScope CommentDraft CommentBody CommentField CommentOperationError
 
 with_slug :
   String -> (ArticleSlug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
@@ -65,23 +46,6 @@ let with_slug raw body =
   match parse_article_slug raw with
   | Ok slug -> body slug
   | Err _ -> expect false |> to.be_true
-
-with_auth_scope :
-  String ->
-  String ->
-  (ThreadScope ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed}
-  Unit
-let with_auth_scope viewer_raw slug_raw body =
-  match (parse_viewer_key viewer_raw, parse_article_slug slug_raw) with
-  | (Ok viewer, Ok slug) -> body { session = Authenticated viewer; article = slug }
-  | _ -> expect false |> to.be_true
-
-sample_attempt : AttemptRef
-let sample_attempt = {
-  form_instance = initial_form_instance
-  generation = next_command_generation initial_command_generation
-  revision = next_draft_revision initial_draft_revision
-}
 
 sample_comment : Comment
 let sample_comment = {
@@ -149,32 +113,6 @@ suite "Conduit.Transport contract and URL resolution" {
       expect (comments_url "http://localhost:8037/api/" slug) |> to.equal expected_abs
       expect (comment_url "http://localhost:8037/api/" slug (comment_id 42)) |> to.equal
         "http://localhost:8037/api/articles/hello-world/comments/42"
-    )
-  }
-
-  test "converts ReloadResult into correlated ReloadCompleted messages" {
-    with_auth_scope "alice" "hello-world" (fun thread_scope ->
-      let ok_res : ReloadResult = {
-        attempt = sample_attempt
-        scope_key = thread_scope
-        result = Ok [sample_comment]
-      }
-      let fail_res : ReloadResult = {
-        attempt = sample_attempt
-        scope_key = thread_scope
-        result = Err (ServerError { status = 503; detail = "server error while loading comments" })
-      }
-      let ok_msg : TestMsg = to_reload_completed ok_res
-      let fail_msg : TestMsg = to_reload_completed fail_res
-      expect ok_msg |> to.equal
-        (ReloadCompleted { attempt = sample_attempt; outcome = ReloadSucceeded })
-      expect fail_msg |> to.equal
-        (ReloadCompleted {
-          attempt = sample_attempt
-          outcome = ReloadFailed (
-            ServerError { status = 503; detail = "server error while loading comments" }
-          )
-        })
     )
   }
 }
@@ -286,9 +224,6 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
       let status_408 =
         HttpClientError (StatusCodeError (resp_details Http.Method.POST 408 (Some "timeout")))
 
-      expect (has_response_status invalid_url) |> to.equal false
-      expect (has_response_status lost_resp) |> to.equal false
-      expect (has_response_status decode_201) |> to.equal true
       expect (classify_write_error slug invalid_url) |> to.equal
         (ConfirmedFailure (OperationRejected (TransportFailure "bad url")))
       expect (classify_write_error slug encode_err) |> to.equal

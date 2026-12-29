@@ -31,7 +31,6 @@ import Conduit.Transport exposing (
   DeleteOutcome(..),
   FetchCommand,
   RawHttpResponse,
-  ReloadCommand,
   TransportConfig,
   WriteCommand,
   build_add_comment_request,
@@ -41,11 +40,8 @@ import Conduit.Transport exposing (
   execute_delete_with,
   execute_fetch,
   execute_fetch_with,
-  execute_reload,
-  execute_reload_with,
   execute_write,
   execute_write_with,
-  to_reload_completed,
   transport_config,
 )
 import Fail
@@ -66,7 +62,6 @@ import Stream
 import Test exposing (expect, to)
 import Void.Submit.Contract exposing (
   FailureKind(..),
-  ReloadOutcome(..),
   SubmitMsg(..),
   SubmitOutcome(..),
   field_error,
@@ -291,11 +286,11 @@ let record_auth_header cell next req =
 anon_not_found_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
 let anon_not_found_send _req = { status = 404; body = "" }
 
-reload_ok_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
-let reload_ok_send _req = { status = 200; body = sample_comments_json }
+fetch_ok_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let fetch_ok_send _req = { status = 200; body = sample_comments_json }
 
-reload_fail_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
-let reload_fail_send _req = { status = 503; body = "" }
+fetch_fail_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let fetch_fail_send _req = { status = 503; body = "" }
 
 delete_200_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
 let delete_200_send _req = { status = 200; body = "{}" }
@@ -444,27 +439,19 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
     )
   }
 
-  test "strips Authorization header for Anonymous scope in execute_reload_with, execute_fetch_with, and execute_delete_with" {
+  test "strips Authorization header for Anonymous scope in execute_fetch_with and execute_delete_with" {
     with_slug "second-article" (fun slug ->
       with_token "stale-user-token" (fun stale_tok ->
         let anon_scope : ThreadScope = { session = Anonymous; article = slug }
-        let reload_auth = Ref.make true
         let fetch_auth = Ref.make true
         let delete_auth = Ref.make true
-        let reload_cmd : ReloadCommand = { attempt = later_attempt; scope_key = anon_scope }
         let read_v = next_read_version initial_read_version
         let fetch_cmd : FetchCommand = { thread_scope = anon_scope; read_version = read_v }
         let del_cmd : DeleteCommand = { thread_scope = anon_scope; comment_id = comment_id 42 }
-        let reload_res =
-          execute_reload_with
-            base_config
-            (record_auth_header reload_auth reload_ok_send)
-            (Some stale_tok)
-            reload_cmd
         let fetch_evt =
           execute_fetch_with
             base_config
-            (record_auth_header fetch_auth reload_ok_send)
+            (record_auth_header fetch_auth fetch_ok_send)
             (Some stale_tok)
             fetch_cmd
         let del_res =
@@ -473,11 +460,8 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
             (record_auth_header delete_auth delete_200_send)
             (Some stale_tok)
             del_cmd
-        expect (Ref.get reload_auth) |> to.equal false
         expect (Ref.get fetch_auth) |> to.equal false
         expect (Ref.get delete_auth) |> to.equal false
-        expect reload_res |> to.equal
-          { attempt = later_attempt; scope_key = anon_scope; result = Ok [sample_comment] }
         expect fetch_evt |> to.equal
           (SnapshotLoaded { thread_scope = anon_scope; read_version = read_v; comments = [sample_comment] })
         expect del_res |> to.equal (Ok Deleted)
@@ -485,35 +469,18 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
     )
   }
 
-  test "executes GET reload, standalone FetchThread, and DeleteCommand with correlation" {
+  test "executes GET FetchThread and DeleteCommand with correlation" {
     with_auth_scope "alice" "hello-world" (fun thread_scope ->
       with_token "tok" (fun tok ->
         let seen_method = Ref.make Http.Method.POST
         let capture_get req =
           let _ = Ref.set seen_method (Http.ClientRequest.method req)
-          reload_ok_send req
-        let cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
-        let ok_res = execute_reload_with base_config capture_get (Some tok) cmd
-        let fail_res = execute_reload_with base_config reload_fail_send (Some tok) cmd
-        expect (Ref.get seen_method) |> to.equal Http.Method.GET
-        expect ok_res |> to.equal
-          { attempt = sample_attempt; scope_key = thread_scope; result = Ok [sample_comment] }
-        let ok_msg : TestMsg = to_reload_completed ok_res
-        let fail_msg : TestMsg = to_reload_completed fail_res
-        expect ok_msg |> to.equal
-          (ReloadCompleted { attempt = sample_attempt; outcome = ReloadSucceeded })
-        expect fail_msg |> to.equal
-          (ReloadCompleted {
-            attempt = sample_attempt
-            outcome = ReloadFailed (
-              ServerError { status = 503; detail = "server error while loading comments" }
-            )
-          })
-
+          fetch_ok_send req
         let read_v = next_read_version initial_read_version
         let fetch_cmd : FetchCommand = { thread_scope = thread_scope; read_version = read_v }
-        let ok_evt = execute_fetch_with base_config reload_ok_send (Some tok) fetch_cmd
-        let fail_evt = execute_fetch_with base_config reload_fail_send (Some tok) fetch_cmd
+        let ok_evt = execute_fetch_with base_config capture_get (Some tok) fetch_cmd
+        let fail_evt = execute_fetch_with base_config fetch_fail_send (Some tok) fetch_cmd
+        expect (Ref.get seen_method) |> to.equal Http.Method.GET
         expect ok_evt |> to.equal
           (SnapshotLoaded {
             thread_scope = thread_scope
@@ -549,7 +516,8 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
     with_auth_scope "alice" "hello-world" (fun thread_scope ->
       let secret = "jwt-redact-everywhere"
       with_token secret (fun tok ->
-        let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
+        let read_v = next_read_version initial_read_version
+        let fetch_cmd : FetchCommand = { thread_scope = thread_scope; read_version = read_v }
         let write_cmd : WriteCommand = {
           attempt = sample_attempt
           scope_key = thread_scope
@@ -584,17 +552,18 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
           status = 422
           body = "{\"errors\":{\"body\":[\"bad " ++ secret ++ "\"]}}"
         }
-        let read_res = execute_reload_with base_config leak_get (Some tok) read_cmd
+        let fetch_evt = execute_fetch_with base_config leak_get (Some tok) fetch_cmd
         let err_500 : TestMsg = execute_write_with base_config leak_500 (Some tok) write_cmd
         let err_decode : TestMsg = execute_write_with base_config leak_decode (Some tok) write_cmd
         let err_422 : TestMsg =
           execute_write_with injected_config leak_422_body (Some tok) write_cmd
         let err_del = execute_delete_with base_config leak_get (Some tok) del_cmd
-        expect read_res |> to.equal {
-          attempt = sample_attempt
-          scope_key = thread_scope
-          result = Err (TransportFailure "transport failure")
-        }
+        expect fetch_evt |> to.equal
+          (SnapshotLoadFailed {
+            thread_scope = thread_scope
+            read_version = read_v
+            cause = TransportFailure "transport failure"
+          })
         expect err_500 |> to.equal
           (WriteCompleted {
             attempt = sample_attempt
@@ -618,7 +587,7 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
             )
           })
         expect err_del |> to.equal (Err (TransportFailure "transport failure"))
-        expect (String.contains secret (show read_res)) |> to.equal false
+        expect (String.contains secret (show fetch_evt)) |> to.equal false
         expect (String.contains secret (show err_422)) |> to.equal false
         expect (String.contains secret (show err_del)) |> to.equal false
       )
@@ -865,12 +834,6 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
                   client
                   (Some tok)
                   { attempt = sample_attempt; scope_key = thread_scope; payload = sample_payload }
-              let reload_res =
-                execute_reload
-                  cfg
-                  client
-                  (Some tok)
-                  { attempt = sample_attempt; scope_key = thread_scope }
               let fetch_evt =
                 execute_fetch
                   cfg
@@ -888,8 +851,6 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
                   attempt = sample_attempt
                   outcome = Accepted sample_comment_body
                 })
-              expect reload_res |> to.equal
-                { attempt = sample_attempt; scope_key = thread_scope; result = Ok [sample_comment] }
               expect fetch_evt |> to.equal
                 (SnapshotLoaded {
                   thread_scope = thread_scope
@@ -916,14 +877,12 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
             scope_key = thread_scope
             payload = sample_payload
           }
-          let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
           let fetch_cmd : FetchCommand = {
             thread_scope = thread_scope
             read_version = initial_read_version
           }
           let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 9 }
           let write_msg : TestMsg = execute_write relative_cfg client (Some tok) write_cmd
-          let read_res = execute_reload relative_cfg client (Some tok) read_cmd
           let fetch_evt = execute_fetch relative_cfg client (Some tok) fetch_cmd
           let del_res = execute_delete relative_cfg client (Some tok) del_cmd
           expect write_msg |> to.equal
@@ -931,11 +890,6 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
               attempt = sample_attempt
               outcome = ConfirmedFailure (OperationRejected (TransportFailure "invalid request url"))
             })
-          expect read_res |> to.equal {
-            attempt = sample_attempt
-            scope_key = thread_scope
-            result = Err (TransportFailure "invalid request url")
-          }
           expect fetch_evt |> to.equal
             (SnapshotLoadFailed {
               thread_scope = thread_scope
