@@ -51,8 +51,15 @@ conduit-run: conduit-build
       --static-dir examples/conduit/app/dist \
       --port "${PORT:-8000}"
 
-# Run the unmodified RealWorld Hurl API suite plus first-party API/PostgreSQL regressions against a fresh PostgreSQL + Go Conduit server.
-conduit-api: conduit-build
+_require-conduit-artifacts:
+    @test -x examples/conduit/server/dist/flick-main || { echo "missing examples/conduit/server/dist/flick-main; run 'just conduit-build' first" >&2; exit 1; }
+    @test -f examples/conduit/app/dist/index.html || { echo "missing examples/conduit/app/dist/index.html; run 'just conduit-build' first" >&2; exit 1; }
+
+_require-harness-artifacts:
+    @test -f examples/conduit/app/dist-harness/submit-harness.html || { echo "missing examples/conduit/app/dist-harness/submit-harness.html; run 'just conduit-build-harness' first" >&2; exit 1; }
+
+# Run the unmodified RealWorld Hurl API suite plus first-party API/PostgreSQL regressions against prebuilt Conduit artifacts.
+conduit-api-run: _require-conduit-artifacts
     exec python3 scripts/conduit/run_with_pg.py \
       --mode conduit-api \
       --postgres-image "{{POSTGRES_IMAGE}}" \
@@ -60,6 +67,9 @@ conduit-api: conduit-build
       --static-dir examples/conduit/app/dist \
       --capture-server-log \
       -- bash -euo pipefail -c 'bash scripts/run-hurl.sh --test --jobs 1 --variable host="$BASE_URL" --variable uid=void e2e/vendor/realworld/specs/api/hurl/*.hurl && python3 -m unittest discover -s e2e/api -p "*_test.py" -v'
+
+# Build Conduit and run the unmodified RealWorld Hurl API suite plus first-party API/PostgreSQL regressions against a fresh PostgreSQL + Go Conduit server.
+conduit-api: conduit-build conduit-api-run
 
 # Run first-party Conduit HTTP/PostgreSQL API regressions only (fast server-only loop).
 conduit-api-regressions:
@@ -72,8 +82,8 @@ conduit-api-regressions:
       --capture-server-log \
       -- python3 -m unittest discover -s e2e/api -p '*_test.py' -v
 
-# Run the unmodified RealWorld Playwright E2E suite (fullstack mode) against Void.Submit Conduit.
-conduit-e2e: conduit-build
+# Run the unmodified RealWorld Playwright E2E suite (fullstack mode) against prebuilt Conduit artifacts.
+conduit-e2e-run: _require-conduit-artifacts
     exec python3 scripts/conduit/run_with_pg.py \
       --mode conduit-e2e \
       --postgres-image "{{POSTGRES_IMAGE}}" \
@@ -81,8 +91,11 @@ conduit-e2e: conduit-build
       --static-dir examples/conduit/app/dist \
       -- env TEST_MODE=fullstack pnpm exec playwright test --config e2e/playwright.realworld.config.ts
 
-# Run the Void.Submit T01-T11 browser E2E suite against real PostgreSQL, production SPA, and T06 harness.
-submit-e2e: conduit-build conduit-build-harness
+# Build Conduit and run the unmodified RealWorld Playwright E2E suite (fullstack mode) against Void.Submit Conduit.
+conduit-e2e: conduit-build conduit-e2e-run
+
+# Run the Void.Submit T01-T11 browser E2E suite against prebuilt production SPA and T06 harness artifacts.
+submit-e2e-run: _require-conduit-artifacts _require-harness-artifacts
     exec python3 scripts/conduit/run_with_pg.py \
       --mode submit-e2e \
       --postgres-image "{{POSTGRES_IMAGE}}" \
@@ -91,5 +104,8 @@ submit-e2e: conduit-build conduit-build-harness
       --harness-static-dir examples/conduit/app/dist-harness \
       -- pnpm exec playwright test --config e2e/playwright.submit.config.ts
 
-# Run the full local verification and acceptance matrix.
-ci: install-locked verify conduit-api conduit-e2e submit-e2e
+# Build Conduit + T06 harness and run the Void.Submit T01-T11 browser E2E suite against real PostgreSQL, production SPA, and T06 harness.
+submit-e2e: conduit-build conduit-build-harness submit-e2e-run
+
+# Run the full local verification and acceptance matrix (building Conduit and the T06 harness once).
+ci: install-locked verify conduit-build conduit-build-harness conduit-api-run conduit-e2e-run submit-e2e-run
