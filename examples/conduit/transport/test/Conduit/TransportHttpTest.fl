@@ -53,6 +53,7 @@ import Http.Body
 import Http.Client
 import Http.ClientError exposing (ClientErrorReason(..), HttpClientError(..))
 import Http.ClientRequest
+import Http.ClientResponse
 import Http.FetchClient
 import Http.Headers
 import Http.Method
@@ -61,6 +62,7 @@ import Http.ServerError
 import Http.ServerRequest
 import Http.ServerResponse
 import Ref
+import Stream
 import Test exposing (expect, to)
 import Void.Submit.Contract exposing (
   FailureKind(..),
@@ -204,6 +206,63 @@ let loopback_handler req =
     Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 204 }
   else
     json_response 404 ""
+
+delete_loopback_response : String -> Http.ServerResponse.ServerResponse
+let delete_loopback_response url =
+  match url with
+  | "/api/articles/hello-world/comments/204" ->
+    Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 204 }
+  | "/api/articles/hello-world/comments/200" ->
+    Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 200 }
+  | "/api/articles/hello-world/comments/201" -> json_response 200 "{}"
+  | "/api/articles/hello-world/comments/202" ->
+    Http.ServerResponse.text "deleted" { ...Http.ServerResponse.defaults; status = Some 200 }
+  | "/api/articles/hello-world/comments/404" ->
+    json_response 404 "{\"errors\":{\"comment\":[\"not found\"]}}"
+  | "/api/articles/hello-world/comments/405" ->
+    json_response 404 "{\"errors\":{\"article\":[\"not found\"]}}"
+  | "/api/articles/hello-world/comments/422" ->
+    json_response 422 "{\"errors\":{\"comment\":[\"cannot delete\"]}}"
+  | _ -> json_response 404 ""
+
+delete_loopback_handler : Http.ServerRequest.ServerRequest -> Http.ServerResponse.ServerResponse
+let delete_loopback_handler req =
+  if Http.ServerRequest.method req == Http.Method.DELETE then
+    delete_loopback_response (Http.ServerRequest.url req)
+  else
+    json_response 404 ""
+
+die_on_body_read_response :
+  Int -> Http.ClientRequest.ClientRequest -> Http.ClientResponse.ClientResponse
+let die_on_body_read_response status req =
+  let dead_stream : Stream.Stream none none String =
+    Stream.die "Http.ClientResponse.text must not be called on DELETE 2xx"
+  let server_resp =
+    Http.ServerResponse.stream_text dead_stream {
+      ...Http.ServerResponse.defaults
+      status = Some status
+    }
+  Http.ServerResponse.to_client_response req server_resp
+
+text_client_response :
+  Int -> String -> Http.ClientRequest.ClientRequest -> Http.ClientResponse.ClientResponse
+let text_client_response status body req =
+  let server_resp = json_response status body
+  Http.ServerResponse.to_client_response req server_resp
+
+mock_delete_skip_body_client : Http.Client.Client none {HttpClientError}
+let mock_delete_skip_body_client =
+  Http.Client.make (fun req _url ->
+    let url = Http.ClientRequest.url req
+    if String.ends_with "/comments/204" url then
+      die_on_body_read_response 204 req
+    else if String.ends_with "/comments/200" url then
+      die_on_body_read_response 200 req
+    else if String.ends_with "/comments/404" url then
+      text_client_response 404 "{\"errors\":{\"comment\":[\"not found\"]}}" req
+    else
+      text_client_response 404 "{\"errors\":{\"article\":[\"not found\"]}}" req
+  )
 
 req_details : Http.Method.Method -> String -> Option String -> Http.ClientError.RequestDetails
 let req_details method url description = {
@@ -677,6 +736,110 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
         expect (String.contains secret (show unmapped_del)) |> to.equal false
         expect (String.contains secret (show mixed_write)) |> to.equal false
         expect (String.contains secret (show err_418)) |> to.equal false
+      )
+    )
+  }
+
+  test "#306: execute_delete_with resolves 2xx EmptyBodyError/DecodeError to Ok Deleted and redacts leaked tokens on Err" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      let secret = "jwt-delete-2xx-secret"
+      with_token secret (fun tok ->
+        let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 42 }
+        let fail_empty status _req =
+          Fail.fail
+            (HttpClientError (
+              EmptyBodyError (resp_details Http.Method.DELETE status (Some ("echo " ++ secret)))
+            ))
+        let fail_decode status _req =
+          Fail.fail
+            (HttpClientError (
+              DecodeError (resp_details Http.Method.DELETE status (Some ("echo " ++ secret)))
+            ))
+        let fail_status status _req =
+          Fail.fail
+            (HttpClientError (
+              StatusCodeError (resp_details Http.Method.DELETE status (Some ("echo " ++ secret)))
+            ))
+        expect (execute_delete_with base_config (fail_empty 204) (Some tok) del_cmd) |> to.equal
+          (Ok Deleted)
+        expect (execute_delete_with base_config (fail_empty 200) (Some tok) del_cmd) |> to.equal
+          (Ok Deleted)
+        expect (execute_delete_with base_config (fail_decode 204) (Some tok) del_cmd) |> to.equal
+          (Ok Deleted)
+        expect (execute_delete_with base_config (fail_decode 200) (Some tok) del_cmd) |> to.equal
+          (Ok Deleted)
+
+        let err_status_204 = execute_delete_with base_config (fail_status 204) (Some tok) del_cmd
+        let err_status_200 = execute_delete_with base_config (fail_status 200) (Some tok) del_cmd
+        let err_decode_422 = execute_delete_with base_config (fail_decode 422) (Some tok) del_cmd
+        let err_empty_422 = execute_delete_with base_config (fail_empty 422) (Some tok) del_cmd
+        let err_status_500 = execute_delete_with base_config (fail_status 500) (Some tok) del_cmd
+        expect err_status_204 |> to.equal
+          (Err (UnexpectedStatus { status = 204; detail = "unexpected status" }))
+        expect err_status_200 |> to.equal
+          (Err (UnexpectedStatus { status = 200; detail = "unexpected status" }))
+        expect err_decode_422 |> to.equal (Err (ResponseDecodeFailure "response decode failure"))
+        expect err_empty_422 |> to.equal (Err (ResponseDecodeFailure "response decode failure"))
+        expect err_status_500 |> to.equal
+          (Err (ServerError { status = 500; detail = "server error" }))
+        expect (String.contains secret (show err_status_204)) |> to.equal false
+        expect (String.contains secret (show err_status_200)) |> to.equal false
+        expect (String.contains secret (show err_decode_422)) |> to.equal false
+        expect (String.contains secret (show err_empty_422)) |> to.equal false
+        expect (String.contains secret (show err_status_500)) |> to.equal false
+      )
+    )
+  }
+
+  test "#306: execute_delete skips body reads on 2xx and reads body on 404" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      with_token "mock-client-tok" (fun tok ->
+        let run_mock id =
+          execute_delete
+            base_config
+            mock_delete_skip_body_client
+            (Some tok)
+            { thread_scope = thread_scope; comment_id = comment_id id }
+        expect (run_mock 204) |> to.equal (Ok Deleted)
+        expect (run_mock 200) |> to.equal (Ok Deleted)
+        expect (run_mock 404) |> to.equal (Ok CommentAlreadyDeleted)
+        expect (run_mock 405) |> to.equal (Err (ArticleNotFound thread_scope.article))
+      )
+    )
+  }
+
+  test "#306: execute_delete over loopback Http.Server handles 204, 200, comment/article 404, and 422" {
+    with_auth_scope "alice" "hello-world" (fun thread_scope ->
+      with_token "loopback-del-tok" (fun tok ->
+        provide Http.FetchClient.layer {
+          try
+            scope {
+              let options : Http.Server.ServeOptions = {
+                host = "127.0.0.1"
+                port = 0.0
+                gracefulShutdownTimeout = None
+              }
+              let server = Http.Server.serve options delete_loopback_handler
+              let cfg = transport_config (Http.Server.format_address (Http.Server.address server))
+              let client = Http.Client.current ()
+              let run_del id =
+                execute_delete
+                  cfg
+                  client
+                  (Some tok)
+                  { thread_scope = thread_scope; comment_id = comment_id id }
+              expect (run_del 204) |> to.equal (Ok Deleted)
+              expect (run_del 200) |> to.equal (Ok Deleted)
+              expect (run_del 201) |> to.equal (Ok Deleted)
+              expect (run_del 202) |> to.equal (Ok Deleted)
+              expect (run_del 404) |> to.equal (Ok CommentAlreadyDeleted)
+              expect (run_del 405) |> to.equal (Err (ArticleNotFound thread_scope.article))
+              expect (run_del 422) |> to.equal
+                (Err (UnmappedValidation [("comment", ["cannot delete"])]))
+            }
+          with
+          | Http.ServerError.ServeError _ -> expect false |> to.be_true
+        }
       )
     )
   }

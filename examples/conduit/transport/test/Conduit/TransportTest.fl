@@ -359,11 +359,11 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
       expect (classify_read_error slug read_empty_422) |> to.equal
         (ResponseDecodeFailure "empty response body")
       expect (classify_delete_error slug del_status_422) |> to.equal
-        (UnexpectedStatus { status = 422; detail = "non 2xx status code" })
+        (Err (UnexpectedStatus { status = 422; detail = "non 2xx status code" }))
       expect (classify_delete_error slug del_decode_422) |> to.equal
-        (ResponseDecodeFailure "truncated")
+        (Err (ResponseDecodeFailure "truncated"))
       expect (classify_delete_error slug del_empty_422) |> to.equal
-        (ResponseDecodeFailure "empty response body")
+        (Err (ResponseDecodeFailure "empty response body"))
     )
   }
 
@@ -468,8 +468,96 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
         )
       let del_status_404 =
         HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 404 None))
-      expect (classify_delete_error slug del_err) |> to.equal (TransportFailure "fetch failed")
-      expect (classify_delete_error slug del_status_404) |> to.equal (ArticleNotFound slug)
+      expect (classify_delete_error slug del_err) |> to.equal (Err (TransportFailure "fetch failed"))
+      expect (classify_delete_error slug del_status_404) |> to.equal (Err (ArticleNotFound slug))
+    )
+  }
+
+  test.each [200, 201, 202, 204, 299] "#306: DELETE 2xx EmptyBodyError and DecodeError resolve to Ok Deleted (status {0})" (status) {
+    with_slug "hello-world" (fun slug ->
+      let empty_none = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE status None))
+      let empty_desc =
+        HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE status (Some "no content")))
+      let decode_none = HttpClientError (DecodeError (resp_details Http.Method.DELETE status None))
+      let decode_desc =
+        HttpClientError (DecodeError (resp_details Http.Method.DELETE status (Some "eof")))
+      expect (classify_delete_error slug empty_none) |> to.equal (Ok Deleted)
+      expect (classify_delete_error slug empty_desc) |> to.equal (Ok Deleted)
+      expect (classify_delete_error slug decode_none) |> to.equal (Ok Deleted)
+      expect (classify_delete_error slug decode_desc) |> to.equal (Ok Deleted)
+    )
+  }
+
+  test.each [200, 201, 204, 299] "#306: DELETE 2xx StatusCodeError remains Err UnexpectedStatus (status {0})" (status) {
+    with_slug "hello-world" (fun slug ->
+      let with_desc =
+        HttpClientError (
+          StatusCodeError (resp_details Http.Method.DELETE status (Some "status filter failed"))
+        )
+      let without_desc =
+        HttpClientError (StatusCodeError (resp_details Http.Method.DELETE status None))
+      expect (classify_delete_error slug with_desc) |> to.equal
+        (Err (UnexpectedStatus { status; detail = "status filter failed" }))
+      expect (classify_delete_error slug without_desc) |> to.equal
+        (Err (UnexpectedStatus { status; detail = "unexpected status" }))
+    )
+  }
+
+  test "#306: DELETE non-2xx and transport HttpClientErrors remain Err" {
+    with_slug "hello-world" (fun slug ->
+      let url = "http://localhost:8037/api/articles/hello-world/comments/42"
+      let invalid_url =
+        HttpClientError (InvalidUrlError (req_details Http.Method.DELETE url (Some "bad url")))
+      let encode_err =
+        HttpClientError (EncodeError (req_details Http.Method.DELETE url (Some "encode failed")))
+      let transport_err =
+        HttpClientError (TransportError (req_details Http.Method.DELETE url (Some "reset")))
+      let s401 = HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 401 None))
+      let s403 = HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 403 None))
+      let s404 = HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 404 None))
+      let s500 =
+        HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 500 (Some "boom")))
+      let s503 =
+        HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 503 (Some "down")))
+      let d401 = HttpClientError (DecodeError (resp_details Http.Method.DELETE 401 (Some "eof")))
+      let d403 = HttpClientError (DecodeError (resp_details Http.Method.DELETE 403 (Some "eof")))
+      let d404 = HttpClientError (DecodeError (resp_details Http.Method.DELETE 404 (Some "eof")))
+      let d502 =
+        HttpClientError (DecodeError (resp_details Http.Method.DELETE 502 (Some "gateway")))
+      let e401 = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 401 None))
+      let e403 = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 403 None))
+      let e404 = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 404 None))
+      let e503 =
+        HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 503 (Some "empty 503")))
+      let e418 =
+        HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 418 (Some "teapot")))
+
+      expect (classify_delete_error slug invalid_url) |> to.equal (Err (TransportFailure "bad url"))
+      expect (classify_delete_error slug encode_err) |> to.equal
+        (Err (TransportFailure "encode failed"))
+      expect (classify_delete_error slug transport_err) |> to.equal (Err (TransportFailure "reset"))
+      expect (classify_delete_error slug s401) |> to.equal
+        (Err (Unauthenticated "authentication required"))
+      expect (classify_delete_error slug s403) |> to.equal (Err (ForbiddenAction "forbidden"))
+      expect (classify_delete_error slug s404) |> to.equal (Err (ArticleNotFound slug))
+      expect (classify_delete_error slug s500) |> to.equal
+        (Err (ServerError { status = 500; detail = "boom" }))
+      expect (classify_delete_error slug s503) |> to.equal
+        (Err (ServerError { status = 503; detail = "down" }))
+      expect (classify_delete_error slug d401) |> to.equal
+        (Err (Unauthenticated "authentication required"))
+      expect (classify_delete_error slug d403) |> to.equal (Err (ForbiddenAction "forbidden"))
+      expect (classify_delete_error slug d404) |> to.equal (Err (ArticleNotFound slug))
+      expect (classify_delete_error slug d502) |> to.equal
+        (Err (ServerError { status = 502; detail = "gateway" }))
+      expect (classify_delete_error slug e401) |> to.equal
+        (Err (Unauthenticated "authentication required"))
+      expect (classify_delete_error slug e403) |> to.equal (Err (ForbiddenAction "forbidden"))
+      expect (classify_delete_error slug e404) |> to.equal (Err (ArticleNotFound slug))
+      expect (classify_delete_error slug e503) |> to.equal
+        (Err (ServerError { status = 503; detail = "empty 503" }))
+      expect (classify_delete_error slug e418) |> to.equal
+        (Err (UnexpectedStatus { status = 418; detail = "teapot" }))
     )
   }
 
@@ -488,7 +576,7 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
         HttpClientError (TransportError (req_details Http.Method.POST url desc))
       let read_status = HttpClientError (StatusCodeError (resp_details Http.Method.GET 418 desc))
       let read_decode = HttpClientError (DecodeError (resp_details Http.Method.GET 200 desc))
-      let del_empty = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 200 desc))
+      let del_empty = HttpClientError (EmptyBodyError (resp_details Http.Method.DELETE 422 desc))
       expect (classify_write_error slug write_invalid) |> to.equal
         (ConfirmedFailure (OperationRejected (TransportFailure "invalid request url")))
       expect (classify_write_error slug write_encode) |> to.equal
@@ -500,7 +588,7 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
       expect (classify_read_error slug read_decode) |> to.equal
         (ResponseDecodeFailure "response body decode failed")
       expect (classify_delete_error slug del_empty) |> to.equal
-        (ResponseDecodeFailure "empty response body")
+        (Err (ResponseDecodeFailure "empty response body"))
     )
   }
 

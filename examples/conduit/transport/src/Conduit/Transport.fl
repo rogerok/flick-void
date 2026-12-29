@@ -513,9 +513,30 @@ let classify_delete_response slug response =
         "unexpected status while deleting comment"
     Err (classify_read_status_without_body slug response.status detail)
 
+classify_delete_body_error :
+  ArticleSlug -> Int -> String -> Result CommentOperationError DeleteOutcome
+let classify_delete_body_error slug status detail =
+  if is_success_status status then Ok Deleted else Err (classify_read_body_error slug status detail)
+
 /// Classifies an `HttpClientError` from `DELETE /api/articles/{slug}/comments/{id}`.
-classify_delete_error : ArticleSlug -> HttpClientError -> CommentOperationError
-let classify_delete_error slug failure = classify_read_error slug failure
+/// `DecodeError` and `EmptyBodyError` on any `2xx` status resolve to `Ok Deleted`,
+/// while `StatusCodeError`, non-`2xx` statuses, and transport/request errors remain `Err`.
+classify_delete_error : ArticleSlug -> HttpClientError -> Result CommentOperationError DeleteOutcome
+let classify_delete_error slug (HttpClientError reason) =
+  match reason with
+  | InvalidUrlError d -> Err (TransportFailure (detail_or "invalid request url" d.description))
+  | EncodeError d -> Err (TransportFailure (detail_or "request encode failed" d.description))
+  | TransportError d -> Err (TransportFailure (detail_or "transport failure" d.description))
+  | StatusCodeError d ->
+    Err
+      (classify_read_status_without_body
+        slug
+        d.status
+        (detail_or "unexpected status" d.description))
+  | DecodeError d ->
+    classify_delete_body_error slug d.status (detail_or "response body decode failed" d.description)
+  | EmptyBodyError d ->
+    classify_delete_body_error slug d.status (detail_or "empty response body" d.description)
 
 send_with_client :
   Client none {HttpClientError} -> ClientRequest ->{Async; HttpClientError} RawHttpResponse
@@ -523,6 +544,18 @@ let send_with_client client req =
   let response = Http.Client.execute_with client req
   let body = Http.ClientResponse.text response
   { status = Http.ClientResponse.status response; body }
+
+send_delete_with_client :
+  Client none {HttpClientError} -> ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let send_delete_with_client client req =
+  let response = Http.Client.execute_with client req
+  let status = Http.ClientResponse.status response
+  if is_success_status status then {
+    status
+    body = ""
+  } else
+    let body = Http.ClientResponse.text response
+    { status; body }
 
 /// Executes one `POST /api/articles/{slug}/comments` command via `send` without
 /// automatic retries, returning a correlated `WriteCompleted` event.
@@ -612,7 +645,7 @@ let execute_delete_with config send auth_token cmd =
   let req = build_delete_comment_request config.base_url slug cmd.comment_id effective_token
   let raw_result =
     try classify_delete_response slug (send req) with
-    | HttpClientError reason -> Err (classify_delete_error slug (HttpClientError reason))
+    | HttpClientError reason -> classify_delete_error slug (HttpClientError reason)
   match raw_result with
   | Ok outcome -> Ok outcome
   | Err err -> Err (sanitize_op_error effective_token err)
@@ -655,6 +688,8 @@ let execute_fetch config client auth_token cmd =
   execute_fetch_with config (send_with_client client) auth_token cmd
 
 /// Executes one `DELETE /api/articles/{slug}/comments/{id}` command over `Http.Client`.
+/// Skips reading the response body on `2xx` statuses and reads error bodies for
+/// non-`2xx` responses (such as comment vs. article `404` and `422` validation errors).
 /// On Flick `0.5.0` `--target js --runtime effect`, supply a client from
 /// `Http.FetchClient.layer` (`Http.Client.current ()`) rather than raw `Http.Client.make`.
 execute_delete :
@@ -664,4 +699,4 @@ execute_delete :
   DeleteCommand ->{Async}
   Result CommentOperationError DeleteOutcome
 let execute_delete config client auth_token cmd =
-  execute_delete_with config (send_with_client client) auth_token cmd
+  execute_delete_with config (send_delete_with_client client) auth_token cmd
