@@ -2,6 +2,8 @@
 /// `Conduit.ThreadContract`, including independent reference JSON checks.
 module Conduit.ContractTest
 
+import Codec
+import Json
 import Test exposing (expect, to)
 import Conduit.Comment exposing (
   CommentField(..),
@@ -23,6 +25,7 @@ import Conduit.Model exposing (
   decode_comments_body_json,
   decode_error_body_json,
   encode_new_comment_json,
+  new_comment_body_codec,
 )
 import Conduit.ThreadContract exposing (
   SnapshotState(..),
@@ -42,27 +45,147 @@ let sample_comment = {
   author = { username = "alice"; bio = None; image = None; following = false }
 }
 
+populated_comment : Comment
+let populated_comment = {
+  id = 99
+  createdAt = "2026-02-02T10:00:00.000Z"
+  updatedAt = "2026-02-02T11:00:00.000Z"
+  body = "Second comment"
+  author = {
+    username = "bob"
+    bio = Some "Writer"
+    image = Some "https://img.example/bob.png"
+    following = true
+  }
+}
+
+expect_decode_err : Result SchemaError a ->{Async; Test.AssertionFailed} Unit
+let expect_decode_err res =
+  match res with
+  | Err _ -> expect true |> to.be_true
+  | Ok _ -> Test.check (Test.is_true "expected Err, got Ok" false)
+
+expect_decode_err_with : String -> Result SchemaError a ->{Async; Test.AssertionFailed} Unit
+let expect_decode_err_with expected_fragment res =
+  match res with
+  | Err err ->
+    let msg = show err
+    Test.check
+      (Test.is_true
+        "expected decode error containing \{expected_fragment}, got \{msg}"
+        (String.contains expected_fragment msg))
+  | Ok _ ->
+    Test.check (Test.is_true "expected decode error containing \{expected_fragment}, got Ok" false)
+
+decode_new_comment_body_json : String -> Result SchemaError { comment : { body : Option String } }
+let decode_new_comment_body_json text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result new_comment_body_codec raw
+  | Err err -> Err err
+
 suite "Conduit.Model JSON wire contract" {
-  test "encodes NewCommentBody to exact RealWorld JSON" {
-    let payload = { comment = { body = Some "First comment" } }
-    expect (encode_new_comment_json payload) |> to.equal (Ok "{\"comment\":{\"body\":\"First comment\"}}")
+  test "encodes and roundtrips NewCommentBody with Some and None body" {
+    let with_body = { comment = { body = Some "First comment" } }
+    let with_body_json = "{\"comment\":{\"body\":\"First comment\"}}"
+    expect (encode_new_comment_json with_body) |> to.equal (Ok with_body_json)
+    expect (decode_new_comment_body_json with_body_json) |> to.equal (Ok with_body)
+
+    let without_body = { comment = { body = None } }
+    let without_body_json = "{\"comment\":{}}"
+    expect (encode_new_comment_json without_body) |> to.equal (Ok without_body_json)
+    expect (decode_new_comment_body_json without_body_json) |> to.equal (Ok without_body)
+
+    expect_decode_err_with "path = \"comment.body\""
+      (decode_new_comment_body_json "{\"comment\":{\"body\":123}}")
+    expect_decode_err_with "path = \"comment.body\""
+      (decode_new_comment_body_json "{\"comment\":{\"body\":null}}")
+    expect_decode_err_with "a missing key" (decode_new_comment_body_json "{}")
   }
 
-  test "decodes independent RealWorld CommentBody JSON fixture" {
+  test "decodes independent RealWorld CommentBody JSON fixtures" {
     let wire =
       "{\"comment\":{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}}"
     expect (decode_comment_body_json wire) |> to.equal (Ok { comment = sample_comment })
+
+    let populated_wire =
+      "{\"comment\":{\"id\":99,\"createdAt\":\"2026-02-02T10:00:00.000Z\",\"updatedAt\":\"2026-02-02T11:00:00.000Z\",\"body\":\"Second comment\",\"author\":{\"username\":\"bob\",\"bio\":\"Writer\",\"image\":\"https://img.example/bob.png\",\"following\":true}}}"
+    expect (decode_comment_body_json populated_wire) |> to.equal (Ok { comment = populated_comment })
   }
 
-  test "decodes independent RealWorld CommentsBody JSON fixture" {
+  test "rejects malformed, missing-field, and wrong-type CommentBody JSON" {
+    let ok_author = "\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}"
+    expect_decode_err (decode_comment_body_json "")
+    expect_decode_err (decode_comment_body_json "{not-json")
+    expect_decode_err_with "object" (decode_comment_body_json "null")
+    expect_decode_err_with "object" (decode_comment_body_json "[]")
+    expect_decode_err_with "a missing key" (decode_comment_body_json "{}")
+    expect_decode_err_with "path = \"comment\"" (decode_comment_body_json "{\"comment\":null}")
+    expect_decode_err_with "path = \"comment\"" (decode_comment_body_json "{\"comment\":\"bad\"}")
+    expect_decode_err_with "a missing key"
+      (decode_comment_body_json "{\"comment\":{\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":\"b\",\{ok_author}}}")
+    expect_decode_err_with "a missing key"
+      (decode_comment_body_json "{\"comment\":{\"id\":1,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":\"b\"}}")
+    expect_decode_err_with "a missing key"
+      (decode_comment_body_json "{\"comment\":{\"id\":1,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":\"b\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null}}}")
+    expect_decode_err_with "path = \"comment.id\""
+      (decode_comment_body_json "{\"comment\":{\"id\":\"42\",\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":\"b\",\{ok_author}}}")
+    expect_decode_err_with "path = \"comment.body\""
+      (decode_comment_body_json "{\"comment\":{\"id\":42,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":123,\{ok_author}}}")
+    expect_decode_err_with "path = \"comment.author.following\""
+      (decode_comment_body_json "{\"comment\":{\"id\":42,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":\"b\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":\"false\"}}}")
+    expect_decode_err_with "path = \"comment.author.bio\""
+      (decode_comment_body_json "{\"comment\":{\"id\":42,\"createdAt\":\"c\",\"updatedAt\":\"u\",\"body\":\"b\",\"author\":{\"username\":\"alice\",\"bio\":7,\"image\":null,\"following\":false}}}")
+  }
+
+  test "decodes independent RealWorld CommentsBody JSON fixtures" {
     let wire =
       "{\"comments\":[{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}]}"
     expect (decode_comments_body_json wire) |> to.equal (Ok { comments = [sample_comment] })
+    expect (decode_comments_body_json "{\"comments\":[]}") |> to.equal (Ok { comments = [] })
   }
 
-  test "decodes independent RealWorld ErrorBody JSON fixture" {
+  test "rejects malformed, non-array, and invalid-item CommentsBody JSON" {
+    let ok_item =
+      "{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}"
+    expect_decode_err (decode_comments_body_json "")
+    expect_decode_err (decode_comments_body_json "{\"comments\":[")
+    expect_decode_err_with "object" (decode_comments_body_json "null")
+    expect_decode_err_with "object" (decode_comments_body_json "[]")
+    expect_decode_err_with "a missing key" (decode_comments_body_json "{}")
+    expect_decode_err_with "path = \"comments\"" (decode_comments_body_json "{\"comments\":null}")
+    expect_decode_err_with "path = \"comments\"" (decode_comments_body_json "{\"comments\":{}}")
+    expect_decode_err_with "path = \"comments\"" (decode_comments_body_json "{\"comments\":\"bad\"}")
+    expect_decode_err_with "path = \"comments" (decode_comments_body_json "{\"comments\":[null]}")
+    expect_decode_err_with "a missing key" (decode_comments_body_json "{\"comments\":[{}]}")
+    expect_decode_err_with "path = \"comments"
+      (decode_comments_body_json "{\"comments\":[\{ok_item},{\"id\":\"oops\"}]}")
+  }
+
+  test "decodes independent RealWorld ErrorBody JSON fixtures" {
     let wire = "{\"errors\":{\"body\":[\"can't be blank\"]}}"
     expect (decode_error_body_json wire) |> to.equal (Ok { errors = [("body", ["can't be blank"])] })
+    expect (decode_error_body_json "{\"errors\":{}}") |> to.equal (Ok { errors = [] })
+    expect (decode_error_body_json "{\"errors\":{\"body\":[\"can't be blank\",\"is too short\"]}}")
+      |> to.equal (Ok { errors = [("body", ["can't be blank", "is too short"])] })
+  }
+
+  test "rejects malformed, missing-key, and non-object/non-array ErrorBody JSON" {
+    expect_decode_err (decode_error_body_json "")
+    expect_decode_err (decode_error_body_json "{\"errors\":")
+    expect_decode_err_with "object" (decode_error_body_json "null")
+    expect_decode_err_with "object" (decode_error_body_json "[]")
+    expect_decode_err_with "a missing key" (decode_error_body_json "{}")
+    expect_decode_err_with "path = \"errors\"" (decode_error_body_json "{\"errors\":null}")
+    expect_decode_err_with "path = \"errors\"" (decode_error_body_json "{\"errors\":[]}")
+    expect_decode_err_with "path = \"errors\"" (decode_error_body_json "{\"errors\":\"boom\"}")
+    expect_decode_err_with "path = \"errors.body\""
+      (decode_error_body_json "{\"errors\":{\"body\":\"can't be blank\"}}")
+    expect_decode_err_with "path = \"errors.body\""
+      (decode_error_body_json "{\"errors\":{\"body\":null}}")
+    expect_decode_err_with "path = \"errors.body"
+      (decode_error_body_json "{\"errors\":{\"body\":[123]}}")
+    expect_decode_err_with "path = \"errors.body"
+      (decode_error_body_json "{\"errors\":{\"body\":[null]}}")
   }
 }
 
@@ -156,17 +279,31 @@ suite "Conduit.Comment paths and identifiers" {
       |> to.equal (Err InvalidSlugCharacters)
   }
 
-  test "exports single canonical api_prefix and resolve_api_url never doubles it" {
+  test "exports single canonical api_prefix and resolve_api_url trims whitespace and never doubles /api" {
     expect api_prefix |> to.equal "/api"
     let path = "/api/articles/hello/comments"
     expect (resolve_api_url "" path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url "   " path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url "\t\r\n" path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url "/" path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url " / " path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url "/api" path) |> to.equal "/api/articles/hello/comments"
+    expect (resolve_api_url " /api/ " path) |> to.equal "/api/articles/hello/comments"
     expect (resolve_api_url "http://localhost:8037" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "  http://localhost:8037  " path) |> to.equal
       "http://localhost:8037/api/articles/hello/comments"
     expect (resolve_api_url "http://localhost:8037/" path) |> to.equal
       "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "  http://localhost:8037/  " path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
     expect (resolve_api_url "http://localhost:8037/api" path) |> to.equal
       "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "\thttp://localhost:8037/api\n" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
     expect (resolve_api_url "http://localhost:8037/api/" path) |> to.equal
+      "http://localhost:8037/api/articles/hello/comments"
+    expect (resolve_api_url "  http://localhost:8037/api/  " path) |> to.equal
       "http://localhost:8037/api/articles/hello/comments"
   }
 
