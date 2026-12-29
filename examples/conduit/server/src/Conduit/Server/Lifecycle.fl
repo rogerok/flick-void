@@ -9,8 +9,8 @@ import Conduit.Server.Main as Main
 import Config
 import Duration
 import Host
+import Http.Server
 import Int
-import Redacted
 import String
 
 type GracePeriodError = InvalidGracePeriod | OutOfRangeGracePeriod
@@ -26,13 +26,6 @@ let min_grace_ms = 1
 max_grace_ms : Int
 let max_grace_ms = 60000
 
-type alias LifecycleSettings = {
-  database : String
-  secret : Redacted String
-  files : String
-  grace : GracePeriod
-}
-
 is_ascii_digits : Int -> String -> Bool
 let rec is_ascii_digits index raw =
   match String.char_code_at index raw with
@@ -46,7 +39,7 @@ let ms_to_grace_period ms =
   else
     match Duration.millis (Int.to_float ms) with
     | Ok duration -> Ok (GracePeriod duration)
-    | Err _ -> Err InvalidGracePeriod
+    | Err _ -> Err OutOfRangeGracePeriod
 
 parse_grace_period : Option String -> Result GracePeriodError GracePeriod
 let parse_grace_period raw_opt =
@@ -71,34 +64,24 @@ let grace_error_message err =
   | OutOfRangeGracePeriod ->
     "GRACEFUL_SHUTDOWN_MS must be between \{show min_grace_ms} and \{show max_grace_ms}"
 
-settings : Unit ->{Host.Environment; Config.ConfigError} LifecycleSettings
-let settings () =
-  let database = Config.get (Config.string "DATABASE_URL")
-  let secret = Redacted.make (Config.get (Config.non_empty_string "JWT_SECRET"))
-  let files =
-    Config.get
-      (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
+lifecycle_serve_options : Unit ->{Host.Environment; Config.ConfigError} Http.Server.ServeOptions
+let lifecycle_serve_options () =
   let grace =
     match parse_grace_period (Host.Environment.env "GRACEFUL_SHUTDOWN_MS") with
     | Ok parsed -> parsed
     | Err err -> Fail.fail (Config.ConfigError (grace_error_message err))
-  { database; secret; files; grace }
-
-to_run_config : LifecycleSettings -> Main.RunConfig
-let to_run_config config = {
-  database = config.database
-  secret = config.secret
-  files = config.files
-  serve_options = {
+  {
     host = "127.0.0.1"
     port = 0.0
-    gracefulShutdownTimeout = Some (grace_duration config.grace)
+    gracefulShutdownTimeout = Some (grace_duration grace)
   }
-}
 
 main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
 let main () =
-  let config =
-    try settings () with
+  let run_config =
+    try
+      let options = lifecycle_serve_options ()
+      Main.load_run_config options
+    with
     | Config.ConfigError message -> App.fail "configuration: \{message}"
-  Main.run_with (to_run_config config)
+  Main.run_with run_config

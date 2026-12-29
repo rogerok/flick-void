@@ -130,4 +130,35 @@ suite "Conduit.Server.Main settings" {
     expect (format_listen_url "127.0.0.1" (Http.Server.UnixAddress "/tmp/conduit.sock"))
       |> to.equal "unix:///tmp/conduit.sock"
   }
+
+  test "load_run_config builds opaque RunConfig and rejects missing or empty required vars" {
+    let opts : Http.Server.ServeOptions = {
+      host = "127.0.0.1"
+      port = 0.0
+      gracefulShutdownTimeout = None
+    }
+    let loaded = provide (env_layer (List.append required_env [("STATIC_DIR", "custom/dist")])) {
+      try Ok (load_run_config opts) with
+      | Config.ConfigError message -> Err message
+    }
+    match loaded with
+    | Err message -> Test.check (Test.is_true "expected Ok RunConfig, got: \{message}" false)
+    | Ok run_cfg ->
+      let cfg = run_config_fields run_cfg
+      expect cfg.database |> to.equal synthetic_database
+      expect cfg.files |> to.equal "custom/dist"
+      expect (show cfg.secret) |> to.equal "<redacted>"
+      expect (Redacted.reveal cfg.secret) |> to.equal synthetic_secret
+      expect cfg.serve_options.host |> to.equal "127.0.0.1"
+      expect cfg.serve_options.port |> to.equal 0.0
+    let missing_db = provide (env_layer [("DATABASE_URL", ""), ("JWT_SECRET", synthetic_secret)]) {
+      try Ok (load_run_config opts) with
+      | Config.ConfigError message -> Err message
+    }
+    match missing_db with
+    | Ok _ -> Test.check (Test.is_true "expected ConfigError for empty DATABASE_URL" false)
+    | Err message ->
+      Test.check
+        (Test.is_true "expected DATABASE_URL error, got: \{message}" (String.contains "DATABASE_URL" message))
+  }
 }

@@ -341,6 +341,23 @@ def assert_security_headers(headers: Mapping[str, str], *, context: str) -> None
             )
 
 
+def _connect_host(host: str) -> str:
+    """Strip IPv6 URI brackets (`[::1]` -> `::1`) for socket/HTTPConnection calls."""
+    if host.startswith("[") and host.endswith("]"):
+        return host[1:-1]
+    return host
+
+
+def _append_bounded_tail(buf: bytearray, chunk: bytes, limit: int = _PIPE_BUFFER_LIMIT) -> None:
+    """Append `chunk` while keeping retained bytes bounded by `limit`."""
+    if not chunk:
+        return
+    buf.extend(chunk)
+    overflow = len(buf) - limit
+    if overflow > 0:
+        del buf[:overflow]
+
+
 def parse_listen_address(line: str) -> tuple[str, int] | None:
     """Parse `Conduit listens on http://<host>:<port>` and validate port 1..65535."""
     match = _LISTEN_LINE_RE.fullmatch(line.strip())
@@ -537,7 +554,10 @@ def wait_for_listen_address(
                 f"server closed stdout before listening (rc={proc.poll()} "
                 f"stdout={out_excerpt!r} stderr={err_excerpt!r})"
             )
-        buf.extend(chunk)
+        if scan_pos > 0 and len(buf) + len(chunk) > _PIPE_BUFFER_LIMIT:
+            del buf[:scan_pos]
+            scan_pos = 0
+        _append_bounded_tail(buf, chunk)
 
 
 def http_request(
@@ -562,13 +582,13 @@ def http_request(
     if headers:
         req_headers.update(headers)
 
-    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    conn = http.client.HTTPConnection(_connect_host(host), port, timeout=timeout_s)
     try:
         conn.request(method, path, body=body_bytes, headers=req_headers)
         sock = conn.sock
         rem = deadline - clock()
         if rem <= 0:
-            raise TimeoutError(f"HTTP {method} {path} timed out before response headers")
+            raise LifecycleError(f"HTTP {method} {path} timed out before response headers")
         if sock is not None:
             sock.settimeout(rem)
         resp = conn.getresponse()
@@ -576,7 +596,7 @@ def http_request(
         while True:
             rem = deadline - clock()
             if rem <= 0:
-                raise TimeoutError(f"HTTP {method} {path} timed out while reading body")
+                raise LifecycleError(f"HTTP {method} {path} timed out while reading body")
             if sock is not None and sock.fileno() != -1:
                 sock.settimeout(rem)
             chunk = resp.read(8192)
@@ -585,6 +605,8 @@ def http_request(
             chunks.append(chunk)
         norm_headers = {k.lower(): v for k, v in resp.getheaders()}
         return HttpResponse(status=resp.status, headers=norm_headers, body=b"".join(chunks))
+    except (TimeoutError, socket.timeout) as exc:
+        raise LifecycleError(f"HTTP {method} {path} timed out after {timeout_s:.2f}s") from exc
     finally:
         try:
             conn.close()
@@ -595,7 +617,7 @@ def http_request(
 def tcp_port_refuses_connection(host: str, port: int, *, timeout_s: float = 1.0) -> bool:
     """Return True iff connecting to `(host, port)` is actively refused."""
     try:
-        with socket.create_connection((host, port), timeout=timeout_s):
+        with socket.create_connection((_connect_host(host), port), timeout=timeout_s):
             return False
     except ConnectionRefusedError:
         return True
@@ -653,7 +675,10 @@ def wait_for_marker(
             if trailing == marker:
                 return True, bytes(buf), True
             return False, bytes(buf), True
-        buf.extend(chunk)
+        if scan_pos > 0 and len(buf) + len(chunk) > _PIPE_BUFFER_LIMIT:
+            del buf[:scan_pos]
+            scan_pos = 0
+        _append_bounded_tail(buf, chunk)
 
 
 @dataclass
@@ -722,15 +747,18 @@ class PgController:
         timeout_s: float = DEFAULT_PROBE_TIMEOUT,
     ) -> int:
         cmd = self._psql_cmd(app_name=self.probe_app_name, variables=variables)
-        proc = subprocess.run(
-            cmd,
-            input=sql + "\n",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=sql + "\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise LifecycleError(f"psql probe timed out after {timeout_s:.2f}s") from exc
         if proc.returncode != 0:
             raise LifecycleError(
                 f"psql probe failed (rc={proc.returncode}): {proc.stderr.strip()[:200]}"
@@ -1151,6 +1179,7 @@ def _register_user(
         raise LifecycleError(
             f"registering {username} failed with status={resp.status}"
         )
+    assert_security_headers(resp.headers, context=f"POST /api/users ({username})")
     data = resp.json_object()
     user = data.get("user")
     if not isinstance(user, dict) or not isinstance(user.get("token"), str) or not user["token"]:
@@ -1199,12 +1228,19 @@ def verify_concurrent_request_isolation(
 
         def _worker(
             case: tuple[str, str | None, int, tuple[str, str] | None],
+            round_barrier: threading.Barrier = barrier,
+            current_round: int = round_idx,
         ) -> None:
             label, token, expected_status, expected_user = case
             req_headers = {"Accept": "application/json"}
             if token is not None:
                 req_headers["Authorization"] = f"Token {token}"
-            barrier.wait(timeout=config.http_timeout)
+            try:
+                round_barrier.wait(timeout=config.http_timeout)
+            except threading.BrokenBarrierError as exc:
+                raise LifecycleError(
+                    f"isolation round={current_round} case={label}: barrier wait failed"
+                ) from exc
             resp = http_request(
                 server.host,
                 server.port,
@@ -1213,7 +1249,7 @@ def verify_concurrent_request_isolation(
                 headers=req_headers,
                 timeout_s=config.http_timeout,
             )
-            ctx = f"isolation round={round_idx} case={label}"
+            ctx = f"isolation round={current_round} case={label}"
             if resp.status != expected_status:
                 raise LifecycleError(
                     f"{ctx}: expected status {expected_status}, got {resp.status}"
@@ -1236,7 +1272,12 @@ def verify_concurrent_request_isolation(
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
             futures = [pool.submit(_worker, case) for case in cases]
             for fut in futures:
-                fut.result(timeout=config.http_timeout + 5.0)
+                try:
+                    fut.result(timeout=config.http_timeout + 5.0)
+                except concurrent.futures.TimeoutError as exc:
+                    raise LifecycleError(
+                        f"isolation round={round_idx}: concurrent request future timed out"
+                    ) from exc
 
         if server.proc.poll() is not None:
             raise LifecycleError(
@@ -1270,7 +1311,9 @@ def verify_pg_cancellation_and_recovery(
             if not lock_handle.is_alive():
                 raise LifecycleError("control psql exited while tags lock should be held")
 
-        sock = socket.create_connection((server.host, server.port), timeout=config.http_timeout)
+        sock = socket.create_connection(
+            (_connect_host(server.host), server.port), timeout=config.http_timeout
+        )
         try:
             raw_req = (
                 f"GET /api/tags HTTP/1.1\r\n"
@@ -1439,16 +1482,28 @@ def verify_graceful_shutdown(
 
     # Wait for clean process exit strictly bounded by configured grace period + slack.
     # Timeout or forced kill MUST FAIL the test!
-    remaining_exit_wait = max(
-        0.5, (sigterm_sent_at + grace_s + config.shutdown_slack) - time.monotonic()
-    )
-    try:
-        exit_code = server.proc.wait(timeout=remaining_exit_wait)
-    except subprocess.TimeoutExpired:
-        raise LifecycleError(
-            f"server did not exit gracefully within grace period "
-            f"({grace_s:.2f}s + {config.shutdown_slack:.2f}s slack)"
-        ) from None
+    exit_deadline = sigterm_sent_at + grace_s + config.shutdown_slack
+    remaining_exit_wait = exit_deadline - time.monotonic()
+    if remaining_exit_wait <= 0:
+        if server.proc.poll() is None:
+            raise LifecycleError(
+                f"server did not exit gracefully within grace period "
+                f"({grace_s:.2f}s + {config.shutdown_slack:.2f}s slack)"
+            )
+        exit_code = server.proc.returncode
+    else:
+        try:
+            exit_code = server.proc.wait(timeout=remaining_exit_wait)
+        except subprocess.TimeoutExpired:
+            raise LifecycleError(
+                f"server did not exit gracefully within grace period "
+                f"({grace_s:.2f}s + {config.shutdown_slack:.2f}s slack)"
+            ) from None
+        if time.monotonic() > exit_deadline:
+            raise LifecycleError(
+                f"server exceeded graceful shutdown deadline "
+                f"({grace_s:.2f}s + {config.shutdown_slack:.2f}s slack)"
+            )
 
     server.join_output_readers(timeout_s=2.0)
     stderr_text = server.stderr_text()
@@ -1736,6 +1791,7 @@ def run_concurrent_verifications(
     runner: CommandRunner = run_with_pg._default_runner,
     stdout: TextIO = sys.stdout,
     stderr: TextIO = sys.stderr,
+    emit_human_summary: bool = True,
 ) -> list[dict[str, Any]]:
     """Run `count` independent lifecycle verifications simultaneously and verify isolation."""
     _validate_config(config)
@@ -1821,12 +1877,13 @@ def run_concurrent_verifications(
             [str(s["container_name"]) for s in summaries],
             runner=runner,
         )
-        print(
-            f"PASS: {count} concurrent Go lifecycle runs succeeded with disjoint "
-            f"containers, PG ports {[s['pg_port'] for s in summaries]}, and "
-            f"HTTP ports {[s['http_port'] for s in summaries]}",
-            file=stdout,
-        )
+        if emit_human_summary:
+            print(
+                f"PASS: {count} concurrent Go lifecycle runs succeeded with disjoint "
+                f"containers, PG ports {[s['pg_port'] for s in summaries]}, and "
+                f"HTTP ports {[s['http_port'] for s in summaries]}",
+                file=stdout,
+            )
         return summaries
     finally:
         run_with_pg._stop_process_list([(p, False) for p in procs])
@@ -1925,7 +1982,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.concurrent_runs > 1:
-            summaries = run_concurrent_verifications(config, count=args.concurrent_runs)
+            summaries = run_concurrent_verifications(
+                config,
+                count=args.concurrent_runs,
+                emit_human_summary=not args.json_summary,
+            )
             if args.json_summary:
                 print(json.dumps(summaries))
             return 0

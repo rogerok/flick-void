@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import os
 import subprocess
 import sys
@@ -205,6 +207,8 @@ class VerifyGoLifecycleUnitTests(unittest.TestCase):
             self.mod.parse_listen_address("Conduit listens on http://[::1]:55555"),
             ("[::1]", 55555),
         )
+        self.assertEqual(self.mod._connect_host("[::1]"), "::1")
+        self.assertEqual(self.mod._connect_host("127.0.0.1"), "127.0.0.1")
         with self.assertRaises(self.mod.LifecycleError):
             self.mod.parse_listen_address("Conduit listens on http://127.0.0.1:0")
         with self.assertRaises(self.mod.LifecycleError):
@@ -377,13 +381,22 @@ class VerifyGoLifecycleUnitTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             bufsize=0,
         )
-        server = self.mod.wait_for_listen_address(
-            proc,
-            app_name="void-lifecycle-fake-main",
-            timeout_s=5.0,
-            secrets_to_redact=(),
-            require_loopback=True,
-        )
+        try:
+            server = self.mod.wait_for_listen_address(
+                proc,
+                app_name="void-lifecycle-fake-main",
+                timeout_s=5.0,
+                secrets_to_redact=(),
+                require_loopback=True,
+            )
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            proc.wait(timeout=5.0)
+            raise
         return server, FakePgController(blocked_path=blocked_path, gate_path=gate_path)
 
     def test_verify_graceful_shutdown_succeeds_on_clean_drain(self) -> None:
@@ -581,10 +594,18 @@ print(json.dumps({
             def _clean_docker_ps(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+            stdout_buf = io.StringIO()
             summaries = self.mod.run_concurrent_verifications(
-                cfg, count=2, script_path=child_script, runner=_clean_docker_ps
+                cfg,
+                count=2,
+                script_path=child_script,
+                runner=_clean_docker_ps,
+                stdout=stdout_buf,
+                emit_human_summary=False,
             )
             self.assertEqual(len(summaries), 2)
+            self.assertEqual(stdout_buf.getvalue(), "")
+            self.assertEqual(len(json.loads(json.dumps(summaries))), 2)
 
             # Now simulate a leaked container remaining in `docker ps -a`.
             leaked_name = summaries[0]["container_name"]
