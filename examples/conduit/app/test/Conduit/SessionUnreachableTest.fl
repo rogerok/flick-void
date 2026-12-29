@@ -1,0 +1,167 @@
+/// Unit and SSR-markup tests for `Session.unreachable` (`#298`).
+/// Verifies status-class routing (`0`, `400..499`, `500..599`, and unexpected
+/// statuses), structured RealWorld `ErrorBody` decoding with blank-entry
+/// sanitization, distinct network vs. server copy, and zero raw HTML/JSON/token
+/// leakage (`VOID-04`).
+@when "js"
+module Conduit.SessionUnreachableTest
+
+import Atom
+import Conduit.App.Session as Session
+import Conduit.App.View as View
+import Conduit.Problem exposing (Problems)
+import HttpApi
+import String
+import Test exposing (expect, to)
+import Ui.Server
+
+client_error : Int -> String -> HttpApi.ClientError
+let client_error status message = HttpApi.ClientError { status; message }
+
+render_problems_html : Problems ->{Async} String
+let render_problems_html found = provide Atom.layer { Ui.Server.render (View.problems found) }
+
+suite "Session.unreachable HTTP/network error sanitization (#298)" {
+  test "status 0 keeps Unable to connect copy without echoing transport body or tokens" {
+    let inputs = [
+      "Failed to fetch",
+      "<html><body>offline proxy</body></html>",
+      "headers: authorization: Token secret-jwt-000",
+    ]
+    let expected = [("", ["Unable to connect to the server. Please check your connection and try again."])]
+
+    List.each
+      (fun raw ->
+        let problems = Session.unreachable (client_error 0 raw)
+        expect problems |> to.equal expected
+
+        let html = render_problems_html problems
+        expect (String.contains "Unable to connect" html) |> to.be_true
+        expect (String.contains "Server error" html) |> to.equal false
+        expect (String.contains "status 0" html) |> to.equal false
+        expect (String.contains raw html) |> to.equal false
+        expect (String.contains "secret-jwt-000" html) |> to.equal false
+        expect (String.contains "<html" html) |> to.equal false
+      )
+      inputs
+  }
+
+  test "5xx server errors return distinct server copy without echoing HTML, JSON, or stack traces" {
+    let cases = [
+      (500, "<html><body>500 Internal Server Error</body></html>", "500 Internal Server Error"),
+      (502, "<html><body>502 Bad Gateway</body></html>", "Bad Gateway"),
+      (503, "panic: db pool exhausted at line 42", "db pool exhausted"),
+      (500, "{\"errors\":{\"server\":[\"Database connection failed\"]}}", "Database connection failed"),
+      (599, "<html><body>Proxy Timeout Token secret-599</body></html>", "secret-599"),
+    ]
+
+    List.each
+      (fun (status, raw, forbidden_snippet) ->
+        let expected_line = "Server error (\{Int.to_string status}). Please try again later."
+        let problems = Session.unreachable (client_error status raw)
+        expect problems |> to.equal [("", [expected_line])]
+
+        let html = render_problems_html problems
+        expect (String.contains expected_line html) |> to.be_true
+        expect (String.contains "Unable to connect" html) |> to.equal false
+        expect (String.contains forbidden_snippet html) |> to.equal false
+        expect (String.contains "<html>" html) |> to.equal false
+        expect (String.contains "{" html) |> to.equal false
+      )
+      cases
+  }
+
+  test "4xx decodes valid RealWorld ErrorBody JSON into clean problem lines without raw JSON" {
+    let body_400 = "{\"errors\":{\"email or password\":[\"is invalid\"]}}"
+    let problems_400 = Session.unreachable (client_error 400 body_400)
+    expect problems_400 |> to.equal [("email or password", ["is invalid"])]
+
+    let html_400 = render_problems_html problems_400
+    expect (String.contains "email or password is invalid" html_400) |> to.be_true
+    expect (String.contains "{" html_400) |> to.equal false
+    expect (String.contains "}" html_400) |> to.equal false
+    expect (String.contains "\"errors\"" html_400) |> to.equal false
+    expect (String.contains "Unable to connect" html_400) |> to.equal false
+
+    let body_422 =
+      "{\"errors\":{\"email\":[\"is already taken\"],\"username\":[\"is too short\",\"has invalid chars\"]}}"
+    let problems_422 = Session.unreachable (client_error 422 body_422)
+    expect problems_422 |> to.equal [
+      ("email", ["is already taken"]),
+      ("username", ["is too short", "has invalid chars"]),
+    ]
+
+    let html_422 = render_problems_html problems_422
+    expect (String.contains "email is already taken" html_422) |> to.be_true
+    expect (String.contains "username is too short" html_422) |> to.be_true
+    expect (String.contains "username has invalid chars" html_422) |> to.be_true
+    expect (String.contains "{" html_422) |> to.equal false
+  }
+
+  test "4xx trims ErrorBody entries and drops empty or whitespace-only entries" {
+    let body =
+      "{\"errors\":{\"  email  \":[\"  is invalid  \",\"   \",\"\"],\"empty\":[\"   \"],\"   \":[\"  Something went wrong  \"]}}"
+    let problems = Session.unreachable (client_error 400 body)
+    expect problems |> to.equal [("email", ["is invalid"]), ("", ["Something went wrong"])]
+
+    let html = render_problems_html problems
+    expect (String.contains "<li>email is invalid</li>" html) |> to.be_true
+    expect (String.contains "<li>Something went wrong</li>" html) |> to.be_true
+    expect (String.contains "<li></li>" html) |> to.equal false
+    expect (String.contains "empty" html) |> to.equal false
+  }
+
+  test "4xx falls back to generic status message for non-RealWorld JSON, blank errors, malformed JSON, HTML, or plain text" {
+    let cases = [
+      (400, "{\"detail\":\"secret-internal-detail\"}", "secret-internal-detail"),
+      (400, "{\"errors\":{}}", "errors"),
+      (400, "{\"errors\":{\"body\":[],\"email\":[\"   \",\"\"],\"\":[\"\\t\"]}}", "email"),
+      (400, "{\"errors\":{\"email\":[", "errors"),
+      (401, "<html><body>401 Unauthorized Token secret-401</body></html>", "secret-401"),
+      (403, "<html><body>403 Forbidden</body></html>", "Forbidden"),
+      (404, "<html><body>404 Not Found</body></html>", "Not Found"),
+      (422, "plain text validation dump", "validation dump"),
+      (499, "", "empty-check-sentinel"),
+    ]
+
+    List.each
+      (fun (status, raw, forbidden_snippet) ->
+        let expected_line = "Request failed (status \{Int.to_string status})."
+        let problems = Session.unreachable (client_error status raw)
+        expect problems |> to.equal [("", [expected_line])]
+
+        let html = render_problems_html problems
+        expect (String.contains expected_line html) |> to.be_true
+        expect (String.contains "Unable to connect" html) |> to.equal false
+        expect (String.contains forbidden_snippet html) |> to.equal false
+        expect (String.contains "<html>" html) |> to.equal false
+        expect (String.contains "{" html) |> to.equal false
+      )
+      cases
+  }
+
+  test "unexpected statuses outside 0, 400..499, and 500..599 return generic safe copy without raw body or decode details" {
+    let cases = [
+      (-1, "internal negative status secret-neg", "secret-neg"),
+      (200, "the response does not decode: user.token: expected string", "does not decode"),
+      (302, "<html><body>Moved to https://internal.local</body></html>", "internal.local"),
+      (399, "{\"errors\":{\"email\":[\"should not decode below 400\"]}}", "should not decode"),
+      (600, "<html><body>Custom 600 secret-600</body></html>", "secret-600"),
+    ]
+
+    List.each
+      (fun (status, raw, forbidden_snippet) ->
+        let expected_line = "Request failed (status \{Int.to_string status})."
+        let problems = Session.unreachable (client_error status raw)
+        expect problems |> to.equal [("", [expected_line])]
+
+        let html = render_problems_html problems
+        expect (String.contains expected_line html) |> to.be_true
+        expect (String.contains "Unable to connect" html) |> to.equal false
+        expect (String.contains "Server error" html) |> to.equal false
+        expect (String.contains forbidden_snippet html) |> to.equal false
+        expect (String.contains "{" html) |> to.equal false
+      )
+      cases
+  }
+}
