@@ -1,0 +1,195 @@
+/// Unit and SSR markup tests for Conduit App accessibility and UX fixes (`#296`):
+/// - `View.problems` renders `role="alert"` and `aria-live="assertive"`;
+/// - `Main.render_shell` wraps route content in a `role="main"` landmark;
+/// - `Auth.form_input` / `Auth.form_area` render visible `.form-label` captions and `aria-label`;
+/// - `Editor.classed_tag` renders `aria-label="Remove tag <t>"` and hides decorative icons;
+/// - `Social.follow_button` / `Social.favorite_button` render `aria-pressed` and `aria-label`;
+/// - `View.meta` and `View.labeled_anchor` give avatar-only links non-empty accessible names.
+@when "js"
+module Conduit.AccessibilityMarkupTest
+
+import Atom
+import Conduit.ApiModel exposing (ArticlePreview, User)
+import Conduit.App.Auth as Auth
+import Conduit.App.Editor as Editor
+import Conduit.App.Main as Main
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session exposing (AuthState(..), SessionUser)
+import Conduit.App.Social as Social
+import Conduit.App.View as View
+import Conduit.Model exposing (Profile)
+import String
+import Test exposing (expect, to)
+import Ui exposing (Ui)
+import Ui.Server
+
+render_html : Ui ->{Async} String
+let render_html node = provide Atom.layer { Ui.Server.render node }
+
+sample_author : Profile
+let sample_author = {
+  username = "alice"
+  bio = Some "Writer"
+  image = Some "https://example.test/alice.png"
+  following = false
+}
+
+sample_user : User
+let sample_user = {
+  email = "alice@example.test"
+  token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig-a11y-296"
+  username = "alice"
+  bio = Some "Writer"
+  image = None
+}
+
+sample_viewer : SessionUser
+let sample_viewer = Session.session_user_of sample_user
+
+sample_preview : Bool -> Int -> ArticlePreview
+let sample_preview favorited favorites_count = {
+  slug = "accessible-conduit-article"
+  title = "Accessible Conduit"
+  description = "Summary"
+  tagList = ["a11y"]
+  createdAt = "2026-01-15T12:00:00.000Z"
+  updatedAt = "2026-01-15T12:00:00.000Z"
+  favorited
+  favoritesCount = favorites_count
+  author = sample_author
+}
+
+suite "View.problems and Main.render_shell accessibility markup (#296)" {
+  test "View.problems renders role=alert and aria-live=assertive on ul.error-messages" {
+    let empty_html = render_html (View.problems [])
+    expect empty_html |> to.equal ""
+
+    let html = render_html (View.problems [("email", ["is invalid"])])
+    expect (String.contains "<ul" html) |> to.be_true
+    expect (String.contains "class=\"error-messages\"" html) |> to.be_true
+    expect (String.contains "role=\"alert\"" html) |> to.be_true
+    expect (String.contains "aria-live=\"assertive\"" html) |> to.be_true
+    expect (String.contains "<li>email is invalid</li>" html) |> to.be_true
+  }
+
+  test "Main.render_shell wraps route content in a role=main landmark across auth states" {
+    let guest_login = render_html (Main.render_shell 0 Login AuthUnauthenticated)
+    expect (String.contains "role=\"main\"" guest_login) |> to.be_true
+    expect (String.contains "class=\"app-main\"" guest_login) |> to.be_true
+    expect (String.contains "<nav" guest_login) |> to.be_true
+    expect (String.contains "<footer" guest_login) |> to.be_true
+
+    let authed_settings = render_html (Main.render_shell 1 Settings (AuthAuthenticated sample_viewer))
+    expect (String.contains "role=\"main\"" authed_settings) |> to.be_true
+    expect (String.contains "Your Settings" authed_settings) |> to.be_true
+
+    let loading_shell = render_html (Main.render_shell 0 Route.home AuthLoading)
+    expect (String.contains "role=\"main\"" loading_shell) |> to.be_true
+    expect (String.contains "Loading..." loading_shell) |> to.be_true
+  }
+}
+
+suite "Auth form labels, Editor tag chip, Social buttons, and View avatar links (#296)" {
+  test "Auth.form_input and Auth.form_area render visible form-label captions and aria-label" {
+    let input_html =
+      provide Atom.layer {
+        let email = Atom.fresh "alice@example.test"
+        Ui.Server.render (Auth.form_input "email" Ui.EmailInput "Email" email)
+      }
+    expect (String.contains "class=\"form-label\">Email</span>" input_html) |> to.be_true
+    expect (String.contains "aria-label=\"Email\"" input_html) |> to.be_true
+    expect (String.contains "name=\"email\"" input_html) |> to.be_true
+    expect (String.contains "placeholder=\"Email\"" input_html) |> to.be_true
+
+    let area_html =
+      provide Atom.layer {
+        let bio = Atom.fresh "Short bio"
+        Ui.Server.render (Auth.form_area "bio" "Short bio about you" bio)
+      }
+    expect (String.contains "class=\"form-label\">Short bio about you</span>" area_html) |> to.be_true
+    expect (String.contains "aria-label=\"Short bio about you\"" area_html) |> to.be_true
+    expect (String.contains "name=\"bio\"" area_html) |> to.be_true
+    expect (String.contains "placeholder=\"Short bio about you\"" area_html) |> to.be_true
+  }
+
+  test "Editor.classed_tag renders aria-label Remove tag and hides decorative icon" {
+    let html =
+      provide Atom.layer {
+        let tags = Atom.fresh ["accessibility"]
+        Ui.Server.render (Editor.classed_tag tags "accessibility")
+      }
+    expect (String.contains "class=\"tag-default tag-pill\"" html) |> to.be_true
+    expect (String.contains "aria-label=\"Remove tag accessibility\"" html) |> to.be_true
+    expect (String.contains "aria-hidden=\"true\"" html) |> to.be_true
+    expect (String.contains "class=\"ion-close-round\"" html) |> to.be_true
+    expect (String.contains "accessibility" html) |> to.be_true
+  }
+
+  test "Social.follow_button renders aria-pressed and hides decorative icon" {
+    let unfollowed = render_html (Social.follow_button sample_author)
+    expect (String.contains "aria-pressed=\"false\"" unfollowed) |> to.be_true
+    expect (String.contains "aria-hidden=\"true\"" unfollowed) |> to.be_true
+    expect (String.contains "Follow alice" unfollowed) |> to.be_true
+
+    let followed = render_html (Social.follow_button { ...sample_author; following = true })
+    expect (String.contains "aria-pressed=\"true\"" followed) |> to.be_true
+    expect (String.contains "Unfollow alice" followed) |> to.be_true
+
+    let invalid = render_html (Social.follow_button { ...sample_author; username = "" })
+    expect (String.contains "aria-pressed=\"false\"" invalid) |> to.be_true
+    expect (String.contains "disabled=\"\"" invalid || String.contains "disabled" invalid)
+      |> to.be_true
+  }
+
+  test "Social.favorite_button renders aria-pressed and descriptive aria-label while preserving visible text" {
+    let compact_idle = render_html (Social.favorite_button "pull-xs-right" "" (sample_preview false 3))
+    expect (String.contains "aria-pressed=\"false\"" compact_idle) |> to.be_true
+    expect (String.contains "aria-label=\"Favorite Accessible Conduit (3)\"" compact_idle)
+      |> to.be_true
+    expect (String.contains "aria-hidden=\"true\"" compact_idle) |> to.be_true
+    expect (String.contains "btn-outline-primary" compact_idle) |> to.be_true
+    expect (String.contains "> 3</button>" compact_idle || String.contains " 3</button>" compact_idle)
+      |> to.be_true
+
+    let detail_active =
+      render_html (Social.favorite_button "" "Unfavorite Article " (sample_preview true 4))
+    expect (String.contains "aria-pressed=\"true\"" detail_active) |> to.be_true
+    expect (String.contains "aria-label=\"Unfavorite Accessible Conduit (4)\"" detail_active)
+      |> to.be_true
+    expect (String.contains "btn-primary" detail_active) |> to.be_true
+    expect (String.contains "Unfavorite Article 4" detail_active) |> to.be_true
+
+    let invalid_slug =
+      render_html
+        (Social.favorite_button
+          "pull-xs-right"
+          ""
+          { ...(sample_preview false 0); slug = ""; title = "   " })
+    expect (String.contains "aria-pressed=\"false\"" invalid_slug) |> to.be_true
+    expect (String.contains "aria-label=\"Favorite article (0)\"" invalid_slug) |> to.be_true
+  }
+
+  test "View.meta and View.labeled_anchor assign non-empty accessible names to avatar-only links" {
+    expect (View.avatar_link_label "alice") |> to.equal "View alice's profile"
+    expect (View.avatar_link_label "   ") |> to.equal "View author profile"
+
+    let meta_html = render_html (View.meta sample_author "2026-01-15T12:00:00.000Z" [])
+    expect (String.contains "href=\"/profile/alice\"" meta_html) |> to.be_true
+    expect (String.contains "aria-label=\"View alice&#x27;s profile\"" meta_html
+      || String.contains "aria-label=\"View alice's profile\"" meta_html)
+      |> to.be_true
+    expect (String.contains "class=\"author\"" meta_html) |> to.be_true
+
+    let comment_avatar =
+      render_html
+        (View.labeled_anchor
+          "comment-author"
+          (View.avatar_link_label "bob")
+          (Profile "bob" None { page = None })
+          [View.avatar "comment-author-img" None])
+    expect (String.contains "class=\"comment-author\"" comment_avatar) |> to.be_true
+    expect (String.contains "aria-label=\"View bob&#x27;s profile\"" comment_avatar
+      || String.contains "aria-label=\"View bob's profile\"" comment_avatar)
+      |> to.be_true
+  }
+}
