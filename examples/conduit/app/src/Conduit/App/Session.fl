@@ -110,7 +110,6 @@ import Ui exposing (Ui, plugin component, plugin ui)
 import Void.Submit.Identity exposing (
   CommandGeneration,
   SessionId(..),
-  command_generation_value,
   initial_command_generation,
   next_command_generation,
   parse_viewer_key,
@@ -212,9 +211,13 @@ type RetryAuthPlan =
 type ParsedStoredToken = TokenAbsent | TokenMalformed | TokenPresent AuthToken
 
 /// Opaque non-secret cross-tab browser session generation stored as an exact
-/// arbitrary-precision decimal string under `localStorage.voidSessionGeneration`
-/// (avoiding fixed-width integer parsing or wrap-around, `VOID-04`, `VOID-08`).
-opaque unboxed type StorageGeneration = StorageGeneration String
+/// arbitrary-precision decimal string under `localStorage.voidSessionGeneration`,
+/// with an explicit local fallback variant when `localStorage` is absent or
+/// throws on write so failures never alias an earlier generation (`#44`, `VOID-04`, `VOID-08`).
+opaque type StorageGeneration =
+  | StorageGenerationMissing
+  | StorageGenerationValue String
+  | StorageGenerationLocal { counter : CommandGeneration; baseline : Option String }
   deriving Eq, Show
 
 /// Opaque non-secret session identity binding captured when queuing a comment
@@ -276,24 +279,33 @@ let token = Atom.on_server None (Atom.stored "jwtToken")
 epoch : Atom.Writable Int
 let epoch = Atom.make 0
 
-read_initial_storage_generation : Unit -> String
+read_initial_storage_generation : Unit -> Option String
 foreign pure read_initial_storage_generation from inline """
   () => {
     try {
-      if (typeof window === "undefined" || !window.localStorage) return "0";
+      if (typeof window === "undefined" || !window.localStorage) return null;
       const raw = window.localStorage.getItem("voidSessionGeneration");
-      return typeof raw === "string" && /^[0-9]+$/.test(raw) ? raw : "0";
+      return typeof raw === "string" && /^[0-9]+$/.test(raw) ? raw : null;
     } catch {
-      return "0";
+      return null;
     }
   }
 """
+  nullable
+
+storage_generation_of : Option String -> StorageGeneration
+let storage_generation_of maybe_raw =
+  match maybe_raw with
+  | None -> StorageGenerationMissing
+  | Some raw -> StorageGenerationValue raw
 
 /// Last cross-tab `voidSessionGeneration` settled in this tab (`#44`, `VOID-04`).
 settled_storage_generation : Atom.Writable StorageGeneration
-let settled_storage_generation = Atom.make (StorageGeneration (read_initial_storage_generation ()))
+let settled_storage_generation =
+  Atom.make (storage_generation_of (read_initial_storage_generation ()))
 
-/// Monotonic fallback generation counter used strictly outside browsers (e.g. Node unit tests).
+/// Monotonic fallback generation counter used when `localStorage` is unavailable
+/// or rejects writes (`#44`, `VOID-08`).
 local_storage_generation_counter : Atom.Writable CommandGeneration
 let local_storage_generation_counter = Atom.make initial_command_generation
 
@@ -329,34 +341,36 @@ foreign read_live_local_storage_token from inline """
 """
   nullable
 
-read_live_local_storage_generation : Unit ->{Atom.Write} String
+read_live_local_storage_generation : Unit ->{Atom.Write} Option String
 foreign read_live_local_storage_generation from inline """
   () => {
     try {
-      if (typeof window === "undefined" || !window.localStorage) return "0";
+      if (typeof window === "undefined" || !window.localStorage) return null;
       const raw = window.localStorage.getItem("voidSessionGeneration");
-      return typeof raw === "string" && /^[0-9]+$/.test(raw) ? raw : "0";
+      return typeof raw === "string" && /^[0-9]+$/.test(raw) ? raw : null;
     } catch {
-      return "0";
+      return null;
     }
   }
 """
+  nullable
 
-bump_live_local_storage_generation : Unit ->{Atom.Write} String
+bump_live_local_storage_generation : Unit ->{Atom.Write} Option String
 foreign bump_live_local_storage_generation from inline """
   () => {
     try {
-      if (typeof window === "undefined" || !window.localStorage) return "0";
+      if (typeof window === "undefined" || !window.localStorage) return null;
       const raw = window.localStorage.getItem("voidSessionGeneration");
       const current = typeof raw === "string" && /^[0-9]+$/.test(raw) ? BigInt(raw) : 0n;
       const next = (current + 1n).toString();
       window.localStorage.setItem("voidSessionGeneration", next);
       return next;
     } catch {
-      return "0";
+      return null;
     }
   }
 """
+  nullable
 
 read_local_storage_token : Unit -> Option String
 foreign pure read_local_storage_token from inline """
@@ -578,25 +592,37 @@ let sign_out_epoch_action current_sync current_auth current_token =
   | (SyncSettledAnonymous, AuthUnauthenticated, None) -> ClearKeepEpoch
   | _ -> ClearBumpEpoch
 
+next_local_storage_generation : Option String ->{Atom.Write} StorageGeneration
+let next_local_storage_generation baseline =
+  let counter =
+    Atom.modify local_storage_generation_counter (fun current ->
+      let next = next_command_generation current
+      (next, next)
+    )
+  StorageGenerationLocal { counter; baseline }
+
 advance_storage_generation : Unit ->{Atom.Write} Unit
 let advance_storage_generation () =
   if has_browser_local_storage () then
-    let next = StorageGeneration (bump_live_local_storage_generation ())
-    Atom.set settled_storage_generation next
+    match bump_live_local_storage_generation () with
+    | Some next -> Atom.set settled_storage_generation (StorageGenerationValue next)
+    | None ->
+      let baseline = read_live_local_storage_generation ()
+      Atom.set settled_storage_generation (next_local_storage_generation baseline)
   else
-    let next_gen =
-      Atom.modify local_storage_generation_counter (fun current ->
-        let next = next_command_generation current
-        (next, next)
-      )
-    Atom.set
-      settled_storage_generation
-      (StorageGeneration (show (command_generation_value next_gen)))
+    Atom.set settled_storage_generation (next_local_storage_generation None)
 
 read_effective_storage_generation : Unit ->{Atom.Write} StorageGeneration
 let read_effective_storage_generation () =
   if has_browser_local_storage () then
-    StorageGeneration (read_live_local_storage_generation ())
+    let live_raw = read_live_local_storage_generation ()
+    match Atom.current settled_storage_generation with
+    | StorageGenerationLocal local ->
+      if live_raw == local.baseline then
+        StorageGenerationLocal local
+      else
+        storage_generation_of live_raw
+    | StorageGenerationMissing | StorageGenerationValue _ -> storage_generation_of live_raw
   else
     Atom.current settled_storage_generation
 
