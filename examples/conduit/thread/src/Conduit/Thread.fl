@@ -65,11 +65,205 @@ type alias ScopeEntry = {
   retention : EvictionRetention
 }
 
-/// Isolated multi-scope store keyed by `ThreadScope = (SessionId, ArticleSlug)`.
-/// Entries are kept in canonical `ThreadScope` order so `Eq` and `Show` are
-/// independent of insertion or update history.
-opaque type ThreadStore = ThreadStore (List ScopeEntry)
+/// Canonical ordering key bijective with `ThreadScope`: `Anonymous` precedes
+/// `Authenticated`; within each partition, keys sort by viewer key text then
+/// article slug text using Flick's cross-target `Ord String` order.
+type ScopeKey = AnonScope String | AuthScope String String
   deriving Eq, Show
+
+scope_key_of : ThreadScope -> ScopeKey
+let scope_key_of thread_scope =
+  let slug = article_slug_text thread_scope.article
+  match thread_scope.session with
+  | Anonymous -> AnonScope slug
+  | Authenticated viewer -> AuthScope (viewer_key_text viewer) slug
+
+compare_scope_key : ScopeKey -> ScopeKey -> Ordering
+let compare_scope_key a b =
+  match (a, b) with
+  | (AnonScope sa, AnonScope sb) -> compare sa sb
+  | (AnonScope _, AuthScope _ _) -> LT
+  | (AuthScope _ _, AnonScope _) -> GT
+  | (AuthScope va sa, AuthScope vb sb) ->
+    match compare va vb with
+    | EQ -> compare sa sb
+    | other -> other
+
+/// Monomorphic weight-balanced binary tree (delta 3, ratio 2, matching `std`'s
+/// `OrderedMap` invariants) specialized to `ScopeKey`/`ScopeEntry` so Go avoids
+/// deep-boxing polymorphic recursive trees across module boundaries while all
+/// targets get `O(log M)` lookup/insert/remove and `O(log M)` stack depth.
+type ScopeTree =
+  | ScopeLeaf
+  | ScopeNode {
+    size : Int
+    key : ScopeKey
+    entry : ScopeEntry
+    left : ScopeTree
+    right : ScopeTree
+  }
+
+tree_size : ScopeTree -> Int
+let tree_size tree =
+  match tree with
+  | ScopeLeaf -> 0
+  | ScopeNode n -> n.size
+
+tree_node : ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree -> ScopeTree
+let tree_node key entry left right =
+  ScopeNode { size = tree_size left + tree_size right + 1; key; entry; left; right }
+
+tree_rotate_left : ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree -> ScopeTree
+let tree_rotate_left key entry left right =
+  match right with
+  | ScopeLeaf -> tree_node key entry left right
+  | ScopeNode r ->
+    if tree_size r.left < 2 * tree_size r.right then
+      tree_node r.key r.entry (tree_node key entry left r.left) r.right
+    else
+      match r.left with
+      | ScopeLeaf -> tree_node key entry left right
+      | ScopeNode inner ->
+        tree_node
+          inner.key
+          inner.entry
+          (tree_node key entry left inner.left)
+          (tree_node r.key r.entry inner.right r.right)
+
+tree_rotate_right : ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree -> ScopeTree
+let tree_rotate_right key entry left right =
+  match left with
+  | ScopeLeaf -> tree_node key entry left right
+  | ScopeNode l ->
+    if tree_size l.right < 2 * tree_size l.left then
+      tree_node l.key l.entry l.left (tree_node key entry l.right right)
+    else
+      match l.right with
+      | ScopeLeaf -> tree_node key entry left right
+      | ScopeNode inner ->
+        tree_node
+          inner.key
+          inner.entry
+          (tree_node l.key l.entry l.left inner.left)
+          (tree_node key entry inner.right right)
+
+tree_balance : ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree -> ScopeTree
+let tree_balance key entry left right =
+  let l = tree_size left
+  let r = tree_size right
+  if l + r <= 1 then
+    tree_node key entry left right
+  else if r > 3 * l then
+    tree_rotate_left key entry left right
+  else if l > 3 * r then
+    tree_rotate_right key entry left right
+  else
+    tree_node key entry left right
+
+tree_get : ScopeKey -> ScopeTree -> Option ScopeEntry
+let rec tree_get key tree =
+  match tree with
+  | ScopeLeaf -> None
+  | ScopeNode n ->
+    match compare_scope_key key n.key with
+    | LT -> tree_get key n.left
+    | GT -> tree_get key n.right
+    | EQ -> Some n.entry
+
+tree_insert : ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree
+let rec tree_insert key entry tree =
+  match tree with
+  | ScopeLeaf -> tree_node key entry ScopeLeaf ScopeLeaf
+  | ScopeNode n ->
+    match compare_scope_key key n.key with
+    | LT -> tree_balance n.key n.entry (tree_insert key entry n.left) n.right
+    | GT -> tree_balance n.key n.entry n.left (tree_insert key entry n.right)
+    | EQ -> ScopeNode { ...n; key; entry }
+
+tree_least : ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree -> (ScopeKey, ScopeEntry, ScopeTree)
+let rec tree_least key entry left right =
+  match left with
+  | ScopeLeaf -> (key, entry, right)
+  | ScopeNode l ->
+    let (k, e, rest) = tree_least l.key l.entry l.left l.right
+    (k, e, tree_balance key entry rest right)
+
+tree_greatest :
+  ScopeKey -> ScopeEntry -> ScopeTree -> ScopeTree -> (ScopeKey, ScopeEntry, ScopeTree)
+let rec tree_greatest key entry left right =
+  match right with
+  | ScopeLeaf -> (key, entry, left)
+  | ScopeNode r ->
+    let (k, e, rest) = tree_greatest r.key r.entry r.left r.right
+    (k, e, tree_balance key entry left rest)
+
+tree_glue : ScopeTree -> ScopeTree -> ScopeTree
+let tree_glue left right =
+  match (left, right) with
+  | (ScopeLeaf, _) -> right
+  | (_, ScopeLeaf) -> left
+  | (ScopeNode l, ScopeNode r) ->
+    if l.size > r.size then
+      let (k, e, rest) = tree_greatest l.key l.entry l.left l.right
+      tree_balance k e rest right
+    else
+      let (k, e, rest) = tree_least r.key r.entry r.left r.right
+      tree_balance k e left rest
+
+tree_remove : ScopeKey -> ScopeTree -> ScopeTree
+let rec tree_remove key tree =
+  match tree with
+  | ScopeLeaf -> ScopeLeaf
+  | ScopeNode n ->
+    match compare_scope_key key n.key with
+    | LT -> tree_balance n.key n.entry (tree_remove key n.left) n.right
+    | GT -> tree_balance n.key n.entry n.left (tree_remove key n.right)
+    | EQ -> tree_glue n.left n.right
+
+tree_fold : (a -> ScopeKey -> ScopeEntry -> a) -> a -> ScopeTree -> a
+let rec tree_fold f acc tree =
+  match tree with
+  | ScopeLeaf -> acc
+  | ScopeNode n ->
+    let after_left = tree_fold f acc n.left
+    let after_mid = f after_left n.key n.entry
+    tree_fold f after_mid n.right
+
+tree_to_list : ScopeTree -> List ScopeEntry
+let rec tree_to_list tree =
+  match tree with
+  | ScopeLeaf -> []
+  | ScopeNode n -> List.concat [tree_to_list n.left, [n.entry], tree_to_list n.right]
+
+type ScopePath = PathDone | PathNext ScopeEntry ScopeTree ScopePath
+
+descend_left : ScopeTree -> ScopePath -> ScopePath
+let rec descend_left tree path =
+  match tree with
+  | ScopeLeaf -> path
+  | ScopeNode n -> descend_left n.left (PathNext n.entry n.right path)
+
+paths_equal : ScopePath -> ScopePath -> Bool
+let rec paths_equal left right =
+  match (left, right) with
+  | (PathDone, PathDone) -> true
+  | (PathNext a ar al, PathNext b br bl) ->
+    if a == b then paths_equal (descend_left ar al) (descend_left br bl) else false
+  | _ -> false
+
+/// Isolated multi-scope store keyed by `ThreadScope = (SessionId, ArticleSlug)`.
+/// Backed by a persistent weight-balanced `ScopeTree` in canonical `ScopeKey`
+/// order so lookups/updates run in `O(log M)` time and stack depth, and `Eq`
+/// and `Show` stay independent of insertion, update, or eviction history.
+opaque type ThreadStore = ThreadStore ScopeTree
+
+instance Eq ThreadStore =
+  let eq (ThreadStore left) (ThreadStore right) =
+    tree_size left == tree_size right
+      && paths_equal (descend_left left PathDone) (descend_left right PathDone)
+
+instance Show ThreadStore =
+  let show (ThreadStore entries) = "ThreadStore " ++ show (tree_to_list entries)
 
 /// Read-only projection of one `ThreadScope` inside a `ThreadStore`.
 type alias ThreadView = {
@@ -89,7 +283,7 @@ type alias ThreadTransition = {
 
 /// Empty store containing no loaded or active `ThreadScope` entries.
 empty_store : ThreadStore
-let empty_store = ThreadStore []
+let empty_store = ThreadStore ScopeLeaf
 
 initial_entry : ThreadScope -> ScopeEntry
 let initial_entry thread_scope = {
@@ -101,7 +295,7 @@ let initial_entry thread_scope = {
 }
 
 lookup_entry : ThreadScope -> ThreadStore -> Option ScopeEntry
-let lookup_entry target (ThreadStore entries) = List.find (_.thread_scope == target) entries
+let lookup_entry target (ThreadStore entries) = tree_get (scope_key_of target) entries
 
 find_or_init : ThreadScope -> ThreadStore -> ScopeEntry
 let find_or_init target store =
@@ -109,33 +303,9 @@ let find_or_init target store =
   | Some entry -> entry
   | None -> initial_entry target
 
-scope_lt : ThreadScope -> ThreadScope -> Bool
-let scope_lt a b =
-  let slug_a = article_slug_text a.article
-  let slug_b = article_slug_text b.article
-  match (a.session, b.session) with
-  | (Anonymous, Authenticated _) -> true
-  | (Authenticated _, Anonymous) -> false
-  | (Anonymous, Anonymous) -> slug_a < slug_b
-  | (Authenticated ka, Authenticated kb) ->
-    let va = viewer_key_text ka
-    let vb = viewer_key_text kb
-    if va == vb then slug_a < slug_b else va < vb
-
-insert_sorted_entry : ScopeEntry -> List ScopeEntry -> List ScopeEntry
-let rec insert_sorted_entry next_entry entries =
-  match entries with
-  | [] -> [next_entry]
-  | [head, ...tail] ->
-    if scope_lt next_entry.thread_scope head.thread_scope then
-      List.concat [[next_entry], entries]
-    else
-      List.concat [[head], insert_sorted_entry next_entry tail]
-
 save_entry : ScopeEntry -> ThreadStore -> ThreadStore
 let save_entry next_entry (ThreadStore entries) =
-  let rest = List.filter (_.thread_scope != next_entry.thread_scope) entries
-  ThreadStore (insert_sorted_entry next_entry rest)
+  ThreadStore (tree_insert (scope_key_of next_entry.thread_scope) next_entry entries)
 
 no_change : ThreadStore -> ThreadTransition
 let no_change store = { store; effects = []; settlement = NoReadSettled }
@@ -298,30 +468,36 @@ let request_fresh_snapshot thread_scope store =
   | ReadLoadingCoalesced _ -> commit_entry store (bumped, [], NoReadSettled)
   | ReadIdle | ReadFailed _ -> commit_entry store (start_fetch bumped)
 
-evict_entry : SessionId -> ScopeEntry -> Option ScopeEntry
-let evict_entry session entry =
+evict_matched_entry : ScopeEntry -> Option ScopeEntry
+let evict_matched_entry entry =
+  match (entry.read_state, entry.retention) with
+  | (ReadLoading _, _) | (ReadLoadingCoalesced _, _) ->
+    Some {
+      thread_scope = entry.thread_scope
+      snapshot = Cold
+      read_version = next_read_version entry.read_version
+      read_state = ReadIdle
+      retention = KeepVersionTombstone
+    }
+  | (ReadIdle, KeepVersionTombstone) | (ReadFailed _, KeepVersionTombstone) ->
+    Some { ...entry; snapshot = Cold; read_state = ReadIdle }
+  | (ReadIdle, DropWhenIdle) | (ReadFailed _, DropWhenIdle) -> None
+
+apply_eviction : SessionId -> ScopeTree -> ScopeKey -> ScopeEntry -> ScopeTree
+let apply_eviction session acc key entry =
   if entry.thread_scope.session != session then
-    Some entry
+    acc
   else
-    match (entry.read_state, entry.retention) with
-    | (ReadLoading _, _) | (ReadLoadingCoalesced _, _) ->
-      Some {
-        thread_scope = entry.thread_scope
-        snapshot = Cold
-        read_version = next_read_version entry.read_version
-        read_state = ReadIdle
-        retention = KeepVersionTombstone
-      }
-    | (ReadIdle, KeepVersionTombstone) | (ReadFailed _, KeepVersionTombstone) ->
-      Some { ...entry; snapshot = Cold; read_state = ReadIdle }
-    | (ReadIdle, DropWhenIdle) | (ReadFailed _, DropWhenIdle) -> None
+    match evict_matched_entry entry with
+    | Some kept -> tree_insert key kept acc
+    | None -> tree_remove key acc
 
 /// Drops cached `ThreadScope` state belonging to `session` (e.g., on logout)
 /// while preserving other sessions and advancing `ReadVersion` if a fetch was
 /// in flight so late pre-logout responses cannot be accepted after re-login.
 evict_session : SessionId -> ThreadStore -> ThreadStore
 let evict_session session (ThreadStore entries) =
-  ThreadStore (List.filter_map (evict_entry session) entries)
+  ThreadStore (tree_fold (apply_eviction session) entries entries)
 
 /// Projects the read-only state view of one `ThreadScope`.
 scope_view : ThreadScope -> ThreadStore -> ThreadView
