@@ -122,9 +122,13 @@ async function installStorageEventDeferral(page: Page): Promise<void> {
   await page.addInitScript(() => {
     type StorageListener = EventListenerOrEventListenerObject;
     const origAdd = window.addEventListener.bind(window);
+    interface ListenerRecord {
+      wrapped: EventListener;
+      active: boolean;
+    }
     const origRemove = window.removeEventListener.bind(window);
-    const deferredDeliveries: Array<() => void> = [];
-    const wrappedMap = new WeakMap<StorageListener, EventListener>();
+    const deferredDeliveries: Array<{ record: ListenerRecord; invoke: () => void }> = [];
+    const wrappedMap = new WeakMap<StorageListener, ListenerRecord>();
 
     const win = window as unknown as {
       __deferStorageEvents?: boolean;
@@ -132,14 +136,19 @@ async function installStorageEventDeferral(page: Page): Promise<void> {
       __flushStorageEvents?: () => number;
     };
     win.__deferStorageEvents = false;
-    win.__deferredStorageCount = () => deferredDeliveries.length;
+    win.__deferredStorageCount = () =>
+      deferredDeliveries.filter((entry) => entry.record.active).length;
     win.__flushStorageEvents = () => {
       win.__deferStorageEvents = false;
       const pending = deferredDeliveries.splice(0, deferredDeliveries.length);
-      for (const deliver of pending) {
-        deliver();
+      let delivered = 0;
+      for (const entry of pending) {
+        if (entry.record.active) {
+          entry.invoke();
+          delivered += 1;
+        }
       }
-      return pending.length;
+      return delivered;
     };
 
     window.addEventListener = function (
@@ -151,22 +160,26 @@ async function installStorageEventDeferral(page: Page): Promise<void> {
         origAdd(type, listener as EventListenerOrEventListenerObject, options);
         return;
       }
-      const wrapped: EventListener = (event: Event) => {
-        const invoke = () => {
-          if (typeof listener === "function") {
-            listener.call(window, event);
+      const record: ListenerRecord = {
+        active: true,
+        wrapped: (event: Event) => {
+          const invoke = () => {
+            if (!record.active) return;
+            if (typeof listener === "function") {
+              listener.call(window, event);
+            } else {
+              listener.handleEvent(event);
+            }
+          };
+          if (win.__deferStorageEvents) {
+            deferredDeliveries.push({ record, invoke });
           } else {
-            listener.handleEvent(event);
+            invoke();
           }
-        };
-        if (win.__deferStorageEvents) {
-          deferredDeliveries.push(invoke);
-        } else {
-          invoke();
-        }
+        },
       };
-      wrappedMap.set(listener, wrapped);
-      origAdd(type, wrapped, options);
+      wrappedMap.set(listener, record);
+      origAdd(type, record.wrapped, options);
     } as typeof window.addEventListener;
 
     window.removeEventListener = function (
@@ -175,9 +188,10 @@ async function installStorageEventDeferral(page: Page): Promise<void> {
       options?: boolean | EventListenerOptions,
     ): void {
       if (type === "storage" && listener !== null) {
-        const wrapped = wrappedMap.get(listener);
-        if (wrapped) {
-          origRemove(type, wrapped, options);
+        const record = wrappedMap.get(listener);
+        if (record) {
+          record.active = false;
+          origRemove(type, record.wrapped, options);
           return;
         }
       }

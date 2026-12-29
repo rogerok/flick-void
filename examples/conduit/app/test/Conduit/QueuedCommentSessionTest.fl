@@ -1,6 +1,6 @@
 /// Deterministic unit and atom-state tests for session-bound queued comment
-/// commands, atomic credential snapshots, and delayed cross-tab storage
-/// reconciliation (`#44`, `VOID-04`, `VOID-06`, `VOID-10`).
+/// commands, opaque atomic credential snapshots, and delayed cross-tab storage
+/// reconciliation (`#44`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`).
 @when "js"
 module Conduit.QueuedCommentSessionTest
 
@@ -16,9 +16,7 @@ import Conduit.App.Coordinator exposing (
 )
 import Conduit.App.Session as Session exposing (
   AuthState(..),
-  CredentialSnapshot,
   DispatchBindingDecision(..),
-  SessionBinding,
   StoredTokenStatus(..),
   TokenFingerprint,
 )
@@ -107,106 +105,100 @@ let sign_in_ok user =
   | Ok _ -> ()
   | Err _ -> Test.check (Test.is_true "expected Session.accept_user to succeed" false)
 
-suite "Conduit.App.Session binding and dispatch classification (#44)" {
-  test "matches_session_binding distinguishes unchanged A, A -> B, logout, malformed, re-login as A, storage generation bump, and epoch bump" {
+suite "Conduit.App.Session opaque binding and dispatch classification (#44)" {
+  test "matches_session_binding distinguishes unchanged A, A -> B, logout, malformed, re-login as A, and epoch bump via real bindings" {
     with_token alice_jwt_1 (fun _ fp_a1 ->
-      with_token alice_jwt_2 (fun _ fp_a2 ->
-        with_token bob_jwt (fun _ fp_b ->
-          let origin : SessionBinding = {
-            epoch = 1
-            storage_generation = 1
-            token_status = StoredTokenPresent fp_a1
-          }
-          let same_a : SessionBinding = {
-            epoch = 1
-            storage_generation = 1
-            token_status = StoredTokenPresent fp_a1
-          }
-          let switched_b_delayed : SessionBinding = {
-            epoch = 1
-            storage_generation = 1
-            token_status = StoredTokenPresent fp_b
-          }
-          let logged_out_delayed : SessionBinding = {
-            epoch = 1
-            storage_generation = 1
-            token_status = StoredTokenMissing
-          }
-          let malformed_delayed : SessionBinding = {
-            epoch = 1
-            storage_generation = 1
-            token_status = StoredTokenMalformed
-          }
-          let relogin_a_fresh_jwt : SessionBinding = {
-            epoch = 1
-            storage_generation = 1
-            token_status = StoredTokenPresent fp_a2
-          }
-          let relogin_a_same_jwt_new_gen : SessionBinding = {
-            epoch = 1
-            storage_generation = 3
-            token_status = StoredTokenPresent fp_a1
-          }
-          let epoch_bumped : SessionBinding = {
-            epoch = 2
-            storage_generation = 1
-            token_status = StoredTokenPresent fp_a1
-          }
+      provide Atom.layer {
+        sign_in_ok alice_user_1
+        let origin = Session.capture_session_binding ()
+        let same_snap = Session.read_credential_snapshot ()
+        expect (Session.matches_session_binding origin (Session.credential_snapshot_binding same_snap))
+          |> to.equal true
+        expect (Session.session_binding_token_status origin) |> to.equal (StoredTokenPresent fp_a1)
 
-          expect (Session.matches_session_binding origin same_a) |> to.equal true
-          expect (Session.matches_session_binding origin switched_b_delayed) |> to.equal false
-          expect (Session.matches_session_binding origin logged_out_delayed) |> to.equal false
-          expect (Session.matches_session_binding origin malformed_delayed) |> to.equal false
-          expect (Session.matches_session_binding origin relogin_a_fresh_jwt) |> to.equal false
-          expect (Session.matches_session_binding origin relogin_a_same_jwt_new_gen) |> to.equal
-            false
-          expect (Session.matches_session_binding origin epoch_bumped) |> to.equal false
+        // SessionBinding remains strictly non-secret (VOID-04).
+        let rendered = show origin
+        expect (String.contains alice_jwt_1 rendered) |> to.equal false
+        expect (String.contains "sig-alice-1" rendered) |> to.equal false
 
-          // SessionBinding must remain strictly non-secret (VOID-04).
-          let rendered = show origin
-          expect (String.contains alice_jwt_1 rendered) |> to.equal false
-          expect (String.contains "sig-alice-1" rendered) |> to.equal false
-        )
-      )
+        // Delayed cross-tab switch A -> B (same epoch, different TokenFingerprint).
+        Session.store_external_token_for_sync (Some bob_jwt)
+        let delayed_b_snap = Session.read_credential_snapshot ()
+        expect
+          (Session.matches_session_binding
+            origin
+            (Session.credential_snapshot_binding delayed_b_snap))
+          |> to.equal false
+
+        // Delayed cross-tab logout (same epoch, StoredTokenMissing).
+        Session.store_external_token_for_sync None
+        let delayed_logout_snap = Session.read_credential_snapshot ()
+        expect
+          (Session.matches_session_binding
+            origin
+            (Session.credential_snapshot_binding delayed_logout_snap))
+          |> to.equal false
+
+        // Delayed malformed storage write (same epoch, StoredTokenMalformed).
+        Session.store_external_token_for_sync (Some "bad\ntoken")
+        let delayed_malformed_snap = Session.read_credential_snapshot ()
+        expect
+          (Session.matches_session_binding
+            origin
+            (Session.credential_snapshot_binding delayed_malformed_snap))
+          |> to.equal false
+
+        // Delayed re-login as A with fresh JWT (same epoch, same username, fpA2 != fpA1).
+        Session.store_external_token_for_sync (Some alice_jwt_2)
+        let delayed_a2_snap = Session.read_credential_snapshot ()
+        expect
+          (Session.matches_session_binding
+            origin
+            (Session.credential_snapshot_binding delayed_a2_snap))
+          |> to.equal false
+
+        // Full sign_out + re-login as A even with identical JWT bumps epoch & storage generation.
+        Session.sign_out ()
+        sign_in_ok alice_user_1
+        let relogin_same_jwt_snap = Session.read_credential_snapshot ()
+        expect
+          (Session.matches_session_binding
+            origin
+            (Session.credential_snapshot_binding relogin_same_jwt_snap))
+          |> to.equal false
+      }
     )
   }
 
-  test "classify_dispatch_binding separates matching dispatch, delayed storage change, and epoch-bumped session change (VOID-06)" {
-    with_token alice_jwt_1 (fun tok_a1 fp_a1 ->
-      with_token bob_jwt (fun tok_b fp_b ->
-        let origin : SessionBinding = {
-          epoch = 1
-          storage_generation = 1
-          token_status = StoredTokenPresent fp_a1
-        }
-        let matching_snap : CredentialSnapshot = {
-          binding = origin
-          auth_token = Some tok_a1
-        }
-        let delayed_b_snap : CredentialSnapshot = {
-          binding = { epoch = 1; storage_generation = 1; token_status = StoredTokenPresent fp_b }
-          auth_token = Some tok_b
-        }
-        let switched_b_snap : CredentialSnapshot = {
-          binding = { epoch = 2; storage_generation = 2; token_status = StoredTokenPresent fp_b }
-          auth_token = Some tok_b
-        }
+  test "classify_dispatch_binding separates matching dispatch, delayed storage change, and epoch-bumped session change (VOID-03, VOID-06)" {
+    with_token alice_jwt_1 (fun _ fp_a1 ->
+      provide Atom.layer {
+        sign_in_ok alice_user_1
+        let origin = Session.capture_session_binding ()
+        let matching_snap = Session.read_credential_snapshot ()
         match Session.classify_dispatch_binding origin matching_snap with
         | DispatchAllowed (Some tok) ->
           expect (Session.token_fingerprint tok) |> to.equal fp_a1
         | DispatchAllowed None | DispatchDroppedSessionChanged | DispatchDroppedDelayedStorage ->
           Test.check (Test.is_true "expected DispatchAllowed with Alice token" false)
 
+        // Delayed storage change (same epoch, live storage switched to B).
+        Session.store_external_token_for_sync (Some bob_jwt)
+        let delayed_b_snap = Session.read_credential_snapshot ()
         match Session.classify_dispatch_binding origin delayed_b_snap with
         | DispatchDroppedDelayedStorage -> ()
         | DispatchAllowed _ | DispatchDroppedSessionChanged ->
           Test.check (Test.is_true "expected DispatchDroppedDelayedStorage" false)
 
+        // Applied session switch (epoch and storage generation bumped).
+        Session.sign_out ()
+        sign_in_ok bob_user
+        let switched_b_snap = Session.read_credential_snapshot ()
         match Session.classify_dispatch_binding origin switched_b_snap with
         | DispatchDroppedSessionChanged -> ()
         | DispatchAllowed _ | DispatchDroppedDelayedStorage ->
           Test.check (Test.is_true "expected DispatchDroppedSessionChanged" false)
-      )
+      }
     )
   }
 }
@@ -221,6 +213,9 @@ suite "Conduit.App.Comments queued command session binding (#44)" {
           let bound_write = Comments.bind_command cmds.write_cmd
           let bound_fetch = Comments.bind_command cmds.fetch_cmd
           let bound_del = Comments.bind_command cmds.delete_cmd
+
+          let origin_rendered = show (Comments.bound_command_origin bound_write)
+          expect (String.contains alice_jwt_1 origin_rendered) |> to.equal false
 
           expect (Comments.dispatch_bound_command bound_write (dispatched_fingerprints log))
             |> to.equal Dispatched
@@ -272,7 +267,7 @@ suite "Conduit.App.Comments queued command session binding (#44)" {
     )
   }
 
-  test "A -> logout drops queued commands and delayed logout reconciles tab to AuthUnauthenticated" {
+  test "A -> logout and delayed malformed storage drop queued commands without clobbering live storage" {
     with_sample_commands (fun cmds ->
       provide Atom.layer {
         // Delayed logout: storage cleared before storage event / epoch bump.
@@ -287,6 +282,23 @@ suite "Conduit.App.Comments queued command session binding (#44)" {
         expect (Atom.current log) |> to.equal []
         expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
         expect (Atom.current Session.epoch) |> to.equal (epoch_a + 1)
+      }
+
+      provide Atom.layer {
+        // Delayed malformed write: drops command and moves local state to AuthUnauthenticated
+        // without deleting live storage prematurely (Main.shell watcher handles cleanup).
+        sign_in_ok alice_user_1
+        let epoch_a = Atom.current Session.epoch
+        let log = Atom.make []
+        let bound_write = Comments.bind_command cmds.write_cmd
+
+        Session.store_external_token_for_sync (Some "bad\ntoken")
+        expect (Comments.dispatch_bound_command bound_write (dispatched_fingerprints log))
+          |> to.equal DroppedDelayedStorage
+        expect (Atom.current log) |> to.equal []
+        expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+        expect (Atom.current Session.epoch) |> to.equal (epoch_a + 1)
+        expect (Session.current_stored_token_status ()) |> to.equal StoredTokenMalformed
       }
 
       provide Atom.layer {
