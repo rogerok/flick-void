@@ -287,6 +287,12 @@ class EphemeralPortAllocationTests(unittest.TestCase):
     def test_build_database_url_percent_encodes_credentials_and_db(self) -> None:
         url = self.mod.build_database_url("u:ser", "p@ss/word#1", "127.0.0.1", 54321, "my/db")
         self.assertEqual(url, "postgres://u%3Aser:p%40ss%2Fword%231@127.0.0.1:54321/my%2Fdb")
+        ipv6_url = self.mod.build_database_url("postgres", "conduit", "::1", 54321, "postgres")
+        self.assertEqual(ipv6_url, "postgres://postgres:conduit@[::1]:54321/postgres")
+        bracketed_url = self.mod.build_database_url(
+            "postgres", "conduit", "[::1]", 54321, "postgres"
+        )
+        self.assertEqual(bracketed_url, "postgres://postgres:conduit@[::1]:54321/postgres")
 
     def test_zero_count_returns_empty_and_negative_raises(self) -> None:
         self.assertEqual(self.mod.allocate_ephemeral_ports(0), [])
@@ -358,7 +364,8 @@ class RunWithPgLifecycleTests(unittest.TestCase):
             self.assertFalse(Path(observed["SERVER_LOG_FILE"]).exists())
 
         # First docker call must be `docker run` — never `docker rm -f <static>`.
-        self.assertEqual(docker.calls[0][:2], ["docker", "run"])
+        self.assertEqual(docker.calls[0][:4], ["docker", "run", "--detach", "--rm"])
+        self.assertEqual(docker.calls[0][-1], "postgres:17-alpine")
         assigned_name = docker.calls[0][docker.calls[0].index("--name") + 1]
         self.assertTrue(assigned_name.startswith("void-conduit-api-"), assigned_name)
         self.assertNotEqual(assigned_name, "void-conduit-api-db")
@@ -367,6 +374,7 @@ class RunWithPgLifecycleTests(unittest.TestCase):
         self.assertIn("POSTGRES_DB=postgres", docker.calls[0])
         self.assertIn("127.0.0.1:0:5432", docker.calls[0])
         self.assertNotIn("0.0.0.0:0:5432", docker.calls[0])
+        self.assertIn(["docker", "port", own_cid, "5432/tcp"], docker.calls)
         # Cleanup must target ONLY own_cid with zero `docker rm` calls on happy stop.
         self.assertEqual(docker.stopped_targets, [own_cid])
         self.assertEqual(docker.removed_targets, [])
@@ -519,17 +527,20 @@ class RunWithPgLifecycleTests(unittest.TestCase):
 
         def send_sigterm_once_ready() -> None:
             deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline:
-                try:
-                    with urllib.request.urlopen(
-                        f"http://127.0.0.1:{fixed_port}/api/tags", timeout=0.5
-                    ) as resp:
-                        if resp.status == 200:
-                            time.sleep(0.1)
-                            os.kill(os.getpid(), signal.SIGTERM)
-                            return
-                except OSError:
-                    time.sleep(0.05)
+            try:
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{fixed_port}/api/tags", timeout=0.5
+                        ) as resp:
+                            if resp.status == 200:
+                                time.sleep(0.1)
+                                return
+                    except OSError:
+                        time.sleep(0.05)
+            finally:
+                # Always send SIGTERM even on timeout so the test can never hang.
+                os.kill(os.getpid(), signal.SIGTERM)
 
         stopper = threading.Thread(target=send_sigterm_once_ready, daemon=True)
         stopper.start()
@@ -566,34 +577,99 @@ class RunWithPgLifecycleTests(unittest.TestCase):
             def flush(self) -> None:
                 return
 
-        crash_harness_code = (
-            "import os, sys, time\n"
-            "if os.environ.get('STATIC_DIR') == 'examples/conduit/app/dist-harness':\n"
-            "    time.sleep(0.05)\n"
-            "    sys.exit(1)\n"
-            + _TINY_HTTP_SERVER_CODE
-        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            primary_pid_file = Path(tmpdir) / "primary.pid"
+            crash_harness_code = (
+                "import os, pathlib, sys, time\n"
+                "if os.environ.get('STATIC_DIR') == 'examples/conduit/app/dist-harness':\n"
+                "    time.sleep(0.05)\n"
+                "    sys.exit(1)\n"
+                f"pathlib.Path({str(primary_pid_file)!r}).write_text(str(os.getpid()))\n"
+                + _TINY_HTTP_SERVER_CODE
+            )
+            config = self.mod.RunConfig(
+                mode="submit-e2e",
+                postgres_image="postgres:17-alpine",
+                jwt_secret="void-submit-e2e",
+                static_dir="examples/conduit/app/dist",
+                harness_static_dir="examples/conduit/app/dist-harness",
+                server_cmd=(sys.executable, "-c", crash_harness_code),
+                command=(sys.executable, "-c", "import sys; sys.exit(0)"),
+                ready_timeout=10.0,
+                probe_timeout=1.0,
+                ready_interval=0.05,
+            )
+            started = time.monotonic()
+            rc = self.mod.run_with_pg(config, runner=docker, stderr=_Buf())
+            elapsed = time.monotonic() - started
+
+            self.assertEqual(rc, 1)
+            self.assertLess(elapsed, 2.5)
+            joined_err = "".join(stderr_lines)
+            self.assertIn("reason=child_exited", joined_err)
+            self.assertIn("(harness_server)", joined_err)
+            self.assertEqual(docker.stopped_targets, [docker.container_id])
+            self.assertEqual(docker.running_containers, set())
+            if primary_pid_file.is_file():
+                primary_pid = int(primary_pid_file.read_text(encoding="utf-8").strip())
+                self.assertFalse(self.mod.wait_ready.is_pid_alive(primary_pid))
+
+    def test_docker_run_failure_returns_nonzero_without_spawning_server(self) -> None:
+        docker = FakeDockerRunner(fail_docker_run=True)
+        stderr_lines: list[str] = []
+
+        class _Buf:
+            def write(self, text: str) -> int:
+                stderr_lines.append(text)
+                return len(text)
+
+            def flush(self) -> None:
+                return
+
         config = self.mod.RunConfig(
-            mode="submit-e2e",
+            mode="conduit-api",
             postgres_image="postgres:17-alpine",
-            jwt_secret="void-submit-e2e",
+            jwt_secret="void-conduit-api",
             static_dir="examples/conduit/app/dist",
-            harness_static_dir="examples/conduit/app/dist-harness",
-            server_cmd=(sys.executable, "-c", crash_harness_code),
+            server_cmd=(sys.executable, "-c", "raise AssertionError('must not spawn')"),
             command=(sys.executable, "-c", "import sys; sys.exit(0)"),
-            ready_timeout=10.0,
+            ready_timeout=5.0,
             probe_timeout=1.0,
             ready_interval=0.05,
         )
-        started = time.monotonic()
         rc = self.mod.run_with_pg(config, runner=docker, stderr=_Buf())
-        elapsed = time.monotonic() - started
-
         self.assertEqual(rc, 1)
-        self.assertLess(elapsed, 2.5)
-        joined_err = "".join(stderr_lines)
-        self.assertIn("reason=child_exited", joined_err)
-        self.assertIn("(harness_server)", joined_err)
+        joined = "".join(stderr_lines)
+        self.assertIn("phase=conduit-api:docker-run", joined)
+        self.assertIn("exit_code=125", joined)
+
+    def test_fixed_port_colliding_with_pg_port_fails_cleanly_and_cleans_container(self) -> None:
+        docker = FakeDockerRunner(port_output="127.0.0.1:49153\n")
+        stderr_lines: list[str] = []
+
+        class _Buf:
+            def write(self, text: str) -> int:
+                stderr_lines.append(text)
+                return len(text)
+
+            def flush(self) -> None:
+                return
+
+        config = self.mod.RunConfig(
+            mode="conduit-run",
+            postgres_image="postgres:17-alpine",
+            jwt_secret="void-conduit-dev",
+            static_dir="examples/conduit/app/dist",
+            port=49153,
+            server_cmd=(sys.executable, "-c", "raise AssertionError('must not spawn')"),
+            command=(),
+            ready_timeout=5.0,
+            probe_timeout=1.0,
+            ready_interval=0.05,
+        )
+        rc = self.mod.run_with_pg(config, runner=docker, stderr=_Buf())
+        self.assertEqual(rc, 1)
+        self.assertIn("collides with reserved port", "".join(stderr_lines))
         self.assertEqual(docker.stopped_targets, [docker.container_id])
         self.assertEqual(docker.running_containers, set())
 

@@ -256,6 +256,11 @@ def _stop_process_list(
     live: list[tuple[subprocess.Popen[Any], bool]] = []
     for proc, use_pgid in procs:
         if proc.poll() is not None:
+            if use_pgid:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             continue
         live.append((proc, use_pgid))
         try:
@@ -365,6 +370,8 @@ def _allocate_server_ports(
 ) -> tuple[int, int | None]:
     if config.port is not None:
         server_port = _validate_port(config.port, label="port")
+        if server_port in exclude:
+            raise ValueError(f"configured port {server_port} collides with reserved port")
         if config.harness_static_dir is not None:
             harness_port = allocate_ephemeral_ports(1, exclude=set(exclude) | {server_port})[0]
             return server_port, harness_port
@@ -381,7 +388,8 @@ def build_database_url(user: str, password: str, host: str, port: int, db: str) 
     enc_user = urllib.parse.quote(user, safe="")
     enc_pass = urllib.parse.quote(password, safe="")
     enc_db = urllib.parse.quote(db, safe="")
-    return f"postgres://{enc_user}:{enc_pass}@{host}:{port}/{enc_db}"
+    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"postgres://{enc_user}:{enc_pass}@{url_host}:{port}/{enc_db}"
 
 
 def run_with_pg(
@@ -407,9 +415,62 @@ def run_with_pg(
     on_main_thread = threading.current_thread() is threading.main_thread()
     prev_sigint: Any = None
     prev_sigterm: Any = None
+    defer_signals = False
+    pending_signal: int | None = None
 
     def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal pending_signal
+        if defer_signals:
+            if pending_signal is None:
+                pending_signal = signum
+            return
         raise _SignalTermination(signum)
+
+    def _check_pending_signal() -> None:
+        if pending_signal is not None:
+            raise _SignalTermination(pending_signal)
+
+    def _spawn_server(
+        name: str,
+        env: dict[str, str],
+        log_path: Path | None = None,
+    ) -> subprocess.Popen[Any]:
+        nonlocal defer_signals
+        defer_signals = True
+        try:
+            if log_path is not None:
+                with log_path.open("wb") as log_fh:
+                    proc = subprocess.Popen(
+                        list(config.server_cmd),
+                        env=env,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                    )
+            else:
+                proc = subprocess.Popen(
+                    list(config.server_cmd),
+                    env=env,
+                )
+            started_servers.append((name, proc))
+        finally:
+            defer_signals = False
+        _check_pending_signal()
+        return proc
+
+    def _spawn_test_command(env: dict[str, str]) -> subprocess.Popen[Any]:
+        nonlocal defer_signals, test_proc
+        defer_signals = True
+        try:
+            proc = subprocess.Popen(
+                list(config.command),
+                env=env,
+                start_new_session=True,
+            )
+            test_proc = proc
+        finally:
+            defer_signals = False
+        _check_pending_signal()
+        return proc
 
     if on_main_thread:
         prev_sigint = signal.getsignal(signal.SIGINT)
@@ -481,6 +542,12 @@ def run_with_pg(
                 ["docker", "port", container_id, "5432/tcp"],
                 DOCKER_PORT_TIMEOUT,
             )
+        except FileNotFoundError:
+            print(
+                f"conduit runner failed: phase={config.mode}:docker-port reason=command_not_found target=docker",
+                file=stderr,
+            )
+            return 1
         except subprocess.TimeoutExpired:
             print(
                 f"conduit runner failed: phase={config.mode}:docker-port "
@@ -529,7 +596,14 @@ def run_with_pg(
         )
         # Allocate ephemeral HTTP port(s) right before spawning servers to minimize
         # the window between port selection and server bind.
-        server_port, harness_port = _allocate_server_ports(config, exclude={pg_port})
+        try:
+            server_port, harness_port = _allocate_server_ports(config, exclude={pg_port})
+        except ValueError as exc:
+            print(
+                f"conduit runner failed: phase={config.mode}:port-allocation reason={exc}",
+                file=stderr,
+            )
+            return 1
 
         if config.capture_server_log:
             fd, raw_path = tempfile.mkstemp(
@@ -547,32 +621,14 @@ def run_with_pg(
         primary_env = dict(base_server_env)
         primary_env["PORT"] = str(server_port)
         primary_env["STATIC_DIR"] = config.static_dir
-
-        if server_log_path is not None:
-            with server_log_path.open("wb") as log_fh:
-                primary_proc = subprocess.Popen(
-                    list(config.server_cmd),
-                    env=primary_env,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                )
-        else:
-            primary_proc = subprocess.Popen(
-                list(config.server_cmd),
-                env=primary_env,
-            )
-        started_servers.append(("server", primary_proc))
+        primary_proc = _spawn_server("server", primary_env, log_path=server_log_path)
 
         if config.harness_static_dir is not None:
             assert harness_port is not None
             harness_env = dict(base_server_env)
             harness_env["PORT"] = str(harness_port)
             harness_env["STATIC_DIR"] = config.harness_static_dir
-            harness_proc = subprocess.Popen(
-                list(config.server_cmd),
-                env=harness_env,
-            )
-            started_servers.append(("harness_server", harness_proc))
+            _spawn_server("harness_server", harness_env)
 
         procs_by_pid = {proc.pid: proc for _, proc in started_servers}
 
@@ -637,12 +693,8 @@ def run_with_pg(
         if server_log_path is not None:
             child_env["SERVER_LOG_FILE"] = str(server_log_path)
 
-        test_proc = subprocess.Popen(
-            list(config.command),
-            env=child_env,
-            start_new_session=True,
-        )
-        return _normalize_exit_code(test_proc.wait())
+        spawned_test = _spawn_test_command(child_env)
+        return _normalize_exit_code(spawned_test.wait())
 
     except _SignalTermination as exc:
         if not config.command and interactive_ready:
