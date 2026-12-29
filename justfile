@@ -51,8 +51,23 @@ _require-conduit-artifacts:
     @test -x examples/conduit/server/dist/flick-main || { echo "missing examples/conduit/server/dist/flick-main; run 'just conduit-build' first" >&2; exit 1; }
     @test -f examples/conduit/app/dist/index.html || { echo "missing examples/conduit/app/dist/index.html; run 'just conduit-build' first" >&2; exit 1; }
 
+_require-conduit-lifecycle-artifacts: _require-conduit-artifacts
+    @test -x examples/conduit/server/dist/flick-lifecycle || { echo "missing examples/conduit/server/dist/flick-lifecycle; run 'just conduit-build' first" >&2; exit 1; }
+
 _require-harness-artifacts:
     @test -f examples/conduit/app/dist-harness/submit-harness.html || { echo "missing examples/conduit/app/dist-harness/submit-harness.html; run 'just conduit-build-harness' first" >&2; exit 1; }
+
+# Verify Go Conduit server startup, request isolation, PostgreSQL cancellation, graceful shutdown, and two concurrent isolated runs against prebuilt artifacts.
+conduit-server-lifecycle-run: _require-conduit-lifecycle-artifacts
+    exec python3 scripts/conduit/verify_go_lifecycle.py \
+      --postgres-image "{{POSTGRES_IMAGE}}" \
+      --main-bin examples/conduit/server/dist/flick-main \
+      --lifecycle-bin examples/conduit/server/dist/flick-lifecycle \
+      --static-dir examples/conduit/app/dist \
+      --concurrent-runs 2
+
+# Build Conduit and verify Go server startup, request isolation, PostgreSQL cancellation, graceful shutdown, and concurrent isolation.
+conduit-server-lifecycle: conduit-build conduit-server-lifecycle-run
 
 # Run the unmodified RealWorld Hurl API suite plus first-party API/PostgreSQL regressions against prebuilt Conduit artifacts.
 conduit-api-run: _require-conduit-artifacts
@@ -104,4 +119,4 @@ submit-e2e-run: _require-conduit-artifacts _require-harness-artifacts
 submit-e2e: conduit-build conduit-build-harness submit-e2e-run
 
 # Run the full local verification and acceptance matrix (building Conduit and the T06 harness once).
-ci: install-locked verify conduit-build conduit-build-harness conduit-api-run conduit-e2e-run submit-e2e-run
+ci: install-locked verify conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run

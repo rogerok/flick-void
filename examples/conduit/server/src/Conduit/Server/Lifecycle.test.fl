@@ -1,0 +1,111 @@
+/// Companion unit tests for `Conduit.Server.Lifecycle` test startup options
+/// (ephemeral port 0 in `ServeOptions`, explicit bounded `GracePeriod`, and
+/// isolation from production `PORT` env parsing).
+module Conduit.Server.Lifecycle
+
+import Conduit.Server.Main as Main
+import Config
+import Duration
+import Host
+import Redacted
+import Test exposing (expect, to)
+
+synthetic_database : String
+let synthetic_database = "postgres://synthetic-user@localhost:5432/conduit_lifecycle_test"
+
+synthetic_secret : String
+let synthetic_secret = "synthetic-conduit-lifecycle-secret"
+
+default_static_dir : String
+let default_static_dir = "examples/conduit/app/dist"
+
+required_env : List (String, String)
+let required_env = [("DATABASE_URL", synthetic_database), ("JWT_SECRET", synthetic_secret)]
+
+env_layer : List (String, String) -> Layer none none {Host.Environment}
+let env_layer entries =
+  Layer.succeed Host.Environment {
+    env = fun key ->
+      match List.find (fun (k, _) -> k == key) entries with
+      | Some (_, value) -> Some value
+      | None -> None
+    vars = fun () -> entries
+  }
+
+eval_settings : List (String, String) -> Result String LifecycleSettings
+let eval_settings entries = provide (env_layer entries) {
+  try Ok (settings ()) with
+  | Config.ConfigError message -> Err message
+}
+
+expect_grace_ms : Option Duration.Duration -> Float ->{; Test.AssertionFailed} Unit
+let expect_grace_ms actual expected_ms =
+  match actual with
+  | None -> Test.check (Test.is_true "expected Some gracefulShutdownTimeout, got None" false)
+  | Some duration -> expect (Duration.to_millis duration) |> to.equal (Some expected_ms)
+
+expect_loaded : List (String, String) -> Float -> String ->{; Test.AssertionFailed} Unit
+let expect_loaded entries expected_grace_ms expected_files =
+  match eval_settings entries with
+  | Err message ->
+    Test.check (Test.is_true "expected Ok lifecycle settings, got ConfigError: \{message}" false)
+  | Ok config ->
+    let run_cfg : Main.RunConfig = to_run_config config
+    expect run_cfg.serve_options.host |> to.equal "127.0.0.1"
+    expect run_cfg.serve_options.port |> to.equal 0.0
+    expect_grace_ms run_cfg.serve_options.gracefulShutdownTimeout expected_grace_ms
+    expect run_cfg.files |> to.equal expected_files
+    expect run_cfg.database |> to.equal synthetic_database
+    expect (show config.secret) |> to.equal "<redacted>"
+    expect (Redacted.reveal config.secret) |> to.equal synthetic_secret
+    expect (show run_cfg.secret) |> to.equal "<redacted>"
+    expect (Redacted.reveal run_cfg.secret) |> to.equal synthetic_secret
+
+expect_config_error : List (String, String) -> String ->{; Test.AssertionFailed} Unit
+let expect_config_error entries expected_key =
+  match eval_settings entries with
+  | Ok _ ->
+    Test.check
+      (Test.is_true "expected ConfigError mentioning \{expected_key}, got Ok settings" false)
+  | Err message ->
+    Test.check
+      (Test.is_true
+        "expected ConfigError mentioning \{expected_key}, got: \{message}"
+        (String.contains expected_key message))
+
+suite "Conduit.Server.Lifecycle settings" {
+  test "defaults to ephemeral port 0 on 127.0.0.1 with 5000ms grace and default STATIC_DIR" {
+    expect_loaded required_env 5000.0 default_static_dir
+  }
+
+  test "ignores PORT env var and always uses port 0 in ServeOptions" {
+    let entries = List.append required_env [("PORT", "0"), ("STATIC_DIR", "custom/dist")]
+    expect_loaded entries 5000.0 "custom/dist"
+  }
+
+  test.each [("1", 1.0), ("2500", 2500.0), ("60000", 60000.0)] "accepts GRACEFUL_SHUTDOWN_MS={0}" (
+    raw,
+    expected_ms
+  ) {
+    let entries = List.append required_env [("GRACEFUL_SHUTDOWN_MS", raw)]
+    expect_loaded entries expected_ms default_static_dir
+  }
+
+  test "empty optional GRACEFUL_SHUTDOWN_MS and STATIC_DIR fall back to defaults" {
+    let entries = List.append required_env [("GRACEFUL_SHUTDOWN_MS", ""), ("STATIC_DIR", "")]
+    expect_loaded entries 5000.0 default_static_dir
+  }
+
+  test.each ["0", "-1", "60001", "5000.5", " 5000", "+5000", "abc", "999999999999999999"] "rejects invalid GRACEFUL_SHUTDOWN_MS={0}" (
+    raw_grace
+  ) {
+    let entries = List.append required_env [("GRACEFUL_SHUTDOWN_MS", raw_grace)]
+    expect_config_error entries "GRACEFUL_SHUTDOWN_MS"
+  }
+
+  test "rejects missing or empty DATABASE_URL and JWT_SECRET" {
+    expect_config_error [("JWT_SECRET", synthetic_secret)] "DATABASE_URL"
+    expect_config_error [("DATABASE_URL", synthetic_database)] "JWT_SECRET"
+    expect_config_error [("DATABASE_URL", synthetic_database), ("JWT_SECRET", "")] "JWT_SECRET"
+  }
+}

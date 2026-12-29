@@ -1,6 +1,6 @@
 /// Conduit server entrypoint: applies PostgreSQL migrations, serves `/api`
 /// and serves the built `examples/conduit/app` SPA from `STATIC_DIR`.
-module Conduit.Server.Main exposing (main)
+module Conduit.Server.Main exposing (main, RunConfig, run_with)
 
 import App
 import Conduit.Server.App as Server
@@ -20,6 +20,7 @@ import Http.ServerError
 import Platform
 import PlatformError
 import Redacted
+import String
 import Void.Auth.Secret as Secret exposing (SecretError(..))
 
 type alias Settings = {
@@ -27,6 +28,15 @@ type alias Settings = {
   database : String
   secret : Redacted String
   files : String
+}
+
+/// Shared runtime startup configuration used by production `Main` and
+/// test-only lifecycle runners sharing the exact same router, layers, and scope.
+type alias RunConfig = {
+  database : String
+  secret : Redacted String
+  files : String
+  serve_options : Http.Server.ServeOptions
 }
 
 settings : Unit ->{Host.Environment; Config.ConfigError} Settings
@@ -39,32 +49,31 @@ let settings () = {
       (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
 }
 
+format_listen_url : String -> Http.Server.Address -> String
+let format_listen_url host address =
+  match address with
+  | Http.Server.TcpAddress _ port ->
+    let formatted_host = if String.contains ":" host then "[\{host}]" else host
+    "http://\{formatted_host}:\{port}"
+  | Http.Server.UnixAddress path -> "unix://\{path}"
+
 serve :
-  Settings ->{Alloc, Host.Console, ...Signing, Http.Platform.HttpPlatform, FileSystem.FileSystem; PlatformError.PlatformError, Http.ServerError.ServeError}
+  RunConfig ->{Alloc, Host.Console, ...Signing, Http.Platform.HttpPlatform, FileSystem.FileSystem; PlatformError.PlatformError, Http.ServerError.ServeError}
   Unit
 let serve config =
   let applied = Effect.or_die (Database.Migrate.run Schema.migrations)
   Platform.stdout_line "migrations applied: \{show applied}"
   scope {
-    let options : Http.Server.ServeOptions = {
-      host = "0.0.0.0"
-      port = config.port
-      gracefulShutdownTimeout = None
-    }
-    let server = Http.Server.serve options (Server.router (Some config.files))
-    let url =
-      match Http.Server.address server with
-      | Http.Server.TcpAddress _ port -> "http://0.0.0.0:\{port}"
-      | Http.Server.UnixAddress path -> "unix://\{path}"
+    let server = Http.Server.serve config.serve_options (Server.router (Some config.files))
+    let url = format_listen_url config.serve_options.host (Http.Server.address server)
     Platform.stdout_line "Conduit listens on \{url}"
     Effect.never ()
   }
 
-main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
-let main () =
-  let config =
-    try settings () with
-    | Config.ConfigError message -> App.fail "configuration: \{message}"
+/// Runs Conduit migrations, service layers, router, and scoped HTTP listener
+/// with the caller-supplied `Http.Server.ServeOptions`.
+run_with : RunConfig ->{IO, Host.Console, Async, Host.Clock; AppError} Unit
+let run_with config =
   let signing_key =
     match Secret.from_redacted_string config.secret with
     | Ok key -> key
@@ -82,4 +91,20 @@ let main () =
     try serve config with
     | Http.ServerError.ServeError e -> App.fail "cannot serve: \{show e}"
     | PlatformError.PlatformError e -> App.fail "cannot read the client's files: \{show e}"
+  }
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let config =
+    try settings () with
+    | Config.ConfigError message -> App.fail "configuration: \{message}"
+  run_with {
+    database = config.database
+    secret = config.secret
+    files = config.files
+    serve_options = {
+      host = "0.0.0.0"
+      port = config.port
+      gracefulShutdownTimeout = None
+    }
   }
