@@ -10,6 +10,7 @@ import Action
 import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (User)
+import Conduit.App.Route as Route exposing (Page(..))
 import Conduit.AuthToken exposing (
   AuthToken,
   auth_token_header_value,
@@ -22,7 +23,7 @@ import Conduit.Model exposing (decode_error_body_json)
 import Conduit.Problem exposing (Problems, Unauthorized(..))
 import HttpApi
 import Redacted
-import Ui
+import Ui exposing (Ui, plugin component, plugin ui)
 import Void.Submit.Identity exposing (
   CommandGeneration,
   SessionId(..),
@@ -386,6 +387,43 @@ let sign_out () =
   | ClearKeepEpoch -> ()
   | ClearBumpEpoch -> Atom.update epoch (+ 1)
 
+/// Purely decides whether an observed `401 Unauthorized` response from an
+/// authenticated request started in `started_epoch` should invalidate the live
+/// session (`#287`, `VOID-06`, `VOID-10`). Returns `true` only when
+/// `started_epoch` matches `active_epoch` and `active_auth` is `AuthAuthenticated _`.
+should_invalidate_expired_session : Int -> Int -> AuthState -> Bool
+let should_invalidate_expired_session started_epoch active_epoch active_auth =
+  if started_epoch != active_epoch then
+    false
+  else
+    match active_auth with
+    | AuthAuthenticated _ -> true
+    | AuthLoading | AuthUnauthenticated | AuthUnavailable -> false
+
+/// Clears an expired or revoked browser session when an authenticated request
+/// started in `started_epoch` fails with `401 Unauthorized` (`#287`, `VOID-10`).
+/// Ignores stale `401` replies from older epochs or non-authenticated states,
+/// and returns `true` only when this call invalidated the live session.
+invalidate_expired_session : Int ->{Atom.Write} Bool
+let invalidate_expired_session started_epoch =
+  if should_invalidate_expired_session started_epoch (Atom.current epoch) (Atom.current auth_state) then
+    clear_unauthenticated ()
+    true
+  else
+    false
+
+/// Explicitly clears the local session and replaces the active route with `/login`
+/// without leaving a Back-button trap (`#287`).
+sign_out_and_go_login : Unit ->{Atom.Write} Unit
+let sign_out_and_go_login () =
+  sign_out ()
+  Route.replace Login
+
+/// Reusable click action for draft-bearing forms' actionable `Sign in` recovery
+/// button after a `401 Unauthorized` response (`#287`).
+sign_out_to_login : Action.Action Ui.ClickSnapshot
+let sign_out_to_login = Action.exhaust (fun _ -> task { sign_out_and_go_login () })
+
 /// Parses `user.token` into an `AuthToken`, cancels any in-flight `/api/user`
 /// verification, settles the non-secret fingerprint so `sync_auth_state` is a
 /// no-op for this authoritative write, and updates `auth_state`, `token`, and
@@ -721,3 +759,30 @@ let read_failure_message resource failure =
   | ReadUnexpectedStatus status ->
     "Unable to load \{resource}: request failed (status \{Int.to_string status}). Please try again."
   | ReadLoadFailed -> "Unable to load \{resource}. Please try again."
+
+/// Returns `true` when an optional-auth read failed with `401 Unauthorized`
+/// while issued as `ReadAuthenticated`, signaling that the SPA should clear
+/// the expired token and re-query anonymously (`#287`, `VOID-06`).
+/// Always returns `false` for `ReadAnonymous` so anonymous `401` responses
+/// render an error state instead of looping.
+should_recover_expired_read : ReadAuthMode -> ReadFailure -> Bool
+let should_recover_expired_read auth_mode failure =
+  match (auth_mode, failure) with
+  | (ReadAuthenticated, ReadUnauthorized) -> true
+  | _ -> false
+
+component expire_session_trigger (started_epoch : Int) =
+  let _expire = Ui.on_mount (task { ignore (invalidate_expired_session started_epoch) })
+  ui { empty }
+
+/// Invisible mount-triggered invalidation hook for optional-auth reads that
+/// received `401 Unauthorized` under `ReadAuthenticated` (`#287`, `VOID-10`).
+/// Keyed by `started_epoch` and a no-op under `ReadAnonymous`.
+recover_expired_read : ReadAuthMode -> Int -> Ui
+let recover_expired_read auth_mode started_epoch =
+  match auth_mode with
+  | ReadAuthenticated ->
+    Ui.keyed
+      ("void-expire-session:" ++ Int.to_string started_epoch)
+      (Ui.render expire_session_trigger started_epoch)
+  | ReadAnonymous -> Ui.empty

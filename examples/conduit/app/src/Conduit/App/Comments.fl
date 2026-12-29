@@ -6,6 +6,9 @@
 module Conduit.App.Comments exposing (
   PanelProps,
   comment_form_config,
+  form_needs_sign_in,
+  render_form_sign_in_recovery,
+  render_delete_error,
   render_cold_thread_nodes,
   panel,
 )
@@ -46,7 +49,7 @@ import Conduit.Comment exposing (
   CommentDraft,
   CommentField(..),
   CommentId,
-  CommentOperationError,
+  CommentOperationError(..),
   comment_id,
   comment_id_of,
 )
@@ -66,7 +69,13 @@ import Http.FetchClient
 import List
 import Queue
 import Ui exposing (Ui, plugin component, plugin ui)
-import Void.Submit.Contract exposing (EditPolicy, SubmitMsg)
+import Void.Submit.Contract exposing (
+  EditPolicy,
+  ReloadState(..),
+  SubmitMsg,
+  SubmitView,
+  ViewStatus(..),
+)
 import Void.Submit.Identity exposing (SessionId(..))
 import Void.Submit.Ui exposing (FormConfig, form_config, submit_form)
 
@@ -266,16 +275,56 @@ let make_comment_card_view env =
       }
     ))
 
+render_session_expired_signin : Action.Action Ui.ClickSnapshot -> Ui
+let render_session_expired_signin on_sign_in =
+  Ui.div { class_name = "void-session-expired-recovery" } [
+    Ui.with_host
+      {
+        ...Ui.host
+        class_name = Some "btn btn-sm btn-outline-primary"
+        aria_label = Some "Sign in again"
+        data = [("void-role", "session-expired-signin")]
+      }
+      (Ui.button { disabled = false; on_click = on_sign_in } [Ui.text "Sign in"]),
+  ]
+
+/// Returns `true` when the comment form's active operation error or reload
+/// failure is `Unauthenticated _`, signaling an actionable `Sign in` recovery
+/// button without automatically discarding the user's draft (`#287`, `T05`).
+form_needs_sign_in : SubmitView CommentDraft CommentField CommentOperationError -> Bool
+let form_needs_sign_in view =
+  match view.operation_error with
+  | Some (Unauthenticated _) -> true
+  | _ ->
+    match view.status with
+    | StatusReconcilingUncertain { reload = ReloadAwaitingRetry (Unauthenticated _) } -> true
+    | StatusRefreshingCommitted { reload = ReloadAwaitingRetry (Unauthenticated _) } -> true
+    | _ -> false
+
+/// Renders the actionable `Sign in` button next to an `Unauthenticated _`
+/// comment form error while preserving the user's draft (`#287`, `T05`).
+render_form_sign_in_recovery :
+  SubmitView CommentDraft CommentField CommentOperationError -> Action.Action Ui.ClickSnapshot -> Ui
+let render_form_sign_in_recovery view on_sign_in =
+  if form_needs_sign_in view then render_session_expired_signin on_sign_in else Ui.empty
+
+/// Renders an active comment-deletion error banner, pairing `Unauthenticated _`
+/// with an actionable `Sign in` button without discarding any comment draft (`#287`, `T05`).
 render_delete_error : Option CommentOperationError -> Ui
 let render_delete_error maybe_err =
   match maybe_err with
   | None -> Ui.empty
   | Some err ->
-    Ui.with_host
-      { ...Ui.host; role = Some "alert"; data = [("void-role", "delete-error")] }
-      (Ui.div { class_name = "error-messages void-submit-delete-error" } [
-        Ui.list [Ui.item [Ui.text (format_comment_delete_error err)]],
-      ])
+    let alert_node =
+      Ui.with_host
+        { ...Ui.host; role = Some "alert"; data = [("void-role", "delete-error")] }
+        (Ui.div { class_name = "error-messages void-submit-delete-error" } [
+          Ui.list [Ui.item [Ui.text (format_comment_delete_error err)]],
+        ])
+    match err with
+    | Unauthenticated _ ->
+      Ui.fragment [alert_node, render_session_expired_signin Session.sign_out_to_login]
+    | _ -> alert_node
 
 component delete_error_banner (delete_error_atom : Atom.Atom (Option CommentOperationError)) = ui {
   render_delete_error (Atom.get delete_error_atom)
@@ -296,13 +345,15 @@ component comment_form_section (props : FormSectionProps) = ui {
       text " or sign in to add comments on this article."
   | Some me ->
     let form = Atom.get props.form_atom
-    submit_form {
-      instance_key = form.instance_key
-      view = form.view
-      config = comment_form_config
-      footer_leading = View.avatar "comment-author-img" me.image
-      on_msg = props.dispatch_msg
-    }
+    fragment
+      submit_form {
+        instance_key = form.instance_key
+        view = form.view
+        config = comment_form_config
+        footer_leading = View.avatar "comment-author-img" me.image
+        on_msg = props.dispatch_msg
+      }
+      render_form_sign_in_recovery form.view Session.sign_out_to_login
 }
 
 render_cold_read_failed : ColdReadFailedView -> (Unit ->{Async, Atom.Write} Unit) -> List Ui
@@ -313,21 +364,27 @@ let render_cold_read_failed info on_retry =
       (Ui.div { class_name = "error-messages" } [
         Ui.text (format_thread_read_error info.cold_commit_status info.cause),
       ])
-  if info.can_retry then
-    let retry_btn =
-      Ui.with_host
-        {
-          ...Ui.host
-          class_name = Some "btn btn-sm btn-outline-secondary"
-          aria_label = Some "Retry loading comments"
-          data = [("void-action", "retry-thread-load")]
-        }
-        (Ui.button { disabled = false; on_click = Action.with retry_thread_action { on_retry } } [
-          Ui.text "Retry loading comments",
-        ])
-    [alert_node, Ui.div { class_name = "void-comments-retry" } [retry_btn]]
-  else
-    [alert_node]
+  let retry_nodes =
+    if info.can_retry then
+      let retry_btn =
+        Ui.with_host
+          {
+            ...Ui.host
+            class_name = Some "btn btn-sm btn-outline-secondary"
+            aria_label = Some "Retry loading comments"
+            data = [("void-action", "retry-thread-load")]
+          }
+          (Ui.button { disabled = false; on_click = Action.with retry_thread_action { on_retry } } [
+            Ui.text "Retry loading comments",
+          ])
+      [Ui.div { class_name = "void-comments-retry" } [retry_btn]]
+    else
+      []
+  let sign_in_nodes =
+    match info.cause with
+    | Unauthenticated _ -> [render_session_expired_signin Session.sign_out_to_login]
+    | _ -> []
+  List.concat [[alert_node], retry_nodes, sign_in_nodes]
 
 render_cold_loading : ColdCommitStatus -> List Ui
 let render_cold_loading cold_status =

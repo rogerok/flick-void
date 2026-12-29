@@ -1,0 +1,362 @@
+/// Unit, atom-state, and SSR tests for `#287`:
+/// - epoch-guarded `Session.should_invalidate_expired_session` and
+///   `Session.invalidate_expired_session` (`VOID-10`);
+/// - `Session.sign_out_and_go_login` and `Session.should_recover_expired_read`;
+/// - `Editor` and `Settings` `SessionExpired` submit phase locking + SSR alert/Sign-in markup;
+/// - `Comments` `Unauthenticated` form, delete, and cold-read Sign-in recovery markup
+///   without discarding drafts (`T05`).
+@when "js"
+module Conduit.SessionExpired401Test
+
+import Action
+import Atom
+import Conduit.ApiModel exposing (User)
+import Conduit.App.Comments as Comments
+import Conduit.App.Coordinator as Coordinator
+import Conduit.App.Editor as Editor
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session exposing (
+  AuthState(..),
+  ReadAuthMode(..),
+  ReadFailure(..),
+  SessionSyncState(..),
+  SessionUser,
+)
+import Conduit.App.Settings as Settings
+import Conduit.Comment exposing (
+  CommentDraft,
+  CommentField,
+  CommentOperationError(..),
+  parse_article_slug,
+)
+import Conduit.Route as Paths
+import Conduit.ThreadContract exposing (ThreadEvent(..))
+import List
+import String
+import Test exposing (expect, to)
+import Ui exposing (Ui)
+import Ui.Server
+import Void.Submit.Contract exposing (
+  ReloadState(..),
+  SubmitView,
+  ViewStatus(..),
+  default_edit_policy,
+)
+import Void.Submit.Identity exposing (SessionId(..))
+
+noop_click : Action.Action Ui.ClickSnapshot
+let noop_click = Action.exhaust (fun _ -> task { () })
+
+noop_retry : Unit ->{Async, Atom.Write} Unit
+let noop_retry () = ()
+
+render_html : Ui ->{Async} String
+let render_html node = provide Atom.layer { Ui.Server.render node }
+
+alice_jwt : String
+let alice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig-alice-287"
+
+bob_jwt : String
+let bob_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.sig-bob-287"
+
+alice_user : User
+let alice_user = {
+  email = "alice@example.test"
+  token = alice_jwt
+  username = "alice"
+  bio = Some "Alice bio"
+  image = None
+}
+
+bob_user : User
+let bob_user = {
+  email = "bob@example.test"
+  token = bob_jwt
+  username = "bob"
+  bio = None
+  image = None
+}
+
+alice_viewer : SessionUser
+let alice_viewer = Session.session_user_of alice_user
+
+bob_viewer : SessionUser
+let bob_viewer = Session.session_user_of bob_user
+
+make_comment_view :
+  String ->
+  ViewStatus CommentOperationError ->
+  Option CommentOperationError ->
+  SubmitView CommentDraft CommentField CommentOperationError
+let make_comment_view draft_body status operation_error = {
+  draft = { body = draft_body }
+  status
+  field_errors = []
+  operation_error
+  is_input_locked = false
+  can_submit = true
+  recovery_actions = []
+}
+
+suite "Session.should_invalidate_expired_session and live invalidation (#287)" {
+  test "returns true ONLY when started_epoch == active_epoch and AuthAuthenticated (VOID-10)" {
+    expect (Session.should_invalidate_expired_session 5 5 (AuthAuthenticated alice_viewer))
+      |> to.be_true
+
+    // Stale epochs (older or newer) must never invalidate the active session.
+    expect (Session.should_invalidate_expired_session 4 5 (AuthAuthenticated alice_viewer))
+      |> to.equal false
+    expect (Session.should_invalidate_expired_session 6 5 (AuthAuthenticated alice_viewer))
+      |> to.equal false
+
+    // Non-authenticated states must never trigger invalidation.
+    expect (Session.should_invalidate_expired_session 5 5 AuthUnauthenticated) |> to.equal false
+    expect (Session.should_invalidate_expired_session 5 5 AuthLoading) |> to.equal false
+    expect (Session.should_invalidate_expired_session 5 5 AuthUnavailable) |> to.equal false
+  }
+
+  test "invalidate_expired_session clears active authenticated session once and ignores stale or duplicate 401s (VOID-10)" {
+    provide Atom.layer {
+      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+      let alice_epoch = Atom.current Session.epoch
+      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+
+      // Stale 401 from an older epoch leaves Alice's live session untouched.
+      expect (Session.invalidate_expired_session (alice_epoch - 1)) |> to.equal false
+      expect (Atom.current Session.epoch) |> to.equal alice_epoch
+      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+
+      // Matching epoch 401 clears jwtToken, transitions to AuthUnauthenticated, and bumps epoch once.
+      expect (Session.invalidate_expired_session alice_epoch) |> to.be_true
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal (alice_epoch + 1)
+
+      // Second concurrent 401 from the same epoch is a no-op (no double epoch bump).
+      expect (Session.invalidate_expired_session alice_epoch) |> to.equal false
+      expect (Atom.current Session.epoch) |> to.equal (alice_epoch + 1)
+
+      // Re-sign-in as Bob; a late 401 from Alice's epoch must not disturb Bob.
+      expect (Session.accept_user bob_user) |> to.equal (Ok bob_viewer)
+      let bob_epoch = Atom.current Session.epoch
+      expect (Session.invalidate_expired_session alice_epoch) |> to.equal false
+      expect (Atom.current Session.token) |> to.equal (Some bob_jwt)
+      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated bob_viewer)
+      expect (Atom.current Session.epoch) |> to.equal bob_epoch
+    }
+  }
+
+  test "invalidate_expired_session does not alter AuthUnavailable or AuthLoading tokens" {
+    provide Atom.layer {
+      Atom.set Session.token (Some alice_jwt)
+      let start_epoch = Atom.current Session.epoch
+
+      Atom.set Session.auth_state AuthUnavailable
+      expect (Session.invalidate_expired_session start_epoch) |> to.equal false
+      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnavailable
+      expect (Atom.current Session.epoch) |> to.equal start_epoch
+
+      Atom.set Session.auth_state AuthLoading
+      expect (Session.invalidate_expired_session start_epoch) |> to.equal false
+      expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+      expect (Atom.current Session.auth_state) |> to.equal AuthLoading
+      expect (Atom.current Session.epoch) |> to.equal start_epoch
+    }
+  }
+
+  test "sign_out_and_go_login clears token, sets AuthUnauthenticated, bumps epoch once, and navigates to Login" {
+    provide Atom.layer {
+      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+      Atom.set Route.current Settings
+      let before_epoch = Atom.current Session.epoch
+
+      Session.sign_out_and_go_login ()
+
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal (before_epoch + 1)
+      expect (Atom.current Route.current) |> to.equal Login
+    }
+  }
+
+  test "should_recover_expired_read recovers only ReadAuthenticated + ReadUnauthorized (no ReadAnonymous loops)" {
+    expect (Session.should_recover_expired_read ReadAuthenticated ReadUnauthorized) |> to.be_true
+    expect (Session.should_recover_expired_read ReadAnonymous ReadUnauthorized) |> to.equal false
+
+    let other_failures = [
+      ReadNotFound,
+      ReadNetworkError,
+      ReadServerError 500,
+      ReadUnexpectedStatus 403,
+      ReadLoadFailed,
+    ]
+    List.each
+      (fun failure ->
+        expect (Session.should_recover_expired_read ReadAuthenticated failure) |> to.equal false
+        expect (Session.should_recover_expired_read ReadAnonymous failure) |> to.equal false
+      )
+      other_failures
+  }
+}
+
+suite "Editor and Settings SessionExpired state and SSR recovery UI (#287)" {
+  test "Editor SessionExpired keeps draft fields editable/visible while blocking publish (VOID-06, VOID-10)" {
+    match Paths.Slug.parse "draft-slug" with
+    | Err _ -> Test.check (Test.is_true "expected valid slug" false)
+    | Ok slug ->
+      expect (Editor.can_edit_fields Editor.CreateArticle Editor.CreateMode) |> to.be_true
+      expect (Editor.can_publish Editor.CreateArticle Editor.CreateMode Editor.SessionExpired)
+        |> to.equal false
+      expect
+        (Editor.can_publish (Editor.EditArticle slug) (Editor.ReadyToEdit slug) Editor.SessionExpired)
+        |> to.equal false
+
+      let (create_start, create_next) =
+        Editor.begin_submit Editor.CreateArticle Editor.CreateMode Editor.SessionExpired
+      expect create_start |> to.equal Editor.SubmitBlocked
+      expect create_next |> to.equal Editor.SessionExpired
+
+      let (edit_start, edit_next) =
+        Editor.begin_submit
+          (Editor.EditArticle slug)
+          (Editor.ReadyToEdit slug)
+          Editor.SessionExpired
+      expect edit_start |> to.equal Editor.SubmitBlocked
+      expect edit_next |> to.equal Editor.SessionExpired
+  }
+
+  test "Settings SessionExpired blocks further dead-token saves (VOID-06, VOID-10)" {
+    let (start, next_phase) = Settings.begin_submit Settings.SessionExpired
+    expect start |> to.equal Settings.SubmitBlocked
+    expect next_phase |> to.equal Settings.SessionExpired
+  }
+
+  test "Editor and Settings render role=alert and actionable Sign in control only in SessionExpired" {
+    let editor_expired_html =
+      render_html (Editor.render_session_expired_banner Editor.SessionExpired noop_click)
+    expect (String.contains "role=\"alert\"" editor_expired_html) |> to.be_true
+    expect (String.contains "data-void-role=\"session-expired-alert\"" editor_expired_html)
+      |> to.be_true
+    expect (String.contains "data-void-role=\"session-expired-signin\"" editor_expired_html)
+      |> to.be_true
+    expect (String.contains "Sign in" editor_expired_html) |> to.be_true
+    expect (String.contains "draft is preserved" editor_expired_html) |> to.be_true
+
+    expect (render_html (Editor.render_session_expired_banner Editor.SubmitIdle noop_click))
+      |> to.equal ""
+    expect (render_html (Editor.render_session_expired_banner Editor.Submitting noop_click))
+      |> to.equal ""
+
+    let settings_expired_html =
+      render_html (Settings.render_session_expired_banner Settings.SessionExpired noop_click)
+    expect (String.contains "role=\"alert\"" settings_expired_html) |> to.be_true
+    expect (String.contains "data-void-role=\"session-expired-alert\"" settings_expired_html)
+      |> to.be_true
+    expect (String.contains "data-void-role=\"session-expired-signin\"" settings_expired_html)
+      |> to.be_true
+    expect (String.contains "Sign in" settings_expired_html) |> to.be_true
+    expect (String.contains "edits are preserved" settings_expired_html) |> to.be_true
+
+    expect (render_html (Settings.render_session_expired_banner Settings.SubmitIdle noop_click))
+      |> to.equal ""
+    expect (render_html (Settings.render_session_expired_banner Settings.Submitting noop_click))
+      |> to.equal ""
+  }
+}
+
+suite "Comments 401 Sign in recovery preserves draft without auto-clearing session (#287, T05)" {
+  test "form_needs_sign_in and render_form_sign_in_recovery trigger only on Unauthenticated while keeping draft intact" {
+    let unauth_view =
+      make_comment_view
+        "Private userA draft"
+        StatusIdle
+        (Some (Unauthenticated "Session expired"))
+    expect (Comments.form_needs_sign_in unauth_view) |> to.be_true
+    expect unauth_view.draft.body |> to.equal "Private userA draft"
+
+    let unauth_html = render_html (Comments.render_form_sign_in_recovery unauth_view noop_click)
+    expect (String.contains "data-void-role=\"session-expired-signin\"" unauth_html) |> to.be_true
+    expect (String.contains "Sign in" unauth_html) |> to.be_true
+
+    let reload_unauth_view =
+      make_comment_view
+        "Draft awaiting reload"
+        (StatusReconcilingUncertain {
+          reason = TransportFailure "lost"
+          reload = ReloadAwaitingRetry (Unauthenticated "401")
+        })
+        None
+    expect (Comments.form_needs_sign_in reload_unauth_view) |> to.be_true
+
+    match parse_article_slug "missing" with
+    | Err _ -> Test.check (Test.is_true "expected valid article slug" false)
+    | Ok missing_slug ->
+      let not_found_view =
+        make_comment_view "Private userA draft" StatusIdle (Some (ArticleNotFound missing_slug))
+      expect (Comments.form_needs_sign_in not_found_view) |> to.equal false
+      expect (render_html (Comments.render_form_sign_in_recovery not_found_view noop_click))
+        |> to.equal ""
+
+    let idle_view = make_comment_view "Normal draft" StatusIdle None
+    expect (Comments.form_needs_sign_in idle_view) |> to.equal false
+    expect (render_html (Comments.render_form_sign_in_recovery idle_view noop_click))
+      |> to.equal ""
+  }
+
+  test "render_delete_error pairs Unauthenticated with Sign in recovery but omits it for 404/500" {
+    let unauth_del_html =
+      render_html (Comments.render_delete_error (Some (Unauthenticated "401")))
+    expect (String.contains "data-void-role=\"delete-error\"" unauth_del_html) |> to.be_true
+    expect (String.contains "signed in" unauth_del_html) |> to.be_true
+    expect (String.contains "data-void-role=\"session-expired-signin\"" unauth_del_html)
+      |> to.be_true
+    expect (String.contains "Sign in" unauth_del_html) |> to.be_true
+
+    let server_del_html =
+      render_html
+        (Comments.render_delete_error (Some (ServerError { status = 500; detail = "boom" })))
+    expect (String.contains "data-void-role=\"delete-error\"" server_del_html) |> to.be_true
+    expect (String.contains "session-expired-signin" server_del_html) |> to.equal false
+  }
+
+  test "render_cold_thread_nodes pairs Cold ReadFailed Unauthenticated with Sign in recovery" {
+    match parse_article_slug "cold-unauth-slug" with
+    | Err _ -> Test.check (Test.is_true "expected valid article slug" false)
+    | Ok slug ->
+      let scope_key = { session = Anonymous; article = slug }
+      let st0 = Coordinator.init_coordinator scope_key default_edit_policy
+      let tr1 = Coordinator.request_initial_snapshot st0
+      let ver = (Coordinator.thread_view tr1.state).read_version
+      let tr_unauth =
+        Coordinator.on_thread_event
+          (SnapshotLoadFailed {
+            thread_scope = scope_key
+            read_version = ver
+            cause = Unauthenticated "401"
+          })
+          tr1.state
+      let unauth_html =
+        render_html (Ui.fragment (Comments.render_cold_thread_nodes tr_unauth.state noop_retry))
+      expect (String.contains "data-void-role=\"read-error\"" unauth_html) |> to.be_true
+      expect (String.contains "data-void-role=\"session-expired-signin\"" unauth_html) |> to.be_true
+      expect (String.contains "Sign in" unauth_html) |> to.be_true
+
+      let tr_server =
+        Coordinator.on_thread_event
+          (SnapshotLoadFailed {
+            thread_scope = scope_key
+            read_version = ver
+            cause = ServerError { status = 500; detail = "down" }
+          })
+          tr1.state
+      let server_html =
+        render_html (Ui.fragment (Comments.render_cold_thread_nodes tr_server.state noop_retry))
+      expect (String.contains "data-void-role=\"read-error\"" server_html) |> to.be_true
+      expect (String.contains "session-expired-signin" server_html) |> to.equal false
+  }
+}
