@@ -311,7 +311,11 @@ def sanitize_output_excerpt(
         if secret:
             redacted = redacted.replace(secret, "[REDACTED]")
     cleaned = " ".join(redacted.replace("\r", " ").replace("\n", " ").split())
+    if max_chars <= 0:
+        return ""
     if len(cleaned) > max_chars:
+        if max_chars <= 3:
+            return cleaned[:max_chars]
         return cleaned[: max_chars - 3] + "..."
     return cleaned
 

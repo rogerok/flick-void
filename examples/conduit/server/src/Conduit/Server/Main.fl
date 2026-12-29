@@ -21,7 +21,7 @@ import Platform
 import PlatformError
 import Redacted
 import String
-import Void.Auth.Secret as Secret exposing (SecretError(..))
+import Void.Auth.Secret as Secret exposing (SecretError(..), SigningKey)
 
 type alias Settings = {
   port : Float
@@ -32,7 +32,7 @@ type alias Settings = {
 
 type alias RunConfigFields = {
   database : String
-  secret : Redacted String
+  signing_key : SigningKey
   files : String
   serve_options : Http.Server.ServeOptions
 }
@@ -44,6 +44,13 @@ opaque type RunConfig = RunConfig RunConfigFields
 run_config_fields : RunConfig -> RunConfigFields
 let run_config_fields (RunConfig fields) = fields
 
+parse_signing_key : Redacted String ->{; Config.ConfigError} SigningKey
+let parse_signing_key secret =
+  match Secret.from_redacted_string secret with
+  | Ok key -> key
+  | Err EmptySecret -> Fail.fail (Config.ConfigError "JWT_SECRET cannot be blank")
+  | Err InvalidSecretBytes -> Fail.fail (Config.ConfigError "JWT_SECRET contains invalid bytes")
+
 settings : Unit ->{Host.Environment; Config.ConfigError} Settings
 let settings () = {
   port = Config.get (Config.with_default 8000 (Config.port "PORT"))
@@ -54,16 +61,17 @@ let settings () = {
       (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
 }
 
-/// Loads `DATABASE_URL`, redacted `JWT_SECRET`, and `STATIC_DIR` from the host
-/// environment into an opaque `RunConfig` with caller-supplied `ServeOptions`.
+/// Loads `DATABASE_URL`, parsed `SigningKey` from `JWT_SECRET`, and `STATIC_DIR`
+/// from the host environment into an opaque `RunConfig`.
 load_run_config : Http.Server.ServeOptions ->{Host.Environment; Config.ConfigError} RunConfig
 let load_run_config serve_options =
   let database = Config.get (Config.non_empty_string "DATABASE_URL")
   let secret = Redacted.make (Config.get (Config.non_empty_string "JWT_SECRET"))
+  let signing_key = parse_signing_key secret
   let files =
     Config.get
       (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
-  RunConfig { database; secret; files; serve_options }
+  RunConfig { database; signing_key; files; serve_options }
 
 format_listen_url : String -> Http.Server.Address -> String
 let format_listen_url host address =
@@ -92,12 +100,7 @@ let serve run_cfg =
 run_with : RunConfig ->{IO, Host.Console, Async, Host.Clock; AppError} Unit
 let run_with run_cfg =
   let config = run_config_fields run_cfg
-  let signing_key =
-    match Secret.from_redacted_string config.secret with
-    | Ok key -> key
-    | Err EmptySecret -> App.fail "configuration: JWT_SECRET cannot be blank"
-    | Err InvalidSecretBytes -> App.fail "configuration: JWT_SECRET contains invalid bytes"
-  let keys = Server.keys signing_key
+  let keys = Server.keys config.signing_key
   let platform = Layer.merge Http.Server.layer_services FileSystem.node
   let database = Database.pg (Database.config config.database)
   let diagnostics = Diagnostics.stderr_layer
@@ -113,17 +116,20 @@ let run_with run_cfg =
 
 main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
 let main () =
-  let config =
-    try settings () with
-    | Config.ConfigError message -> App.fail "configuration: \{message}"
-  run_with
-    (RunConfig {
-      database = config.database
-      secret = config.secret
-      files = config.files
-      serve_options = {
-        host = "0.0.0.0"
-        port = config.port
-        gracefulShutdownTimeout = None
+  let run_cfg =
+    try
+      let config = settings ()
+      let signing_key = parse_signing_key config.secret
+      RunConfig {
+        database = config.database
+        signing_key
+        files = config.files
+        serve_options = {
+          host = "0.0.0.0"
+          port = config.port
+          gracefulShutdownTimeout = None
+        }
       }
-    })
+    with
+    | Config.ConfigError message -> App.fail "configuration: \{message}"
+  run_with run_cfg

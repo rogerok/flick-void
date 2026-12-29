@@ -129,9 +129,11 @@ class FakePgController:
 
         class _Handle:
             def is_alive(self) -> bool:
-                return True
+                return not controller.lock_released
 
             def release(self) -> None:
+                if controller.lock_released:
+                    return
                 controller.lock_released = True
                 controller.gate_path.write_text("go\n", encoding="utf-8")
 
@@ -571,17 +573,22 @@ class VerifyGoLifecycleUnitTests(unittest.TestCase):
 
     def test_run_concurrent_verifications_checks_disjointness_and_leaked_containers(self) -> None:
         fake_child = """
-import json, os, secrets, sys, time
+import json, os, secrets, socket, sys, time
 tok = secrets.token_hex(6)
 time.sleep(0.05)
+with socket.socket() as s1, socket.socket() as s2:
+    s1.bind(("127.0.0.1", 0))
+    s2.bind(("127.0.0.1", 0))
+    pg_port = s1.getsockname()[1]
+    http_port = s2.getsockname()[1]
 print(json.dumps({
     "ok": True,
     "run_id": f"{os.getpid()}-{tok}",
     "container_name": f"void-conduit-lifecycle-{os.getpid()}-{tok}",
     "container_id": secrets.token_hex(32),
     "pg_db": f"void_db_{tok}",
-    "pg_port": 30000 + (os.getpid() % 10000),
-    "http_port": 40000 + (os.getpid() % 10000),
+    "pg_port": pg_port,
+    "http_port": http_port,
     "app_name_prefix": f"void-lifecycle-{os.getpid()}-{tok}",
     "graceful_shutdown_ms": 5000,
 }))
@@ -623,7 +630,12 @@ print(json.dumps({
             self.assertIn("leaked Docker container", str(ctx.exception))
 
     def test_cli_validation_rejects_bad_config(self) -> None:
-        self.assertEqual(self.mod.main(["--postgres-image", ""]), 2)
+        prev_pg_image = os.environ.pop("POSTGRES_IMAGE", None)
+        try:
+            self.assertEqual(self.mod.main(["--postgres-image", ""]), 2)
+        finally:
+            if prev_pg_image is not None:
+                os.environ["POSTGRES_IMAGE"] = prev_pg_image
         self.assertEqual(
             self.mod.main(["--postgres-image", "postgres:17-alpine", "--graceful-shutdown-ms", "0"]),
             2,
