@@ -4,7 +4,78 @@
 /// (`VOID-06`), and keys reactive queries strictly by non-secret `epoch : Int`
 /// and `SessionId` (`ViewerKey`).
 @when "js"
-module Conduit.App.Session exposing (..)
+module Conduit.App.Session exposing (
+  AuthState(..),
+  AuthTokenGate(..),
+  ClearEpochAction(..),
+  ReadAuthMode(..),
+  ReadFailure(..),
+  ReadOutcome(..),
+  ReadView(..),
+  RetryAuthPlan(..),
+  SessionInvalidation(..),
+  SessionSyncState(..),
+  SessionUser,
+  StoredTokenStatus(..),
+  SyncDecision(..),
+  TokenFingerprint,
+  VerifyHttpOutcome(..),
+  VerifySettlement(..),
+  accept_user,
+  asking,
+  at,
+  auth_state,
+  auth_token_gate,
+  auth_token_gate_of,
+  begin_verify_auth_token,
+  call,
+  classify_client_read_error,
+  classify_expired_session_invalidation,
+  classify_verify_error_status,
+  classify_verify_settlement,
+  clear_epoch_action,
+  clear_unauthenticated,
+  credentials_of,
+  current_stored_token_status,
+  epoch,
+  initial_auth_state,
+  initial_sync_state,
+  invalidate_expired_session,
+  parse_stored_token,
+  plan_auth_sync,
+  plan_retry_auth,
+  public_asking,
+  public_at,
+  read_auth_mode,
+  read_auth_mode_of,
+  read_auth_token,
+  read_failure_message,
+  read_mode_auth_token,
+  read_mode_credentials,
+  read_view_of,
+  recover_expired_read,
+  retry_auth,
+  retry_auth_verification,
+  session_of_user,
+  session_user_of,
+  settle_verify_auth_token,
+  should_invalidate_expired_session,
+  should_recover_expired_read,
+  sign_out,
+  sign_out_and_go_login,
+  sign_out_epoch_action,
+  sign_out_to_login,
+  signed_in,
+  store_external_token_for_sync,
+  stored_token_status,
+  sync_state,
+  sync_stored_session,
+  token_fingerprint,
+  unreachable,
+  verified_auth_token,
+  verified_credentials,
+  verified_token_of_gate,
+)
 
 import Action
 import Atom
@@ -59,6 +130,15 @@ type AuthState = AuthLoading | AuthAuthenticated SessionUser | AuthUnauthenticat
 /// updates against settled session state without retaining raw credential text
 /// or `AuthToken` values in reactive atoms (`VOID-04`).
 opaque type TokenFingerprint = TokenFingerprint Int Int Int
+  deriving Eq, Show
+
+/// Non-secret status of browser `jwtToken` storage (`VOID-04`, `VOID-06`).
+/// Allows reactive watchers and tests to observe absence, malformed values,
+/// and token identity changes via `TokenFingerprint` without exposing raw token text.
+type StoredTokenStatus =
+  | StoredTokenMissing
+  | StoredTokenMalformed
+  | StoredTokenPresent TokenFingerprint
   deriving Eq, Show
 
 /// Explicit session synchronization lifecycle tracking whether browser storage
@@ -197,7 +277,7 @@ bootstrap_state : BootstrapState
 let bootstrap_state = initial_bootstrap_state (read_local_storage_token ())
 
 /// Reactive authentication state initialized synchronously from stored `jwtToken`
-/// and updated by authoritative local transitions or `sync_auth_state` in `Main.shell`.
+/// and updated by authoritative local transitions or `sync_stored_session` in `Main.shell`.
 auth_state : Atom.Writable AuthState
 let auth_state = Atom.make bootstrap_state.auth
 
@@ -271,10 +351,6 @@ let set_token next_token =
 /// Builds the `Authorization` header record from an optional validated `AuthToken`.
 credentials_of : Option AuthToken -> Credentials
 let credentials_of auth_token = { authorization = Option.map auth_token_header_value auth_token }
-
-/// Builds request credentials from the current browser token at the HTTP edge.
-current_credentials : Unit -> Credentials
-let current_credentials () = credentials_of (read_auth_token ())
 
 /// Builds request credentials from `verified_auth_token ()` (`VOID-06`).
 verified_credentials : Unit ->{Atom.Write} Credentials
@@ -440,7 +516,7 @@ sign_out_to_login : Action.Action Ui.ClickSnapshot
 let sign_out_to_login = Action.exhaust (fun _ -> task { sign_out_and_go_login () })
 
 /// Parses `user.token` into an `AuthToken`, cancels any in-flight `/api/user`
-/// verification, settles the non-secret fingerprint so `sync_auth_state` is a
+/// verification, settles the non-secret fingerprint so `sync_stored_session` is a
 /// no-op for this authoritative write, and updates `auth_state`, `token`, and
 /// `epoch` once. Returns `Ok session_user` on success or `Err problems` after
 /// clearing the session on an invalid token (`VOID-04`, `VOID-10`).
@@ -500,8 +576,31 @@ let parse_sync_input maybe_jwt =
     | Ok auth_token -> TokenPresent auth_token
     | Err _ -> TokenMalformed
 
-/// Purely decides how `sync_auth_state` should react to an observed `Session.token`
-/// value given the current `SessionSyncState` (`VOID-04`, `VOID-06`, `VOID-10`).
+stored_token_status_of : Option String -> StoredTokenStatus
+let stored_token_status_of maybe_raw =
+  match parse_sync_input maybe_raw with
+  | TokenAbsent -> StoredTokenMissing
+  | TokenMalformed -> StoredTokenMalformed
+  | TokenPresent auth_token -> StoredTokenPresent (token_fingerprint auth_token)
+
+/// Reactive non-secret status of browser `jwtToken` storage (`VOID-04`, `VOID-06`).
+/// Subscribes to `Atom.stored "jwtToken"` so `Ui.watch` detects cross-tab
+/// login, logout, user switches, and malformed writes without exposing raw token text.
+stored_token_status : Unit ->{Atom.Read} StoredTokenStatus
+let stored_token_status () = stored_token_status_of (Atom.value token)
+
+/// Imperative non-secret status of browser `jwtToken` storage (`VOID-04`, `VOID-06`).
+current_stored_token_status : Unit ->{Atom.Write} StoredTokenStatus
+let current_stored_token_status () = stored_token_status_of (Atom.current token)
+
+/// Write-only helper simulating an external `localStorage.jwtToken` update
+/// (such as a cross-tab write or malformed boot value) for synchronization tests
+/// without exposing a readable or writable raw `Atom.Writable (Option String)` (`VOID-04`).
+store_external_token_for_sync : Option String ->{Atom.Write} Unit
+let store_external_token_for_sync raw = Atom.set token raw
+
+/// Purely decides how `sync_stored_session` should react to an observed stored
+/// `jwtToken` value given the current `SessionSyncState` (`VOID-04`, `VOID-06`, `VOID-10`).
 plan_auth_sync : SessionSyncState -> Option String -> SyncDecision
 let plan_auth_sync current_sync maybe_jwt =
   match parse_sync_input maybe_jwt with
@@ -648,6 +747,11 @@ let sync_auth_state maybe_jwt =
     | SyncStartVerification _ -> verify_auth_token auth_token fp
     | SyncClearMalformedOnly | SyncBecomeAnonymous | SyncClearAndBecomeAnonymous -> ()
 
+/// Synchronizes `auth_state` with the current stored `jwtToken` without
+/// exposing raw token strings outside `Conduit.App.Session` (`VOID-04`, `VOID-06`, `VOID-10`).
+sync_stored_session : Unit ->{Async, Atom.Write} Unit
+let sync_stored_session () = sync_auth_state (Atom.current token)
+
 /// The signed-in viewer projection (without auth token) when authenticated.
 signed_in : Unit ->{Atom.Read} Option SessionUser
 let signed_in () =
@@ -664,10 +768,6 @@ let session_of_user maybe_user =
     match parse_viewer_key me.username with
     | Ok key -> Authenticated key
     | Err _ -> Anonymous
-
-/// Non-secret `SessionId` for the active reader.
-viewer_session : Unit ->{Atom.Read} SessionId
-let viewer_session () = session_of_user (signed_in ())
 
 sanitize_problem_entry : (String, List String) -> Option (String, List String)
 let sanitize_problem_entry (subject, messages) =
