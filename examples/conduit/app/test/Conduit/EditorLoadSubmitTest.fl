@@ -1,0 +1,226 @@
+/// Unit tests for `Conduit.App.Editor` load lifecycle ADT, unified submit
+/// pending guard, stale-load rejection, and `/editor/` canonicalization
+/// (`#292`, `VOID-04`, `VOID-06`, `VOID-10`).
+@when "js"
+module Conduit.EditorLoadSubmitTest
+
+import Atom
+import Conduit.App.Editor as Editor exposing (
+  EditorLoadState(..),
+  EditorMount(..),
+  EditorTarget(..),
+  SubmitPhase(..),
+  SubmitStart(..),
+)
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.Route as Paths
+import String
+import Test exposing (expect, to)
+import Ui
+import Ui.Server
+import Void.Submit.Identity exposing (initial_form_instance, next_form_instance)
+
+with_slug :
+  String -> (Paths.Slug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
+let with_slug raw body =
+  match Paths.Slug.parse raw with
+  | Ok parsed -> body parsed
+  | Err _ -> expect false |> to.be_true
+
+suite "Conduit.App.Editor: load lifecycle, submit lock, and /editor/ canonicalization (#292)" {
+  test "initial_load_state starts CreateArticle in CreateMode and EditArticle in LoadingArticle (VOID-06)" {
+    expect (Editor.initial_load_state CreateArticle) |> to.equal CreateMode
+
+    with_slug "article-a" (fun slug_a ->
+      expect (Editor.initial_load_state (EditArticle slug_a)) |> to.equal (LoadingArticle slug_a)
+    )
+  }
+
+  test "can_publish permits Publish only for CreateMode or matching ReadyToEdit while SubmitIdle (VOID-06)" {
+    expect (Editor.can_publish CreateArticle CreateMode SubmitIdle) |> to.be_true
+    expect (Editor.can_publish CreateArticle CreateMode Submitting) |> to.equal false
+
+    with_slug "article-a" (fun slug_a ->
+      with_slug "article-b" (fun slug_b ->
+        let failed = LoadFailed slug_a "Unable to load this article right now. Please try again."
+        expect (Editor.can_publish CreateArticle (LoadingArticle slug_a) SubmitIdle)
+          |> to.equal false
+        expect (Editor.can_publish CreateArticle (ReadyToEdit slug_a) SubmitIdle) |> to.equal false
+        expect (Editor.can_publish CreateArticle failed SubmitIdle) |> to.equal false
+
+        expect (Editor.can_publish (EditArticle slug_a) (ReadyToEdit slug_a) SubmitIdle)
+          |> to.be_true
+        expect (Editor.can_publish (EditArticle slug_a) (ReadyToEdit slug_a) Submitting)
+          |> to.equal false
+        expect (Editor.can_publish (EditArticle slug_a) (ReadyToEdit slug_b) SubmitIdle)
+          |> to.equal false
+        expect (Editor.can_publish (EditArticle slug_a) (LoadingArticle slug_a) SubmitIdle)
+          |> to.equal false
+        expect (Editor.can_publish (EditArticle slug_a) failed SubmitIdle) |> to.equal false
+        expect (Editor.can_publish (EditArticle slug_a) CreateMode SubmitIdle) |> to.equal false
+      )
+    )
+  }
+
+  test "begin_submit atomically claims SubmitIdle -> Submitting once and blocks concurrent or unready submits (VOID-10)" {
+    let (first_create, phase_after_first) =
+      Editor.begin_submit CreateArticle CreateMode SubmitIdle
+    expect first_create |> to.equal SubmitAccepted
+    expect phase_after_first |> to.equal Submitting
+
+    let (second_create, phase_after_second) =
+      Editor.begin_submit CreateArticle CreateMode phase_after_first
+    expect second_create |> to.equal SubmitBlocked
+    expect phase_after_second |> to.equal Submitting
+
+    with_slug "article-a" (fun slug_a ->
+      with_slug "article-b" (fun slug_b ->
+        let (blocked_loading, phase_loading) =
+          Editor.begin_submit (EditArticle slug_a) (LoadingArticle slug_a) SubmitIdle
+        expect blocked_loading |> to.equal SubmitBlocked
+        expect phase_loading |> to.equal SubmitIdle
+
+        let (blocked_failed, phase_failed) =
+          Editor.begin_submit (EditArticle slug_a) (LoadFailed slug_a "failed") SubmitIdle
+        expect blocked_failed |> to.equal SubmitBlocked
+        expect phase_failed |> to.equal SubmitIdle
+
+        let (blocked_mismatch, phase_mismatch) =
+          Editor.begin_submit (EditArticle slug_a) (ReadyToEdit slug_b) SubmitIdle
+        expect blocked_mismatch |> to.equal SubmitBlocked
+        expect phase_mismatch |> to.equal SubmitIdle
+
+        let (accepted_edit, phase_edit) =
+          Editor.begin_submit (EditArticle slug_a) (ReadyToEdit slug_a) SubmitIdle
+        expect accepted_edit |> to.equal SubmitAccepted
+        expect phase_edit |> to.equal Submitting
+
+        let (blocked_dup_edit, phase_dup_edit) =
+          Editor.begin_submit (EditArticle slug_a) (ReadyToEdit slug_a) phase_edit
+        expect blocked_dup_edit |> to.equal SubmitBlocked
+        expect phase_dup_edit |> to.equal Submitting
+      )
+    )
+  }
+
+  test "matches_active_load rejects stale attempt token, stale mount, epoch change, and route drift (VOID-10)" {
+    let inst1 = next_form_instance initial_form_instance
+    let inst2 = next_form_instance inst1
+
+    with_slug "article-a" (fun slug_a ->
+      let active_settlement = {
+        started_mount = EditorMounted inst1
+        active_mount = inst1
+        started_epoch = 2
+        started_target = EditArticle slug_a
+        active_epoch = 2
+        active_page = Editor (Some "article-a")
+      }
+
+      expect
+        (Editor.matches_active_load {
+          settlement = active_settlement
+          started_attempt = 2
+          active_attempt = 2
+        })
+        |> to.be_true
+
+      // Slow earlier GET (attempt 1) arriving after Retry (attempt 2) is ignored.
+      expect
+        (Editor.matches_active_load {
+          settlement = active_settlement
+          started_attempt = 1
+          active_attempt = 2
+        })
+        |> to.equal false
+
+      // Stale mount, unmounted instance, epoch change, or route change are ignored.
+      expect
+        (Editor.matches_active_load {
+          settlement = { ...active_settlement; active_mount = inst2 }
+          started_attempt = 2
+          active_attempt = 2
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_load {
+          settlement = { ...active_settlement; started_mount = EditorMounting }
+          started_attempt = 2
+          active_attempt = 2
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_load {
+          settlement = { ...active_settlement; active_epoch = 3 }
+          started_attempt = 2
+          active_attempt = 2
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_load {
+          settlement = { ...active_settlement; active_page = Editor (Some "article-b") }
+          started_attempt = 2
+          active_attempt = 2
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_load {
+          settlement = { ...active_settlement; active_page = Editor None }
+          started_attempt = 2
+          active_attempt = 2
+        })
+        |> to.equal false
+    )
+  }
+
+  test "load_error_message_for_status distinguishes 404, 401, 403, and 5xx/network with static safe copy (VOID-04)" {
+    let msg_404 = Editor.load_error_message_for_status 404
+    let msg_401 = Editor.load_error_message_for_status 401
+    let msg_403 = Editor.load_error_message_for_status 403
+    let msg_500 = Editor.load_error_message_for_status 500
+    let msg_0 = Editor.load_error_message_for_status 0
+
+    expect (msg_404 != msg_500) |> to.be_true
+    expect (msg_404 != msg_401) |> to.be_true
+    expect (msg_404 != msg_403) |> to.be_true
+    expect (msg_401 != msg_500) |> to.be_true
+    expect (msg_403 != msg_500) |> to.be_true
+    expect msg_0 |> to.equal msg_500
+    expect (String.contains "not be found" msg_404) |> to.be_true
+    expect (String.contains "try again" msg_500) |> to.be_true
+  }
+
+  test "canonical_editor_redirect redirects blank slugs (/editor/) to Editor None and leaves valid routes unchanged" {
+    expect (Editor.canonical_editor_redirect None) |> to.equal None
+    expect (Editor.canonical_editor_redirect (Some "")) |> to.equal (Some (Editor None))
+    expect (Editor.canonical_editor_redirect (Some "   \t\n ")) |> to.equal (Some (Editor None))
+    expect (Editor.canonical_editor_redirect (Some "my-article")) |> to.equal None
+  }
+
+  test "Editor.page enables Publish immediately in CreateMode and disables Publish with loading status on EditArticle" {
+    let html_create =
+      provide Atom.layer {
+        Ui.Server.to_html
+          (Ui.keyed (Editor.instance_key 0 CreateArticle) (Ui.render Editor.page CreateArticle))
+      }
+
+    expect (String.contains "Publish Article" html_create) |> to.be_true
+    expect (String.contains "Loading article..." html_create) |> to.equal false
+    expect (String.contains "role=\"alert\"" html_create) |> to.equal false
+    expect (String.contains "disabled=\"\"" html_create) |> to.equal false
+
+    with_slug "article-a" (fun slug_a ->
+      let target_a = EditArticle slug_a
+      let html_edit =
+        provide Atom.layer {
+          Ui.Server.to_html
+            (Ui.keyed (Editor.instance_key 0 target_a) (Ui.render Editor.page target_a))
+        }
+
+      expect (String.contains "Loading article..." html_edit) |> to.be_true
+      expect (String.contains "role=\"status\"" html_edit) |> to.be_true
+      expect (String.contains "Publish Article" html_edit) |> to.be_true
+      expect (String.contains "disabled" html_edit) |> to.be_true
+    )
+  }
+}
