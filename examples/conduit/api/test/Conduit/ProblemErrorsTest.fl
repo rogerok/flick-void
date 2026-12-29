@@ -1,0 +1,168 @@
+/// Tests for decoupled `Conduit.Errors` pure error ADTs and `Conduit.Problem`
+/// `HttpApi.Derive.Problem` instances and wire codecs across VM, Go, JS `rt`,
+/// and JS `effect` (`#325`).
+module Conduit.ProblemErrorsTest
+
+import Codec
+import Conduit.Errors as Errors
+import Conduit.Problem as Problem
+import Fail
+import HttpApi.Derive
+import Json
+import Test exposing (expect, to)
+
+decode : PureCodec Json a -> String -> Result String a
+let decode wire text =
+  match Json.parse text with
+  | Ok value ->
+    match Codec.decode_result wire value with
+    | Ok decoded -> Ok decoded
+    | Err e -> Err (show e)
+  | Err e -> Err (show e)
+
+encode : PureCodec Json a -> a -> String
+let encode wire value =
+  match Codec.encode_result wire value with
+  | Ok json -> Json.stringify json
+  | Err e -> show e
+
+expect_err_with : String -> Result String a ->{Async; Test.AssertionFailed} Unit
+let expect_err_with fragment res =
+  match res with
+  | Err msg ->
+    Test.check
+      (Test.is_true
+        "expected decode error containing \{fragment}, got \{msg}"
+        (String.contains fragment msg))
+  | Ok _ -> Test.check (Test.is_true "expected decode error containing \{fragment}, got Ok" false)
+
+suite "Conduit.Errors pure ADTs and Conduit.Problem re-export identity (#325)" {
+  test "Errors.problem constructs single-entry Problems identically to Problem.problem" {
+    let basic : Errors.Problems = Errors.problem "email" "can't be blank"
+    expect basic |> to.equal [("email", ["can't be blank"])]
+    expect basic |> to.equal (Problem.problem "email" "can't be blank")
+    expect (Errors.problem "" "") |> to.equal [("", [""])]
+    expect (Errors.problem "поле" "неверно \"quoted\"")
+      |> to.equal [("поле", ["неверно \"quoted\""])]
+  }
+
+  test "Conduit.Errors and Conduit.Problem constructors share exact type identity, Eq, and Show" {
+    let u = Errors.Unauthorized (Errors.problem "token" "missing")
+    let f = Errors.Forbidden (Errors.problem "article" "forbidden")
+    let n = Errors.NotFound (Errors.problem "profile" "not found")
+    let c = Errors.Conflict (Errors.problem "email" "taken")
+    let un = Errors.Unprocessable [("title", ["is required"]), ("body", ["too short", "blank"])]
+
+    expect u |> to.equal (Problem.Unauthorized [("token", ["missing"])])
+    expect f |> to.equal (Problem.Forbidden [("article", ["forbidden"])])
+    expect n |> to.equal (Problem.NotFound [("profile", ["not found"])])
+    expect c |> to.equal (Problem.Conflict [("email", ["taken"])])
+    expect un
+      |> to.equal (Problem.Unprocessable [("title", ["is required"]), ("body", ["too short", "blank"])])
+
+    expect (u == Errors.Unauthorized (Errors.problem "token" "expired")) |> to.equal false
+    expect (String.contains "Unauthorized" (show u)) |> to.be_true
+    expect (String.contains "Forbidden" (show f)) |> to.be_true
+    expect (String.contains "NotFound" (show n)) |> to.be_true
+    expect (String.contains "Conflict" (show c)) |> to.be_true
+    expect (String.contains "Unprocessable" (show un)) |> to.be_true
+  }
+
+  test "Fail.fail with Conduit.Errors values is caught by Conduit.Problem patterns and vice versa" {
+    let caught_401 =
+      try
+        let _ = Fail.fail (Errors.Unauthorized (Errors.problem "token" "expired"))
+        []
+      with
+      | Problem.Unauthorized p -> p
+    expect caught_401 |> to.equal [("token", ["expired"])]
+
+    let caught_403 =
+      try
+        let _ = Fail.fail (Problem.Forbidden (Problem.problem "article" "not author"))
+        []
+      with
+      | Errors.Forbidden p -> p
+    expect caught_403 |> to.equal [("article", ["not author"])]
+
+    let caught_404 =
+      try
+        let _ = Fail.fail (Errors.NotFound (Errors.problem "comment" "missing"))
+        []
+      with
+      | Problem.NotFound p -> p
+    expect caught_404 |> to.equal [("comment", ["missing"])]
+
+    let caught_409 =
+      try
+        let _ = Fail.fail (Problem.Conflict (Problem.problem "username" "taken"))
+        []
+      with
+      | Errors.Conflict p -> p
+    expect caught_409 |> to.equal [("username", ["taken"])]
+
+    let caught_422 =
+      try
+        let _ = Fail.fail (Errors.Unprocessable (Errors.problem "body" "blank"))
+        []
+      with
+      | Problem.Unprocessable p -> p
+    expect caught_422 |> to.equal [("body", ["blank"])]
+  }
+}
+
+suite "Conduit.Problem cross-module Problem instances and wire codecs (#325)" {
+  test "HttpApi.Derive.Problem resolves for all five Conduit.Errors types with exact status codes" {
+    let p401 : { status : Int; body : PureCodec Json Errors.Unauthorized } = HttpApi.Derive.problem
+    let p403 : { status : Int; body : PureCodec Json Errors.Forbidden } = HttpApi.Derive.problem
+    let p404 : { status : Int; body : PureCodec Json Errors.NotFound } = HttpApi.Derive.problem
+    let p409 : { status : Int; body : PureCodec Json Errors.Conflict } = HttpApi.Derive.problem
+    let p422 : { status : Int; body : PureCodec Json Errors.Unprocessable } = HttpApi.Derive.problem
+
+    expect p401.status |> to.equal 401
+    expect p403.status |> to.equal 403
+    expect p404.status |> to.equal 404
+    expect p409.status |> to.equal 409
+    expect p422.status |> to.equal 422
+  }
+
+  test "Problem codecs encode and decode Conduit.Errors values against independent RealWorld JSON" {
+    let err401 = Errors.Unauthorized (Errors.problem "token" "is invalid")
+    let json401 = "{\"errors\":{\"token\":[\"is invalid\"]}}"
+    expect (encode Problem.unauthorized err401) |> to.equal json401
+    expect (decode Problem.unauthorized json401) |> to.equal (Ok err401)
+
+    let err403 = Errors.Forbidden []
+    let json403 = "{\"errors\":{}}"
+    expect (encode Problem.forbidden err403) |> to.equal json403
+    expect (decode Problem.forbidden json403) |> to.equal (Ok err403)
+
+    let err404 = Errors.NotFound (Errors.problem "article" "missing \"slug\"")
+    let json404 = "{\"errors\":{\"article\":[\"missing \\\"slug\\\"\"]}}"
+    expect (encode Problem.not_found err404) |> to.equal json404
+    expect (decode Problem.not_found json404) |> to.equal (Ok err404)
+
+    let err409 = Errors.Conflict [("email", ["taken"]), ("username", ["taken"])]
+    let json409 = "{\"errors\":{\"email\":[\"taken\"],\"username\":[\"taken\"]}}"
+    expect (encode Problem.conflict err409) |> to.equal json409
+    expect (decode Problem.conflict json409) |> to.equal (Ok err409)
+
+    let err422 = Errors.Unprocessable [("title", ["blank", "too short"])]
+    let json422 = "{\"errors\":{\"title\":[\"blank\",\"too short\"]}}"
+    expect (encode Problem.unprocessable err422) |> to.equal json422
+    expect (decode Problem.unprocessable json422) |> to.equal (Ok err422)
+
+    let raw_body = { errors = Errors.problem "body" "can't be blank" }
+    let json_body = "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+    expect (encode Problem.body raw_body) |> to.equal json_body
+    expect (decode Problem.body json_body) |> to.equal (Ok raw_body)
+  }
+
+  test "Problem codecs reject malformed RealWorld error payloads" {
+    expect_err_with "a missing key" (decode Problem.unauthorized "{}")
+    expect_err_with "an unknown key" (decode Problem.forbidden "{\"errors\":{},\"extra\":1}")
+    expect_err_with "path = \"errors\"" (decode Problem.not_found "{\"errors\":null}")
+    expect_err_with "path = \"errors" (decode Problem.conflict "{\"errors\":{\"email\":\"bad\"}}")
+    expect_err_with "object" (decode Problem.unprocessable "[]")
+  }
+}
