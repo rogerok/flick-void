@@ -1,8 +1,11 @@
-/// Go/JS transport request-building, executor, redaction, and `Http.Client` tests (`S3`).
+/// Go/JS transport request-building, executor, redaction, and `Http.FetchClient` tests (`S3`).
 /// Separated under `@when "go || js"` because Flick `0.5.0` VM lowering (both `engine`
 /// and `reference` tiers) does not yet support `flick:http/HttpClientRequest.*`
-/// (`flickHeaders`, `flickMethod`, `post`), `flick:http/HttpClient.make`, or
+/// (`flickHeaders`, `flickMethod`, `post`), `flick:http/FetchHttpClient.flickLayer`, or
 /// `flick:http/HttpBody.flickToText` (`FLICK-P012`).
+/// Uses `Http.FetchClient.layer` (not raw `Http.Client.make`) for the relative `/api` URL
+/// `InvalidUrlError` check because `@flick-lang/effect-ts@0.5.0` wraps `FetchClient.layer`
+/// with `flickClient` while re-exporting `Http.Client.make` unwrapped.
 @when "go || js"
 module Conduit.TransportHttpTest
 
@@ -49,6 +52,7 @@ import Http.Body
 import Http.Client
 import Http.ClientError exposing (ClientErrorReason(..), HttpClientError(..))
 import Http.ClientRequest
+import Http.FetchClient
 import Http.Headers
 import Http.Method
 import Ref
@@ -448,54 +452,45 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
     )
   }
 
-  test "Http.Client rejects relative /api URL before send with InvalidUrlError" {
+  test "Http.FetchClient rejects relative /api URL before send with InvalidUrlError" {
     with_auth_scope "alice" "hello-world" (fun thread_scope ->
       with_token "tok" (fun tok ->
-        let relative_cfg = transport_config ""
-        let client =
-          Http.Client.make (fun req _url ->
-            Fail.fail
-              (HttpClientError (
-                TransportError (
-                  req_details
-                    Http.Method.POST
-                    (Http.ClientRequest.url req)
-                    (Some "client-was-called")
-                )
-              ))
-          )
-        let write_cmd : WriteCommand = {
-          attempt = sample_attempt
-          scope_key = thread_scope
-          payload = sample_payload
-        }
-        let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
-        let fetch_cmd : FetchCommand = {
-          thread_scope = thread_scope
-          read_version = initial_read_version
-        }
-        let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 9 }
-        let write_msg : TestMsg = execute_write relative_cfg client (Some tok) write_cmd
-        let read_res = execute_reload relative_cfg client (Some tok) read_cmd
-        let fetch_evt = execute_fetch relative_cfg client (Some tok) fetch_cmd
-        let del_res = execute_delete relative_cfg client (Some tok) del_cmd
-        expect write_msg |> to.equal
-          (WriteCompleted {
+        provide Http.FetchClient.layer {
+          let relative_cfg = transport_config ""
+          let client = Http.Client.current ()
+          let write_cmd : WriteCommand = {
             attempt = sample_attempt
-            outcome = ConfirmedFailure (OperationRejected (TransportFailure "invalid request url"))
-          })
-        expect read_res |> to.equal {
-          attempt = sample_attempt
-          scope_key = thread_scope
-          result = Err (TransportFailure "invalid request url")
-        }
-        expect fetch_evt |> to.equal
-          (SnapshotLoadFailed {
+            scope_key = thread_scope
+            payload = sample_payload
+          }
+          let read_cmd : ReloadCommand = { attempt = sample_attempt; scope_key = thread_scope }
+          let fetch_cmd : FetchCommand = {
             thread_scope = thread_scope
             read_version = initial_read_version
-            cause = TransportFailure "invalid request url"
-          })
-        expect del_res |> to.equal (Err (TransportFailure "invalid request url"))
+          }
+          let del_cmd : DeleteCommand = { thread_scope = thread_scope; comment_id = comment_id 9 }
+          let write_msg : TestMsg = execute_write relative_cfg client (Some tok) write_cmd
+          let read_res = execute_reload relative_cfg client (Some tok) read_cmd
+          let fetch_evt = execute_fetch relative_cfg client (Some tok) fetch_cmd
+          let del_res = execute_delete relative_cfg client (Some tok) del_cmd
+          expect write_msg |> to.equal
+            (WriteCompleted {
+              attempt = sample_attempt
+              outcome = ConfirmedFailure (OperationRejected (TransportFailure "invalid request url"))
+            })
+          expect read_res |> to.equal {
+            attempt = sample_attempt
+            scope_key = thread_scope
+            result = Err (TransportFailure "invalid request url")
+          }
+          expect fetch_evt |> to.equal
+            (SnapshotLoadFailed {
+              thread_scope = thread_scope
+              read_version = initial_read_version
+              cause = TransportFailure "invalid request url"
+            })
+          expect del_res |> to.equal (Err (TransportFailure "invalid request url"))
+        }
       )
     )
   }
