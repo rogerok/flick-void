@@ -17,6 +17,8 @@ module Conduit.App.Coordinator exposing (
   CommentDeletePhase(..),
   CommentDeleteEntry,
   ColdCommitStatus(..),
+  FormProjection,
+  ThreadListView(..),
   AppCommand(..),
   CoordinatorState,
   CoordinatorTransition,
@@ -30,9 +32,12 @@ module Conduit.App.Coordinator exposing (
   on_delete_completed,
   comment_delete_phase,
   is_delete_pending,
+  pending_delete_ids,
   active_delete_error,
   submit_view,
+  form_projection,
   thread_view,
+  thread_list_view,
   can_retry_cold_thread,
   instance_key_for,
   format_comment_error,
@@ -119,6 +124,27 @@ type alias CommentDeleteEntry = {
 /// Tracks whether a write was confirmed on a `Cold` comment thread before a
 /// full server snapshot has been loaded for the active scope (`#246`, `VOID-06`).
 type ColdCommitStatus = NoColdCommit | ConfirmedOnColdThread
+  deriving Eq, Show
+
+/// Read-only form projection isolating comment form rendering from comment-list
+/// and per-card delete state changes (`#279`).
+type alias FormProjection = {
+  instance_key : String
+  view : SubmitView CommentDraft CommentField CommentOperationError
+}
+
+/// Authoritative render projection for the comment list section (`#279`, `VOID-06`).
+/// Keeps warm comment cards and cold loading/failure states mutually exclusive and
+/// preserves the `Warm` list reference across draft edits so derived-atom equality
+/// short-circuits without scanning comments.
+type ThreadListView =
+  | ThreadWarm (List Comment)
+  | ThreadColdLoading ColdCommitStatus
+  | ThreadColdReadFailed {
+    cold_commit_status : ColdCommitStatus
+    cause : CommentOperationError
+    can_retry : Bool
+  }
   deriving Eq, Show
 
 /// Async transport commands emitted by pure coordinator transitions.
@@ -374,6 +400,17 @@ let is_delete_pending comment_id state =
   | Some DeleteInFlight -> true
   | Some (DeleteFailed _) | None -> false
 
+/// Projects the ordered list of `CommentId`s with an in-flight deletion in the active scope.
+pending_delete_ids : CoordinatorState -> List CommentId
+let pending_delete_ids state =
+  List.filter_map
+    (fun entry ->
+      match entry.phase with
+      | DeleteInFlight -> Some entry.comment_id
+      | DeleteFailed _ -> None
+    )
+    state.delete_states
+
 first_delete_error : List CommentDeleteEntry -> Option CommentOperationError
 let rec first_delete_error entries =
   match entries with
@@ -448,9 +485,34 @@ let on_delete_completed req result state =
 submit_view : CoordinatorState -> SubmitView CommentDraft CommentField CommentOperationError
 let submit_view state = Core.to_view state.submit
 
+/// Projects the form-only view (`instance_key` + `SubmitView`) from `CoordinatorState`.
+form_projection : CoordinatorState -> FormProjection
+let form_projection state = {
+  instance_key = instance_key_for state
+  view = submit_view state
+}
+
 /// Projects the read-only `ThreadView` for the active `ThreadScope`.
 thread_view : CoordinatorState -> ThreadView
 let thread_view state = Thread.scope_view state.submit.scope_key state.thread
+
+/// Projects the comment list section's render state (`ThreadWarm`, `ThreadColdLoading`,
+/// or `ThreadColdReadFailed`) without exposing draft or unrelated submit fields.
+thread_list_view : CoordinatorState -> ThreadListView
+let thread_list_view state =
+  let tv = thread_view state
+  match tv.snapshot with
+  | Warm comments -> ThreadWarm comments
+  | Cold ->
+    match tv.read_state with
+    | ReadFailed err ->
+      ThreadColdReadFailed {
+        cold_commit_status = state.cold_commit_status
+        cause = err
+        can_retry = can_retry_cold_thread state
+      }
+    | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ ->
+      ThreadColdLoading state.cold_commit_status
 
 session_label : SessionId -> String
 let session_label session =
