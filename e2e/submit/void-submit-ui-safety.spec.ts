@@ -694,7 +694,13 @@ test.describe("Void.Submit.Ui multi-form IDs (#159), bounded saturation (#158), 
       await expect(page.getByTestId("fifo-status")).toHaveText("idle");
       await expect(textarea).toHaveValue("");
 
-      // 5. N=65 + two back-to-back same-turn submits -> deduplicated, submits "d65" once, zero overflow.
+      // 5. N=65 + two back-to-back same-turn submits -> deduplicated in SyncForm before on_msg,
+      //    submits "d65" once with zero Bridge overflow.
+      const submitTracesBeforeDup65 = await page.evaluate(() => {
+        const snap = (window as unknown as { __voidFifoHarness: { snapshot: () => { trace: string[] } } })
+          .__voidFifoHarness.snapshot();
+        return snap.trace.filter((ev) => ev === "submit").length;
+      });
       const dup65 = Array.from({ length: 65 }, (_, i) => `d${i + 1}`);
       await textarea.evaluate((el, vals) => {
         const ta = el as HTMLTextAreaElement;
@@ -711,6 +717,12 @@ test.describe("Void.Submit.Ui multi-form IDs (#159), bounded saturation (#158), 
       await expect(page.getByTestId("fifo-submit-count")).toHaveText("4");
       await expect(page.getByTestId("fifo-last-submitted")).toHaveText("d65");
       await expect(page.locator('[data-void-role="input-saturation"]')).toHaveCount(0);
+      const submitTracesAfterDup65 = await page.evaluate(() => {
+        const snap = (window as unknown as { __voidFifoHarness: { snapshot: () => { trace: string[] } } })
+          .__voidFifoHarness.snapshot();
+        return snap.trace.filter((ev) => ev === "submit").length;
+      });
+      expect(submitTracesAfterDup65 - submitTracesBeforeDup65).toBe(1);
 
       expect(pageErrors).toEqual([]);
     });

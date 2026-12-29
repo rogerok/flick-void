@@ -105,31 +105,89 @@ foreign module inline """
     }
   }
 
+  function isFormSaturated(state) {
+    return state.tag === "Saturated" || state.tag === "SaturatedDrainingSubmit";
+  }
+
+  function transitionSetSaturated(state, flag) {
+    switch (state.tag) {
+      case "Unmounted":
+        return state;
+      case "Active":
+        return flag ? { tag: "Saturated", inFlightInputs: state.inFlightInputs } : state;
+      case "ActiveSubmitting":
+        return flag ? { tag: "SaturatedDrainingSubmit", inFlightInputs: state.inFlightInputs } : state;
+      case "Saturated":
+        return flag ? state : { tag: "Active", inFlightInputs: state.inFlightInputs };
+      case "SaturatedDrainingSubmit":
+        return flag ? state : { tag: "ActiveSubmitting", inFlightInputs: state.inFlightInputs };
+      default:
+        return state;
+    }
+  }
+
+  function transitionEnqueueInput(state, maxInFlightInputs) {
+    if (state.tag === "Unmounted" || state.inFlightInputs >= maxInFlightInputs) {
+      return { accepted: false, state };
+    }
+    return {
+      accepted: true,
+      state: { ...state, inFlightInputs: state.inFlightInputs + 1 },
+    };
+  }
+
+  function transitionCompleteInput(state) {
+    if (state.tag === "Unmounted" || state.inFlightInputs <= 0) {
+      return state;
+    }
+    return { ...state, inFlightInputs: state.inFlightInputs - 1 };
+  }
+
+  function transitionEnqueueSubmit(state) {
+    if (state.tag !== "Active") {
+      return { accepted: false, state };
+    }
+    return {
+      accepted: true,
+      state: { tag: "ActiveSubmitting", inFlightInputs: state.inFlightInputs },
+    };
+  }
+
+  function transitionCompleteSubmit(state) {
+    if (state.tag === "ActiveSubmitting") {
+      return { tag: "Active", inFlightInputs: state.inFlightInputs };
+    }
+    if (state.tag === "SaturatedDrainingSubmit") {
+      return { tag: "Saturated", inFlightInputs: state.inFlightInputs };
+    }
+    return state;
+  }
+
   function SyncForm(props) {
     const { onSubmit, _voidQueueLimit, children, ...rest } = props;
     const [saturated, setSaturatedState] = useState(false);
-    const saturatedRef = useRef(false);
     const syncFnRef = useRef(null);
-    const inFlightInputsRef = useRef(0);
-    const submitPendingRef = useRef(false);
-    const mountedRef = useRef(true);
+    const formStateRef = useRef({ tag: "Active", inFlightInputs: 0 });
 
     const maxInFlightInputs = _voidQueueLimit + 1;
 
     useLayoutEffect(() => {
-      mountedRef.current = true;
+      formStateRef.current = { tag: "Active", inFlightInputs: 0 };
       return () => {
-        mountedRef.current = false;
-        inFlightInputsRef.current = 0;
-        submitPendingRef.current = false;
+        formStateRef.current = { tag: "Unmounted" };
       };
     }, []);
 
     const setSaturated = useCallback((next) => {
       const flag = Boolean(next);
-      if (saturatedRef.current === flag) return;
-      saturatedRef.current = flag;
-      setSaturatedState(flag);
+      const prev = formStateRef.current;
+      const updated = transitionSetSaturated(prev, flag);
+      formStateRef.current = updated;
+      const prevSat = isFormSaturated(prev);
+      const nextSat = isFormSaturated(updated);
+      if (prevSat !== nextSat) {
+        setSaturatedState(nextSat);
+      }
     }, []);
 
     const registerSync = useCallback((fn) => {
@@ -142,28 +200,30 @@ foreign module inline """
       }
     }, []);
 
-    const hasInFlightInputs = useCallback(() => inFlightInputsRef.current > 0, []);
+    const hasInFlightInputs = useCallback(() => {
+      const cur = formStateRef.current;
+      return cur.tag !== "Unmounted" && cur.inFlightInputs > 0;
+    }, []);
 
     const dispatchInput = useCallback(
       (value) => {
-        if (!mountedRef.current || inFlightInputsRef.current >= maxInFlightInputs) {
+        const res = transitionEnqueueInput(formStateRef.current, maxInFlightInputs);
+        if (!res.accepted) {
           return false;
         }
-        inFlightInputsRef.current += 1;
+        formStateRef.current = res.state;
         let settled = false;
         const onDone = () => {
           if (settled) return;
           settled = true;
-          if (mountedRef.current && inFlightInputsRef.current > 0) {
-            inFlightInputsRef.current -= 1;
-          }
+          formStateRef.current = transitionCompleteInput(formStateRef.current);
         };
         if (typeof onSubmit === "function") {
           onSubmit({
             _voidKind: "input",
             value,
             onDone,
-            isMounted: () => mountedRef.current,
+            isMounted: () => formStateRef.current.tag !== "Unmounted",
           });
         } else {
           onDone();
@@ -189,23 +249,22 @@ foreign module inline """
       if (event && typeof event.preventDefault === "function") {
         event.preventDefault();
       }
-      if (!mountedRef.current || saturatedRef.current || submitPendingRef.current) {
+      const res = transitionEnqueueSubmit(formStateRef.current);
+      if (!res.accepted) {
         return;
       }
-      submitPendingRef.current = true;
+      formStateRef.current = res.state;
       let settled = false;
       const onDone = () => {
         if (settled) return;
         settled = true;
-        if (mountedRef.current) {
-          submitPendingRef.current = false;
-        }
+        formStateRef.current = transitionCompleteSubmit(formStateRef.current);
       };
       if (typeof onSubmit === "function") {
         onSubmit({
           _voidKind: "submit",
           onDone,
-          isMounted: () => mountedRef.current,
+          isMounted: () => formStateRef.current.tag !== "Unmounted",
         });
       } else {
         onDone();

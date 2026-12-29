@@ -240,6 +240,9 @@ foreign pure make_counting_predicate from inline """
   }
 """
 
+has_sync_textarea : Ui -> Bool
+foreign pure has_sync_textarea from inline "(node) => findSyncTextarea(node) !== null"
+
 textarea_has_no_bridge_events : Ui -> Bool
 foreign pure textarea_has_no_bridge_events from inline """
   (node) => {
@@ -276,24 +279,22 @@ foreign effect exec_submit_event from inline """
   }
 """
 
-exec_unmounted_submit_event : Ui ->{Async, Atom.Write} Bool
-foreign effect exec_unmounted_submit_event from inline """
-  (node) => {
+exec_submit_with_mount_state : Ui -> Bool ->{Async, Atom.Write} Int
+foreign effect exec_submit_with_mount_state from inline """
+  (node, mounted) => {
     const el = findSyncForm(node);
     let doneCount = 0;
     const eff = el.events.onSubmit.handler.run({
       _voidKind: "submit",
-      isMounted: () => false,
+      isMounted: () => mounted,
       onDone: () => {
         doneCount += 1;
       },
     });
-    const res = typeof eff === "function" ? eff() : eff;
-    if (res && typeof res.next === "function") {
-      let step = res.next();
-      while (!step.done) step = res.next(step.value);
-    }
-    return doneCount === 1;
+    return (function* () {
+      yield typeof eff === "function" ? eff() : eff;
+      return doneCount;
+    })();
   }
 """
 
@@ -314,7 +315,7 @@ foreign effect exec_button_click from inline """
 
 dispatch_input_event : Ui -> String ->{Async, Atom.Write} Bool
 let dispatch_input_event node text =
-  if has_event node "onSubmit" then
+  if has_sync_textarea node && has_event node "onSubmit" then
     exec_input_event node text
     true
   else
@@ -862,6 +863,9 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
   test "#302: routes input and submit through a single per-form FIFO queue slot and drops unmounted submits" {
     let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
       Atom.make []
+    let unmounted_dispatched :
+      Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
+      Atom.make []
     provide Atom.layer {
       let ui_form =
         submit_form {
@@ -877,13 +881,10 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
 
       let did_1 = dispatch_input_event ui_form "a"
       let did_2 = dispatch_input_event ui_form "ab"
-      let did_submit = dispatch_submit_event ui_form
+      let mounted_done = exec_submit_with_mount_state ui_form true
       expect did_1 |> to.be_true
       expect did_2 |> to.be_true
-      expect did_submit |> to.be_true
-
-      let did_unmounted_done = exec_unmounted_submit_event ui_form
-      expect did_unmounted_done |> to.be_true
+      expect mounted_done |> to.equal 1
 
       expect (Atom.current dispatched) |> to.equal
         [
@@ -891,6 +892,20 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
           DraftChanged { changed = SpecificFields [Body]; draft = { body = "ab" } },
           SubmitRequested,
         ]
+
+      // Fresh form instance verifies unmounted submit executes via Flick runtime without invoking on_msg,
+      // while still running onDone exactly once.
+      let ui_unmounted =
+        submit_form {
+          instance_key = "inst-unmounted"
+          view = idle_view "stale"
+          config = sample_config
+          footer_leading = Ui.empty
+          on_msg = fun msg -> Atom.update unmounted_dispatched (List.concat [_, [msg]])
+        }
+      let unmounted_done = exec_submit_with_mount_state ui_unmounted false
+      expect unmounted_done |> to.equal 1
+      expect (Atom.current unmounted_dispatched) |> to.equal []
     }
   }
 
