@@ -1,0 +1,325 @@
+/// Unit and SSR tests for per-instance form state, non-secret instance keys,
+/// per-instance submit locks, and mount/epoch/route settlement guards across
+/// `Conduit.App.Auth`, `Conduit.App.Settings`, and `Conduit.App.Editor`
+/// (`#289`, `VOID-04`, `VOID-06`, `VOID-10`).
+@when "js"
+module Conduit.FormIsolationTest
+
+import Atom
+import Conduit.App.Auth as Auth exposing (AuthMode(..), AuthMount(..))
+import Conduit.App.Editor as Editor exposing (EditorMount(..), EditorTarget(..))
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session exposing (SessionUser)
+import Conduit.App.Settings as Settings exposing (SettingsMount(..))
+import String
+import Test exposing (expect, to)
+import Ui
+import Ui.Server
+import Void.Submit.Identity exposing (initial_form_instance, next_form_instance)
+
+suite "Conduit.App.Auth: instance keys, submit lock, and settlement guards (#289)" {
+  test "instance_key isolates login and register across session epochs using only non-secret data (VOID-04)" {
+    let login_e0 = Auth.instance_key 0 SignIn
+    let register_e0 = Auth.instance_key 0 SignUp
+    let login_e1 = Auth.instance_key 1 SignIn
+    let register_e1 = Auth.instance_key 1 SignUp
+
+    expect login_e0 |> to.equal "auth:0:login"
+    expect register_e0 |> to.equal "auth:0:register"
+    expect login_e1 |> to.equal "auth:1:login"
+    expect register_e1 |> to.equal "auth:1:register"
+    expect (login_e0 != register_e0) |> to.be_true
+    expect (login_e0 != login_e1) |> to.be_true
+    expect (register_e0 != register_e1) |> to.be_true
+  }
+
+  test "begin_submit claims SubmitIdle -> Submitting once and blocks duplicate submits (VOID-10)" {
+    let (first_res, phase1) = Auth.begin_submit Auth.SubmitIdle
+    expect first_res |> to.equal Auth.SubmitAccepted
+    expect phase1 |> to.equal Auth.Submitting
+
+    let (second_res, phase2) = Auth.begin_submit phase1
+    expect second_res |> to.equal Auth.SubmitBlocked
+    expect phase2 |> to.equal Auth.Submitting
+  }
+
+  test "matches_active_settlement requires matching mount, epoch, and auth route (VOID-10)" {
+    let inst1 = next_form_instance initial_form_instance
+    let inst2 = next_form_instance inst1
+
+    // Exact match for SignIn and SignUp settles.
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst1
+        started_epoch = 0
+        started_mode = SignIn
+        active_epoch = 0
+        active_page = Login
+      })
+      |> to.be_true
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst1
+        started_epoch = 2
+        started_mode = SignUp
+        active_epoch = 2
+        active_page = Register
+      })
+      |> to.be_true
+
+    // Navigating /login -> /register or /register -> /login rejects settlement.
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst1
+        started_epoch = 0
+        started_mode = SignIn
+        active_epoch = 0
+        active_page = Register
+      })
+      |> to.equal false
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst1
+        started_epoch = 0
+        started_mode = SignUp
+        active_epoch = 0
+        active_page = Login
+      })
+      |> to.equal false
+
+    // Leaving auth routes rejects settlement.
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst1
+        started_epoch = 0
+        started_mode = SignIn
+        active_epoch = 0
+        active_page = Route.home
+      })
+      |> to.equal false
+
+    // Return visit to the same /login route in the same epoch advances active_mount -> rejected.
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst2
+        started_epoch = 0
+        started_mode = SignIn
+        active_epoch = 0
+        active_page = Login
+      })
+      |> to.equal false
+
+    // Unmounted/mounting instance cannot settle.
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounting
+        active_mount = inst1
+        started_epoch = 0
+        started_mode = SignIn
+        active_epoch = 0
+        active_page = Login
+      })
+      |> to.equal false
+
+    // Session epoch change rejects settlement.
+    expect
+      (Auth.matches_active_settlement {
+        started_mount = AuthMounted inst1
+        active_mount = inst1
+        started_epoch = 0
+        started_mode = SignIn
+        active_epoch = 1
+        active_page = Login
+      })
+      |> to.equal false
+  }
+
+  test "Auth.sign_in_page and Auth.sign_up_page render empty initial inputs and zero errors" {
+    let html_login =
+      provide Atom.layer {
+        Ui.Server.to_html (Ui.keyed (Auth.instance_key 0 SignIn) (Ui.render Auth.sign_in_page ()))
+      }
+    expect (String.contains "name=\"email\"" html_login) |> to.be_true
+    expect (String.contains "name=\"password\"" html_login) |> to.be_true
+    expect (String.contains "name=\"username\"" html_login) |> to.equal false
+    expect (String.contains "value=\"\"" html_login) |> to.be_true
+    expect (String.contains "error-messages" html_login) |> to.equal false
+
+    let html_register =
+      provide Atom.layer {
+        Ui.Server.to_html (Ui.keyed (Auth.instance_key 0 SignUp) (Ui.render Auth.sign_up_page ()))
+      }
+    expect (String.contains "name=\"username\"" html_register) |> to.be_true
+    expect (String.contains "name=\"email\"" html_register) |> to.be_true
+    expect (String.contains "name=\"password\"" html_register) |> to.be_true
+    expect (String.contains "value=\"\"" html_register) |> to.be_true
+    expect (String.contains "error-messages" html_register) |> to.equal false
+  }
+}
+
+suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (#289)" {
+  test "instance_key isolates settings by session epoch and public username without secrets (VOID-04)" {
+    let alice_e1 = Settings.instance_key 1 "alice"
+    let alice_e2 = Settings.instance_key 2 "alice"
+    let bob_e1 = Settings.instance_key 1 "bob"
+
+    expect alice_e1 |> to.equal "settings:1:alice"
+    expect alice_e2 |> to.equal "settings:2:alice"
+    expect bob_e1 |> to.equal "settings:1:bob"
+    expect (alice_e1 != alice_e2) |> to.be_true
+    expect (alice_e1 != bob_e1) |> to.be_true
+  }
+
+  test "begin_submit claims SubmitIdle -> Submitting once and blocks duplicate saves (VOID-10)" {
+    let (first_res, phase1) = Settings.begin_submit Settings.SubmitIdle
+    expect first_res |> to.equal Settings.SubmitAccepted
+    expect phase1 |> to.equal Settings.Submitting
+
+    let (second_res, phase2) = Settings.begin_submit phase1
+    expect second_res |> to.equal Settings.SubmitBlocked
+    expect phase2 |> to.equal Settings.Submitting
+  }
+
+  test "matches_active_settlement requires matching mount, epoch, and Settings route (VOID-10)" {
+    let inst1 = next_form_instance initial_form_instance
+    let inst2 = next_form_instance inst1
+
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Settings
+      })
+      |> to.be_true
+
+    // Navigating to /editor, /, or /profile rejects settlement.
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Editor None
+      })
+      |> to.equal false
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Route.home
+      })
+      |> to.equal false
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Profile "alice" None
+      })
+      |> to.equal false
+
+    // Return visit in same epoch advances active_mount -> rejected.
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst2
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Settings
+      })
+      |> to.equal false
+
+    // Unmounted/mounting instance cannot settle.
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounting
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Settings
+      })
+      |> to.equal false
+
+    // Logout or session switch bumps epoch -> rejected.
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 4
+        active_page = Settings
+      })
+      |> to.equal false
+  }
+
+  test "Settings.page renders user profile fields with empty password and zero errors" {
+    let viewer : SessionUser = {
+      email = "alice@example.test"
+      username = "alice"
+      bio = Some "Writer bio"
+      image = Some "https://example.test/avatar.png"
+    }
+    let html =
+      provide Atom.layer {
+        Ui.Server.to_html
+          (Ui.keyed (Settings.instance_key 1 viewer.username) (Ui.render Settings.page viewer))
+      }
+
+    expect (String.contains "name=\"username\"" html) |> to.be_true
+    expect (String.contains "value=\"alice\"" html) |> to.be_true
+    expect (String.contains "name=\"email\"" html) |> to.be_true
+    expect (String.contains "value=\"alice@example.test\"" html) |> to.be_true
+    expect (String.contains "Writer bio" html) |> to.be_true
+    expect (String.contains "name=\"password\"" html) |> to.be_true
+    expect (String.contains "type=\"password\"" html) |> to.be_true
+    expect (String.contains "error-messages" html) |> to.equal false
+  }
+}
+
+suite "Conduit.App.Editor: local error rendering and cross-route settlement guard (#289)" {
+  test "Editor.matches_active_settlement rejects settlement after navigating to Settings or Login (VOID-10)" {
+    let inst1 = next_form_instance initial_form_instance
+
+    expect
+      (Editor.matches_active_settlement {
+        started_mount = EditorMounted inst1
+        active_mount = inst1
+        started_epoch = 1
+        started_target = CreateArticle
+        active_epoch = 1
+        active_page = Settings
+      })
+      |> to.equal false
+    expect
+      (Editor.matches_active_settlement {
+        started_mount = EditorMounted inst1
+        active_mount = inst1
+        started_epoch = 1
+        started_target = CreateArticle
+        active_epoch = 1
+        active_page = Login
+      })
+      |> to.equal false
+  }
+
+  test "Editor.page renders zero error-messages on fresh mount" {
+    let html =
+      provide Atom.layer {
+        Ui.Server.to_html
+          (Ui.keyed (Editor.instance_key 1 CreateArticle) (Ui.render Editor.page CreateArticle))
+      }
+
+    expect (String.contains "error-messages" html) |> to.equal false
+  }
+}

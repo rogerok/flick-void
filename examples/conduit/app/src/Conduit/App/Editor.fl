@@ -107,6 +107,7 @@ type alias EditorFields = {
   body : Atom.Writable String
   tag : Atom.Writable String
   tags : Atom.Writable (List String)
+  problems : Atom.Writable Problems
 }
 
 type alias RemoveTagPayload = {
@@ -233,6 +234,7 @@ let fresh_fields target = {
   body = Atom.fresh ""
   tag = Atom.fresh ""
   tags = Atom.fresh []
+  problems = Atom.fresh []
 }
 
 fill : EditorFields -> Option Article ->{Atom.Write} Unit
@@ -271,7 +273,7 @@ let load fields path =
       let next = next_command_generation current
       (next, next)
     )
-  Atom.set View.form_problems []
+  Atom.set fields.problems []
   Atom.set fields.load_state (LoadingArticle path)
   let outcome = fetch_article path
   let still_active =
@@ -378,7 +380,7 @@ let publish payload =
   | SubmitAccepted ->
     let started_mount = Atom.current payload.fields.mount
     let started_epoch = Atom.current Session.epoch
-    Atom.set View.form_problems []
+    Atom.set payload.fields.problems []
     let outcome : Result Problems Article =
       try Ok (send payload.fields payload.target) with
       | Unprocessable found -> Err found
@@ -394,10 +396,11 @@ let publish payload =
       Atom.set payload.fields.submit_phase SubmitIdle
     | Err found ->
       Atom.set payload.fields.submit_phase SubmitIdle
-      if is_still_active payload started_mount started_epoch then Atom.set View.form_problems found
+      if is_still_active payload started_mount started_epoch then
+        Atom.set payload.fields.problems found
 
 publish_action : Action.Action (PublishPayload, s)
-let publish_action = Action.exhaust (fun (payload, _) -> task { publish payload })
+let publish_action = Action.concurrent 16 (fun (payload, _) -> task { publish payload })
 
 classed_tag : Atom.Writable (List String) -> String -> Ui
 let classed_tag tags_atom t = ui {
@@ -482,6 +485,7 @@ component page (target : EditorTarget) =
         let _ = Atom.value fields.body
         let _ = Atom.value fields.tag
         let _ = Atom.value fields.tags
+        let _ = Atom.value fields.problems
         ())
       (fun _ -> task { () })
   let _fill =
@@ -493,7 +497,7 @@ component page (target : EditorTarget) =
             (next, next)
           )
         Atom.set fields.mount (EditorMounted mounted_id)
-        Atom.set View.form_problems []
+        Atom.set fields.problems []
         match target with
         | EditArticle path -> load fields path
         | CreateArticle ->
@@ -511,7 +515,7 @@ component page (target : EditorTarget) =
         div { class_name = "row" }
           div { class_name = "col-md-10 offset-md-1 col-xs-12" }
             load_banner publish_payload load_state
-            render View.errors ()
+            View.problems (Atom.value fields.problems)
             editor_forms publish_payload editable
             View.classed "btn btn-lg pull-xs-right btn-primary"
               button { disabled = publish_disabled; on_click = Action.with publish_action publish_payload }

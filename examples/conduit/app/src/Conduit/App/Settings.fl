@@ -1,6 +1,15 @@
 /// User settings and logout page.
 @when "js"
-module Conduit.App.Settings exposing (page)
+module Conduit.App.Settings exposing (
+  SettingsMount(..),
+  SettingsSettlementCheck,
+  SubmitPhase(..),
+  SubmitStart(..),
+  begin_submit,
+  instance_key,
+  matches_active_settlement,
+  page,
+)
 
 import Action
 import Atom
@@ -13,97 +22,217 @@ import Conduit.App.View as View
 import Conduit.Problem exposing (Conflict(..), Problems, Unauthorized(..), Unprocessable(..))
 import HttpApi
 import Ui exposing (plugin component, plugin ui)
+import Void.Submit.Identity exposing (FormInstanceId, initial_form_instance, next_form_instance)
 
-picture : Atom.Writable String
-let picture = Atom.make ""
+/// Per-instance mount identity distinguishing repeated visits to the exact same
+/// `(Session.epoch, username)` across unmount/remount cycles (`VOID-06`, `VOID-10`).
+type SettingsMount = SettingsMounting | SettingsMounted FormInstanceId
+  deriving Eq, Show
 
-username : Atom.Writable String
-let username = Atom.make ""
+/// Authoritative in-flight save phase for one mounted settings form (`VOID-06`, `VOID-10`).
+type SubmitPhase = SubmitIdle | Submitting
+  deriving Eq, Show
 
-bio : Atom.Writable String
-let bio = Atom.make ""
+/// Atomic result of claiming the per-instance save slot (`VOID-06`, `VOID-10`).
+type SubmitStart = SubmitAccepted | SubmitBlocked
+  deriving Eq, Show
 
-email : Atom.Writable String
-let email = Atom.make ""
+/// Inputs checked before settling an async `PUT /api/user` response (`VOID-10`).
+type alias SettingsSettlementCheck = {
+  started_mount : SettingsMount
+  active_mount : FormInstanceId
+  started_epoch : Int
+  active_epoch : Int
+  active_page : Page
+}
 
-password : Atom.Writable String
-let password = Atom.make ""
+/// Per-instance writable atoms isolating one mounted settings form's fields,
+/// password input, local errors, mount identity, and save lock (`VOID-04`, `VOID-10`).
+type alias SettingsFields = {
+  mount : Atom.Writable SettingsMount
+  submit_phase : Atom.Writable SubmitPhase
+  picture : Atom.Writable String
+  username : Atom.Writable String
+  bio : Atom.Writable String
+  email : Atom.Writable String
+  password : Atom.Writable String
+  problems : Atom.Writable Problems
+}
+
+/// Monotonic mount counter ensuring every mounted `Settings.page` receives a
+/// strictly fresh `FormInstanceId` even on return visits to the same epoch/user.
+active_form_instance : Atom.Writable FormInstanceId
+let active_form_instance = Atom.make initial_form_instance
+
+/// Builds a non-secret Ui instance key isolating settings form state by
+/// session epoch and public username (`VOID-04`).
+instance_key : Int -> String -> String
+let instance_key epoch username = "settings:\{Int.to_string epoch}:\{username}"
+
+/// Returns `true` only when a `PUT /api/user` settlement still belongs to the
+/// exact mounted settings instance (`FormInstanceId`), session epoch, and
+/// `Settings` route that initiated it (`VOID-10`).
+matches_active_settlement : SettingsSettlementCheck -> Bool
+let matches_active_settlement check =
+  match check.started_mount with
+  | SettingsMounted started_id ->
+    started_id == check.active_mount
+      && check.started_epoch == check.active_epoch
+      && check.active_page == Settings
+  | SettingsMounting -> false
+
+/// Atomically claims the per-instance save slot when idle (`VOID-10`).
+begin_submit : SubmitPhase -> (SubmitStart, SubmitPhase)
+let begin_submit current_phase =
+  match current_phase with
+  | SubmitIdle -> (SubmitAccepted, Submitting)
+  | Submitting -> (SubmitBlocked, Submitting)
+
+fresh_fields : SessionUser -> SettingsFields
+let fresh_fields user = {
+  mount = Atom.fresh SettingsMounting
+  submit_phase = Atom.fresh SubmitIdle
+  picture = Atom.fresh (Option.with_default "" user.image)
+  username = Atom.fresh user.username
+  bio = Atom.fresh (Option.with_default "" user.bio)
+  email = Atom.fresh user.email
+  password = Atom.fresh ""
+  problems = Atom.fresh []
+}
 
 cleared : String -> Option (Option String)
 let cleared text = if String.trim text == "" then Some None else Some (Some text)
 
-apply_saved_user : User ->{Async, Atom.Write} Unit
-let apply_saved_user user =
-  Atom.set password ""
+apply_saved_user : SettingsFields -> User ->{Async, Atom.Write} Unit
+let apply_saved_user fields user =
+  Atom.set fields.password ""
   match Session.accept_user user with
   | Ok viewer ->
-    Atom.set View.form_problems []
+    Atom.set fields.problems []
     ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
     Atom.set Route.current (Profile viewer.username None)
-  | Err found -> Atom.set View.form_problems found
+  | Err found -> Atom.set fields.problems found
 
-save : Action.Action Unit
-let save =
-  Action.exhaust (fun _ -> task {
-    let jwt = Session.read_auth_token ()
-    let change = {
-      user = {
-        image = cleared (Atom.current picture)
-        username = Some (Some (Atom.current username))
-        bio = cleared (Atom.current bio)
-        email = Some (Some (Atom.current email))
-        password = if Atom.current password == "" then None else Some (Some (Atom.current password))
-      }
+send_update : SettingsFields ->{Async, Atom.Write} Result Problems User
+let send_update fields =
+  let jwt = Session.read_auth_token ()
+  let current_password = Atom.current fields.password
+  let change = {
+    user = {
+      image = cleared (Atom.current fields.picture)
+      username = Some (Some (Atom.current fields.username))
+      bio = cleared (Atom.current fields.bio)
+      email = Some (Some (Atom.current fields.email))
+      password = if current_password == "" then None else Some (Some current_password)
     }
-    let outcome : Result Problems User =
-      try Ok (Session.call (Session.at jwt () change) Api.Users.endpoints.update_user).user with
-      | Unauthorized found -> Err found
-      | Conflict found -> Err found
-      | Unprocessable found -> Err found
-      | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
-    match outcome with
-    | Ok user -> apply_saved_user user
-    | Err found -> Atom.set View.form_problems found
-  })
+  }
+  try Ok (Session.call (Session.at jwt () change) Api.Users.endpoints.update_user).user with
+  | Unauthorized found -> Err found
+  | Conflict found -> Err found
+  | Unprocessable found -> Err found
+  | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
 
-sign_out : Action.Action Ui.ClickSnapshot
-let sign_out =
-  Action.exhaust (fun _ -> task {
+/// Settles `PUT /api/user` strictly for the active settings instance (`VOID-10`).
+/// If the user navigated away within the same session epoch, only invalidates
+/// user/profile/article caches without bumping `Session.epoch` (which would
+/// remount active pages such as `/editor`) or hijacking `Route.current`.
+save : SettingsFields ->{Async, Atom.Write} Unit
+let save fields =
+  match Atom.modify fields.submit_phase begin_submit with
+  | SubmitBlocked -> ()
+  | SubmitAccepted ->
+    let started_mount = Atom.current fields.mount
+    let started_epoch = Atom.current Session.epoch
+    Atom.set fields.problems []
+    let outcome = send_update fields
+    let active_epoch = Atom.current Session.epoch
+    let still_active =
+      matches_active_settlement {
+        started_mount
+        active_mount = Atom.current active_form_instance
+        started_epoch
+        active_epoch
+        active_page = Atom.current Route.current
+      }
+    Atom.set fields.submit_phase SubmitIdle
+    match outcome with
+    | Ok user ->
+      if still_active then
+        apply_saved_user fields user
+      else if started_epoch == active_epoch then
+        Atom.set fields.password ""
+        ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
+      else
+        Atom.set fields.password ""
+    | Err found ->
+      if still_active then Atom.set fields.problems found else Atom.set fields.password ""
+
+save_action : Action.Action (SettingsFields, Unit)
+let save_action = Action.concurrent 16 (fun (fields, _) -> task { save fields })
+
+sign_out_action : Action.Action (SettingsFields, Ui.ClickSnapshot)
+let sign_out_action =
+  Action.exhaust (fun (fields, _) -> task {
+    Atom.set fields.password ""
+    Atom.set fields.problems []
     Atom.set Session.auth_state Session.AuthUnauthenticated
     Session.set_token None
     Route.replace Route.home
   })
 
 component page (user : SessionUser) =
-  let _fill =
+  let fields = fresh_fields user
+  // Pin per-instance `Atom.fresh` nodes synchronously during mount so `Registry.dropLater`
+  // cannot evict them before `Field`'s passive `useSyncExternalStore` subscription attaches.
+  // Returning constant `()` ensures keystrokes never re-trigger the watcher task.
+  let _keep_fields =
+    Ui.watch
+      (fun () ->
+        let _ = Atom.value fields.mount
+        let _ = Atom.value fields.submit_phase
+        let _ = Atom.value fields.picture
+        let _ = Atom.value fields.username
+        let _ = Atom.value fields.bio
+        let _ = Atom.value fields.email
+        let _ = Atom.value fields.password
+        let _ = Atom.value fields.problems
+        ())
+      (fun _ -> task { () })
+  let _mount =
     Ui.on_mount
       (task {
-        Atom.set picture (Option.with_default "" user.image)
-        Atom.set username user.username
-        Atom.set bio (Option.with_default "" user.bio)
-        Atom.set email user.email
-        Atom.set password ""
+        let mounted_id =
+          Atom.modify active_form_instance (fun current ->
+            let next = next_form_instance current
+            (next, next)
+          )
+        Atom.set fields.mount (SettingsMounted mounted_id)
+        Atom.set fields.password ""
+        Atom.set fields.problems []
       })
   ui {
+    let submitting = Atom.value fields.submit_phase == Submitting
     div { class_name = "settings-page" }
       div { class_name = "container page" }
         div { class_name = "row" }
           (div
             { class_name = "col-md-6 offset-md-3 col-xs-12" }
             (View.classed "text-xs-center" (heading_at H1 (text "Your Settings")))
-            (render View.errors ())
+            (View.problems (Atom.value fields.problems))
             (form
-              { on_submit = save }
-              (Auth.form_input "image" TextInput "URL of profile picture" picture)
-              (Auth.form_input "username" TextInput "Your Name" username)
-              (Auth.form_area "bio" "Short bio about you" bio)
-              (Auth.form_input "email" EmailInput "Email" email)
-              (Auth.form_input "password" PasswordInput "New Password" password)
+              { on_submit = Action.with save_action fields }
+              (Auth.form_input "image" TextInput "URL of profile picture" fields.picture)
+              (Auth.form_input "username" TextInput "Your Name" fields.username)
+              (Auth.form_area "bio" "Short bio about you" fields.bio)
+              (Auth.form_input "email" EmailInput "Email" fields.email)
+              (Auth.form_input "password" PasswordInput "New Password" fields.password)
               (View.classed
                 "btn btn-lg btn-primary pull-xs-right"
-                (submit { disabled = false } (text "Update Settings"))))
+                (submit { disabled = submitting } (text "Update Settings"))))
             hr
             (View.classed
               "btn btn-outline-danger"
-              (button { disabled = false; on_click = sign_out } (text "Or click here to logout."))))
+              (button
+                { disabled = false; on_click = Action.with sign_out_action fields }
+                (text "Or click here to logout."))))
   }
