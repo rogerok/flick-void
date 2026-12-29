@@ -144,4 +144,44 @@ test.describe("resolve-chromium (#315)", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  test("returns undefined when bundled Chromium exists, falls back to systemPaths, and returns undefined if none exist", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "void-resolve-chromium-"));
+    try {
+      const bundledChrome = join(tempRoot, "bundled-chrome");
+      const systemChrome = join(tempRoot, "system-chrome");
+      writeFileSync(bundledChrome, "");
+      writeFileSync(systemChrome, "");
+      const missingCacheDir = join(tempRoot, "no-ms-playwright");
+
+      expect(
+        resolveChromiumExecutable({
+          env: {},
+          cacheDir: missingCacheDir,
+          bundledExecutablePath: () => bundledChrome,
+          systemPaths: [systemChrome],
+        }),
+      ).toBeUndefined();
+
+      expect(
+        resolveChromiumExecutable({
+          env: {},
+          cacheDir: missingCacheDir,
+          bundledExecutablePath: () => join(tempRoot, "missing-bundled"),
+          systemPaths: [join(tempRoot, "missing-system"), systemChrome],
+        }),
+      ).toBe(systemChrome);
+
+      expect(
+        resolveChromiumExecutable({
+          env: {},
+          cacheDir: missingCacheDir,
+          bundledExecutablePath: () => undefined,
+          systemPaths: [join(tempRoot, "missing-system")],
+        }),
+      ).toBeUndefined();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

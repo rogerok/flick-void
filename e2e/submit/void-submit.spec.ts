@@ -1000,6 +1000,7 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
     const gatePostA = deferred<void>();
     const postASeen = deferred<void>();
     const postARouteReleased = deferred<void>();
+    let routeContinueError: unknown;
     const postASettled = deferred<
       { kind: "response"; response: Response } | { kind: "aborted"; errorText: string | undefined }
     >();
@@ -1030,8 +1031,9 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
         await gatePostA.promise;
         try {
           await route.continue();
-        } catch {
+        } catch (err) {
           // Request may already be aborted when Comments.panel unmounts on navigation.
+          routeContinueError = err;
         } finally {
           postARouteReleased.resolve();
         }
@@ -1072,8 +1074,9 @@ test.describe("Void.Submit end-to-end acceptance (T01–T11)", () => {
       await postARouteReleased.promise;
       const postAOutcome = await postASettled.promise;
       if (postAOutcome.kind === "response") {
+        expect(routeContinueError).toBeUndefined();
         expect(postAOutcome.response.status()).toBe(201);
-        await postAOutcome.response.finished();
+        expect(await postAOutcome.response.finished()).toBeNull();
       } else {
         expect(postAOutcome.errorText).toBe("net::ERR_ABORTED");
       }
