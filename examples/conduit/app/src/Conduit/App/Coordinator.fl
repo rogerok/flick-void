@@ -14,6 +14,8 @@
 module Conduit.App.Coordinator exposing (
   PendingReload,
   DeleteRequest,
+  CommentDeletePhase(..),
+  CommentDeleteEntry,
   ColdCommitStatus(..),
   AppCommand(..),
   CoordinatorState,
@@ -26,7 +28,9 @@ module Conduit.App.Coordinator exposing (
   on_scope_changed,
   on_delete_requested,
   on_delete_completed,
+  comment_delete_phase,
   is_delete_pending,
+  active_delete_error,
   submit_view,
   thread_view,
   can_retry_cold_thread,
@@ -101,6 +105,17 @@ type alias DeleteRequest = {
   command : DeleteCommand
 }
 
+/// Explicit per-comment deletion lifecycle (`VOID-06`).
+/// Idle or completed comments have no entry in `CoordinatorState.delete_states`.
+type CommentDeletePhase = DeleteInFlight | DeleteFailed CommentOperationError
+  deriving Eq, Show
+
+/// Keyed deletion lifecycle entry for one `CommentId` in the active scope.
+type alias CommentDeleteEntry = {
+  comment_id : CommentId
+  phase : CommentDeletePhase
+}
+
 /// Tracks whether a write was confirmed on a `Cold` comment thread before a
 /// full server snapshot has been loaded for the active scope (`#246`, `VOID-06`).
 type ColdCommitStatus = NoColdCommit | ConfirmedOnColdThread
@@ -115,9 +130,8 @@ type alias CoordinatorState = {
   submit : SubmitModel ThreadScope CommentDraft CommentField CommentOperationError
   thread : ThreadStore
   pending_reloads : List PendingReload
-  pending_deletes : List CommentId
+  delete_states : List CommentDeleteEntry
   cold_commit_status : ColdCommitStatus
-  delete_error : Option CommentOperationError
 }
 
 /// Output of one pure coordinator step: next state and commands to enqueue.
@@ -139,10 +153,17 @@ let init_coordinator scope_key edit_policy = {
   submit = Core.init scope_key edit_policy comment_binding
   thread = Thread.empty_store
   pending_reloads = []
-  pending_deletes = []
+  delete_states = []
   cold_commit_status = NoColdCommit
-  delete_error = None
 }
+
+keep_in_flight_deletes : List CommentDeleteEntry -> List CommentDeleteEntry
+let keep_in_flight_deletes =
+  List.filter (fun entry ->
+    match entry.phase with
+    | DeleteInFlight -> true
+    | DeleteFailed _ -> false
+  )
 
 fetch_commands_of : List ThreadEffect -> List AppCommand
 let fetch_commands_of =
@@ -200,7 +221,7 @@ let apply_submit_effect acc effect =
         ...acc.state
         thread = tr.store
         cold_commit_status = next_cold_commit
-        delete_error = None
+        delete_states = keep_in_flight_deletes acc.state.delete_states
       }
       commands = List.concat [acc.commands, fetch_commands_of tr.effects]
     }
@@ -336,30 +357,54 @@ let on_scope_changed next_scope state =
       submit = submit_tr.model
       thread = thread_after_evict
       pending_reloads = []
-      pending_deletes = []
+      delete_states = []
       cold_commit_status = NoColdCommit
-      delete_error = None
     }
     request_initial_snapshot reset_state
 
+/// Looks up the active `CommentDeletePhase` for `comment_id` in the active scope.
+comment_delete_phase : CommentId -> CoordinatorState -> Option CommentDeletePhase
+let comment_delete_phase comment_id state =
+  Option.map .phase (List.find (_.comment_id == comment_id) state.delete_states)
+
 /// Reports whether `comment_id` currently has an in-flight deletion in the active scope.
 is_delete_pending : CommentId -> CoordinatorState -> Bool
-let is_delete_pending comment_id state = List.any (== comment_id) state.pending_deletes
+let is_delete_pending comment_id state =
+  match comment_delete_phase comment_id state with
+  | Some DeleteInFlight -> true
+  | Some (DeleteFailed _) | None -> false
+
+first_delete_error : List CommentDeleteEntry -> Option CommentOperationError
+let rec first_delete_error entries =
+  match entries with
+  | [] -> None
+  | [entry, ...rest] ->
+    match entry.phase with
+    | DeleteFailed cause -> Some cause
+    | DeleteInFlight -> first_delete_error rest
+
+/// Projects the most recent comment deletion failure in the active scope, if any.
+active_delete_error : CoordinatorState -> Option CommentOperationError
+let active_delete_error state = first_delete_error state.delete_states
+
+remove_delete_entry : CommentId -> List CommentDeleteEntry -> List CommentDeleteEntry
+let remove_delete_entry target = List.filter (_.comment_id != target)
 
 /// Initiates deletion of `comment_id` in the active `ThreadScope`, ignoring
 /// duplicate requests while that comment's deletion is already in flight.
 on_delete_requested : CommentId -> CoordinatorState -> CoordinatorTransition
 let on_delete_requested comment_id state =
-  if is_delete_pending comment_id state then
-    ({ state; commands = [] })
-  else
+  match comment_delete_phase comment_id state with
+  | Some DeleteInFlight -> { state; commands = [] }
+  | Some (DeleteFailed _) | None ->
     let req : DeleteRequest = {
       form_instance = state.submit.form_instance
       command = { thread_scope = state.submit.scope_key; comment_id }
     }
-    let next_pending = List.concat [state.pending_deletes, [comment_id]]
+    let entry : CommentDeleteEntry = { comment_id; phase = DeleteInFlight }
+    let next_deletes = List.concat [[entry], keep_in_flight_deletes state.delete_states]
     {
-      state = { ...state; pending_deletes = next_pending; delete_error = None }
+      state = { ...state; delete_states = next_deletes }
       commands = [RunDelete req]
     }
 
@@ -378,7 +423,7 @@ let on_delete_completed req result state =
   if req.form_instance != state.submit.form_instance || scope_key != state.submit.scope_key then
     ({ state; commands = [] })
   else
-    let next_pending = List.filter (!= comment_id) state.pending_deletes
+    let rest = remove_delete_entry comment_id state.delete_states
     match result with
     | Ok Deleted | Ok CommentAlreadyDeleted ->
       let tr =
@@ -389,18 +434,15 @@ let on_delete_completed req result state =
           })
           state.thread
       {
-        state = {
-          ...state
-          thread = tr.store
-          pending_deletes = next_pending
-          delete_error = None
-        }
+        state = { ...state; thread = tr.store; delete_states = rest }
         commands = fetch_commands_of tr.effects
       }
-    | Err cause -> {
-      state = { ...state; pending_deletes = next_pending; delete_error = Some cause }
-      commands = []
-    }
+    | Err cause ->
+      let failed : CommentDeleteEntry = { comment_id; phase = DeleteFailed cause }
+      {
+        state = { ...state; delete_states = List.concat [[failed], rest] }
+        commands = []
+      }
 
 /// Projects the read-only `SubmitView` from `CoordinatorState`.
 submit_view : CoordinatorState -> SubmitView CommentDraft CommentField CommentOperationError

@@ -11,8 +11,11 @@ import Conduit.App.Comments exposing (comment_form_config, render_cold_thread_no
 import Conduit.App.Coordinator exposing (
   AppCommand(..),
   ColdCommitStatus(..),
+  CommentDeletePhase(..),
   DeleteRequest,
+  active_delete_error,
   can_retry_cold_thread,
+  comment_delete_phase,
   comment_transport_config,
   format_cold_commit_read_error,
   format_comment_delete_error,
@@ -757,7 +760,10 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
         }
         let tr_del_err =
           on_delete_completed del_req_2 (Err (ForbiddenAction "forbidden")) tr_del_ok.state
-        expect tr_del_err.state.delete_error |> to.equal (Some (ForbiddenAction "forbidden"))
+        expect (active_delete_error tr_del_err.state) |> to.equal
+          (Some (ForbiddenAction "forbidden"))
+        expect (comment_delete_phase (comment_id 2) tr_del_err.state) |> to.equal
+          (Some (DeleteFailed (ForbiddenAction "forbidden")))
         expect (thread_view tr_del_err.state).snapshot |> to.equal (Warm [c2])
 
         let tr_draft =
@@ -769,7 +775,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
         let key_after = instance_key_for tr_switch.state
         expect (key_before == key_after) |> to.equal false
         expect (submit_view tr_switch.state).draft |> to.equal { body = "" }
-        expect tr_switch.state.delete_error |> to.equal None
+        expect (active_delete_error tr_switch.state) |> to.equal None
         expect (thread_view tr_switch.state).snapshot |> to.equal Cold
         expect tr_switch.commands |> to.equal [
           RunFetch { thread_scope = scope_anon_b; read_version = initial_read_version }
@@ -1091,7 +1097,8 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       expect tr_done1.commands |> to.equal []
       expect (thread_view tr_done1.state).snapshot |> to.equal (Warm [c2])
       expect (is_delete_pending (comment_id 11) tr_done1.state) |> to.equal false
-      expect tr_done1.state.delete_error |> to.equal None
+      expect (comment_delete_phase (comment_id 11) tr_done1.state) |> to.equal None
+      expect (active_delete_error tr_done1.state) |> to.equal None
 
       // (1b) Even if a second completion arrives with Ok CommentAlreadyDeleted after Ok Deleted,
       // the list stays without c1 and delete_error remains None.
@@ -1099,7 +1106,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       expect tr_done2.commands |> to.equal []
       expect (thread_view tr_done2.state).snapshot |> to.equal (Warm [c2])
       expect (is_delete_pending (comment_id 11) tr_done2.state) |> to.equal false
-      expect tr_done2.state.delete_error |> to.equal None
+      expect (active_delete_error tr_done2.state) |> to.equal None
     )
   }
 
@@ -1133,7 +1140,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       expect tr_stale.commands |> to.equal []
       expect (thread_view tr_stale.state).snapshot |> to.equal (Warm [c2])
       expect (is_delete_pending (comment_id 21) tr_stale.state) |> to.equal false
-      expect tr_stale.state.delete_error |> to.equal None
+      expect (active_delete_error tr_stale.state) |> to.equal None
 
       // (3) Article-level 404 -> Err (ArticleNotFound slug) -> card stays, "Article not found.", pending cleared.
       let req2 : DeleteRequest = {
@@ -1151,7 +1158,9 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       expect tr_art_404.commands |> to.equal []
       expect (thread_view tr_art_404.state).snapshot |> to.equal (Warm [c2])
       expect (is_delete_pending (comment_id 22) tr_art_404.state) |> to.equal false
-      expect tr_art_404.state.delete_error |> to.equal (Some (ArticleNotFound ts.article))
+      expect (comment_delete_phase (comment_id 22) tr_art_404.state) |> to.equal
+        (Some (DeleteFailed (ArticleNotFound ts.article)))
+      expect (active_delete_error tr_art_404.state) |> to.equal (Some (ArticleNotFound ts.article))
       expect (format_comment_delete_error (ArticleNotFound ts.article)) |> to.equal
         "Article not found."
 
@@ -1159,7 +1168,8 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       let tr_retry = on_delete_requested (comment_id 22) tr_art_404.state
       expect tr_retry.commands |> to.equal [RunDelete req2]
       expect (is_delete_pending (comment_id 22) tr_retry.state) |> to.be_true
-      expect tr_retry.state.delete_error |> to.equal None
+      expect (comment_delete_phase (comment_id 22) tr_retry.state) |> to.equal (Some DeleteInFlight)
+      expect (active_delete_error tr_retry.state) |> to.equal None
     )
   }
 
@@ -1199,7 +1209,9 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           expect tr_err.commands |> to.equal []
           expect (thread_view tr_err.state).snapshot |> to.equal (Warm [c1])
           expect (is_delete_pending (comment_id 31) tr_err.state) |> to.equal false
-          expect tr_err.state.delete_error |> to.equal (Some cause)
+          expect (comment_delete_phase (comment_id 31) tr_err.state) |> to.equal
+            (Some (DeleteFailed cause))
+          expect (active_delete_error tr_err.state) |> to.equal (Some cause)
           expect (format_comment_delete_error cause) |> to.equal expected_msg
         )
         cases
@@ -1257,6 +1269,23 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       expect (is_delete_pending (comment_id 41) tr_post_ok.state) |> to.be_true
       expect (is_delete_pending (comment_id 42) tr_post_ok.state) |> to.be_true
 
+      // If A fails while B is still in flight, B's success preserves A's DeleteFailed phase.
+      let tr_fail_a =
+        on_delete_completed req_a (Err (ForbiddenAction "forbidden")) tr_post_ok.state
+      expect (comment_delete_phase (comment_id 41) tr_fail_a.state) |> to.equal
+        (Some (DeleteFailed (ForbiddenAction "forbidden")))
+      expect (comment_delete_phase (comment_id 42) tr_fail_a.state) |> to.equal
+        (Some DeleteInFlight)
+      let tr_done_b_after_fail_a =
+        on_delete_completed req_b (Ok CommentAlreadyDeleted) tr_fail_a.state
+      expect (thread_view tr_done_b_after_fail_a.state).snapshot |> to.equal (Warm [c1, c3])
+      expect (comment_delete_phase (comment_id 42) tr_done_b_after_fail_a.state) |> to.equal None
+      expect (comment_delete_phase (comment_id 41) tr_done_b_after_fail_a.state) |> to.equal
+        (Some (DeleteFailed (ForbiddenAction "forbidden")))
+      expect (active_delete_error tr_done_b_after_fail_a.state) |> to.equal
+        (Some (ForbiddenAction "forbidden"))
+
+      // Happy path completion of both A and B clears both entries and leaves zero error.
       let tr_done_a = on_delete_completed req_a (Ok Deleted) tr_post_ok.state
       expect (thread_view tr_done_a.state).snapshot |> to.equal (Warm [c2, c3])
       expect (is_delete_pending (comment_id 41) tr_done_a.state) |> to.equal false
@@ -1265,7 +1294,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       let tr_done_b = on_delete_completed req_b (Ok CommentAlreadyDeleted) tr_done_a.state
       expect (thread_view tr_done_b.state).snapshot |> to.equal (Warm [c3])
       expect (is_delete_pending (comment_id 42) tr_done_b.state) |> to.equal false
-      expect tr_done_b.state.delete_error |> to.equal None
+      expect (active_delete_error tr_done_b.state) |> to.equal None
     )
   }
 
@@ -1291,7 +1320,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
         let tr_del_a = on_delete_requested (comment_id 51) tr_warm_a.state
         expect (is_delete_pending (comment_id 51) tr_del_a.state) |> to.be_true
 
-        // Switch to scope_b -> clears pending_deletes; load scope_b with same comment id 51 and start deleting 52.
+        // Switch to scope_b -> clears delete_states; load scope_b with same comment id 51 and start deleting 52.
         let tr_to_b = on_scope_changed scope_b tr_del_a.state
         expect (is_delete_pending (comment_id 51) tr_to_b.state) |> to.equal false
         let tr_warm_b =
@@ -1316,7 +1345,7 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
             let tr_late = on_delete_completed stale_req_a outcome tr_pending_b.state
             expect tr_late.commands |> to.equal []
             expect (thread_view tr_late.state).snapshot |> to.equal (Warm [c1, c2])
-            expect tr_late.state.delete_error |> to.equal None
+            expect (active_delete_error tr_late.state) |> to.equal None
             expect (is_delete_pending (comment_id 52) tr_late.state) |> to.be_true
             expect (is_delete_pending (comment_id 51) tr_late.state) |> to.equal false
           )
@@ -1341,13 +1370,13 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
           on_delete_completed stale_req_a (Err (Unauthenticated "expired")) tr_new_del.state
         expect tr_stale_err.commands |> to.equal []
         expect (thread_view tr_stale_err.state).snapshot |> to.equal (Warm [c1])
-        expect tr_stale_err.state.delete_error |> to.equal None
+        expect (active_delete_error tr_stale_err.state) |> to.equal None
         expect (is_delete_pending (comment_id 51) tr_stale_err.state) |> to.be_true
 
         let tr_stale_ok = on_delete_completed stale_req_a (Ok Deleted) tr_new_del.state
         expect tr_stale_ok.commands |> to.equal []
         expect (thread_view tr_stale_ok.state).snapshot |> to.equal (Warm [c1])
-        expect tr_stale_ok.state.delete_error |> to.equal None
+        expect (active_delete_error tr_stale_ok.state) |> to.equal None
         expect (is_delete_pending (comment_id 51) tr_stale_ok.state) |> to.be_true
       )
     )

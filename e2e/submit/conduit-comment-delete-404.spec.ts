@@ -90,6 +90,35 @@ async function openArticle(page: Page, slug: string): Promise<void> {
   await expect(page.locator('textarea[placeholder="Write a comment..."]')).toBeVisible();
 }
 
+interface ObservedDeleteResponse {
+  status: number | null;
+  body: { errors?: Record<string, string[]> } | null;
+}
+
+async function observeDeleteResponse(
+  page: Page,
+  slug: string,
+  commentId: number,
+): Promise<ObservedDeleteResponse> {
+  const observed: ObservedDeleteResponse = { status: null, body: null };
+  await page.route(`**/api/articles/${slug}/comments/${commentId}`, async (route) => {
+    if (route.request().method() === "DELETE") {
+      const real = await route.fetch();
+      observed.status = real.status();
+      const text = await real.text();
+      observed.body = JSON.parse(text);
+      await route.fulfill({
+        status: real.status(),
+        contentType: "application/json",
+        body: text,
+      });
+      return;
+    }
+    await route.continue();
+  });
+  return observed;
+}
+
 test.describe("Issue #277: Comment delete 404 classification and per-ID pending guard", () => {
   test("double-click while DELETE is in flight disables only that card, sends one DELETE, keeps other cards and form usable, and removes card cleanly", async ({
     page,
@@ -202,8 +231,6 @@ test.describe("Issue #277: Comment delete 404 classification and per-ID pending 
     expect(outOfBandDelete.status()).toBe(204);
 
     let getCountAfterDelete = 0;
-    let observedDeleteStatus: number | null = null;
-    let observedDeleteBody: { errors?: Record<string, string[]> } | null = null;
 
     await page.route(`**/api/articles/${slug}/comments`, async (route) => {
       if (route.request().method() === "GET") {
@@ -211,21 +238,7 @@ test.describe("Issue #277: Comment delete 404 classification and per-ID pending 
       }
       await route.continue();
     });
-    await page.route(`**/api/articles/${slug}/comments/${staleId}`, async (route) => {
-      if (route.request().method() === "DELETE") {
-        const real = await route.fetch();
-        observedDeleteStatus = real.status();
-        const text = await real.text();
-        observedDeleteBody = JSON.parse(text);
-        await route.fulfill({
-          status: real.status(),
-          contentType: "application/json",
-          body: text,
-        });
-        return;
-      }
-      await route.continue();
-    });
+    const observedDelete = await observeDeleteResponse(page, slug, staleId);
 
     await staleCard.locator(".mod-options button").click();
 
@@ -233,8 +246,8 @@ test.describe("Issue #277: Comment delete 404 classification and per-ID pending 
     await expect(remainingCard).toBeVisible();
     await expect(page.locator('[data-void-role="delete-error"]')).toHaveCount(0);
     await expect(page.locator("body")).not.toContainText("Article not found.");
-    expect(observedDeleteStatus).toBe(404);
-    expect(observedDeleteBody).toEqual({ errors: { comment: ["not found"] } });
+    expect(observedDelete.status).toBe(404);
+    expect(observedDelete.body).toEqual({ errors: { comment: ["not found"] } });
     expect(getCountAfterDelete).toBe(0);
   });
 
@@ -265,24 +278,7 @@ test.describe("Issue #277: Comment delete 404 classification and per-ID pending 
     });
     expect(deleteArticleResp.status()).toBe(204);
 
-    let observedDeleteStatus: number | null = null;
-    let observedDeleteBody: { errors?: Record<string, string[]> } | null = null;
-
-    await page.route(`**/api/articles/${slug}/comments/${commentId}`, async (route) => {
-      if (route.request().method() === "DELETE") {
-        const real = await route.fetch();
-        observedDeleteStatus = real.status();
-        const text = await real.text();
-        observedDeleteBody = JSON.parse(text);
-        await route.fulfill({
-          status: real.status(),
-          contentType: "application/json",
-          body: text,
-        });
-        return;
-      }
-      await route.continue();
-    });
+    const observedDelete = await observeDeleteResponse(page, slug, commentId);
 
     const deleteBtn = card.locator(".mod-options button");
     await deleteBtn.click();
@@ -292,7 +288,7 @@ test.describe("Issue #277: Comment delete 404 classification and per-ID pending 
     await expect(errorBanner).toContainText("Article not found.");
     await expect(card).toBeVisible();
     await expect(deleteBtn).toBeEnabled();
-    expect(observedDeleteStatus).toBe(404);
-    expect(observedDeleteBody).toEqual({ errors: { article: ["not found"] } });
+    expect(observedDelete.status).toBe(404);
+    expect(observedDelete.body).toEqual({ errors: { article: ["not found"] } });
   });
 });
