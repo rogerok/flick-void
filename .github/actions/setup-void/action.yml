@@ -1,0 +1,93 @@
+name: Setup Void toolchain
+description: Set up pinned Go, Node.js, pnpm, Flick, just, JS dependencies, and locked Flick packages.
+
+inputs:
+  go-version:
+    description: "Go version range for actions/setup-go"
+    required: false
+    default: "1.27.x"
+  node-version:
+    description: "Node.js version for actions/setup-node"
+    required: false
+    default: "24"
+  pnpm-version:
+    description: "pnpm version for pnpm/action-setup"
+    required: false
+    default: "12.16.1"
+  flick-version:
+    description: "Pinned Flick CLI release version"
+    required: true
+  flick-sha256:
+    description: "Expected SHA256 checksum of the Flick Linux x86_64 archive"
+    required: true
+  just-version:
+    description: "Pinned just release version"
+    required: true
+  just-sha256:
+    description: "Expected SHA256 checksum of the just Linux x86_64 archive"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache: false
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Set up pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        version: ${{ inputs.pnpm-version }}
+
+    - name: Install pinned Flick and just
+      shell: bash
+      env:
+        FLICK_VERSION: ${{ inputs.flick-version }}
+        FLICK_SHA256: ${{ inputs.flick-sha256 }}
+        JUST_VERSION: ${{ inputs.just-version }}
+        JUST_SHA256: ${{ inputs.just-sha256 }}
+      run: |
+        set -euo pipefail
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+
+        flick_archive="flick-x86_64-unknown-linux-gnu.tar.gz"
+        curl -fsSL "https://github.com/bondiano/flick-lang/releases/download/v${FLICK_VERSION}/${flick_archive}" -o "$tmp/$flick_archive"
+        echo "${FLICK_SHA256}  ${tmp}/${flick_archive}" | sha256sum -c -
+        mkdir -p "${RUNNER_TEMP}/flick"
+        tar -xzf "$tmp/$flick_archive" -C "${RUNNER_TEMP}/flick"
+
+        just_archive="just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL "https://github.com/casey/just/releases/download/${JUST_VERSION}/${just_archive}" -o "$tmp/$just_archive"
+        echo "${JUST_SHA256}  ${tmp}/${just_archive}" | sha256sum -c -
+        mkdir -p "${RUNNER_TEMP}/just"
+        tar -xzf "$tmp/$just_archive" -C "${RUNNER_TEMP}/just" just
+
+        echo "${RUNNER_TEMP}/flick" >> "$GITHUB_PATH"
+        echo "${RUNNER_TEMP}/just" >> "$GITHUB_PATH"
+
+    - name: Install JS dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    # Populates the Flick store from committed flick.lock files; without it a cold
+    # `flick check` cannot see the JS backend's packages and loses `effect-adapter`.
+    - name: Install pinned Flick packages
+      shell: bash
+      run: just install-locked
+
+    - name: Print tool versions
+      shell: bash
+      run: |
+        flick --version
+        just --version
+        go version
+        node --version
+        pnpm --version
