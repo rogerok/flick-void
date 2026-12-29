@@ -410,6 +410,90 @@ suite "Conduit.Thread: keyed mutations and server order (T11)" {
       expect (snapshot_for ts tr.store) |> to.equal (Warm [c1, c2])
     )
   }
+
+  test "SnapshotLoaded handles empty, adjacent, and non-adjacent duplicate payloads in server order" {
+    with_scope Anonymous "post-dedupe-order" (fun ts ->
+      let tr_empty =
+        run_events
+          [
+            SnapshotRequested ts,
+            SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [] },
+          ]
+          empty_store
+      expect (snapshot_for ts tr_empty.store) |> to.equal (Warm [])
+
+      let c3_first = make_comment 3 "carol" "Third original"
+      let c3_adj = make_comment 3 "mallory" "Third adjacent duplicate"
+      let c1_first = make_comment 1 "alice" "First original"
+      let c2_first = make_comment 2 "bob" "Second original"
+      let c1_later = make_comment 1 "dave" "First non-adjacent duplicate"
+      let c4_only = make_comment 4 "erin" "Fourth original"
+      let c2_later = make_comment 2 "frank" "Second non-adjacent duplicate"
+      let c3_late = make_comment 3 "grace" "Third late duplicate"
+
+      let tr_dups =
+        run_events
+          [
+            SnapshotRequested ts,
+            SnapshotLoaded {
+              thread_scope = ts
+              read_version = v0
+              comments = [c3_first, c3_adj, c1_first, c2_first, c1_later, c4_only, c2_later, c3_late]
+            },
+          ]
+          tr_empty.store
+      expect (snapshot_for ts tr_dups.store) |> to.equal (Warm [c3_first, c1_first, c2_first, c4_only])
+    )
+  }
+
+  test "SnapshotLoaded deduplicates negative, zero, and 32-bit boundary CommentIds" {
+    with_scope Anonymous "post-int32-bounds" (fun ts ->
+      let c_max = make_comment 2147483647 "alice" "Max int32"
+      let c_min = make_comment (-2147483648) "bob" "Min int32"
+      let c_zero = make_comment 0 "carol" "Zero"
+      let c_neg = make_comment (-1) "dave" "Minus one"
+      let c_min_dup = make_comment (-2147483648) "eve" "Min duplicate"
+      let c_zero_dup = make_comment 0 "eve" "Zero duplicate"
+      let c_neg_dup = make_comment (-1) "eve" "Minus one duplicate"
+      let c_max_dup = make_comment 2147483647 "eve" "Max duplicate"
+
+      let tr =
+        run_events
+          [
+            SnapshotRequested ts,
+            SnapshotLoaded {
+              thread_scope = ts
+              read_version = v0
+              comments = [c_max, c_min, c_zero, c_neg, c_min_dup, c_zero_dup, c_neg_dup, c_max_dup]
+            },
+          ]
+          empty_store
+
+      expect (snapshot_for ts tr.store) |> to.equal (Warm [c_max, c_min, c_zero, c_neg])
+    )
+  }
+
+  test "SnapshotLoaded deduplicates large snapshot in server order without stack or quadratic stall" {
+    with_scope Anonymous "post-large-snapshot" (fun ts ->
+      let count = 2000
+      let expected =
+        List.initialize count (fun i -> make_comment (count - i) "alice" "Original body")
+      let dup_first = make_comment count "eve" "Duplicate head"
+      let dup_mid = make_comment 1000 "eve" "Duplicate middle"
+      let dup_last = make_comment 1 "eve" "Duplicate tail"
+      let payload = List.concat [expected, [dup_first, dup_mid, dup_last]]
+
+      let tr =
+        run_events
+          [
+            SnapshotRequested ts,
+            SnapshotLoaded { thread_scope = ts; read_version = v0; comments = payload },
+          ]
+          empty_store
+
+      expect (snapshot_for ts tr.store) |> to.equal (Warm expected)
+    )
+  }
 }
 
 suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03, T10)" {
