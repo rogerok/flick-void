@@ -1,0 +1,74 @@
+/// Unit tests for `Conduit.App.Route.replace` and `Page.url` formatting parity (`#288`).
+@when "js"
+module Conduit.RouteReplaceTest
+
+import Atom
+import Conduit.App.Route as Route exposing (Page(..), Tab(..))
+import Route as UrlRoute
+import Test exposing (expect, to)
+
+check_replace_sequence :
+  Atom.Atom String -> List Page ->{Atom.Write, Async; Test.AssertionFailed} Unit
+let rec check_replace_sequence current_url pages =
+  match pages with
+  | [] -> ()
+  | [target, ...rest] ->
+    Route.replace target
+    expect (Atom.current Route.current) |> to.equal target
+    expect (Atom.Write.current current_url) |> to.equal (UrlRoute.print Page.url target)
+    check_replace_sequence current_url rest
+
+suite "Conduit.App.Route.replace and Page.url formatting parity (#288)" {
+  test.each [
+    (Route.home, "/"),
+    (Home { feed = Some "following"; page = None }, "/?feed=following"),
+    (Home { feed = None; page = Some 2 }, "/?page=2"),
+    (Home { feed = Some "following"; page = Some 3 }, "/?feed=following&page=3"),
+    (Tag "dragons" { page = None }, "/tag/dragons"),
+    (Tag "c++ & rust" { page = Some 2 }, "/tag/c%2B%2B%20%26%20rust?page=2"),
+    (Login, "/login"),
+    (Register, "/register"),
+    (Editor None, "/editor"),
+    (Editor (Some "how-to-train"), "/editor/how-to-train"),
+    (Settings, "/settings"),
+    (Profile "alice" None, "/profile/alice"),
+    (Profile "alice" (Some Favorites), "/profile/alice/favorites"),
+    (Article "how-to-train", "/article/how-to-train"),
+  ] "url_of matches Page.url printer and parses back cleanly for {1}" (page, expected_url) {
+    let printed = Route.url_of page
+    expect printed |> to.equal expected_url
+    expect printed |> to.equal (UrlRoute.print Page.url page)
+    expect (UrlRoute.parse Page.url printed) |> to.equal (Some page)
+  }
+
+  test "Route.replace updates Route.current safely without window across all Page variants" {
+    let targets = [
+      Login,
+      Route.home,
+      Home { feed = Some "following"; page = Some 2 },
+      Register,
+      Editor None,
+      Editor (Some "draft-article"),
+      Settings,
+      Profile "alice" None,
+      Profile "alice" (Some Favorites),
+      Tag "dragons" { page = Some 3 },
+      Article "first-post",
+    ]
+    provide Atom.layer {
+      let current_url = Atom.derived (fun () -> Route.url_of (Atom.value Route.current))
+      check_replace_sequence current_url targets
+    }
+  }
+
+  test "Route.replace is idempotent when replacing with the active route" {
+    provide Atom.layer {
+      Route.replace Login
+      expect (Atom.current Route.current) |> to.equal Login
+      Route.replace Login
+      expect (Atom.current Route.current) |> to.equal Login
+      Route.replace Route.home
+      expect (Atom.current Route.current) |> to.equal Route.home
+    }
+  }
+}
