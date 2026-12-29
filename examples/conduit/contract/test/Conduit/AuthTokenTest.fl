@@ -27,11 +27,15 @@ let expect_error expected raw =
 suite "Conduit.AuthToken opaque credential boundary" {
   test.each [
     ("empty string", ""),
+    ("single space", " "),
     ("spaces only", "   "),
     ("tab only", "\t"),
     ("newline only", "\n"),
     ("crlf only", "\r\n"),
     ("mixed whitespace", " \t\r\n "),
+    ("unicode nbsp only", "\u{00a0}"),
+    ("unicode ideographic space only", "\u{3000}"),
+    ("unicode bom only", "\u{feff}"),
   ] "rejects {0} with EmptyAuthToken" (_label, raw) {
     expect_error EmptyAuthToken raw
   }
@@ -48,11 +52,16 @@ suite "Conduit.AuthToken opaque credential boundary" {
     ("internal crlf header injection", "tok\r\nX-Injected: 1"),
     ("internal lf", "tok\nnext"),
     ("internal cr", "tok\rnext"),
+    ("NUL control byte only", "\u{0000}"),
     ("NUL control byte", "tok\u{0000}end"),
     ("US control byte 0x1f", "tok\u{001f}end"),
+    ("DEL byte 0x7f only", "\u{007f}"),
     ("DEL byte 0x7f", "tok\u{007f}end"),
+    ("leading unicode nbsp", "\u{00a0}tok"),
     ("non-ASCII latin", "tök"),
     ("non-ASCII cyrillic", "токен"),
+    ("astral emoji interior", "tok\u{1f600}end"),
+    ("astral emoji only", "\u{1f600}"),
   ] "rejects {0} with InvalidAuthToken without trimming" (_label, raw) {
     expect_error InvalidAuthToken raw
   }
@@ -75,6 +84,41 @@ suite "Conduit.AuthToken opaque credential boundary" {
     | Ok token ->
       expect (auth_token_header_value token) |> to.equal ("Token " ++ boundary_chars)
       expect (show token) |> to.equal "<redacted>"
+
+    match (parse_auth_token_string "!", parse_auth_token_string "~") with
+    | (Ok bang, Ok tilde) ->
+      expect (auth_token_header_value bang) |> to.equal "Token !"
+      expect (auth_token_header_value tilde) |> to.equal "Token ~"
+    | _ -> Test.check (Test.is_true "expected single visible-ASCII boundary chars to parse" false)
+  }
+
+  test "scans 4096-byte valid and invalid tokens without stack overflow" {
+    let valid_4096 = String.repeat 4096 "a"
+    let valid_4096_diff_end = String.repeat 4095 "a" ++ "b"
+    let valid_4096_diff_start = "b" ++ String.repeat 4095 "a"
+    let valid_4097 = valid_4096 ++ "a"
+
+    expect_error InvalidAuthToken (" " ++ String.repeat 4095 "a")
+    expect_error InvalidAuthToken ("\u{00e9}" ++ String.repeat 4095 "a")
+    expect_error InvalidAuthToken (String.repeat 4095 "a" ++ "\u{007f}")
+
+    match
+      (
+        parse_auth_token (Redacted.make valid_4096),
+        parse_auth_token_string valid_4096,
+        parse_auth_token_string valid_4096_diff_end,
+        parse_auth_token_string valid_4096_diff_start,
+        parse_auth_token_string valid_4097,
+      )
+    with
+    | (Ok t1, Ok t2, Ok t_diff_end, Ok t_diff_start, Ok t_longer) ->
+      expect (show t1) |> to.equal "<redacted>"
+      expect (Redacted.reveal (auth_token_secret t1)) |> to.equal valid_4096
+      expect (auth_token_equivalent t1 t2) |> to.be_true
+      expect (auth_token_equivalent t1 t_diff_end) |> to.equal false
+      expect (auth_token_equivalent t1 t_diff_start) |> to.equal false
+      expect (auth_token_equivalent t1 t_longer) |> to.equal false
+    | _ -> Test.check (Test.is_true "expected 4096-byte valid tokens to parse" false)
   }
 
   test "compares AuthToken values via constant-time auth_token_equivalent without leaking" {
