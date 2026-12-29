@@ -1,22 +1,53 @@
-/// Strict OpenAPI 3.1 export test for `Conduit.Model.new_comment_body` on Go and
-/// JS `--runtime effect` (`#303`).
+/// Strict OpenAPI 3.1 export tests for `Conduit.Api.{Public,Users,Articles}`
+/// and `Conduit.Model.new_comment_body` on Go and JS `--runtime effect`
+/// (`#303`, `#304`).
 /// Gated to `@when "go || (js && effect)"` because Flick `0.5.0` VM lacks
 /// `flick:http-api/HttpApi` bindings (`FLICK-P012`) and JS `rt` bridges
-/// `@flick-lang/runtime/rt` `Codec.transform` into `Schema.Unknown` inside
-/// `@flick-lang/effect-ts` `httpApiOpenApi` (while `Codec.json_schema` itself
-/// succeeds across VM, Go, JS `rt`, and JS `effect` in `Conduit.ContractTest`
-/// and `Conduit.InputTest`).
+/// `@flick-lang/runtime/rt` `Codec.transform` / `Codec.transform_as` into
+/// `Schema.Unknown` inside `@flick-lang/effect-ts` `httpApiOpenApi` (while
+/// `Codec.json_schema` on pure wire codecs such as `list_query`, `page`, and
+/// `new_comment_body` succeeds across VM, Go, JS `rt`, and JS `effect` in
+/// `Conduit.ContractTest` and `Conduit.InputTest`).
 @when "go || (js && effect)"
 module Conduit.ApiOpenApiTest
 
 import Codec
+import Conduit.Api as Api
 import Conduit.Comment exposing (api_prefix)
-import Conduit.Input as Input
+import Conduit.Input as Input exposing (Credentials)
 import Conduit.Model as Model exposing (CommentBody)
+import Conduit.Problem as Problem exposing (Unauthorized(..))
+import Fail
 import HttpApi
 import HttpApi.Mount
 import Json
 import Test exposing (expect, to)
+
+service OpenApiSession =
+  id : Unit -> String
+
+auth_check : HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} OpenApiSession.Impl
+let auth_check req =
+  match req.headers.authorization with
+  | Some _ -> { id = fun () -> "user" }
+  | None -> Fail.fail (Unauthorized (Problem.problem "token" "is missing"))
+
+optional_auth_check :
+  HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} OpenApiSession.Impl
+let optional_auth_check _req = { id = fun () -> "guest" }
+
+expect_openapi_fragments : String -> List String ->{Async; Test.AssertionFailed} Unit
+let expect_openapi_fragments spec fragments =
+  expect (Result.is_ok (Json.parse spec)) |> to.be_true
+  expect (String.contains "\"openapi\": \"3.1.0\"" spec) |> to.be_true
+  List.each
+    (fun fragment ->
+      Test.check
+        (Test.is_true
+          "expected OpenAPI 3.1 spec to contain \{fragment}"
+          (String.contains fragment spec))
+    )
+    fragments
 
 suite "Conduit.Api new_comment_body OpenAPI 3.1 export (Go and JS effect, #303)" {
   test "HttpApi.openapi exports new_comment_body payload endpoint with optional nullable body" {
@@ -44,5 +75,56 @@ suite "Conduit.Api new_comment_body OpenAPI 3.1 export (Go and JS effect, #303)"
     | Err err ->
       Test.check
         (Test.is_true "expected Ok OpenAPI for new_comment_body endpoint, got \{show err}" false)
+  }
+
+  test "HttpApi.openapi succeeds on Public.api, Users.api, and Articles.api across all 19 Conduit endpoints (#304)" {
+    let token = HttpApi.api_key "token" { key = "authorization"; location = HttpApi.InHeader }
+    let conduit_api =
+      HttpApi.api "conduit"
+      |> HttpApi.add_group Api.Public.api
+      |> HttpApi.add_group (Api.Users.api token OpenApiSession auth_check optional_auth_check)
+      |> HttpApi.add_group (Api.Articles.api token OpenApiSession auth_check optional_auth_check)
+      |> HttpApi.Mount.under api_prefix
+    match HttpApi.openapi conduit_api with
+    | Err err ->
+      Test.check (Test.is_true "expected Ok OpenAPI for all 19 Conduit endpoints, got \{show err}" false)
+    | Ok spec ->
+      expect_openapi_fragments
+        spec
+        [
+          "\"/api/users\"",
+          "\"/api/users/login\"",
+          "\"/api/tags\"",
+          "\"/api/user\"",
+          "\"/api/profiles/{username}\"",
+          "\"/api/profiles/{username}/follow\"",
+          "\"/api/articles\"",
+          "\"/api/articles/feed\"",
+          "\"/api/articles/{slug}\"",
+          "\"/api/articles/{slug}/favorite\"",
+          "\"/api/articles/{slug}/comments\"",
+          "\"/api/articles/{slug}/comments/{comment_id}\"",
+          "\"public.register\"",
+          "\"public.login\"",
+          "\"public.tags\"",
+          "\"users.current_user\"",
+          "\"users.update_user\"",
+          "\"users.get_profile\"",
+          "\"users.follow\"",
+          "\"users.unfollow\"",
+          "\"articles.list_articles\"",
+          "\"articles.feed\"",
+          "\"articles.get_article\"",
+          "\"articles.create_article\"",
+          "\"articles.update_article\"",
+          "\"articles.delete_article\"",
+          "\"articles.favorite\"",
+          "\"articles.unfavorite\"",
+          "\"articles.list_comments\"",
+          "\"articles.add_comment\"",
+          "\"articles.delete_comment\"",
+          "\"name\": \"limit\"",
+          "\"name\": \"offset\"",
+        ]
   }
 }

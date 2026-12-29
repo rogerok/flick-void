@@ -39,6 +39,7 @@ import Conduit.Input as Input exposing (
 )
 import Conduit.Model as Model exposing (Profile)
 import Conduit.Problem as Problem exposing (
+  BadRequest(..),
   Conflict(..),
   Forbidden(..),
   NotFound(..),
@@ -319,9 +320,9 @@ suite "Conduit.Api article payload JSON fixtures" {
 }
 
 suite "Conduit.Api query, header, and problem JSON fixtures" {
-  test "ListQuery and Page decode numeric query strings, omit None on encode, and reject invalid strings" {
+  test "ListQuery and Page decode wire string query params, omit None on encode, reject non-strings, and export JSON Schema (#304)" {
     let empty_query : ListQuery = {}
-    let tagged_query : ListQuery = { tag = Some "dragons"; limit = Some 5; offset = Some 10 }
+    let tagged_query : ListQuery = { tag = Some "dragons"; limit = Some "5"; offset = Some "10" }
     let empty_page : Page = {}
     expect (decode Input.list_query "{}") |> to.equal (Ok empty_query)
     expect (encode Input.list_query empty_query) |> to.equal "{}"
@@ -330,74 +331,66 @@ suite "Conduit.Api query, header, and problem JSON fixtures" {
     expect (decode Input.page "{}") |> to.equal (Ok empty_page)
     expect (encode Input.page empty_page) |> to.equal "{}"
     expect (decode Input.page "{\"limit\":\"20\",\"offset\":\"0\"}")
-      |> to.equal (Ok { limit = Some 20; offset = Some 0 })
-    expect (encode Input.page { limit = Some 10; offset = Some 0 })
+      |> to.equal (Ok { limit = Some "20"; offset = Some "0" })
+    expect (encode Input.page { limit = Some "10"; offset = Some "0" })
       |> to.equal "{\"limit\":\"10\",\"offset\":\"0\"}"
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"limit\":\"abc\"}")
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"limit\":\"5abc\"}")
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"limit\":\" 5 \"}")
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"offset\":\"\"}")
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"limit\":\"  \"}")
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"limit\":\"NaN\"}")
-    expect_err_with "expected a finite numeric string" (decode Input.list_query "{\"offset\":\"Infinity\"}")
     expect_err_with "path = \"limit\"" (decode Input.list_query "{\"limit\":5}")
-    expect_err_with "expected a finite numeric string" (decode Input.page "{\"limit\":\"not-a-number\"}")
     expect_err_with "path = \"offset\"" (decode Input.page "{\"offset\":true}")
+    expect (Result.is_ok (Codec.json_schema "ListQuery" Input.list_query)) |> to.be_true
+    expect (Result.is_ok (Codec.json_schema "Page" Input.page)) |> to.be_true
   }
 
-  test "query_offset preserves negative normalization, fractional truncation, and 32-bit Int max while rejecting >= 2147483648 (#189)" {
+  test "parse_page_bounds normalizes defaults, limit clamping, negative offsets, fractional truncation, and 32-bit Int max (#189, #304)" {
+    let bounds_pair = Result.map (fun b -> (Input.page_bounds_limit b, Input.page_bounds_offset b)) _
+
+    expect (bounds_pair (Input.parse_page_bounds None None)) |> to.equal (Ok (20, 0))
+    expect (bounds_pair (Input.parse_page_bounds (Some "10") (Some "0"))) |> to.equal (Ok (10, 0))
+    expect (bounds_pair (Input.parse_page_bounds (Some "0") (Some "-5"))) |> to.equal (Ok (1, 0))
+    expect (bounds_pair (Input.parse_page_bounds (Some "-5") (Some "-100"))) |> to.equal (Ok (1, 0))
+    expect (bounds_pair (Input.parse_page_bounds (Some "101") (Some "-0"))) |> to.equal (Ok (100, 0))
+    expect (bounds_pair (Input.parse_page_bounds (Some "4294967296") (Some "-1e20")))
+      |> to.equal (Ok (100, 0))
+    expect (bounds_pair (Input.parse_page_bounds (Some "1e20") (Some "1.9")))
+      |> to.equal (Ok (100, 1))
+    expect (bounds_pair (Input.parse_page_bounds (Some "5.9") (Some "2147483647")))
+      |> to.equal (Ok (5, 2147483647))
+    expect (bounds_pair (Input.parse_page_bounds (Some "0.9") (Some "2147483647.9")))
+      |> to.equal (Ok (1, 2147483647))
+    expect (bounds_pair (Input.parse_page_bounds (Some "100.9") None)) |> to.equal (Ok (100, 0))
+  }
+
+  test "parse_page_bounds rejects blank, padded, non-numeric, non-finite, and overflowing limit/offset inputs (#189, #304)" {
     List.each
-      (fun (raw, expected) ->
-        let wire = "{\"offset\":\"\{raw}\"}"
-        let expected_list : ListQuery = { offset = Some expected }
-        let expected_page : Page = { offset = Some expected }
-        expect (decode Input.list_query wire) |> to.equal (Ok expected_list)
-        expect (decode Input.page wire) |> to.equal (Ok expected_page)
+      (fun bad ->
+        expect (Input.parse_page_bounds (Some bad) None)
+          |> to.equal (Err [("limit", ["must be a finite number"])])
+        expect (Input.parse_page_bounds None (Some bad))
+          |> to.equal (Err [("offset", ["must be a finite number"])])
       )
-      [
-        ("0", 0.0),
-        ("-5", -5.0),
-        ("-100", -100.0),
-        ("-1e20", -1e20),
-        ("1.9", 1.9),
-        ("2147483647", 2147483647.0),
-        ("2147483647.9", 2147483647.9),
-      ]
+      ["", "  ", " 5", " 5 ", "abc", "5abc", "NaN", "Infinity", "-Infinity", "not-a-number"]
 
     List.each
-      (fun raw ->
-        let wire = "{\"offset\":\"\{raw}\"}"
-        let list_res = decode Input.list_query wire
-        let page_res = decode Input.page wire
-        expect_err_with "path = \"offset\"" list_res
-        expect_err_with "2147483647" list_res
-        expect_err_with "path = \"offset\"" page_res
-        expect_err_with "2147483647" page_res
+      (fun bad_offset ->
+        expect (Input.parse_page_bounds None (Some bad_offset))
+          |> to.equal (Err [("offset", ["must be at most 2147483647"])])
       )
       ["2147483648", "4294967296", "1e20", "2147483647.9999999999999999"]
 
-    // Non-finite and malformed offsets still fail on the offset field.
-    List.each
-      (fun raw ->
-        let wire = "{\"offset\":\"\{raw}\"}"
-        expect_err_with "path = \"offset\"" (decode Input.list_query wire)
-        expect_err_with "path = \"offset\"" (decode Input.page wire)
-      )
-      ["", "NaN", "Infinity", "-Infinity", " 0 "]
-
-    // `limit` continues to use `query_number` unchanged (clamped to [1, 100] by Slug.page).
-    let huge_limit_list : ListQuery = { limit = Some 4294967296.0 }
-    let huge_limit_page : Page = { limit = Some 1e20 }
-    expect (decode Input.list_query "{\"limit\":\"4294967296\"}") |> to.equal (Ok huge_limit_list)
-    expect (decode Input.page "{\"limit\":\"1e20\"}") |> to.equal (Ok huge_limit_page)
+    // Combined invalid limit + overflowing offset reports both fields.
+    expect (Input.parse_page_bounds (Some "abc") (Some "2147483648"))
+      |> to.equal
+        (Err [
+          ("limit", ["must be a finite number"]),
+          ("offset", ["must be at most 2147483647"]),
+        ])
   }
 
-  test "derived Codec.json rejects missing keys on ? records and rejects string for Float" {
+  test "derived Codec.json rejects missing keys on ? records and rejects number for String" {
     expect_err_with "a missing key" (decode (Codec.json NewUser.schema) "{}")
-    let valid_page : Page = { limit = Some 5; offset = None }
-    expect (decode (Codec.json Page.schema) "{\"limit\":5,\"offset\":null}")
+    let valid_page : Page = { limit = Some "5"; offset = None }
+    expect (decode (Codec.json Page.schema) "{\"limit\":\"5\",\"offset\":null}")
       |> to.equal (Ok valid_page)
-    expect_err_with "path = \"limit\"" (decode (Codec.json Page.schema) "{\"limit\":\"5\",\"offset\":null}")
+    expect_err_with "path = \"limit\"" (decode (Codec.json Page.schema) "{\"limit\":5,\"offset\":null}")
   }
 
   test "Credentials decodes omitted and present authorization header and Problem encodes RealWorld JSON" {
@@ -766,13 +759,15 @@ suite "Conduit.ApiModel preview and response envelope codecs (#309)" {
 }
 
 suite "Conduit.Problem HTTP status codes and wire codecs (#309)" {
-  test "Problem instances bind exact HTTP status codes 401, 403, 404, 409, and 422" {
+  test "Problem instances bind exact HTTP status codes 400, 401, 403, 404, 409, and 422" {
+    let bad_req : { status : Int; body : PureCodec Json BadRequest } = HttpApi.Derive.problem
     let unauth : { status : Int; body : PureCodec Json Unauthorized } = HttpApi.Derive.problem
     let forbid : { status : Int; body : PureCodec Json Forbidden } = HttpApi.Derive.problem
     let missing : { status : Int; body : PureCodec Json NotFound } = HttpApi.Derive.problem
     let conflict : { status : Int; body : PureCodec Json Conflict } = HttpApi.Derive.problem
     let unproc : { status : Int; body : PureCodec Json Unprocessable } = HttpApi.Derive.problem
 
+    expect bad_req.status |> to.equal 400
     expect unauth.status |> to.equal 401
     expect forbid.status |> to.equal 403
     expect missing.status |> to.equal 404
@@ -780,12 +775,18 @@ suite "Conduit.Problem HTTP status codes and wire codecs (#309)" {
     expect unproc.status |> to.equal 422
   }
 
-  test "Problem codecs encode and decode all five typed error envelopes and reject malformed payloads" {
+  test "Problem codecs encode and decode all six typed error envelopes and reject malformed payloads" {
+    let bad_req : { status : Int; body : PureCodec Json BadRequest } = HttpApi.Derive.problem
     let unauth : { status : Int; body : PureCodec Json Unauthorized } = HttpApi.Derive.problem
     let forbid : { status : Int; body : PureCodec Json Forbidden } = HttpApi.Derive.problem
     let missing : { status : Int; body : PureCodec Json NotFound } = HttpApi.Derive.problem
     let conflict : { status : Int; body : PureCodec Json Conflict } = HttpApi.Derive.problem
     let unproc : { status : Int; body : PureCodec Json Unprocessable } = HttpApi.Derive.problem
+
+    let p400 = BadRequest (Problem.problem "limit" "must be a finite number")
+    let w400 = "{\"errors\":{\"limit\":[\"must be a finite number\"]}}"
+    expect (encode bad_req.body p400) |> to.equal w400
+    expect (decode bad_req.body w400) |> to.equal (Ok p400)
 
     let p401 = Unauthorized (Problem.problem "token" "is missing")
     let w401 = "{\"errors\":{\"token\":[\"is missing\"]}}"

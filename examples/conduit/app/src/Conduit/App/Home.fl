@@ -20,12 +20,13 @@ module Conduit.App.Home exposing (
 
 import Action
 import Atom
+import BigInt
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticlesBody)
 import Conduit.App.Route as Route exposing (Page(..))
 import Conduit.App.Session as Session exposing (ReadFailure(..), ReadOutcome(..), ReadView(..))
 import Conduit.App.View as View
-import Conduit.Problem exposing (Unauthorized(..))
+import Conduit.Problem exposing (BadRequest(..), Unauthorized(..))
 import HttpApi
 import Ui exposing (Ui, plugin component, plugin ui)
 
@@ -36,21 +37,27 @@ type Listing = Global | Following | Tagged String
 type Feed = Feed Int Listing Int
   deriving Eq, Hash, Show
 
-listing_of : Option String -> Option Float ->{Async; HttpApi.ClientError, Unauthorized} ArticlesBody
+page_offset_string : Int -> String
+let page_offset_string number = BigInt.to_string ((into number - 1n) * 10n)
+
+listing_of :
+  Option String ->
+  Option String ->{Async; HttpApi.ClientError, Unauthorized, BadRequest}
+  ArticlesBody
 let listing_of tag offset =
-  let query = { tag; author = None; favorited = None; limit = Some 10; offset }
+  let query = { tag; author = None; favorited = None; limit = Some "10"; offset }
   Session.call
     { path = (); query; headers = Session.current_credentials (); payload = () }
     Api.Articles.endpoints.list_articles
 
-load_feed_body : Feed ->{Async; HttpApi.ClientError, Unauthorized} ArticlesBody
+load_feed_body : Feed ->{Async; HttpApi.ClientError, Unauthorized, BadRequest} ArticlesBody
 let load_feed_body feed =
   match feed with
   | Feed _epoch_id listing number ->
-    let offset = Some (Int.to_float ((number - 1) * 10))
+    let offset = Some (page_offset_string number)
     match listing with
     | Following ->
-      let query = { limit = Some 10; offset }
+      let query = { limit = Some "10"; offset }
       Session.call
         { path = (); query; headers = Session.current_credentials (); payload = () }
         Api.Articles.endpoints.feed
@@ -61,6 +68,7 @@ load : Feed -> Eff {Async} none (ReadOutcome ArticlesBody)
 let load feed = task {
   try ReadReady (load_feed_body feed) with
   | Unauthorized _ -> ReadFailed ReadUnauthorized
+  | BadRequest _ -> ReadFailed (ReadUnexpectedStatus 400)
   | HttpApi.ClientError e -> ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
 }
 

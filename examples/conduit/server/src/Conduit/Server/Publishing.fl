@@ -10,16 +10,18 @@ import Conduit.ApiModel exposing (
   ArticlesBody,
   TagsBody,
 )
-import Conduit.Input exposing (
+import Conduit.Input as Input exposing (
   ArticlePath,
   CommentPath,
   ListQuery,
   NewArticleBody,
   Page,
+  PageBounds,
   UpdateArticleBody,
 )
 import Conduit.Model exposing (CommentBody, CommentsBody, NewCommentBody)
 import Conduit.Problem as Problem exposing (
+  BadRequest(..),
   Forbidden(..),
   NotFound(..),
   Unprocessable(..),
@@ -222,14 +224,18 @@ let find_scoped_comment slug raw_id =
     | None -> ParentMissing
     | Some _ -> ResourceMissing
 
-listed :
-  ReadOp ->
-  Articles.Filter ->
-  Option Float ->
-  Option Float ->{...InSession, Diagnostics}
-  ArticlesBody
-let listed op filter limit offset =
-  let bounds = Slug.page limit offset
+valid_page_bounds : Option String -> Option String ->{; BadRequest} PageBounds
+let valid_page_bounds limit offset =
+  match Input.parse_page_bounds limit offset with
+  | Ok bounds -> bounds
+  | Err problems -> Fail.fail (BadRequest problems)
+
+listed : ReadOp -> Articles.Filter -> PageBounds ->{...InSession, Diagnostics} ArticlesBody
+let listed op filter page_bounds =
+  let bounds = {
+    limit = Input.page_bounds_limit page_bounds
+    offset = Input.page_bounds_offset page_bounds
+  }
   let page_result =
     Diagnostics.guard_db_read
       (ReadFailure { op; cause = PrimaryReadFailed })
@@ -245,23 +251,21 @@ let listed op filter limit offset =
       (ReadFailure { op; cause = CountOverflowFailed })
       (Articles.count_overflow_message "articlesCount" err)
 
-list_articles : Request Unit ListQuery Unit ->{...Authorized, Diagnostics | r} ArticlesBody
+list_articles :
+  Request Unit ListQuery Unit ->{...Authorized, Diagnostics | r; BadRequest} ArticlesBody
 let list_articles request =
   let q = request.query
+  let page_bounds = valid_page_bounds q.limit q.offset
   listed
     ArticleList
     { ...Articles.everything; tag = q.tag; author = q.author; favorited = q.favorited }
-    q.limit
-    q.offset
+    page_bounds
 
-feed : Request Unit Page Unit ->{...Authorized, Diagnostics | r} ArticlesBody
+feed : Request Unit Page Unit ->{...Authorized, Diagnostics | r; BadRequest} ArticlesBody
 let feed request =
   let me = (Auth.signed_account (Auth.signed_in ())).id
-  listed
-    ArticleFeed
-    { ...Articles.everything; feed = Some me }
-    request.query.limit
-    request.query.offset
+  let page_bounds = valid_page_bounds request.query.limit request.query.offset
+  listed ArticleFeed { ...Articles.everything; feed = Some me } page_bounds
 
 get_article : Request ArticlePath Unit Unit ->{...Reading, Diagnostics | r} ArticleBody
 let get_article request =

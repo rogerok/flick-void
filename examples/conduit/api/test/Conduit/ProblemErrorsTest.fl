@@ -62,12 +62,14 @@ suite "Conduit.Errors pure ADTs and Conduit.Problem re-export identity (#325)" {
   }
 
   test "Conduit.Errors and Conduit.Problem constructors share exact type identity, Eq, and Show" {
+    let b = Errors.BadRequest (Errors.problem "offset" "must be at most 2147483647")
     let u = Errors.Unauthorized (Errors.problem "token" "missing")
     let f = Errors.Forbidden (Errors.problem "article" "forbidden")
     let n = Errors.NotFound (Errors.problem "profile" "not found")
     let c = Errors.Conflict (Errors.problem "email" "taken")
     let un = Errors.Unprocessable [("title", ["is required"]), ("body", ["too short", "blank"])]
 
+    expect b |> to.equal (Problem.BadRequest [("offset", ["must be at most 2147483647"])])
     expect u |> to.equal (Problem.Unauthorized [("token", ["missing"])])
     expect f |> to.equal (Problem.Forbidden [("article", ["forbidden"])])
     expect n |> to.equal (Problem.NotFound [("profile", ["not found"])])
@@ -75,7 +77,10 @@ suite "Conduit.Errors pure ADTs and Conduit.Problem re-export identity (#325)" {
     expect un
       |> to.equal (Problem.Unprocessable [("title", ["is required"]), ("body", ["too short", "blank"])])
 
+    expect (b == Errors.BadRequest (Errors.problem "limit" "must be a finite number"))
+      |> to.equal false
     expect (u == Errors.Unauthorized (Errors.problem "token" "expired")) |> to.equal false
+    expect (String.contains "BadRequest" (show b)) |> to.be_true
     expect (String.contains "Unauthorized" (show u)) |> to.be_true
     expect (String.contains "Forbidden" (show f)) |> to.be_true
     expect (String.contains "NotFound" (show n)) |> to.be_true
@@ -84,6 +89,22 @@ suite "Conduit.Errors pure ADTs and Conduit.Problem re-export identity (#325)" {
   }
 
   test "Fail.fail with Conduit.Errors values is caught by Conduit.Problem patterns and vice versa" {
+    let caught_400 =
+      try
+        let _ = Fail.fail (Errors.BadRequest (Errors.problem "limit" "must be a finite number"))
+        []
+      with
+      | Problem.BadRequest p -> p
+    expect caught_400 |> to.equal [("limit", ["must be a finite number"])]
+
+    let caught_400_rev =
+      try
+        let _ = Fail.fail (Problem.BadRequest (Problem.problem "offset" "must be at most 2147483647"))
+        []
+      with
+      | Errors.BadRequest p -> p
+    expect caught_400_rev |> to.equal [("offset", ["must be at most 2147483647"])]
+
     let caught_401 =
       try
         let _ = Fail.fail (Errors.Unauthorized (Errors.problem "token" "expired"))
@@ -127,13 +148,15 @@ suite "Conduit.Errors pure ADTs and Conduit.Problem re-export identity (#325)" {
 }
 
 suite "Conduit.Problem cross-module Problem instances and wire codecs (#325)" {
-  test "HttpApi.Derive.Problem resolves for all five Conduit.Errors types with exact status codes" {
+  test "HttpApi.Derive.Problem resolves for all six Conduit.Errors types with exact status codes" {
+    let p400 : { status : Int; body : PureCodec Json Errors.BadRequest } = HttpApi.Derive.problem
     let p401 : { status : Int; body : PureCodec Json Errors.Unauthorized } = HttpApi.Derive.problem
     let p403 : { status : Int; body : PureCodec Json Errors.Forbidden } = HttpApi.Derive.problem
     let p404 : { status : Int; body : PureCodec Json Errors.NotFound } = HttpApi.Derive.problem
     let p409 : { status : Int; body : PureCodec Json Errors.Conflict } = HttpApi.Derive.problem
     let p422 : { status : Int; body : PureCodec Json Errors.Unprocessable } = HttpApi.Derive.problem
 
+    expect p400.status |> to.equal 400
     expect p401.status |> to.equal 401
     expect p403.status |> to.equal 403
     expect p404.status |> to.equal 404
@@ -142,6 +165,11 @@ suite "Conduit.Problem cross-module Problem instances and wire codecs (#325)" {
   }
 
   test "Problem codecs encode and decode Conduit.Errors values against independent RealWorld JSON" {
+    let err400 = Errors.BadRequest (Errors.problem "offset" "must be at most 2147483647")
+    let json400 = "{\"errors\":{\"offset\":[\"must be at most 2147483647\"]}}"
+    expect (encode Problem.bad_request err400) |> to.equal json400
+    expect (decode Problem.bad_request json400) |> to.equal (Ok err400)
+
     let err401 = Errors.Unauthorized (Errors.problem "token" "is invalid")
     let json401 = "{\"errors\":{\"token\":[\"is invalid\"]}}"
     expect (encode Problem.unauthorized err401) |> to.equal json401
@@ -174,6 +202,7 @@ suite "Conduit.Problem cross-module Problem instances and wire codecs (#325)" {
   }
 
   test "Problem codecs reject malformed RealWorld error payloads" {
+    expect_err_with "a missing key" (decode Problem.bad_request "{}")
     expect_err_with "a missing key" (decode Problem.unauthorized "{}")
     expect_err_with "an unknown key" (decode Problem.forbidden "{\"errors\":{},\"extra\":1}")
     expect_err_with "path = \"errors\"" (decode Problem.not_found "{\"errors\":null}")

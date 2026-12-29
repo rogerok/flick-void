@@ -891,7 +891,7 @@ suite "Conduit.Server pagination offset bounds and route guards (#189)" {
       | Err err -> Test.check (Test.is_true "expected valid ArticlesBody, got \{show err}" false)
       expect (List.length (Ref.get log_max.queries)) |> to.equal 2
 
-      // Offsets >= 2147483648 fail with 400 naming `offset` and zero DB queries.
+      // Offsets >= 2147483648 and malformed numeric strings fail with 400 naming `offset` and zero DB queries.
       List.each
         (fun bad ->
           let log = make_recorder ()
@@ -903,7 +903,21 @@ suite "Conduit.Server pagination offset bounds and route guards (#189)" {
           expect (has_article_query (Ref.get log.queries)) |> to.equal false
           expect (List.length (Ref.get log.queries)) |> to.equal 0
         )
-        ["2147483648", "4294967296", "1e20"]
+        ["2147483648", "4294967296", "1e20", "abc", "", "NaN", "Infinity"]
+
+      // Malformed limits fail with 400 naming `limit` and zero DB queries.
+      List.each
+        (fun bad ->
+          let log = make_recorder ()
+          let queue = Ref.make [ResPreviews [sample_preview], ResEmpty]
+          let req = make_get "http://127.0.0.1:8037/api/articles?limit=\{bad}" headers
+          let resp = expect_http_status 400 (run_http (scripted_db log queue) key req)
+          let body = resp_body resp
+          expect (String.contains "limit" (String.to_lower body)) |> to.be_true
+          expect (has_article_query (Ref.get log.queries)) |> to.equal false
+          expect (List.length (Ref.get log.queries)) |> to.equal 0
+        )
+        ["abc", "", "%205", "NaN", "Infinity"]
     )
   }
 
@@ -916,12 +930,19 @@ suite "Conduit.Server pagination offset bounds and route guards (#189)" {
       ]
       let anon = [("host", "127.0.0.1:8037")]
 
-      // Unauthenticated feed stays 401 with zero DB reads.
+      // Unauthenticated feed stays 401 with zero DB reads (even with invalid offset).
       let log_anon = make_recorder ()
       let req_anon = make_get "http://127.0.0.1:8037/api/articles/feed" anon
       let resp_anon = expect_http_status 401 (run_http (scripted_db log_anon (Ref.make [])) key req_anon)
       expect (resp_body resp_anon) |> to.equal "{\"errors\":{\"token\":[\"is missing\"]}}"
       expect (List.length (Ref.get log_anon.queries)) |> to.equal 0
+
+      let log_anon_bad = make_recorder ()
+      let req_anon_bad = make_get "http://127.0.0.1:8037/api/articles/feed?offset=2147483648" anon
+      let resp_anon_bad =
+        expect_http_status 401 (run_http (scripted_db log_anon_bad (Ref.make [])) key req_anon_bad)
+      expect (resp_body resp_anon_bad) |> to.equal "{\"errors\":{\"token\":[\"is missing\"]}}"
+      expect (List.length (Ref.get log_anon_bad.queries)) |> to.equal 0
 
       // Non-empty first page control for authenticated feed.
       let log0 = make_recorder ()
