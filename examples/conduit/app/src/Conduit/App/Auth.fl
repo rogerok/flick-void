@@ -1,6 +1,19 @@
 /// Sign-in and sign-up pages for the autonomous Conduit SPA.
 @when "js"
-module Conduit.App.Auth exposing (form_input, form_area, sign_in_page, sign_up_page, keep)
+module Conduit.App.Auth exposing (
+  AuthMode(..),
+  AuthMount(..),
+  AuthSettlementCheck,
+  SubmitPhase(..),
+  SubmitStart(..),
+  begin_submit,
+  form_area,
+  form_input,
+  instance_key,
+  matches_active_settlement,
+  sign_in_page,
+  sign_up_page,
+)
 
 import Action
 import Atom
@@ -9,18 +22,116 @@ import Conduit.ApiModel exposing (User)
 import Conduit.App.Route as Route exposing (Page(..))
 import Conduit.App.Session as Session
 import Conduit.App.View as View
-import Conduit.Problem exposing (Conflict(..), Unauthorized(..), Unprocessable(..))
+import Conduit.Problem exposing (Conflict(..), Problems, Unauthorized(..), Unprocessable(..))
 import HttpApi
 import Ui exposing (Ui, plugin component, plugin ui)
+import Void.Submit.Identity exposing (FormInstanceId, initial_form_instance, next_form_instance)
 
-username : Atom.Writable String
-let username = Atom.make ""
+/// Authentication page mode (`VOID-06`).
+type AuthMode = SignIn | SignUp
+  deriving Eq, Show
 
-email : Atom.Writable String
-let email = Atom.make ""
+/// Per-instance mount identity distinguishing repeated visits to the exact same
+/// `(Session.epoch, AuthMode)` across unmount/remount cycles (`VOID-06`, `VOID-10`).
+type AuthMount = AuthMounting | AuthMounted FormInstanceId
+  deriving Eq, Show
 
-password : Atom.Writable String
-let password = Atom.make ""
+/// Authoritative in-flight submit phase for one mounted auth form (`VOID-06`, `VOID-10`).
+type SubmitPhase = SubmitIdle | Submitting
+  deriving Eq, Show
+
+/// Atomic result of claiming the per-instance submit slot (`VOID-06`, `VOID-10`).
+type SubmitStart = SubmitAccepted | SubmitBlocked
+  deriving Eq, Show
+
+/// Inputs checked before settling an async `sign_in` or `sign_up` response (`VOID-10`).
+type alias AuthSettlementCheck = {
+  started_mount : AuthMount
+  active_mount : FormInstanceId
+  started_epoch : Int
+  started_mode : AuthMode
+  active_epoch : Int
+  active_page : Page
+}
+
+/// Per-instance writable atoms isolating one mounted auth form's fields, local
+/// error list, mount identity, and submit lock (`VOID-04`, `VOID-10`).
+type alias AuthFields = {
+  mount : Atom.Writable AuthMount
+  submit_phase : Atom.Writable SubmitPhase
+  username : Atom.Writable String
+  email : Atom.Writable String
+  password : Atom.Writable String
+  problems : Atom.Writable Problems
+}
+
+type alias SubmitPayload = {
+  mode : AuthMode
+  fields : AuthFields
+}
+
+/// Monotonic mount counter ensuring every mounted auth form receives a strictly
+/// fresh `FormInstanceId` even on return visits to the same route and epoch.
+active_form_instance : Atom.Writable FormInstanceId
+let active_form_instance = Atom.make initial_form_instance
+
+/// Builds a non-secret Ui instance key isolating auth form state by session
+/// epoch and auth route (`VOID-04`).
+instance_key : Int -> AuthMode -> String
+let instance_key epoch mode =
+  let prefix = "auth:\{Int.to_string epoch}:"
+  match mode with
+  | SignIn -> "\{prefix}login"
+  | SignUp -> "\{prefix}register"
+
+expected_page : AuthMode -> Page
+let expected_page mode =
+  match mode with
+  | SignIn -> Login
+  | SignUp -> Register
+
+/// Returns `true` only when an auth submit settlement still belongs to the exact
+/// mounted auth instance (`FormInstanceId`), session epoch, and auth route
+/// that initiated it (`VOID-10`).
+matches_active_settlement : AuthSettlementCheck -> Bool
+let matches_active_settlement check =
+  match check.started_mount with
+  | AuthMounted started_id ->
+    started_id == check.active_mount
+      && check.started_epoch == check.active_epoch
+      && check.active_page == expected_page check.started_mode
+  | AuthMounting -> false
+
+/// Atomically claims the per-instance submit slot when idle (`VOID-10`).
+begin_submit : SubmitPhase -> (SubmitStart, SubmitPhase)
+let begin_submit current_phase =
+  match current_phase with
+  | SubmitIdle -> (SubmitAccepted, Submitting)
+  | Submitting -> (SubmitBlocked, Submitting)
+
+fresh_fields : Unit -> AuthFields
+let fresh_fields () = {
+  mount = Atom.fresh AuthMounting
+  submit_phase = Atom.fresh SubmitIdle
+  username = Atom.fresh ""
+  email = Atom.fresh ""
+  password = Atom.fresh ""
+  problems = Atom.fresh []
+}
+
+ensure_mounted : Atom.Writable AuthMount ->{Atom.Write} AuthMount
+let ensure_mounted mount_atom =
+  match Atom.current mount_atom with
+  | AuthMounted id -> AuthMounted id
+  | AuthMounting ->
+    let mounted_id =
+      Atom.modify active_form_instance (fun current ->
+        let next = next_form_instance current
+        (next, next)
+      )
+    let mounted = AuthMounted mounted_id
+    Atom.set mount_atom mounted
+    mounted
 
 form_input : String -> Ui.InputType -> String -> Atom.Writable String -> Ui
 let form_input name input placeholder bind = ui {
@@ -41,98 +152,125 @@ let form_area name placeholder bind = ui {
     with_host attributes (field_area { bind; placeholder; on_input = None })
 }
 
-keep : User ->{Atom.Write} Unit
-let keep user =
-  Atom.set password ""
+accept_auth : AuthFields -> User ->{Atom.Write} Unit
+let accept_auth fields user =
+  Atom.set fields.password ""
   match Session.accept_user user with
   | Ok _ ->
-    Atom.set View.form_problems []
+    Atom.set fields.problems []
     Atom.set Route.current Route.home
-  | Err found -> Atom.set View.form_problems found
+  | Err found -> Atom.set fields.problems found
 
-failed :
-  (Unit ->{Async; HttpApi.ClientError, Conflict, Unauthorized, Unprocessable} User) ->{Async, Atom.Write}
-  Unit
-let failed send =
-  let outcome =
-    try Ok (send ()) with
-    | Unauthorized found -> Err found
-    | Unprocessable found -> Err found
-    | Conflict found -> Err found
-    | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
-  match outcome with
-  | Ok user -> keep user
-  | Err found -> Atom.set View.form_problems found
-
-sign_in : Action.Action Unit
-let sign_in =
-  Action.exhaust (fun _ -> task {
-    let user = { email = Some (Atom.current email); password = Some (Atom.current password) }
-    failed (fun () ->
-      (Session.call (Session.public_at () { user }) Api.Public.endpoints.login).user
-    )
-  })
-
-sign_up : Action.Action Unit
-let sign_up =
-  Action.exhaust (fun _ -> task {
+send_auth :
+  AuthMode ->
+  AuthFields ->{Async, Atom.Write; HttpApi.ClientError, Conflict, Unauthorized, Unprocessable}
+  User
+let send_auth mode fields =
+  match mode with
+  | SignIn ->
     let user = {
-      username = Some (Atom.current username)
-      email = Some (Atom.current email)
-      password = Some (Atom.current password)
+      email = Some (Atom.current fields.email)
+      password = Some (Atom.current fields.password)
     }
-    failed (fun () ->
-      (Session.call (Session.public_at () { user }) Api.Public.endpoints.register).user
-    )
-  })
-
-type alias Layout = { heading : String; other : Ui; submit : Action.Action Unit; label : String }
-
-component form_page (props : { layout : Layout; fields : List Ui }) = ui {
-  let page = props.layout
-  let send =
-    View.classed
-      "btn btn-lg btn-primary pull-xs-right"
-      submit { disabled = false } (text page.label)
-  div { class_name = "auth-page" }
-    div { class_name = "container page" }
-      div { class_name = "row" }
-        div { class_name = "col-md-6 offset-md-3 col-xs-12" }
-          View.classed "text-xs-center" (heading_at H1 (text page.heading))
-          View.classed "text-xs-center" (paragraph page.other)
-          render View.errors ()
-          form { on_submit = page.submit } (props.fields ++ [send])
-}
-
-sign_in_page : Ui
-let sign_in_page = ui {
-  render form_page {
-    layout = {
-      heading = "Sign in"
-      other = Route.to Register (text "Need an account?")
-      submit = sign_in
-      label = "Sign in"
+    (Session.call (Session.public_at () { user }) Api.Public.endpoints.login).user
+  | SignUp ->
+    let user = {
+      username = Some (Atom.current fields.username)
+      email = Some (Atom.current fields.email)
+      password = Some (Atom.current fields.password)
     }
-    fields = [
-      form_input "email" EmailInput "Email" email,
-      form_input "password" PasswordInput "Password" password,
-    ]
+    (Session.call (Session.public_at () { user }) Api.Public.endpoints.register).user
+
+is_still_active : SubmitPayload -> AuthMount -> Int ->{Atom.Write} Bool
+let is_still_active payload started_mount started_epoch =
+  matches_active_settlement {
+    started_mount
+    active_mount = Atom.current active_form_instance
+    started_epoch
+    started_mode = payload.mode
+    active_epoch = Atom.current Session.epoch
+    active_page = Atom.current Route.current
   }
-}
 
-sign_up_page : Ui
-let sign_up_page = ui {
-  render form_page {
-    layout = {
-      heading = "Sign up"
-      other = Route.to Login (text "Have an account?")
-      submit = sign_up
-      label = "Sign up"
-    }
-    fields = [
-      form_input "username" TextInput "Username" username,
-      form_input "email" EmailInput "Email" email,
-      form_input "password" PasswordInput "Password" password,
-    ]
+submit_auth : SubmitPayload ->{Async, Atom.Write} Unit
+let submit_auth payload =
+  match Atom.modify payload.fields.submit_phase begin_submit with
+  | SubmitBlocked -> ()
+  | SubmitAccepted ->
+    let started_mount = ensure_mounted payload.fields.mount
+    let started_epoch = Atom.current Session.epoch
+    Atom.set payload.fields.problems []
+    let outcome : Result Problems User =
+      try Ok (send_auth payload.mode payload.fields) with
+      | Unauthorized found -> Err found
+      | Unprocessable found -> Err found
+      | Conflict found -> Err found
+      | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
+    let still_active = is_still_active payload started_mount started_epoch
+    Atom.set payload.fields.submit_phase SubmitIdle
+    if still_active then
+      match outcome with
+      | Ok user -> accept_auth payload.fields user
+      | Err found -> Atom.set payload.fields.problems found
+    else
+      Atom.set payload.fields.password ""
+
+submit_action : Action.Action (SubmitPayload, Unit)
+let submit_action = Action.concurrent 16 (fun (payload, _) -> task { submit_auth payload })
+
+form_fields_for : AuthMode -> AuthFields -> List Ui
+let form_fields_for mode fields =
+  match mode with
+  | SignIn -> [
+    form_input "email" Ui.EmailInput "Email" fields.email,
+    form_input "password" Ui.PasswordInput "Password" fields.password,
+  ]
+  | SignUp -> [
+    form_input "username" Ui.TextInput "Username" fields.username,
+    form_input "email" Ui.EmailInput "Email" fields.email,
+    form_input "password" Ui.PasswordInput "Password" fields.password,
+  ]
+
+component auth_form (mode : AuthMode) =
+  let fields = fresh_fields ()
+  // Pin per-instance `Atom.fresh` nodes synchronously during mount so `Registry.dropLater`
+  // cannot evict them before `Field`'s passive `useSyncExternalStore` subscription attaches.
+  // Returning constant `()` ensures keystrokes never re-trigger the watcher task.
+  let _keep_fields =
+    Ui.watch
+      (fun () ->
+        let _ = Atom.value fields.mount
+        let _ = Atom.value fields.submit_phase
+        let _ = Atom.value fields.username
+        let _ = Atom.value fields.email
+        let _ = Atom.value fields.password
+        let _ = Atom.value fields.problems
+        ())
+      (fun _ -> task { () })
+  let _mount = Ui.on_mount (task { ignore (ensure_mounted fields.mount) })
+  let payload = { mode; fields }
+  ui {
+    let submitting = Atom.value fields.submit_phase == Submitting
+    let heading = match mode with | SignIn -> "Sign in" | SignUp -> "Sign up"
+    let other =
+      match mode with
+      | SignIn -> Route.to Register (text "Need an account?")
+      | SignUp -> Route.to Login (text "Have an account?")
+    let send =
+      View.classed
+        "btn btn-lg btn-primary pull-xs-right"
+        submit { disabled = submitting } (text heading)
+    div { class_name = "auth-page" }
+      div { class_name = "container page" }
+        div { class_name = "row" }
+          div { class_name = "col-md-6 offset-md-3 col-xs-12" }
+            View.classed "text-xs-center" (heading_at H1 (text heading))
+            View.classed "text-xs-center" (paragraph other)
+            View.problems (Atom.value fields.problems)
+            form { on_submit = Action.with submit_action payload }
+              (form_fields_for mode fields ++ [send])
   }
-}
+
+component sign_in_page () = ui { render auth_form SignIn }
+
+component sign_up_page () = ui { render auth_form SignUp }
