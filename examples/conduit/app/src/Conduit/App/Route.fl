@@ -1,8 +1,25 @@
 /// Client SPA routes deriving `Url` matching the RealWorld route contract.
 @when "js"
-module Conduit.App.Route exposing (Tab(..), Listing, Page(..), home, current, to, url_of, replace)
+module Conduit.App.Route exposing (
+  Tab(..),
+  Listing,
+  Page(..),
+  PageNumber,
+  first_page,
+  parse_page_number,
+  page_number_value,
+  page_query_param,
+  page_offset_string,
+  canonical_empty_segment_redirect,
+  home,
+  current,
+  to,
+  url_of,
+  replace,
+)
 
 import Atom
+import BigInt
 import Route as UrlRoute
 import Ui exposing (Ui, plugin ui)
 
@@ -25,9 +42,58 @@ type Page =
   | Article String
   deriving Eq, Hash, Show, Schema, Url
 
+/// Validated 1-based page number (`>= 1`, `VOID-06`).
+/// Parsed once from an untrusted route query parameter at the route boundary so
+/// downstream cache keys, offset calculation, and pagination rendering never see
+/// non-positive page numbers.
+opaque type PageNumber = PageNumber Int
+  deriving Eq, Hash, Show
+
+/// Canonical first page (`1`).
+first_page : PageNumber
+let first_page = PageNumber 1
+
+/// Parses an untrusted optional route `page` query parameter once at the boundary
+/// into a valid 1-based `PageNumber` (`None` or values `< 1` resolve to page `1`).
+parse_page_number : Option Int -> PageNumber
+let parse_page_number raw =
+  match raw with
+  | Some n when n >= 1 -> PageNumber n
+  | _ -> first_page
+
+/// Returns the validated 1-based integer value (`>= 1`) stored in `PageNumber`.
+page_number_value : PageNumber -> Int
+let page_number_value (PageNumber n) = n
+
+/// Returns the canonical `?page=` query parameter (`None` for page `1`, `Some n`
+/// for `n > 1`) so page 1 routes omit redundant `?page=1`.
+page_query_param : PageNumber -> Option Int
+let page_query_param (PageNumber n) = if n == 1 then None else Some n
+
+/// Computes the exact decimal `offset` query string for a validated `PageNumber`
+/// using `BigInt` arithmetic so large `Int` pages never wrap (`VOID-08`).
+page_offset_string : PageNumber -> String
+let page_offset_string (PageNumber n) = BigInt.to_string ((into n - 1n) * 10n)
+
+is_blank_segment : String -> Bool
+let is_blank_segment raw = String.trim raw == ""
+
 /// Global feed home route.
 home : Page
 let home = Home { feed = None; page = None }
+
+/// Returns a canonical redirect target when a route carries an empty or
+/// whitespace-only required path segment (`/tag/`, `/article/`, `/profile/`,
+/// `/profile//favorites`), preventing blank tabs or empty-segment API queries (`#295`).
+/// Leaves `/editor/` handling to `Editor.canonical_editor_redirect` inside the
+/// auth guard so unauthenticated `/editor/` still redirects to `/login` (`#292`).
+canonical_empty_segment_redirect : Page -> Option Page
+let canonical_empty_segment_redirect page =
+  match page with
+  | Tag raw _ -> if is_blank_segment raw then Some home else None
+  | Article raw -> if is_blank_segment raw then Some home else None
+  | Profile raw _ _ -> if is_blank_segment raw then Some home else None
+  | Home _ | Login | Register | Editor _ | Settings -> None
 
 /// Reactive route bound to browser history.
 current : Atom.Writable Page
