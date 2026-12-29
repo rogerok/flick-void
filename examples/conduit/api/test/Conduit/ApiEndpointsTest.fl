@@ -16,9 +16,10 @@ import Conduit.ApiModel exposing (
   UserBody,
 )
 import Conduit.Comment exposing (api_prefix)
-import Conduit.Input exposing (Credentials, ListQuery, Page)
+import Conduit.Input as Input exposing (Credentials, ListQuery, Page)
 import Conduit.Model as Model exposing (Comment, CommentBody, CommentsBody, Profile)
 import Conduit.Problem as Problem exposing (
+  BadRequest(..),
   Conflict(..),
   Forbidden(..),
   NotFound(..),
@@ -49,7 +50,15 @@ type alias CallRecord = {
   status : Int
 }
 
-type ErrorProbe = ProbeOk | Probe401 | Probe403 | Probe404 | Probe409 | Probe422 | ProbeOther
+type ErrorProbe =
+  | ProbeOk
+  | Probe400
+  | Probe401
+  | Probe403
+  | Probe404
+  | Probe409
+  | Probe422
+  | ProbeOther
   deriving Eq, Show
 
 parse_username : String -> Username
@@ -171,8 +180,14 @@ let make_stub_handlers = {
     unfollow = fun _ -> sample_profile_body
   }
   articles = {
-    list_articles = fun _ -> sample_articles_body
-    feed = fun _ -> sample_articles_body
+    list_articles = fun req ->
+      match Input.parse_page_bounds req.query.limit req.query.offset with
+      | Ok _ -> sample_articles_body
+      | Err problems -> Fail.fail (BadRequest problems)
+    feed = fun req ->
+      match Input.parse_page_bounds req.query.limit req.query.offset with
+      | Ok _ -> sample_articles_body
+      | Err problems -> Fail.fail (BadRequest problems)
     get_article = fun _ -> sample_article_body
     create_article = fun _ -> sample_article_body
     update_article = fun req ->
@@ -281,11 +296,11 @@ suite "Conduit.Api derived endpoint URLs (Go/JS)" {
       tag = Some "dragons"
       author = Some "jake"
       favorited = Some "alice"
-      limit = Some 5
-      offset = Some 10
+      limit = Some "5"
+      offset = Some "10"
     }
     let empty_page : Page = {}
-    let paged : Page = { limit = Some 20; offset = Some 0 }
+    let paged : Page = { limit = Some "20"; offset = Some "0" }
 
     expect (HttpApi.url base Api.Articles.endpoints.list_articles () empty_list)
       |> to.equal (Ok "http://example.test/api/articles")
@@ -567,6 +582,41 @@ suite "Conduit.Api derived endpoint HTTP methods, paths, and statuses via Inject
       | _ -> ProbeOther
     expect got_404 |> to.equal Probe404
     expect (Ref.get last).status |> to.equal 404
+  }
+
+  test "roundtrips Problem HTTP status 400 over HttpApi.Inject for invalid pagination bounds (#304)" {
+    let (app, last) = make_recorded_app ()
+    let bad_list : ListQuery = { limit = Some "abc" }
+    let got_list_400 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Articles.endpoints.list_articles
+            { path = (); query = bad_list; headers = anon_headers; payload = () }
+        ProbeOk
+      with
+      | BadRequest [("limit", ["must be a finite number"])] -> Probe400
+      | _ -> ProbeOther
+    expect got_list_400 |> to.equal Probe400
+    expect (Ref.get last).status |> to.equal 400
+
+    let bad_page : Page = { offset = Some "2147483648" }
+    let got_feed_400 =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Articles.endpoints.feed
+            { path = (); query = bad_page; headers = authed_headers; payload = () }
+        ProbeOk
+      with
+      | BadRequest [("offset", ["must be at most 2147483647"])] -> Probe400
+      | _ -> ProbeOther
+    expect got_feed_400 |> to.equal Probe400
+    expect (Ref.get last).status |> to.equal 400
   }
 
   test "roundtrips Problem HTTP statuses 409 and 422 over HttpApi.Inject" {
