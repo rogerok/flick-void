@@ -141,7 +141,17 @@ foreign module inline """
   function findSyncTextarea(node) {
     let found = null;
     walkElements(node, (el) => {
-      if (found === null && typeof el.tag === "function" && el.attrs && "_voidQueueLimit" in el.attrs) {
+      if (found === null && typeof el.tag === "function" && el.attrs && "_voidNormalize" in el.attrs) {
+        found = el;
+      }
+    });
+    return found;
+  }
+
+  function findSyncForm(node) {
+    let found = null;
+    walkElements(node, (el) => {
+      if (found === null && typeof el.tag === "function" && el.events && el.events.onSubmit) {
         found = el;
       }
     });
@@ -230,11 +240,29 @@ foreign pure make_counting_predicate from inline """
   }
 """
 
+textarea_has_no_bridge_events : Ui -> Bool
+foreign pure textarea_has_no_bridge_events from inline """
+  (node) => {
+    const el = findSyncTextarea(node);
+    return el !== null && Object.keys(el.events || {}).length === 0;
+  }
+"""
+
+form_queue_policy : Ui -> (String, Int)
+foreign pure form_queue_policy from inline """
+  (node) => {
+    const el = findSyncForm(node);
+    if (el === null || !el.events.onSubmit) return ["missing", -1];
+    const policy = el.events.onSubmit.handler.policy || {};
+    return [String(policy.kind ?? ""), Number(policy.capacity ?? -1)];
+  }
+"""
+
 exec_input_event : Ui -> String ->{Async, Atom.Write} Unit
 foreign effect exec_input_event from inline """
   (node, text) => {
-    const el = findByEvent(node, "onChange");
-    const eff = el.events.onChange.handler.run({ value: text });
+    const el = findSyncForm(node);
+    const eff = el.events.onSubmit.handler.run({ _voidKind: "input", value: text });
     return typeof eff === "function" ? eff() : eff;
   }
 """
@@ -242,9 +270,30 @@ foreign effect exec_input_event from inline """
 exec_submit_event : Ui ->{Async, Atom.Write} Unit
 foreign effect exec_submit_event from inline """
   (node) => {
-    const el = findByEvent(node, "onSubmit");
-    const eff = el.events.onSubmit.handler.run(undefined);
+    const el = findSyncForm(node);
+    const eff = el.events.onSubmit.handler.run({ _voidKind: "submit" });
     return typeof eff === "function" ? eff() : eff;
+  }
+"""
+
+exec_unmounted_submit_event : Ui ->{Async, Atom.Write} Bool
+foreign effect exec_unmounted_submit_event from inline """
+  (node) => {
+    const el = findSyncForm(node);
+    let doneCount = 0;
+    const eff = el.events.onSubmit.handler.run({
+      _voidKind: "submit",
+      isMounted: () => false,
+      onDone: () => {
+        doneCount += 1;
+      },
+    });
+    const res = typeof eff === "function" ? eff() : eff;
+    if (res && typeof res.next === "function") {
+      let step = res.next();
+      while (!step.done) step = res.next(step.value);
+    }
+    return doneCount === 1;
   }
 """
 
@@ -265,7 +314,7 @@ foreign effect exec_button_click from inline """
 
 dispatch_input_event : Ui -> String ->{Async, Atom.Write} Bool
 let dispatch_input_event node text =
-  if has_event node "onChange" then
+  if has_event node "onSubmit" then
     exec_input_event node text
     true
   else
@@ -808,6 +857,41 @@ suite "Void.Submit.Ui: interactive Atom-backed handler dispatch (T01–T09)" {
     expect (String.contains "data-void-role=\"input-saturation\"" html) |> to.equal false
     expect (String.contains "Custom queue saturated alert" html) |> to.equal false
     expect (String.contains "Restore draft" html) |> to.equal false
+  }
+
+  test "#302: routes input and submit through a single per-form FIFO queue slot and drops unmounted submits" {
+    let dispatched : Atom.Writable (List (SubmitMsg String SampleDraft String SampleField String)) =
+      Atom.make []
+    provide Atom.layer {
+      let ui_form =
+        submit_form {
+          instance_key = "inst-fifo"
+          view = idle_view ""
+          config = sample_config
+          footer_leading = Ui.empty
+          on_msg = fun msg -> Atom.update dispatched (List.concat [_, [msg]])
+        }
+      expect (textarea_has_no_bridge_events ui_form) |> to.be_true
+      expect (has_event ui_form "onChange") |> to.equal false
+      expect (form_queue_policy ui_form) |> to.equal ("queue", 65)
+
+      let did_1 = dispatch_input_event ui_form "a"
+      let did_2 = dispatch_input_event ui_form "ab"
+      let did_submit = dispatch_submit_event ui_form
+      expect did_1 |> to.be_true
+      expect did_2 |> to.be_true
+      expect did_submit |> to.be_true
+
+      let did_unmounted_done = exec_unmounted_submit_event ui_form
+      expect did_unmounted_done |> to.be_true
+
+      expect (Atom.current dispatched) |> to.equal
+        [
+          DraftChanged { changed = SpecificFields [Body]; draft = { body = "a" } },
+          DraftChanged { changed = SpecificFields [Body]; draft = { body = "ab" } },
+          SubmitRequested,
+        ]
+    }
   }
 
   test "T09: instance_key switch sets distinct Ui.keyed keys and isolates subtree" {

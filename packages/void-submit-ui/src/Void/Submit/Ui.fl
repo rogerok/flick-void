@@ -3,17 +3,23 @@
 /// dispatches `SubmitMsg` events with zero direct HTTP commands and zero
 /// duplicate draft state.
 ///
-/// ## Host responsibility & bounded input queue (#158)
+/// ## Host responsibility, FIFO submit serialization (#302) & bounded input queue (#158)
 ///
 /// Hosts MUST keep `SubmitFormProps.on_msg` fast, synchronous, and non-blocking
 /// (for example updating an `Atom` and offering onto an unbounded `Queue` per
-/// `ADR-0003`). `Void.Submit.Ui` keeps textarea input dispatch bounded via
-/// `Action.queue 64` (1 running + 64 waiting = 65 in-flight edits). If rapid
-/// batched `onChange` events exceed that capacity in a single JS turn and the
-/// visible textarea value diverges from `view.draft`, `submit_form` surfaces a
-/// visible `role="alert"` saturation banner (`data-void-role="input-saturation"`),
-/// visibly blocks submission (disabling the submit button and guarding `onSubmit`
-/// so stale drafts cannot be submitted), and lets the user either click the sync
+/// `ADR-0003`). `Void.Submit.Ui` routes both textarea `DraftChanged` edits and
+/// form `SubmitRequested` events through a single per-form-instance FIFO
+/// `Action.queue` (`form_queue_limit = input_queue_limit + 1 = 65` waiting
+/// slots: 1 running + 64 waiting = 65 in-flight inputs per `#158`, plus 1
+/// reserved waiting slot for a queued `SubmitRequested` per `#302`) so submit
+/// never overtakes earlier queued edits, duplicate in-flight submits are
+/// deduplicated, and switching `instance_key` cancels queued events from the
+/// unmounted instance. If rapid batched `onChange` events exceed the 65
+/// in-flight input capacity in a single JS turn and the visible textarea value
+/// diverges from `view.draft`, `submit_form` surfaces a visible `role="alert"`
+/// saturation banner (`data-void-role="input-saturation"`), visibly blocks
+/// submission (disabling the submit button and guarding `onSubmit` so stale
+/// drafts cannot be submitted), and lets the user either click the sync
 /// recovery button (`FormLabels.sync_input_label`) to restore the DOM value to
 /// `view.draft` without writing or reconcile on the next accepted edit after the
 /// queue drains.
@@ -100,10 +106,24 @@ foreign module inline """
   }
 
   function SyncForm(props) {
-    const { onSubmit, children, ...rest } = props;
+    const { onSubmit, _voidQueueLimit, children, ...rest } = props;
     const [saturated, setSaturatedState] = useState(false);
     const saturatedRef = useRef(false);
     const syncFnRef = useRef(null);
+    const inFlightInputsRef = useRef(0);
+    const submitPendingRef = useRef(false);
+    const mountedRef = useRef(true);
+
+    const maxInFlightInputs = _voidQueueLimit + 1;
+
+    useLayoutEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        inFlightInputsRef.current = 0;
+        submitPendingRef.current = false;
+      };
+    }, []);
 
     const setSaturated = useCallback((next) => {
       const flag = Boolean(next);
@@ -122,20 +142,73 @@ foreign module inline """
       }
     }, []);
 
+    const hasInFlightInputs = useCallback(() => inFlightInputsRef.current > 0, []);
+
+    const dispatchInput = useCallback(
+      (value) => {
+        if (!mountedRef.current || inFlightInputsRef.current >= maxInFlightInputs) {
+          return false;
+        }
+        inFlightInputsRef.current += 1;
+        let settled = false;
+        const onDone = () => {
+          if (settled) return;
+          settled = true;
+          if (mountedRef.current && inFlightInputsRef.current > 0) {
+            inFlightInputsRef.current -= 1;
+          }
+        };
+        if (typeof onSubmit === "function") {
+          onSubmit({
+            _voidKind: "input",
+            value,
+            onDone,
+            isMounted: () => mountedRef.current,
+          });
+        } else {
+          onDone();
+        }
+        return true;
+      },
+      [maxInFlightInputs, onSubmit],
+    );
+
     const ctx = useMemo(
-      () => ({ saturated, setSaturated, registerSync, syncInput }),
-      [saturated, setSaturated, registerSync, syncInput],
+      () => ({
+        saturated,
+        setSaturated,
+        registerSync,
+        syncInput,
+        dispatchInput,
+        hasInFlightInputs,
+      }),
+      [saturated, setSaturated, registerSync, syncInput, dispatchInput, hasInFlightInputs],
     );
 
     const handleSubmit = (event) => {
-      if (saturatedRef.current) {
-        if (event && typeof event.preventDefault === "function") {
-          event.preventDefault();
-        }
+      if (event && typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      if (!mountedRef.current || saturatedRef.current || submitPendingRef.current) {
         return;
       }
+      submitPendingRef.current = true;
+      let settled = false;
+      const onDone = () => {
+        if (settled) return;
+        settled = true;
+        if (mountedRef.current) {
+          submitPendingRef.current = false;
+        }
+      };
       if (typeof onSubmit === "function") {
-        onSubmit(event);
+        onSubmit({
+          _voidKind: "submit",
+          onDone,
+          isMounted: () => mountedRef.current,
+        });
+      } else {
+        onDone();
       }
     };
 
@@ -203,7 +276,7 @@ foreign module inline """
       disabled,
       _voidQueueLimit,
       _voidNormalize,
-      onChange,
+      onChange: _unusedOnChange,
       ...rest
     } = props;
     const syncCtx = useContext(FormSyncContext);
@@ -244,26 +317,30 @@ foreign module inline """
       const expectedValue = _voidNormalize(nextValue);
       const accepted = expectedValue === nextValue;
 
-      if (typedQueueRef.current.length >= maxInFlight) {
+      const dispatched = syncCtx !== null && syncCtx.dispatchInput(nextValue);
+      if (!dispatched) {
         if (!accepted && !composingRef.current && ref.current !== null && ref.current.value === nextValue) {
           setDomValue(ref.current, expectedValue);
         }
         const visibleValue = ref.current !== null ? ref.current.value : expectedValue;
-        if (visibleValue !== lastPropRef.current || typedQueueRef.current.length > 0) {
+        if (
+          visibleValue !== lastPropRef.current ||
+          typedQueueRef.current.length > 0 ||
+          (syncCtx !== null && syncCtx.hasInFlightInputs())
+        ) {
           setSaturated(true);
         }
         return;
       }
 
       const wasEmpty = typedQueueRef.current.length === 0;
+      if (typedQueueRef.current.length >= maxInFlight) {
+        typedQueueRef.current = typedQueueRef.current.slice(-(maxInFlight - 1));
+      }
       if (accepted) {
         typedQueueRef.current.push(nextValue);
       } else if (expectedValue !== lastPropRef.current) {
         typedQueueRef.current.push(expectedValue);
-      }
-
-      if (typeof onChange === "function") {
-        onChange(event);
       }
 
       if (!accepted && !composingRef.current && ref.current !== null && ref.current.value === nextValue) {
@@ -363,6 +440,14 @@ foreign module inline """
   }
 """
 
+type FormQueueEvent = FormInput String | FormSubmit
+
+type alias SyncFormMeta = {
+  queue_limit : Int
+  make_input : String -> FormQueueEvent
+  make_submit : Unit -> FormQueueEvent
+}
+
 type alias SyncTextareaMeta = {
   disabled : Bool
   value : String
@@ -377,13 +462,56 @@ type alias SaturationBannerMeta = {
   button_class : String
 }
 
-upgrade_form : Ui^c -> Ui^c
+upgrade_form : SyncFormMeta -> Action.Action FormQueueEvent -> Ui^c -> Ui^c
 foreign pure upgrade_form from inline """
-  (node) => {
+  (meta, formAction, node) => {
     if (!node || node.kind !== "element") return node;
+    const wrappedHandler = Object.freeze({
+      ...formAction,
+      prevent: (snap) => Boolean(snap && snap._voidPreventDefault),
+      run: (snap) => {
+        const isMounted = snap && typeof snap.isMounted === "function" ? snap.isMounted : null;
+        const onDone = snap && typeof snap.onDone === "function" ? snap.onDone : null;
+        const isInput = Boolean(snap && snap._voidKind === "input");
+        const flickEvent = isInput
+          ? meta.make_input(String(snap.value ?? ""))
+          : meta.make_submit(undefined);
+        const invoke = () => {
+          if (isMounted !== null && !isMounted()) return undefined;
+          return formAction.run(flickEvent)();
+        };
+        if (onDone === null) {
+          return invoke;
+        }
+        return () =>
+          (function* () {
+            try {
+              return yield invoke();
+            } finally {
+              onDone();
+            }
+          })();
+      },
+    });
+    const snapshot = (event) => {
+      if (event && typeof event === "object" && "_voidKind" in event) {
+        return event;
+      }
+      return {
+        _voidKind: "submit",
+        _voidPreventDefault: Boolean(event && typeof event.preventDefault === "function"),
+      };
+    };
     return Object.freeze({
       ...node,
       tag: SyncForm,
+      attrs: Object.freeze({
+        ...(node.attrs || {}),
+        _voidQueueLimit: meta.queue_limit,
+      }),
+      events: Object.freeze({
+        onSubmit: { handler: wrappedHandler, snapshot },
+      }),
     });
   }
 """
@@ -434,6 +562,7 @@ foreign pure upgrade_textarea from inline """
         _voidQueueLimit: meta.queue_limit,
         _voidNormalize: normalizeText,
       }),
+      events: Object.freeze({}),
     });
   }
 """
@@ -690,7 +819,7 @@ type alias SubmitFormProps scope_key draft wire_out field op_err = {
   on_msg : SubmitMsg scope_key draft wire_out field op_err ->{Async, Atom.Write} Unit
 }
 
-type alias InputDispatch scope_key draft wire_out field op_err = {
+type alias FormDispatch scope_key draft wire_out field op_err = {
   is_locked : Bool
   primary_field : field
   draft : draft
@@ -703,13 +832,16 @@ type alias MsgDispatch scope_key draft wire_out field op_err = {
   msg : SubmitMsg scope_key draft wire_out field op_err
 }
 
-run_input_dispatch :
-  InputDispatch scope_key draft wire_out field op_err -> Ui.InputSnapshot ->{Async, Atom.Write} Unit
-let run_input_dispatch payload snap =
-  if not payload.is_locked then
-    let next_draft = payload.write_text snap.value payload.draft
-    payload.on_msg
-      (DraftChanged { changed = SpecificFields [payload.primary_field]; draft = next_draft })
+run_form_event :
+  FormDispatch scope_key draft wire_out field op_err -> FormQueueEvent ->{Async, Atom.Write} Unit
+let run_form_event payload event =
+  match event with
+  | FormInput text ->
+    if not payload.is_locked then
+      let next_draft = payload.write_text text payload.draft
+      payload.on_msg
+        (DraftChanged { changed = SpecificFields [payload.primary_field]; draft = next_draft })
+  | FormSubmit -> payload.on_msg SubmitRequested
 
 run_msg_dispatch : MsgDispatch scope_key draft wire_out field op_err ->{Async, Atom.Write} Unit
 let run_msg_dispatch payload = payload.on_msg payload.msg
@@ -717,12 +849,19 @@ let run_msg_dispatch payload = payload.on_msg payload.msg
 input_queue_limit : Int
 let input_queue_limit = 64
 
-input_action : Action.Action (InputDispatch scope_key draft wire_out field op_err, Ui.InputSnapshot)
-let input_action =
-  Action.queue input_queue_limit (fun (payload, snap) -> task { run_input_dispatch payload snap })
+form_queue_limit : Int
+let form_queue_limit = input_queue_limit + 1
 
-form_submit_action : Action.Action (MsgDispatch scope_key draft wire_out field op_err, Unit)
-let form_submit_action = Action.exhaust (fun (payload, ()) -> task { run_msg_dispatch payload })
+form_event_action :
+  Action.Action (FormDispatch scope_key draft wire_out field op_err, FormQueueEvent)
+let form_event_action =
+  Action.queue form_queue_limit (fun (payload, ev) -> task { run_form_event payload ev })
+
+noop_input_action : Action.Action Ui.InputSnapshot
+let noop_input_action = Action.exhaust (fun _ -> task { () })
+
+noop_submit_action : Action.Action Unit
+let noop_submit_action = Action.exhaust (fun _ -> task { () })
 
 button_click_action :
   Action.Action (MsgDispatch scope_key draft wire_out field op_err, Ui.ClickSnapshot)
@@ -833,18 +972,11 @@ render_textarea_field :
 let render_textarea_field props error_id has_field_error =
   let config = props.config
   let text_value = config.read_text props.view.draft
-  let input_payload = {
-    is_locked = props.view.is_input_locked
-    primary_field = config.primary_field
-    draft = props.view.draft
-    write_text = config.write_text
-    on_msg = props.on_msg
-  }
   let base_textarea =
     Ui.textarea {
       value = text_value
       placeholder = config.labels.placeholder
-      on_input = Action.with input_action input_payload
+      on_input = noop_input_action
     }
   let hosted =
     Ui.with_host
@@ -875,6 +1007,24 @@ let render_saturation_banner classes labels =
     button_class = classes.recovery_button
   }
 
+form_event_handler :
+  SubmitFormProps scope_key draft wire_out field op_err -> Action.Action FormQueueEvent
+let form_event_handler props =
+  Action.with form_event_action {
+    is_locked = props.view.is_input_locked
+    primary_field = props.config.primary_field
+    draft = props.view.draft
+    write_text = props.config.write_text
+    on_msg = props.on_msg
+  }
+
+sync_form_meta : SyncFormMeta
+let sync_form_meta = {
+  queue_limit = input_queue_limit
+  make_input = FormInput
+  make_submit = fun () -> FormSubmit
+}
+
 /// Renders the accessible form, field/operation error separation, submit
 /// locking, bounded input saturation visibility, and explicit
 /// `Uncertain`/`Committed` recovery controls from `SubmitView`.
@@ -886,8 +1036,6 @@ let submit_form props =
   let (primary_errors, other_errors) =
     List.partition (fun err -> config.is_primary_field (field_error_field err)) view.field_errors
   let locked_flag = if view.is_input_locked then "true" else "false"
-  let submit_handler =
-    Action.with form_submit_action { on_msg = props.on_msg; msg = SubmitRequested }
   let extra_errors_node =
     if List.is_empty other_errors then
       Ui.empty
@@ -900,7 +1048,9 @@ let submit_form props =
         (Ui.submit { disabled = not view.can_submit } [Ui.text config.labels.submit_label]))
   let form_node =
     upgrade_form
-      (Ui.form { on_submit = submit_handler } [
+      sync_form_meta
+      (form_event_handler props)
+      (Ui.form { on_submit = noop_submit_action } [
         Ui.div { class_name = config.classes.field_group } [
           Ui.span { class_name = config.classes.field_label } [
             Ui.text config.labels.field_label,
