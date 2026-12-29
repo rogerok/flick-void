@@ -1,0 +1,87 @@
+/// Test-only lifecycle entrypoint sharing `Conduit.Server.Main.run_with` with
+/// OS-assigned ephemeral loopback port (`port = 0`) and explicit graceful
+/// shutdown timeout in `Http.Server.ServeOptions` (without altering production
+/// `PORT` parsing in `Conduit.Server.Main`).
+module Conduit.Server.Lifecycle exposing (main)
+
+import App
+import Conduit.Server.Main as Main
+import Config
+import Duration
+import Host
+import Http.Server
+import Int
+import String
+
+type GracePeriodError = InvalidGracePeriod | OutOfRangeGracePeriod
+
+opaque type GracePeriod = GracePeriod Duration.Duration
+
+default_grace_ms : Int
+let default_grace_ms = 5000
+
+min_grace_ms : Int
+let min_grace_ms = 1
+
+max_grace_ms : Int
+let max_grace_ms = 60000
+
+is_ascii_digits : Int -> String -> Bool
+let rec is_ascii_digits index raw =
+  match String.char_code_at index raw with
+  | Some code -> code >= 48 && code <= 57 && is_ascii_digits (index + 1) raw
+  | None -> index > 0
+
+ms_to_grace_period : Int -> Result GracePeriodError GracePeriod
+let ms_to_grace_period ms =
+  if ms < min_grace_ms || ms > max_grace_ms then
+    Err OutOfRangeGracePeriod
+  else
+    match Duration.millis (Int.to_float ms) with
+    | Ok duration -> Ok (GracePeriod duration)
+    | Err _ -> Err OutOfRangeGracePeriod
+
+parse_grace_period : Option String -> Result GracePeriodError GracePeriod
+let parse_grace_period raw_opt =
+  match raw_opt with
+  | None -> ms_to_grace_period default_grace_ms
+  | Some "" -> ms_to_grace_period default_grace_ms
+  | Some raw ->
+    if is_ascii_digits 0 raw then
+      match Int.parse raw with
+      | Some ms -> ms_to_grace_period ms
+      | None -> Err OutOfRangeGracePeriod
+    else
+      Err InvalidGracePeriod
+
+grace_duration : GracePeriod -> Duration.Duration
+let grace_duration (GracePeriod duration) = duration
+
+grace_error_message : GracePeriodError -> String
+let grace_error_message err =
+  match err with
+  | InvalidGracePeriod -> "GRACEFUL_SHUTDOWN_MS must be an unsigned integer number of milliseconds"
+  | OutOfRangeGracePeriod ->
+    "GRACEFUL_SHUTDOWN_MS must be between \{show min_grace_ms} and \{show max_grace_ms}"
+
+lifecycle_serve_options : Unit ->{Host.Environment; Config.ConfigError} Http.Server.ServeOptions
+let lifecycle_serve_options () =
+  let grace =
+    match parse_grace_period (Host.Environment.env "GRACEFUL_SHUTDOWN_MS") with
+    | Ok parsed -> parsed
+    | Err err -> Fail.fail (Config.ConfigError (grace_error_message err))
+  {
+    host = "127.0.0.1"
+    port = 0.0
+    gracefulShutdownTimeout = Some (grace_duration grace)
+  }
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let run_config =
+    try
+      let options = lifecycle_serve_options ()
+      Main.load_run_config options
+    with
+    | Config.ConfigError message -> App.fail "configuration: \{message}"
+  Main.run_with run_config

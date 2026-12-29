@@ -48,10 +48,11 @@ flick build --package server --warnings-as-errors
 pnpm --dir examples/conduit/app build
 ```
 
-Building the `server` package emits both entrypoints declared in [`flick.toml`](flick.toml):
+Building the `server` package emits the entrypoints declared in [`flick.toml`](flick.toml):
 
 - `examples/conduit/server/dist/flick-main` (`Conduit.Server.Main`) — HTTP server + automatic startup migrations.
 - `examples/conduit/server/dist/flick-migrate` (`Conduit.Server.Migrate`) — standalone migration runner.
+- `examples/conduit/server/dist/flick-lifecycle` (`Conduit.Server.Lifecycle`) — test-only lifecycle entrypoint sharing `Conduit.Server.Main.run_with` with OS-assigned loopback `port = 0` and explicit `GRACEFUL_SHUTDOWN_MS` in `Http.Server.ServeOptions`.
 
 Building the app emits the SPA bundle into `examples/conduit/app/dist/`.
 
@@ -139,7 +140,7 @@ Replace `<port>` with `8000` (default and `just conduit-run`) or your overridden
 
 - This document describes the current local and direct behavior of the Conduit example server, not a production deployment profile or operational guarantee.
 - Never commit real database credentials or reuse placeholder `JWT_SECRET` values outside local development.
-- [`src/Conduit/Server/Main.fl`](src/Conduit/Server/Main.fl) currently serves with `gracefulShutdownTimeout = None`; verified graceful shutdown, signal handling, and in-flight request draining are not guaranteed yet (tracked in [#50](https://github.com/rogerok/flick-void/issues/50)).
+- [`src/Conduit/Server/Main.fl`](src/Conduit/Server/Main.fl) serves with `gracefulShutdownTimeout = None` (Flick's 20-second default); negative startup, concurrent request isolation, PostgreSQL cancellation, explicit-graceful-shutdown draining, and two concurrent isolated runs are verified by `just conduit-server-lifecycle` ([`scripts/conduit/verify_go_lifecycle.py`](../../../scripts/conduit/verify_go_lifecycle.py), [#50](https://github.com/rogerok/flick-void/issues/50)).
 
 ## Password Handling & Legacy Account Compatibility
 

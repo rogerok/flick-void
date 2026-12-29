@@ -1,6 +1,6 @@
 /// Conduit server entrypoint: applies PostgreSQL migrations, serves `/api`
 /// and serves the built `examples/conduit/app` SPA from `STATIC_DIR`.
-module Conduit.Server.Main exposing (main)
+module Conduit.Server.Main exposing (main, RunConfig, load_run_config, run_with)
 
 import App
 import Conduit.Server.App as Server
@@ -20,7 +20,8 @@ import Http.ServerError
 import Platform
 import PlatformError
 import Redacted
-import Void.Auth.Secret as Secret exposing (SecretError(..))
+import String
+import Void.Auth.Secret as Secret exposing (SecretError(..), SigningKey)
 
 type alias Settings = {
   port : Float
@@ -28,6 +29,27 @@ type alias Settings = {
   secret : Redacted String
   files : String
 }
+
+type alias RunConfigFields = {
+  database : String
+  signing_key : SigningKey
+  files : String
+  serve_options : Http.Server.ServeOptions
+}
+
+/// Opaque runtime startup configuration validated at the environment boundary,
+/// shared by production `Main` and test-only lifecycle runners.
+opaque type RunConfig = RunConfig RunConfigFields
+
+run_config_fields : RunConfig -> RunConfigFields
+let run_config_fields (RunConfig fields) = fields
+
+parse_signing_key : Redacted String ->{; Config.ConfigError} SigningKey
+let parse_signing_key secret =
+  match Secret.from_redacted_string secret with
+  | Ok key -> key
+  | Err EmptySecret -> Fail.fail (Config.ConfigError "JWT_SECRET cannot be blank")
+  | Err InvalidSecretBytes -> Fail.fail (Config.ConfigError "JWT_SECRET contains invalid bytes")
 
 settings : Unit ->{Host.Environment; Config.ConfigError} Settings
 let settings () = {
@@ -39,38 +61,46 @@ let settings () = {
       (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
 }
 
+/// Loads `DATABASE_URL`, parsed `SigningKey` from `JWT_SECRET`, and `STATIC_DIR`
+/// from the host environment into an opaque `RunConfig`.
+load_run_config : Http.Server.ServeOptions ->{Host.Environment; Config.ConfigError} RunConfig
+let load_run_config serve_options =
+  let database = Config.get (Config.non_empty_string "DATABASE_URL")
+  let secret = Redacted.make (Config.get (Config.non_empty_string "JWT_SECRET"))
+  let signing_key = parse_signing_key secret
+  let files =
+    Config.get
+      (Config.with_default "examples/conduit/app/dist" (Config.non_empty_string "STATIC_DIR"))
+  RunConfig { database; signing_key; files; serve_options }
+
+format_listen_url : String -> Http.Server.Address -> String
+let format_listen_url host address =
+  match address with
+  | Http.Server.TcpAddress _ port ->
+    let formatted_host = if String.contains ":" host then "[\{host}]" else host
+    "http://\{formatted_host}:\{port}"
+  | Http.Server.UnixAddress path -> "unix://\{path}"
+
 serve :
-  Settings ->{Alloc, Host.Console, ...Signing, Http.Platform.HttpPlatform, FileSystem.FileSystem; PlatformError.PlatformError, Http.ServerError.ServeError}
+  RunConfig ->{Alloc, Host.Console, ...Signing, Http.Platform.HttpPlatform, FileSystem.FileSystem; PlatformError.PlatformError, Http.ServerError.ServeError}
   Unit
-let serve config =
+let serve run_cfg =
+  let config = run_config_fields run_cfg
   let applied = Effect.or_die (Database.Migrate.run Schema.migrations)
   Platform.stdout_line "migrations applied: \{show applied}"
   scope {
-    let options : Http.Server.ServeOptions = {
-      host = "0.0.0.0"
-      port = config.port
-      gracefulShutdownTimeout = None
-    }
-    let server = Http.Server.serve options (Server.router (Some config.files))
-    let url =
-      match Http.Server.address server with
-      | Http.Server.TcpAddress _ port -> "http://0.0.0.0:\{port}"
-      | Http.Server.UnixAddress path -> "unix://\{path}"
+    let server = Http.Server.serve config.serve_options (Server.router (Some config.files))
+    let url = format_listen_url config.serve_options.host (Http.Server.address server)
     Platform.stdout_line "Conduit listens on \{url}"
     Effect.never ()
   }
 
-main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
-let main () =
-  let config =
-    try settings () with
-    | Config.ConfigError message -> App.fail "configuration: \{message}"
-  let signing_key =
-    match Secret.from_redacted_string config.secret with
-    | Ok key -> key
-    | Err EmptySecret -> App.fail "configuration: JWT_SECRET cannot be blank"
-    | Err InvalidSecretBytes -> App.fail "configuration: JWT_SECRET contains invalid bytes"
-  let keys = Server.keys signing_key
+/// Runs Conduit migrations, service layers, router, and scoped HTTP listener
+/// with a validated opaque `RunConfig`.
+run_with : RunConfig ->{IO, Host.Console, Async, Host.Clock; AppError} Unit
+let run_with run_cfg =
+  let config = run_config_fields run_cfg
+  let keys = Server.keys config.signing_key
   let platform = Layer.merge Http.Server.layer_services FileSystem.node
   let database = Database.pg (Database.config config.database)
   let diagnostics = Diagnostics.stderr_layer
@@ -79,7 +109,27 @@ let main () =
       database
       (Layer.merge keys (Layer.merge diagnostics (Layer.merge Crypto.system platform)))
   provide services {
-    try serve config with
+    try serve run_cfg with
     | Http.ServerError.ServeError e -> App.fail "cannot serve: \{show e}"
     | PlatformError.PlatformError e -> App.fail "cannot read the client's files: \{show e}"
   }
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let run_cfg =
+    try
+      let config = settings ()
+      let signing_key = parse_signing_key config.secret
+      RunConfig {
+        database = config.database
+        signing_key
+        files = config.files
+        serve_options = {
+          host = "0.0.0.0"
+          port = config.port
+          gracefulShutdownTimeout = None
+        }
+      }
+    with
+    | Config.ConfigError message -> App.fail "configuration: \{message}"
+  run_with run_cfg

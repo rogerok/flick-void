@@ -4,6 +4,7 @@ module Conduit.Server.Main
 
 import Config
 import Host
+import Http.Server
 import Redacted
 import Test exposing (expect, to)
 import Void.Auth.Secret as Secret exposing (SecretError(..))
@@ -117,5 +118,55 @@ suite "Conduit.Server.Main settings" {
   test.each ["not-a-port", "0", "-1", "65536", "8000.5"] "rejects invalid PORT={0}" (raw_port) {
     let entries = List.append required_env [("PORT", raw_port)]
     expect_config_error entries "PORT"
+  }
+
+  test "format_listen_url reports actual bound port with configured host" {
+    expect (format_listen_url "0.0.0.0" (Http.Server.TcpAddress "::" 8000.0))
+      |> to.equal "http://0.0.0.0:8000"
+    expect (format_listen_url "127.0.0.1" (Http.Server.TcpAddress "127.0.0.1" 43210.0))
+      |> to.equal "http://127.0.0.1:43210"
+    expect (format_listen_url "::1" (Http.Server.TcpAddress "::1" 43210.0))
+      |> to.equal "http://[::1]:43210"
+    expect (format_listen_url "127.0.0.1" (Http.Server.UnixAddress "/tmp/conduit.sock"))
+      |> to.equal "unix:///tmp/conduit.sock"
+  }
+
+  test "load_run_config builds opaque RunConfig with parsed SigningKey and rejects invalid vars" {
+    let opts : Http.Server.ServeOptions = {
+      host = "127.0.0.1"
+      port = 0.0
+      gracefulShutdownTimeout = None
+    }
+    let loaded = provide (env_layer (List.append required_env [("STATIC_DIR", "custom/dist")])) {
+      try Ok (load_run_config opts) with
+      | Config.ConfigError message -> Err message
+    }
+    match loaded with
+    | Err message -> Test.check (Test.is_true "expected Ok RunConfig, got: \{message}" false)
+    | Ok run_cfg ->
+      let cfg = run_config_fields run_cfg
+      expect cfg.database |> to.equal synthetic_database
+      expect cfg.files |> to.equal "custom/dist"
+      expect (show cfg.signing_key) |> to.equal "<redacted>"
+      expect cfg.serve_options.host |> to.equal "127.0.0.1"
+      expect cfg.serve_options.port |> to.equal 0.0
+    let missing_db = provide (env_layer [("DATABASE_URL", ""), ("JWT_SECRET", synthetic_secret)]) {
+      try Ok (load_run_config opts) with
+      | Config.ConfigError message -> Err message
+    }
+    match missing_db with
+    | Ok _ -> Test.check (Test.is_true "expected ConfigError for empty DATABASE_URL" false)
+    | Err message ->
+      Test.check
+        (Test.is_true "expected DATABASE_URL error, got: \{message}" (String.contains "DATABASE_URL" message))
+    let blank_secret = provide (env_layer [("DATABASE_URL", synthetic_database), ("JWT_SECRET", "   ")]) {
+      try Ok (load_run_config opts) with
+      | Config.ConfigError message -> Err message
+    }
+    match blank_secret with
+    | Ok _ -> Test.check (Test.is_true "expected ConfigError for blank JWT_SECRET" false)
+    | Err message ->
+      Test.check
+        (Test.is_true "expected blank JWT_SECRET error, got: \{message}" (String.contains "JWT_SECRET" message))
   }
 }
