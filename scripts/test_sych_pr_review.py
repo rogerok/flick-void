@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -473,6 +475,10 @@ class PublisherTests(unittest.TestCase):
             self.assertIn(f"rules: `{'6' * 12}`", rendered)
             self.assertEqual(fake_gh.requests, [])
 
+    @unittest.skipUnless(
+        shutil.which("sych") is not None or os.environ.get("VOID_REQUIRE_SYCH_BIN") == "1",
+        "requires sych binary on PATH",
+    )
     def test_live_sych_policy_promotes_only_void_08_and_void_10_and_retires_duplicates(self):
         raw = subprocess.check_output(
             ["sych", "config", "validate", "--config", "scripts/sych-ci.yaml", "--repo", "."],
