@@ -1,0 +1,195 @@
+/// Deterministic unit tests for `Conduit.App.ArticleDelete` (`#291`).
+/// Verifies concurrent click deduplication, explicit error mapping (`403`, `404`,
+/// uncertain `5xx`/network without auto-retry), `401` cleanup, and stale settlement
+/// rejection across article navigation, remounts, and session epoch changes (`VOID-10`).
+@when "js"
+module Conduit.ArticleDeleteTest
+
+import Conduit.App.ArticleDelete as ArticleDelete exposing (
+  ArticleDeleteError(..),
+  ArticleDeleteState(..),
+  DeleteSettlement(..),
+  DeleteStart(..),
+  ScopeInput(..),
+)
+import Conduit.Route as Paths
+import String
+import Test exposing (expect, to)
+
+with_slug :
+  String -> (Paths.Slug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
+let with_slug raw body =
+  match Paths.Slug.parse raw with
+  | Ok slug -> body slug
+  | Err _ -> expect false |> to.be_true
+
+suite "Conduit.App.ArticleDelete scoped state machine (#291)" {
+  test "deduplicates concurrent delete clicks in the same (epoch, slug) scope" {
+    with_slug "first-post" (fun slug ->
+      let live = ArticleRoute { session_epoch = 1; slug }
+      let s0 = ArticleDelete.enter_scope live (ArticleDelete.initial_store 1)
+      expect (ArticleDelete.state_in_scope live slug s0) |> to.equal DeleteIdle
+      expect (ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug s0))
+        |> to.equal false
+
+      let (start1, s1) = ArticleDelete.begin_delete live slug s0
+      match start1 with
+      | DeleteAccepted attempt1 ->
+        expect attempt1.generation |> to.equal 1
+        expect (ArticleDelete.state_in_scope live slug s1) |> to.equal (Deleting 1)
+        expect (ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug s1))
+          |> to.be_true
+
+        // Second button click while DELETE is in flight must be ignored (<= 1 request).
+        let (start2, s2) = ArticleDelete.begin_delete live slug s1
+        expect start2 |> to.equal DeleteIgnoredBusy
+        expect (ArticleDelete.state_in_scope live slug s2) |> to.equal (Deleting 1)
+
+        // Normal 204 settlement clears state back to DeleteIdle.
+        let (settled, s3) = ArticleDelete.complete_delete_ok live attempt1 s2
+        expect settled |> to.equal DeleteSettledOk
+        expect (ArticleDelete.state_in_scope live slug s3) |> to.equal DeleteIdle
+        expect (ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug s3))
+          |> to.equal false
+
+        // Duplicate late settlement of the same attempt is ignored as stale.
+        let (late, _) = ArticleDelete.complete_delete_ok live attempt1 s3
+        expect late |> to.equal DeleteSettledStale
+      | _ -> expect false |> to.be_true
+    )
+  }
+
+  test "transitions Deleting -> DeleteFailed for 403, 404, and uncertain 5xx/network with clear messages and manual retry" {
+    with_slug "draft-post" (fun slug ->
+      let live = ArticleRoute { session_epoch = 2; slug }
+      let s0 = ArticleDelete.enter_scope live (ArticleDelete.initial_store 2)
+
+      // 403 Forbidden
+      let (start_403, s1) = ArticleDelete.begin_delete live slug s0
+      match start_403 with
+      | DeleteAccepted a1 ->
+        let (res_403, s2) = ArticleDelete.complete_delete_failed live a1 DeleteForbidden s1
+        expect res_403 |> to.equal (DeleteSettledFailed DeleteForbidden)
+        expect (ArticleDelete.state_in_scope live slug s2) |> to.equal
+          (DeleteFailed DeleteForbidden)
+        expect (ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug s2))
+          |> to.equal false
+        expect (ArticleDelete.error_message DeleteForbidden) |> to.equal
+          "You do not have permission to delete this article."
+
+        // Manual retry after failure transitions back to Deleting with a new generation (404 NotFound).
+        let (start_404, s3) = ArticleDelete.begin_delete live slug s2
+        match start_404 with
+        | DeleteAccepted a2 ->
+          expect a2.generation |> to.equal 2
+          expect (ArticleDelete.state_in_scope live slug s3) |> to.equal (Deleting 2)
+          let (res_404, s4) = ArticleDelete.complete_delete_failed live a2 DeleteNotFound s3
+          expect res_404 |> to.equal (DeleteSettledFailed DeleteNotFound)
+          expect (ArticleDelete.state_in_scope live slug s4) |> to.equal
+            (DeleteFailed DeleteNotFound)
+          expect (ArticleDelete.error_message DeleteNotFound) |> to.equal
+            "This article has already been deleted or could not be found."
+
+          // 5xx / network failure -> DeleteUncertain advising refresh without auto-retry.
+          let (start_500, s5) = ArticleDelete.begin_delete live slug s4
+          match start_500 with
+          | DeleteAccepted a3 ->
+            expect a3.generation |> to.equal 3
+            let (res_500, s6) = ArticleDelete.complete_delete_failed live a3 DeleteUncertain s5
+            expect res_500 |> to.equal (DeleteSettledFailed DeleteUncertain)
+            expect (ArticleDelete.state_in_scope live slug s6) |> to.equal
+              (DeleteFailed DeleteUncertain)
+            let msg = ArticleDelete.error_message DeleteUncertain
+            expect (String.contains "confirm whether the article was deleted" msg) |> to.be_true
+            expect (String.contains "refresh" msg) |> to.be_true
+          | _ -> expect false |> to.be_true
+        | _ -> expect false |> to.be_true
+      | _ -> expect false |> to.be_true
+    )
+  }
+
+  test "401 unauthorized settles cleanly when current and drops stale replies after session epoch change" {
+    with_slug "auth-post" (fun slug ->
+      let epoch1 = ArticleRoute { session_epoch = 1; slug }
+      let epoch2 = ArticleRoute { session_epoch = 2; slug }
+      let s0 = ArticleDelete.enter_scope epoch1 (ArticleDelete.initial_store 1)
+
+      let (start1, s1) = ArticleDelete.begin_delete epoch1 slug s0
+      match start1 with
+      | DeleteAccepted a1 ->
+        let (settled, s2) = ArticleDelete.complete_delete_unauthorized epoch1 a1 s1
+        expect settled |> to.equal DeleteSettledUnauthorized
+        expect (ArticleDelete.state_in_scope epoch1 slug s2) |> to.equal DeleteIdle
+
+        // Start another delete at epoch 1, then switch session to epoch 2 before reply arrives.
+        let (start2, s3) = ArticleDelete.begin_delete epoch1 slug s2
+        match start2 with
+        | DeleteAccepted a2 ->
+          // Render read in epoch 2 is immediately DeleteIdle even before sync_scope runs.
+          expect (ArticleDelete.state_in_scope epoch2 slug s3) |> to.equal DeleteIdle
+
+          let (stale_401, s4) = ArticleDelete.complete_delete_unauthorized epoch2 a2 s3
+          expect stale_401 |> to.equal DeleteSettledStale
+          expect (ArticleDelete.state_in_scope epoch2 slug s4) |> to.equal DeleteIdle
+
+          let (stale_204, _) = ArticleDelete.complete_delete_ok epoch2 a2 s3
+          expect stale_204 |> to.equal DeleteSettledStale
+
+          let (stale_403, s5) = ArticleDelete.complete_delete_failed epoch2 a2 DeleteForbidden s3
+          expect stale_403 |> to.equal DeleteSettledStale
+          expect (ArticleDelete.state_in_scope epoch2 slug s5) |> to.equal DeleteIdle
+        | _ -> expect false |> to.be_true
+      | _ -> expect false |> to.be_true
+    )
+  }
+
+  test "ignores stale replies across article navigation, remounts, and out-of-scope clicks" {
+    with_slug "article-a" (fun slug_a ->
+      with_slug "article-b" (fun slug_b ->
+        let scope_a = ArticleRoute { session_epoch = 3; slug = slug_a }
+        let scope_b = ArticleRoute { session_epoch = 3; slug = slug_b }
+        let home = OtherRoute { session_epoch = 3 }
+        let s0 = ArticleDelete.enter_scope scope_a (ArticleDelete.initial_store 3)
+
+        // Out-of-scope click on another slug or non-article route is rejected cleanly.
+        let (wrong_slug, _) = ArticleDelete.begin_delete scope_a slug_b s0
+        expect wrong_slug |> to.equal DeleteIgnoredOutOfScope
+        let (on_home, _) = ArticleDelete.begin_delete home slug_a s0
+        expect on_home |> to.equal DeleteIgnoredOutOfScope
+
+        // Start delete on article-a, then navigate to article-b -> article-b starts idle and
+        // stale replies from article-a are dropped.
+        let (start_a, s1) = ArticleDelete.begin_delete scope_a slug_a s0
+        match start_a with
+        | DeleteAccepted attempt_a ->
+          expect (ArticleDelete.state_in_scope scope_b slug_b s1) |> to.equal DeleteIdle
+          let s_b = ArticleDelete.sync_scope scope_b s1
+          let (late_ok_on_b, s_b2) = ArticleDelete.complete_delete_ok scope_b attempt_a s_b
+          expect late_ok_on_b |> to.equal DeleteSettledStale
+          expect (ArticleDelete.state_in_scope scope_b slug_b s_b2) |> to.equal DeleteIdle
+
+          // Returning to article-a (remount via enter_scope) advances scope_generation so
+          // the abandoned attempt from the first visit is still rejected as stale.
+          let s_return = ArticleDelete.enter_scope scope_a s_b2
+          expect (ArticleDelete.state_in_scope scope_a slug_a s_return) |> to.equal DeleteIdle
+          let (late_err_on_return, s_after) =
+            ArticleDelete.complete_delete_failed scope_a attempt_a DeleteUncertain s_return
+          expect late_err_on_return |> to.equal DeleteSettledStale
+          expect (ArticleDelete.state_in_scope scope_a slug_a s_after) |> to.equal DeleteIdle
+
+          // Leftover DeleteFailed on article-a is cleared cleanly on revisit via enter_scope.
+          let (start_a2, s2) = ArticleDelete.begin_delete scope_a slug_a s_after
+          match start_a2 with
+          | DeleteAccepted attempt_a2 ->
+            let (_, s_failed) =
+              ArticleDelete.complete_delete_failed scope_a attempt_a2 DeleteNotFound s2
+            expect (ArticleDelete.state_in_scope scope_a slug_a s_failed) |> to.equal
+              (DeleteFailed DeleteNotFound)
+            let s_revisited = ArticleDelete.enter_scope scope_a s_failed
+            expect (ArticleDelete.state_in_scope scope_a slug_a s_revisited) |> to.equal DeleteIdle
+          | _ -> expect false |> to.be_true
+        | _ -> expect false |> to.be_true
+      )
+    )
+  }
+}

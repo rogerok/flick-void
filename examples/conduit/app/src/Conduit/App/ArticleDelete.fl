@@ -1,0 +1,228 @@
+/// Pure scoped ADT state machine for article deletion (`#291`).
+///
+/// Enforces:
+/// - `VOID-03`: `DeleteScope` and `DeleteStore` are `opaque` types so callers
+///   cannot forge scope generations or mutate monotonic attempt counters;
+/// - `VOID-04`: zero credentials/tokens in state or messages, and never auto-retries writes;
+/// - `VOID-06`: targets carry boundary-parsed `Conduit.Route.Slug` values and
+///   delete lifecycle/errors are explicit closed ADTs;
+/// - `VOID-10`: every delete attempt is pinned to `(session_epoch, slug, scope_generation)`
+///   plus a monotonic `generation` so stale replies after navigation, remount, or
+///   session change are ignored without corrupting newer state.
+module Conduit.App.ArticleDelete exposing (
+  ArticleDeleteError(..),
+  ArticleDeleteState(..),
+  DeleteScope,
+  ScopeInput(..),
+  DeleteAttempt,
+  DeleteStart(..),
+  DeleteSettlement(..),
+  DeleteStore,
+  initial_store,
+  enter_scope,
+  sync_scope,
+  begin_delete,
+  complete_delete_ok,
+  complete_delete_unauthorized,
+  complete_delete_failed,
+  state_in_scope,
+  is_deleting,
+  error_message,
+)
+
+import Conduit.Route as Paths
+
+/// Explicit closed failure classification for `DELETE /api/articles/:slug` (`VOID-06`).
+type ArticleDeleteError = DeleteForbidden | DeleteNotFound | DeleteUncertain
+  deriving Eq, Show
+
+/// Authoritative article delete lifecycle within the active `(session_epoch, slug)` scope (`VOID-06`).
+type ArticleDeleteState = DeleteIdle | Deleting Int | DeleteFailed ArticleDeleteError
+  deriving Eq, Show
+
+/// Live `(session_epoch, route)` snapshot observed at an action or render boundary.
+type ScopeInput =
+  | ArticleRoute { session_epoch : Int; slug : Paths.Slug }
+  | OtherRoute { session_epoch : Int }
+  deriving Eq, Show
+
+/// Opaque non-secret UI scope pinning a delete attempt to one session epoch,
+/// article route, and monotonic scope generation (`VOID-03`, `VOID-04`, `VOID-10`).
+opaque type DeleteScope =
+  | DeleteScope {
+    location : ScopeInput
+    scope_generation : Int
+  }
+  deriving Eq, Show
+
+/// Identity of an in-flight delete attempt checked before applying any reply (`VOID-10`).
+type alias DeleteAttempt = {
+  started_scope : DeleteScope
+  generation : Int
+}
+
+/// Result of attempting to begin a delete for an article slug.
+type DeleteStart = DeleteAccepted DeleteAttempt | DeleteIgnoredBusy | DeleteIgnoredOutOfScope
+  deriving Eq, Show
+
+/// Result of settling an in-flight delete reply.
+type DeleteSettlement =
+  | DeleteSettledOk
+  | DeleteSettledUnauthorized
+  | DeleteSettledFailed ArticleDeleteError
+  | DeleteSettledStale
+  deriving Eq, Show
+
+type alias StoreData = {
+  active_scope : DeleteScope
+  next_generation : Int
+  state : ArticleDeleteState
+}
+
+/// Opaque pure store holding the scoped article delete lifecycle (`VOID-03`).
+opaque type DeleteStore = DeleteStore StoreData
+
+unwrap_store : DeleteStore -> StoreData
+let unwrap_store (DeleteStore data) = data
+
+advance_scope : ScopeInput -> DeleteScope -> DeleteScope
+let advance_scope location (DeleteScope current) =
+  DeleteScope { location; scope_generation = current.scope_generation + 1 }
+
+/// Builds an idle store pinned to the initial non-secret session epoch.
+initial_store : Int -> DeleteStore
+let initial_store session_epoch =
+  DeleteStore {
+    active_scope = DeleteScope { location = OtherRoute { session_epoch }; scope_generation = 0 }
+    next_generation = 1
+    state = DeleteIdle
+  }
+
+/// Enters a freshly mounted article view, advancing `scope_generation` and clearing
+/// any leftover error or abandoned in-flight lock from an earlier visit.
+enter_scope : ScopeInput -> DeleteStore -> DeleteStore
+let enter_scope live store =
+  let data = unwrap_store store
+  DeleteStore {
+    active_scope = advance_scope live data.active_scope
+    next_generation = data.next_generation
+    state = DeleteIdle
+  }
+
+/// Aligns the store to `live`, resetting state and advancing `scope_generation`
+/// whenever the session epoch or article route changes.
+sync_scope : ScopeInput -> DeleteStore -> DeleteStore
+let sync_scope live store =
+  let data = unwrap_store store
+  let DeleteScope current = data.active_scope
+  if current.location == live then
+    store
+  else
+    DeleteStore {
+      active_scope = advance_scope live data.active_scope
+      next_generation = data.next_generation
+      state = DeleteIdle
+    }
+
+/// Whether both Delete Article buttons should be disabled while a delete is in flight.
+is_deleting : ArticleDeleteState -> Bool
+let is_deleting state =
+  match state with
+  | Deleting _ -> true
+  | DeleteIdle -> false
+  | DeleteFailed _ -> false
+
+/// Static, sanitized, accessible message for a failed article delete (`VOID-04`).
+error_message : ArticleDeleteError -> String
+let error_message err =
+  match err with
+  | DeleteForbidden -> "You do not have permission to delete this article."
+  | DeleteNotFound -> "This article has already been deleted or could not be found."
+  | DeleteUncertain ->
+    "Could not confirm whether the article was deleted. Please refresh and try again."
+
+/// Attempts to start a single `DELETE` for `slug` in `live`.
+/// Ignores duplicate clicks while a delete is already in flight (`<= 1` concurrent `DELETE`).
+begin_delete : ScopeInput -> Paths.Slug -> DeleteStore -> (DeleteStart, DeleteStore)
+let begin_delete live slug store =
+  let aligned = sync_scope live store
+  let data = unwrap_store aligned
+  match live with
+  | OtherRoute _ -> (DeleteIgnoredOutOfScope, aligned)
+  | ArticleRoute info when info.slug != slug -> (DeleteIgnoredOutOfScope, aligned)
+  | ArticleRoute _ ->
+    match data.state with
+    | Deleting _ -> (DeleteIgnoredBusy, aligned)
+    | DeleteIdle | DeleteFailed _ ->
+      let generation = data.next_generation
+      let next_store =
+        DeleteStore {
+          active_scope = data.active_scope
+          next_generation = generation + 1
+          state = Deleting generation
+        }
+      (DeleteAccepted { started_scope = data.active_scope; generation }, next_store)
+
+matches_active : DeleteAttempt -> StoreData -> Bool
+let matches_active attempt data =
+  data.active_scope == attempt.started_scope && data.state == Deleting attempt.generation
+
+/// Settles a `204` success reply if and only if its scope and generation are still current.
+complete_delete_ok : ScopeInput -> DeleteAttempt -> DeleteStore -> (DeleteSettlement, DeleteStore)
+let complete_delete_ok live attempt store =
+  let aligned = sync_scope live store
+  let data = unwrap_store aligned
+  if matches_active attempt data then
+    let next_store =
+      DeleteStore {
+        active_scope = advance_scope live data.active_scope
+        next_generation = data.next_generation
+        state = DeleteIdle
+      }
+    (DeleteSettledOk, next_store)
+  else
+    (DeleteSettledStale, aligned)
+
+/// Settles a `401 Unauthorized` reply if and only if its scope and generation are still current.
+complete_delete_unauthorized :
+  ScopeInput -> DeleteAttempt -> DeleteStore -> (DeleteSettlement, DeleteStore)
+let complete_delete_unauthorized live attempt store =
+  let aligned = sync_scope live store
+  let data = unwrap_store aligned
+  if matches_active attempt data then
+    let next_store =
+      DeleteStore {
+        active_scope = advance_scope live data.active_scope
+        next_generation = data.next_generation
+        state = DeleteIdle
+      }
+    (DeleteSettledUnauthorized, next_store)
+  else
+    (DeleteSettledStale, aligned)
+
+/// Settles a `403`, `404`, or `5xx`/network failure if still current (`VOID-04`, `VOID-10`).
+complete_delete_failed :
+  ScopeInput ->
+  DeleteAttempt ->
+  ArticleDeleteError ->
+  DeleteStore ->
+  (DeleteSettlement, DeleteStore)
+let complete_delete_failed live attempt err store =
+  let aligned = sync_scope live store
+  let data = unwrap_store aligned
+  if matches_active attempt data then
+    let next_store = DeleteStore { ...data; state = DeleteFailed err }
+    (DeleteSettledFailed err, next_store)
+  else
+    (DeleteSettledStale, aligned)
+
+/// Reads the delete lifecycle strictly within `live` for `slug`, returning `DeleteIdle`
+/// immediately if the session epoch or article route has moved on.
+state_in_scope : ScopeInput -> Paths.Slug -> DeleteStore -> ArticleDeleteState
+let state_in_scope live slug store =
+  let data = unwrap_store store
+  let DeleteScope current = data.active_scope
+  match live with
+  | ArticleRoute info ->
+    if info.slug == slug && current.location == live then data.state else DeleteIdle
+  | OtherRoute _ -> DeleteIdle

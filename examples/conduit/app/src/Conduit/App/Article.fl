@@ -1,5 +1,6 @@
 /// Article detail page wiring `Conduit.App.Comments.panel` (`Void.Submit`) with
-/// `default_edit_policy` (`LockDuringSubmit`) and zero legacy comment submit code.
+/// `default_edit_policy` (`LockDuringSubmit`), scoped article delete feedback (`#291`),
+/// and zero legacy comment submit code.
 @when "js"
 module Conduit.App.Article exposing (page, articles, follow_button)
 
@@ -7,6 +8,14 @@ import Action
 import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel as ApiModel exposing (Article, ArticleBody)
+import Conduit.App.ArticleDelete as ArticleDelete exposing (
+  ArticleDeleteError(..),
+  ArticleDeleteState(..),
+  DeleteSettlement(..),
+  DeleteStart(..),
+  DeleteStore,
+  ScopeInput(..),
+)
 import Conduit.App.Comments as Comments
 import Conduit.App.Route as Route exposing (Page(..))
 import Conduit.App.Session as Session exposing (SessionUser)
@@ -24,6 +33,13 @@ import Void.Submit.Contract exposing (default_edit_policy)
 /// Non-secret article query key partitioned by session epoch and slug (`VOID-04`).
 type Key = Key Int String
   deriving Eq, Hash, Show
+
+type DeleteHttpOutcome =
+  | DeleteHttpOk
+  | DeleteHttpUnauthorized
+  | DeleteHttpForbidden
+  | DeleteHttpNotFound
+  | DeleteHttpUncertain
 
 slug_of : String ->{; NotFound} Paths.Slug
 let slug_of text =
@@ -49,22 +65,126 @@ let articles =
 follow_button : Profile -> Ui
 let follow_button author = Social.follow_button author
 
-remove : Action.Action (String, Ui.ClickSnapshot)
-let remove =
-  Action.exhaust (fun (slug, _) -> task {
-    let jwt = Session.read_auth_token ()
-    try
-      Atom.mutation
-        ["articles", "tags"]
-        (Session.call _ Api.Articles.endpoints.delete_article)
-        (Session.at jwt { slug = slug_of slug } ())
+/// Shared non-secret article delete store for both banner and bottom action bars (`#291`).
+delete_store : Atom.Writable DeleteStore
+let delete_store = Atom.make (ArticleDelete.initial_store 0)
+
+scope_of : Int -> Route.Page -> ScopeInput
+let scope_of session_epoch route_page =
+  match route_page with
+  | Article raw_slug ->
+    match Paths.Slug.parse raw_slug with
+    | Ok slug -> ArticleRoute { session_epoch; slug }
+    | Err _ -> OtherRoute { session_epoch }
+  | _ -> OtherRoute { session_epoch }
+
+read_scope : Unit ->{Atom.Read} ScopeInput
+let read_scope () = scope_of (Atom.value Session.epoch) (Atom.value Route.current)
+
+current_scope : Unit ->{Atom.Write} ScopeInput
+let current_scope () = scope_of (Atom.current Session.epoch) (Atom.current Route.current)
+
+classify_client_error : Int -> DeleteHttpOutcome
+let classify_client_error status =
+  match status with
+  | 401 -> DeleteHttpUnauthorized
+  | 403 -> DeleteHttpForbidden
+  | 404 -> DeleteHttpNotFound
+  | _ -> DeleteHttpUncertain
+
+delete_article_http : Paths.Slug ->{Async} DeleteHttpOutcome
+let delete_article_http slug =
+  let jwt = Session.read_auth_token ()
+  try
+    Session.call (Session.at jwt { slug } ()) Api.Articles.endpoints.delete_article
+    DeleteHttpOk
+  with
+  | Unauthorized _ -> DeleteHttpUnauthorized
+  | Forbidden _ -> DeleteHttpForbidden
+  | NotFound _ -> DeleteHttpNotFound
+  | HttpApi.ClientError e -> classify_client_error e.status
+
+settle_delete : ArticleDelete.DeleteAttempt -> DeleteHttpOutcome ->{Async, Atom.Write} Unit
+let settle_delete attempt outcome =
+  let live = current_scope ()
+  match outcome with
+  | DeleteHttpOk ->
+    match Atom.modify delete_store (ArticleDelete.complete_delete_ok live attempt) with
+    | DeleteSettledOk ->
+      ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
       Atom.set Route.current Route.home
-    with
-    | Unauthorized _ -> Atom.set Route.current Login
-    | Forbidden _ -> ()
-    | NotFound _ -> ()
-    | HttpApi.ClientError _ -> ()
-  })
+    | DeleteSettledUnauthorized | DeleteSettledFailed _ | DeleteSettledStale -> ()
+  | DeleteHttpUnauthorized ->
+    match Atom.modify delete_store (ArticleDelete.complete_delete_unauthorized live attempt) with
+    | DeleteSettledUnauthorized ->
+      Session.clear_unauthenticated ()
+      Atom.set Route.current Login
+    | DeleteSettledOk | DeleteSettledFailed _ | DeleteSettledStale -> ()
+  | DeleteHttpForbidden ->
+    ignore (Atom.modify
+      delete_store
+      (ArticleDelete.complete_delete_failed live attempt DeleteForbidden))
+  | DeleteHttpNotFound ->
+    ignore (Atom.modify
+      delete_store
+      (ArticleDelete.complete_delete_failed live attempt DeleteNotFound))
+  | DeleteHttpUncertain ->
+    ignore (Atom.modify
+      delete_store
+      (ArticleDelete.complete_delete_failed live attempt DeleteUncertain))
+
+run_delete : Paths.Slug ->{Async, Atom.Write} Unit
+let run_delete slug =
+  let live = current_scope ()
+  match Atom.modify delete_store (ArticleDelete.begin_delete live slug) with
+  | DeleteIgnoredBusy | DeleteIgnoredOutOfScope -> ()
+  | DeleteAccepted attempt ->
+    let outcome = delete_article_http slug
+    settle_delete attempt outcome
+
+remove : Action.Action (Paths.Slug, Ui.ClickSnapshot)
+let remove = Action.concurrent 16 (fun (slug, _) -> task { run_delete slug })
+
+noop_action : Action.Action Ui.ClickSnapshot
+let noop_action = Action.exhaust (fun _ -> task { () })
+
+component delete_button_view (raw_slug : String) = ui {
+  match Paths.Slug.parse raw_slug with
+  | Err _ ->
+    View.classed
+      "btn btn-sm btn-outline-danger"
+      button { disabled = true; on_click = noop_action }
+        icon { class_name = "ion-trash-a" }
+        text " Delete Article"
+  | Ok slug ->
+    let live = read_scope ()
+    let deleting =
+      ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug (Atom.value delete_store))
+    View.classed
+      "btn btn-sm btn-outline-danger"
+      button { disabled = deleting; on_click = Action.with remove slug }
+        icon { class_name = "ion-trash-a" }
+        text " Delete Article"
+}
+
+component delete_feedback_view (raw_slug : String) = ui {
+  match Paths.Slug.parse raw_slug with
+  | Err _ -> empty
+  | Ok slug ->
+    let live = read_scope ()
+    match ArticleDelete.state_in_scope live slug (Atom.value delete_store) with
+    | DeleteIdle | Deleting _ -> empty
+    | DeleteFailed err ->
+      with_host
+        {
+          ...host
+          class_name = Some "error-messages"
+          role = Some "alert"
+          aria_live = Some Ui.Assertive
+          data = [("void-role", "article-delete-error")]
+        }
+        div { class_name = "error-messages" } (text (ArticleDelete.error_message err))
+}
 
 actions : Article -> Option SessionUser -> List Ui
 let actions article reader = ui {
@@ -76,12 +196,7 @@ let actions article reader = ui {
       (icon { class_name = "ion-edit" })
       (text " Edit Article"),
     text " ",
-    View.classed
-      "btn btn-sm btn-outline-danger"
-      (button
-        { disabled = false; on_click = Action.with remove article.slug }
-        (icon { class_name = "ion-trash-a" })
-        (text " Delete Article")),
+    render delete_button_view article.slug,
   ]
   | _ -> [
     follow_button article.author,
@@ -110,6 +225,7 @@ component shown (props : { article : Article; reader : Option SessionUser }) = u
       div { class_name = "container" }
         heading_at H1 (text article.title)
         meta
+        render delete_feedback_view article.slug
         Social.feedback_for_follow article.author.username
         Social.feedback_for_favorite article.slug article.title
 
@@ -124,15 +240,24 @@ component shown (props : { article : Article; reader : Option SessionUser }) = u
         div { class_name = "col-xs-12 col-md-8 offset-md-2" } comment_section
 }
 
-component page (slug : String) = ui {
-  let key = Key (Atom.value Session.epoch) slug
-  let state = Atom.get (Atom.at articles key)
-  match state with
-  | Atom.Loaded body -> render shown { article = body.article; reader = Session.signed_in () }
-  | Atom.Loading ->
-    div { class_name = "article-page" }
-      div { class_name = "container page" } (text "Loading article...")
-  | Atom.Failed _ ->
-    div { class_name = "article-page" }
-      div { class_name = "container page" } (text "The article cannot be found.")
-}
+component page (slug : String) =
+  let _enter_delete_scope =
+    Ui.on_mount (task { Atom.update delete_store (ArticleDelete.enter_scope (current_scope ())) })
+  let _sync_delete_scope =
+    Ui.watch
+      (fun () -> (Atom.value Session.epoch, Atom.value Route.current))
+      (fun (epoch_id, route_page) -> task {
+        Atom.update delete_store (ArticleDelete.sync_scope (scope_of epoch_id route_page))
+      })
+  ui {
+    let key = Key (Atom.value Session.epoch) slug
+    let state = Atom.get (Atom.at articles key)
+    match state with
+    | Atom.Loaded body -> render shown { article = body.article; reader = Session.signed_in () }
+    | Atom.Loading ->
+      div { class_name = "article-page" }
+        div { class_name = "container page" } (text "Loading article...")
+    | Atom.Failed _ ->
+      div { class_name = "article-page" }
+        div { class_name = "container page" } (text "The article cannot be found.")
+  }
