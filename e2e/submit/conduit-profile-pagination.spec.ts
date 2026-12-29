@@ -242,7 +242,6 @@ test.describe("Issue #294: Profile pagination on My Articles and Favorited Artic
 
     const pageItems = page.locator(".pagination .page-item");
     await expect(pageItems).toHaveCount(9);
-    expect(await pageItems.count()).toBeLessThanOrEqual(11);
     await expect(pageItems.locator(".page-link")).toHaveText([
       "1",
       "...",
