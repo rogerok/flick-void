@@ -34,12 +34,7 @@ import Void.Submit.Contract exposing (default_edit_policy)
 type Key = Key Int String
   deriving Eq, Hash, Show
 
-type DeleteHttpOutcome =
-  | DeleteHttpOk
-  | DeleteHttpUnauthorized
-  | DeleteHttpForbidden
-  | DeleteHttpNotFound
-  | DeleteHttpUncertain
+type DeleteHttpOutcome = DeleteHttpOk | DeleteHttpUnauthorized | DeleteHttpFailed ArticleDeleteError
 
 slug_of : String ->{; NotFound} Paths.Slug
 let slug_of text =
@@ -88,9 +83,9 @@ classify_client_error : Int -> DeleteHttpOutcome
 let classify_client_error status =
   match status with
   | 401 -> DeleteHttpUnauthorized
-  | 403 -> DeleteHttpForbidden
-  | 404 -> DeleteHttpNotFound
-  | _ -> DeleteHttpUncertain
+  | 403 -> DeleteHttpFailed DeleteForbidden
+  | 404 -> DeleteHttpFailed DeleteNotFound
+  | _ -> DeleteHttpFailed DeleteUncertain
 
 delete_article_http : Paths.Slug ->{Async} DeleteHttpOutcome
 let delete_article_http slug =
@@ -100,8 +95,8 @@ let delete_article_http slug =
     DeleteHttpOk
   with
   | Unauthorized _ -> DeleteHttpUnauthorized
-  | Forbidden _ -> DeleteHttpForbidden
-  | NotFound _ -> DeleteHttpNotFound
+  | Forbidden _ -> DeleteHttpFailed DeleteForbidden
+  | NotFound _ -> DeleteHttpFailed DeleteNotFound
   | HttpApi.ClientError e -> classify_client_error e.status
 
 settle_delete : ArticleDelete.DeleteAttempt -> DeleteHttpOutcome ->{Async, Atom.Write} Unit
@@ -109,10 +104,10 @@ let settle_delete attempt outcome =
   let live = current_scope ()
   match outcome with
   | DeleteHttpOk ->
-    match Atom.modify delete_store (ArticleDelete.complete_delete_ok live attempt) with
-    | DeleteSettledOk ->
-      ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
-      Atom.set Route.current Route.home
+    let settled = Atom.modify delete_store (ArticleDelete.complete_delete_ok live attempt)
+    ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
+    match settled with
+    | DeleteSettledOk -> Atom.set Route.current Route.home
     | DeleteSettledUnauthorized | DeleteSettledFailed _ | DeleteSettledStale -> ()
   | DeleteHttpUnauthorized ->
     match Atom.modify delete_store (ArticleDelete.complete_delete_unauthorized live attempt) with
@@ -120,18 +115,8 @@ let settle_delete attempt outcome =
       Session.clear_unauthenticated ()
       Atom.set Route.current Login
     | DeleteSettledOk | DeleteSettledFailed _ | DeleteSettledStale -> ()
-  | DeleteHttpForbidden ->
-    ignore (Atom.modify
-      delete_store
-      (ArticleDelete.complete_delete_failed live attempt DeleteForbidden))
-  | DeleteHttpNotFound ->
-    ignore (Atom.modify
-      delete_store
-      (ArticleDelete.complete_delete_failed live attempt DeleteNotFound))
-  | DeleteHttpUncertain ->
-    ignore (Atom.modify
-      delete_store
-      (ArticleDelete.complete_delete_failed live attempt DeleteUncertain))
+  | DeleteHttpFailed err ->
+    ignore (Atom.modify delete_store (ArticleDelete.complete_delete_failed live attempt err))
 
 run_delete : Paths.Slug ->{Async, Atom.Write} Unit
 let run_delete slug =

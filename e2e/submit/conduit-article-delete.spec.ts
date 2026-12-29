@@ -367,4 +367,50 @@ test.describe("Issue #291: Article.remove error feedback and concurrent Delete d
     const tokenAfter401 = await page.evaluate(() => window.localStorage.getItem("jwtToken"));
     expect(tokenAfter401).toBeNull();
   });
+
+  test("late 204 after navigating away still invalidates articles and tags without hijacking navigation", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t291late204");
+    const uniqueTag = `late204tag${uniqueSuffix()}`;
+    const articleA = await createArticleApi(
+      request,
+      user.token,
+      `Late 204 Article A ${uniqueSuffix()}`,
+      uniqueTag,
+    );
+
+    await signInBrowser(page, user);
+    await page.goto("/", { waitUntil: "load" });
+    await expect(page.locator(".article-preview", { hasText: articleA.title })).toBeVisible();
+    await expect(page.locator(".sidebar .tag-list", { hasText: uniqueTag })).toBeVisible();
+
+    await page.locator(".article-preview a.preview-link", { hasText: articleA.title }).click();
+    await expect(page).toHaveURL(new RegExp(`/article/${articleA.slug}$`));
+
+    const deleteSeen = deferred<void>();
+    const releaseDelete = deferred<void>();
+
+    await page.route(`**/api/articles/${articleA.slug}`, async (route) => {
+      if (route.request().method() === "DELETE") {
+        deleteSeen.resolve();
+        await releaseDelete.promise;
+      }
+      await route.continue();
+    });
+
+    await page.locator('.banner button:has-text("Delete Article")').click();
+    await deleteSeen.promise;
+
+    // Navigate away to Home while DELETE is still in flight -> article & tag are still cached.
+    await page.locator('nav a:has-text("Home")').click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator(".article-preview", { hasText: articleA.title })).toBeVisible();
+
+    // Release real 204 -> invalidates ["articles", "tags"] so deleted article and tag disappear.
+    releaseDelete.resolve();
+    await expect(page.locator(".article-preview", { hasText: articleA.title })).toHaveCount(0);
+    await expect(page.locator(".sidebar .tag-list", { hasText: uniqueTag })).toHaveCount(0);
+  });
 });
