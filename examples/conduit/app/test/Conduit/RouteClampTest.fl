@@ -1,0 +1,212 @@
+/// Unit and SSR-markup tests for single-sourced `Route.PageNumber` clamping,
+/// overflow-safe `BigInt` offsets, empty route-segment redirects, and
+/// special/Unicode tag URL roundtrips (`#295`, `VOID-06`, `VOID-08`).
+@when "js"
+module Conduit.RouteClampTest
+
+import Atom
+import BigInt
+import Conduit.ApiModel exposing (ArticlePreview, ArticlesBody)
+import Conduit.App.Home as Home exposing (Listing(..), page_of, render_feed_ready)
+import Conduit.App.Profile as Profile
+import Conduit.App.Route as Route exposing (
+  Page(..),
+  PageNumber,
+  Tab(..),
+  canonical_empty_segment_redirect,
+  page_number_value,
+  page_offset_string,
+  parse_page_number,
+)
+import List
+import Route as UrlRoute
+import String
+import Test exposing (expect, to)
+import Ui.Server
+
+count_substring : String -> String -> Int
+let count_substring needle haystack = List.length (String.split needle haystack) - 1
+
+has_active_page_link : String -> String -> String -> Bool
+let has_active_page_link expected_href expected_label html =
+  List.any
+    (fun segment ->
+      String.contains "class=\"page-item active\"" segment
+        && String.contains "class=\"page-link\"" segment
+        && String.contains "href=\"\{expected_href}\"" segment
+        && String.contains ">\{expected_label}</a>" segment
+    )
+    (String.split "<li " html)
+
+sample_preview : String -> String -> ArticlePreview
+let sample_preview slug title = {
+  slug
+  title
+  description = "Summary for \{title}"
+  tagList = ["dragons"]
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  favorited = false
+  favoritesCount = 0
+  author = { username = "alice"; bio = None; image = None; following = false }
+}
+
+sample_body : Int -> ArticlesBody
+let sample_body total_count = {
+  articles = [sample_preview "home-article-1" "Home Article 1"]
+  articlesCount = total_count
+}
+
+render_home_html : Listing -> PageNumber -> ArticlesBody ->{Async} String
+let render_home_html listing page_num body = provide Atom.layer {
+  Ui.Server.render (render_feed_ready listing page_num body)
+}
+
+suite "Conduit.App.Route.PageNumber clamping and overflow-safe BigInt offset (#295, VOID-06, VOID-08)" {
+  test.each [
+    (None, 1, "0"),
+    (Some Int.min_value, 1, "0"),
+    (Some (-3), 1, "0"),
+    (Some (-1), 1, "0"),
+    (Some 0, 1, "0"),
+    (Some 1, 1, "0"),
+    (Some 2, 2, "10"),
+    (Some 5, 5, "40"),
+    (Some 214748365, 214748365, "2147483640"),
+    (Some 2147483647, 2147483647, "21474836460"),
+  ] "clamps {0} to page {1} with exact offset {2}" (raw_page, expected_page, expected_offset) {
+    let parsed = parse_page_number raw_page
+    expect (page_number_value parsed) |> to.equal expected_page
+    expect (page_offset_string parsed) |> to.equal expected_offset
+  }
+
+  test "computes exact BigInt offset for Int.max_value without wrapping" {
+    let parsed = parse_page_number (Some Int.max_value)
+    let expected = BigInt.to_string ((into Int.max_value - 1n) * 10n)
+    expect (page_number_value parsed) |> to.equal Int.max_value
+    expect (page_offset_string parsed) |> to.equal expected
+  }
+
+  test "Profile re-exports share the single-sourced Route.PageNumber type" {
+    let from_route = Route.parse_page_number (Some (-3))
+    let from_profile = Profile.parse_page_number (Some (-3))
+    expect from_route |> to.equal from_profile
+    expect from_route |> to.equal Route.first_page
+    expect (Profile.page_number_value from_route) |> to.equal 1
+    expect (Profile.page_offset_string from_route) |> to.equal "0"
+  }
+}
+
+suite "Conduit.App.Route.canonical_empty_segment_redirect (#295)" {
+  test.each [
+    Tag "" { page = None },
+    Tag "" { page = Some 2 },
+    Tag "   " { page = None },
+    Tag " \t\n " { page = Some (-5) },
+    Article "",
+    Article "   \t ",
+    Profile "" None { page = None },
+    Profile "" (Some Favorites) { page = None },
+    Profile "   " None { page = Some 2 },
+    Profile " \n " (Some Favorites) { page = Some 0 },
+  ] "redirects empty or whitespace-only segment route {0} to Route.home" (target) {
+    expect (canonical_empty_segment_redirect target) |> to.equal (Some Route.home)
+  }
+
+  test.each [
+    Route.home,
+    Home { feed = Some "following"; page = Some 0 },
+    Login,
+    Register,
+    Settings,
+    Editor None,
+    Editor (Some ""),
+    Editor (Some "   "),
+    Editor (Some "draft-slug"),
+    Tag "dragons" { page = None },
+    Tag "c#" { page = None },
+    Tag "a/b" { page = Some 2 },
+    Tag "тег" { page = None },
+    Article "how-to-train",
+    Profile "alice" None { page = None },
+    Profile "alice" (Some Favorites) { page = Some 2 },
+  ] "returns None for valid non-empty segment and non-segment route {0}" (target) {
+    expect (canonical_empty_segment_redirect target) |> to.equal None
+  }
+
+  test.each [
+    "/tag/",
+    "/tag/?page=2",
+    "/tag/%20",
+    "/article/",
+    "/article/%20%09",
+    "/profile/",
+    "/profile//favorites",
+    "/profile/%20",
+    "/profile/%20/favorites",
+  ] "parsed empty-segment URL {0} redirects to Route.home" (raw_url) {
+    match UrlRoute.parse Page.url raw_url with
+    | Some parsed ->
+      expect (canonical_empty_segment_redirect parsed) |> to.equal (Some Route.home)
+    | None -> expect false |> to.be_true
+  }
+}
+
+suite "Conduit.App.Route.Page.url special and Unicode tag roundtrips (#295)" {
+  test.each [
+    (Tag "dragons" { page = None }, "/tag/dragons"),
+    (Tag "dragons" { page = Some 2 }, "/tag/dragons?page=2"),
+    (Tag "c#" { page = None }, "/tag/c%23"),
+    (Tag "c#" { page = Some 2 }, "/tag/c%23?page=2"),
+    (Tag "a/b" { page = None }, "/tag/a%2Fb"),
+    (Tag "a/b" { page = Some 3 }, "/tag/a%2Fb?page=3"),
+    (Tag "тег" { page = None }, "/tag/%D1%82%D0%B5%D0%B3"),
+    (Tag "тег" { page = Some 2 }, "/tag/%D1%82%D0%B5%D0%B3?page=2"),
+  ] "roundtrips tag route {1} cleanly via Route.Page.url" (target, expected_url) {
+    let printed = Route.url_of target
+    expect printed |> to.equal expected_url
+    expect printed |> to.equal (UrlRoute.print Page.url target)
+    expect (UrlRoute.parse Page.url printed) |> to.equal (Some target)
+  }
+}
+
+suite "Conduit.App.Home SSR clamped pagination markup (#295)" {
+  test "page_of omits ?page= for clamped page 1 across Global, Following, and Tagged listings" {
+    let p_zero = parse_page_number (Some 0)
+    let p_neg = parse_page_number (Some (-5))
+    let p_two = parse_page_number (Some 2)
+
+    expect (page_of Global p_zero) |> to.equal Route.home
+    expect (page_of Global p_neg) |> to.equal Route.home
+    expect (page_of Global p_two) |> to.equal (Home { feed = None; page = Some 2 })
+
+    expect (page_of Following p_zero) |> to.equal (Home { feed = Some "following"; page = None })
+    expect (page_of Following p_two) |> to.equal (Home { feed = Some "following"; page = Some 2 })
+
+    expect (page_of (Tagged "dragons") p_neg) |> to.equal (Tag "dragons" { page = None })
+    expect (page_of (Tagged "dragons") p_two) |> to.equal (Tag "dragons" { page = Some 2 })
+  }
+
+  test "clamps non-positive ?page= queries to active page 1 in Home and Tag SSR pagination" {
+    let html_global_zero = render_home_html Global (parse_page_number (Some 0)) (sample_body 35)
+    let html_global_neg = render_home_html Global (parse_page_number (Some (-3))) (sample_body 35)
+    let html_following_zero =
+      render_home_html Following (parse_page_number (Some 0)) (sample_body 35)
+    let html_tag_neg =
+      render_home_html (Tagged "dragons") (parse_page_number (Some (-5))) (sample_body 35)
+
+    expect (count_substring "class=\"page-item active\"" html_global_zero) |> to.equal 1
+    expect (has_active_page_link "/" "1" html_global_zero) |> to.be_true
+    expect (String.contains "href=\"/?page=1\"" html_global_zero) |> to.equal false
+
+    expect (count_substring "class=\"page-item active\"" html_global_neg) |> to.equal 1
+    expect (has_active_page_link "/" "1" html_global_neg) |> to.be_true
+
+    expect (count_substring "class=\"page-item active\"" html_following_zero) |> to.equal 1
+    expect (has_active_page_link "/?feed=following" "1" html_following_zero) |> to.be_true
+
+    expect (count_substring "class=\"page-item active\"" html_tag_neg) |> to.equal 1
+    expect (has_active_page_link "/tag/dragons" "1" html_tag_neg) |> to.be_true
+    expect (String.contains "href=\"/tag/dragons?page=1\"" html_tag_neg) |> to.equal false
+  }
+}
