@@ -388,7 +388,7 @@ test.describe("Issue #323: AuthUnavailable UI, 4xx token clearing, and split-bra
       await page.route("**/api/user", routeHandler);
 
       await page.goto("/", { waitUntil: "load" });
-      await expect.poll(() => userGetCount).toBeGreaterThanOrEqual(1);
+      await expect.poll(() => userGetCount).toBe(1);
       await expect.poll(() => readStoredJwtToken(page)).toBeNull();
       await expect(page.locator('nav a[href="/login"]')).toBeVisible();
       await expect(page.locator('nav a[href="/register"]')).toBeVisible();
@@ -397,8 +397,8 @@ test.describe("Issue #323: AuthUnavailable UI, 4xx token clearing, and split-bra
       await page.unroute("**/api/user", routeHandler);
     }
 
-    // Protected route with 400 or 404 clears token and redirects cleanly to /login.
-    for (const status of [400, 404]) {
+    // Protected route with any 4xx (400, 401, 403, 404) clears token and redirects cleanly to /login.
+    for (const status of [400, 401, 403, 404]) {
       await seedStoredJwtToken(page, user.token);
 
       const routeHandler = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
