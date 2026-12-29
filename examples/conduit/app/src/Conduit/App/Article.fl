@@ -133,56 +133,59 @@ let remove = Action.concurrent 16 (fun (slug, _) -> task { run_delete slug })
 noop_action : Action.Action Ui.ClickSnapshot
 let noop_action = Action.exhaust (fun _ -> task { () })
 
-component delete_button_view (raw_slug : String) = ui {
-  match Paths.Slug.parse raw_slug with
-  | Err _ ->
-    View.classed
-      "btn btn-sm btn-outline-danger"
-      button { disabled = true; on_click = noop_action }
-        icon { class_name = "ion-trash-a" }
-        text " Delete Article"
-  | Ok slug ->
-    let live = read_scope ()
-    let deleting =
-      ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug (Atom.value delete_store))
-    View.classed
-      "btn btn-sm btn-outline-danger"
-      button { disabled = deleting; on_click = Action.with remove slug }
-        icon { class_name = "ion-trash-a" }
-        text " Delete Article"
+component delete_button_view (slug : Paths.Slug) = ui {
+  let live = read_scope ()
+  let deleting =
+    ArticleDelete.is_deleting (ArticleDelete.state_in_scope live slug (Atom.value delete_store))
+  View.classed
+    "btn btn-sm btn-outline-danger"
+    button { disabled = deleting; on_click = Action.with remove slug }
+      icon { class_name = "ion-trash-a" }
+      text " Delete Article"
 }
 
-component delete_feedback_view (raw_slug : String) = ui {
-  match Paths.Slug.parse raw_slug with
-  | Err _ -> empty
-  | Ok slug ->
-    let live = read_scope ()
-    match ArticleDelete.state_in_scope live slug (Atom.value delete_store) with
-    | DeleteIdle | Deleting _ -> empty
-    | DeleteFailed err ->
-      with_host
-        {
-          ...host
-          class_name = Some "error-messages"
-          role = Some "alert"
-          aria_live = Some Ui.Assertive
-          data = [("void-role", "article-delete-error")]
-        }
-        div { class_name = "error-messages" } (text (ArticleDelete.error_message err))
+disabled_delete_button : Ui
+let disabled_delete_button = ui {
+  View.classed
+    "btn btn-sm btn-outline-danger"
+    button { disabled = true; on_click = noop_action }
+      icon { class_name = "ion-trash-a" }
+      text " Delete Article"
 }
 
-actions : Article -> Option SessionUser -> List Ui
-let actions article reader = ui {
+component delete_feedback_view (slug : Paths.Slug) = ui {
+  let live = read_scope ()
+  match ArticleDelete.state_in_scope live slug (Atom.value delete_store) with
+  | DeleteIdle | Deleting _ -> empty
+  | DeleteFailed err ->
+    with_host
+      {
+        ...host
+        class_name = Some "error-messages"
+        role = Some "alert"
+        aria_live = Some Ui.Assertive
+        data = [("void-role", "article-delete-error")]
+      }
+      div { class_name = "error-messages" } (text (ArticleDelete.error_message err))
+}
+
+actions : Article -> Option Paths.Slug -> Option SessionUser -> List Ui
+let actions article parsed_slug reader = ui {
   match reader with
-  | Some me when me.username == article.author.username -> [
-    View.anchor
-      "btn btn-sm btn-outline-secondary"
-      (Editor (Some article.slug))
-      (icon { class_name = "ion-edit" })
-      (text " Edit Article"),
-    text " ",
-    render delete_button_view article.slug,
-  ]
+  | Some me when me.username == article.author.username ->
+    let delete_btn =
+      match parsed_slug with
+      | Some slug -> render delete_button_view slug
+      | None -> disabled_delete_button
+    [
+      View.anchor
+        "btn btn-sm btn-outline-secondary"
+        (Editor (Some article.slug))
+        (icon { class_name = "ion-edit" })
+        (text " Edit Article"),
+      text " ",
+      delete_btn,
+    ]
   | _ -> [
     follow_button article.author,
     text " ",
@@ -195,7 +198,15 @@ let actions article reader = ui {
 
 component shown (props : { article : Article; reader : Option SessionUser }) = ui {
   let article = props.article
-  let meta = View.meta article.author article.createdAt (actions article props.reader)
+  let parsed_slug =
+    match Paths.Slug.parse article.slug with
+    | Ok slug -> Some slug
+    | Err _ -> None
+  let meta = View.meta article.author article.createdAt (actions article parsed_slug props.reader)
+  let delete_feedback =
+    match parsed_slug with
+    | Some slug -> render delete_feedback_view slug
+    | None -> empty
   let comment_section =
     match parse_article_slug article.slug with
     | Ok slug ->
@@ -210,7 +221,7 @@ component shown (props : { article : Article; reader : Option SessionUser }) = u
       div { class_name = "container" }
         heading_at H1 (text article.title)
         meta
-        render delete_feedback_view article.slug
+        delete_feedback
         Social.feedback_for_follow article.author.username
         Social.feedback_for_favorite article.slug article.title
 
