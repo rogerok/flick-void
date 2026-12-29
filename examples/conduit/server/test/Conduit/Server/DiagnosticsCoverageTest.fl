@@ -1,0 +1,1542 @@
+/// Focused isolated-collector tests for `#276` covering every remaining Conduit Server
+/// route and session lookup: `Session.check`/`Session.maybe` (`People.by_id` +
+/// `CryptoUnavailable`), all 7 read-only `GET` routes, the 5 remaining mutating routes
+/// (`POST /api/articles`, follow/unfollow, favorite/unfavorite), and pre-/post-write
+/// stages of `Accounts.register` and `Accounts.update_user`.
+module Conduit.Server.DiagnosticsCoverageTest
+
+import Conduit.ApiModel exposing (ArticleBody)
+import Conduit.Problem exposing (Problems, Unauthorized(..), Unprocessable(..))
+import Conduit.Server.App as ServerApp
+import Conduit.Server.Articles as Articles
+import Conduit.Server.Comments as Comments
+import Conduit.Server.Db exposing (DbFailure(..), DbFailureKind(..), TxAdapter)
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  AccountWriteOutcome(..),
+  Diagnostics,
+  FailureEvent(..),
+  FollowFailureOutcome(..),
+  FollowOp(..),
+  PublishingFailureOutcome(..),
+  PublishingOp(..),
+  ReadFailureCause(..),
+  ReadOp(..),
+  SessionFailureStage(..),
+)
+import Conduit.Server.People as People exposing (Account)
+import Conduit.Server.Publishing as Publishing
+import Conduit.Server.Session as AuthSession
+import Crypto
+import Database exposing (Database)
+import Effect
+import Exit
+import Host
+import Http.Body
+import Http.ClientRequest
+import Http.Method
+import Http.Middleware
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import PlatformError
+import Redacted
+import Ref
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..))
+import Test exposing (expect, to)
+import Void.Auth.Secret as Secret exposing (SigningKey)
+
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+db_err : String -> String -> Option String -> DbError
+let db_err code message constraint = DbError { code; message; constraint }
+
+decode_err : String -> String -> DecodeError
+let decode_err column message = DecodeError { column; message }
+
+encode_err : String -> String -> EncodeError
+let encode_err parameter message = EncodeError { parameter; message }
+
+alice : Account
+let alice = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = Some "Alice bio"
+  image = Some "https://example.com/alice.png"
+  password_hash = "alice-hash-marker-276"
+}
+
+bob : Account
+let bob = {
+  id = 20n
+  username = "bob"
+  email = "bob@example.com"
+  bio = Some "Bob bio"
+  image = None
+  password_hash = "bob-hash-marker-276"
+}
+
+type alias SyntheticFindRow = {
+  id : BigInt
+  slug : String
+  title : String
+  description : String
+  body : String
+  created_at : String
+  updated_at : String
+  author_id : BigInt
+  username : String
+  bio : Option String
+  image : Option String
+  favorites : BigInt
+  favorited : Bool
+  following : Bool
+}
+
+sample_preview : BigInt -> Articles.PreviewRow
+let sample_preview favorites = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = alice.id
+  username = alice.username
+  bio = alice.bio
+  image = alice.image
+  favorites
+  favorited = 0n
+  following = 0n
+}
+
+sample_find_row : BigInt -> SyntheticFindRow
+let sample_find_row favorites = {
+  id = 100n
+  slug = "hello-world"
+  title = "Hello"
+  description = "Desc"
+  body = "Body"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = alice.id
+  username = alice.username
+  bio = alice.bio
+  image = alice.image
+  favorites
+  favorited = false
+  following = false
+}
+
+sample_comment : Comments.Row
+let sample_comment = {
+  id = 200n
+  body = "Nice post"
+  created_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:00:00Z"
+  author_id = alice.id
+  username = alice.username
+  bio = alice.bio
+  image = alice.image
+  follower_id = None
+}
+
+type QueryStep =
+  | QEmpty
+  | QAccount Account
+  | QId BigInt
+  | QCount BigInt
+  | QGuestProfile People.GuestProfileRow
+  | QViewerProfile People.ViewerProfileRow
+  | QPreviews (List Articles.PreviewRow)
+  | QFindRow SyntheticFindRow
+  | QComments (List Comments.Row)
+  | QTags (List String)
+  | QFailDb DbError
+  | QFailDecode DecodeError
+  | QInterrupt
+
+type ExecStep = EOk | EFailDb DbError | EFailEncode EncodeError | EInterrupt
+
+type alias DbLog = { queries : Ref (List String); executes : Ref (List String) }
+
+make_db_log : Unit ->{Alloc} DbLog
+let make_db_log () = { queries = Ref.make []; executes = Ref.make [] }
+
+tag_db_row : String -> a
+let tag_db_row name = test_db_row { name }
+
+eval_query_data : QueryStep -> List a
+let eval_query_data = fun
+  | QEmpty -> []
+  | QAccount acc -> [test_db_row acc]
+  | QId id -> [test_db_row { id }]
+  | QCount n -> [test_db_row { n }]
+  | QGuestProfile row -> [test_db_row row]
+  | QViewerProfile row -> [test_db_row row]
+  | QPreviews rows -> List.map test_db_row rows
+  | QFindRow row -> [test_db_row row]
+  | QComments rows -> List.map test_db_row rows
+  | QTags names -> List.map tag_db_row names
+  | QFailDb _ -> []
+  | QFailDecode _ -> []
+  | QInterrupt -> []
+
+eval_query_step : QueryStep ->{IO; DbError, DecodeError} List a
+let eval_query_step = fun
+  | QFailDb err -> Fail.fail err
+  | QFailDecode err -> Fail.fail err
+  | QInterrupt -> Effect.interrupt ()
+  | other -> eval_query_data other
+
+eval_exec_step : ExecStep ->{IO; DbError, EncodeError} Int
+let eval_exec_step = fun
+  | EOk -> 1
+  | EFailDb err -> Fail.fail err
+  | EFailEncode err -> Fail.fail err
+  | EInterrupt -> Effect.interrupt ()
+
+scripted_db :
+  DbLog -> Ref (List QueryStep) -> Ref (List ExecStep) -> Layer {IO, State} none {Database}
+let scripted_db log q_steps e_steps =
+  Layer.succeed Database {
+    run_query = fun q ->
+      Ref.update log.queries (++ [Sql.text q])
+      match Ref.get q_steps with
+      | [] -> []
+      | [head, ...rest] ->
+        Ref.set q_steps rest
+        eval_query_step head
+    run_execute = fun q ->
+      Ref.update log.executes (++ [Sql.text q])
+      match Ref.get e_steps with
+      | [] -> 0
+      | [head, ...rest] ->
+        Ref.set e_steps rest
+        eval_exec_step head
+  }
+
+fixed_clock : Float -> Layer none none {Host.Clock}
+let fixed_clock unix_seconds =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> unix_seconds * 1000.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = fun () -> 0n
+  }
+
+failing_crypto : Layer {IO} none {Crypto.Crypto}
+let failing_crypto =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "raw-crypto-random-secret-276")
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "raw-crypto-digest-secret-276")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _hi -> lo
+    random_int_between = fun lo _hi -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "raw-crypto-uuid-secret-276")
+    random_uuid_v7 = fun () -> Fail.fail (Crypto.CryptoError "raw-crypto-uuid7-secret-276")
+    random_ulid = fun () -> Fail.fail (Crypto.CryptoError "raw-crypto-ulid-secret-276")
+  }
+
+crypto_with_random_bytes_outage : Layer {IO} none {Crypto.Crypto}
+let crypto_with_random_bytes_outage =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "raw-hash-outage-secret-276")
+    digest = fun alg data -> provide Crypto.system { Crypto.digest alg data }
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _hi -> lo
+    random_int_between = fun lo _hi -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> provide Crypto.system { Crypto.random_uuid_v4 () }
+    random_uuid_v7 = fun () -> provide Crypto.system { Crypto.random_uuid_v7 () }
+    random_ulid = fun () -> provide Crypto.system { Crypto.random_ulid () }
+  }
+
+crypto_with_uuid_outage : Layer {IO} none {Crypto.Crypto}
+let crypto_with_uuid_outage =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun n -> provide Crypto.system { Crypto.random_bytes n }
+    digest = fun alg data -> provide Crypto.system { Crypto.digest alg data }
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _hi -> lo
+    random_int_between = fun lo _hi -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "raw-uuid-outage-secret-276")
+    random_uuid_v7 = fun () -> provide Crypto.system { Crypto.random_uuid_v7 () }
+    random_ulid = fun () -> provide Crypto.system { Crypto.random_ulid () }
+  }
+
+crypto_with_digest_outage : Layer {IO} none {Crypto.Crypto}
+let crypto_with_digest_outage =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun n -> provide Crypto.system { Crypto.random_bytes n }
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "raw-digest-outage-secret-276")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _hi -> lo
+    random_int_between = fun lo _hi -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> provide Crypto.system { Crypto.random_uuid_v4 () }
+    random_uuid_v7 = fun () -> provide Crypto.system { Crypto.random_uuid_v7 () }
+    random_ulid = fun () -> provide Crypto.system { Crypto.random_ulid () }
+  }
+
+type RouteResult = RouteOk ServerResponse | RouteFailed ServerResponse | RouteMissing
+
+type alias HttpEnv = {
+  db : Layer {IO, State} none {Database}
+  clock : Layer none none {Host.Clock}
+  crypto : Layer {IO} none {Crypto.Crypto}
+  key : SigningKey
+}
+
+make_request :
+  Http.Method.Method -> String -> List (String, String) -> Option String -> ServerRequest
+let make_request method url headers maybe_json =
+  let base =
+    Http.ClientRequest.make method url Http.ClientRequest.defaults
+    |> Http.ClientRequest.set_headers headers
+  let with_body =
+    match maybe_json with
+    | Some json -> Http.ClientRequest.body_text json (Some "application/json") base
+    | None -> base
+  Http.ServerRequest.from_client_request with_body
+
+response_text : ServerResponse -> String
+let response_text resp = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
+
+with_test_key :
+  (SigningKey ->{IO, State, Async; Test.AssertionFailed} Unit) ->{IO, State, Async; Test.AssertionFailed}
+  Unit
+let with_test_key run =
+  match Secret.from_redacted_string (Redacted.make "conduit-diagnostics-276-secret") with
+  | Err _ -> Test.check (Test.is_true "expected valid signing key" false)
+  | Ok key -> run key
+
+issue_token : SigningKey -> Account ->{IO, State, Async} String
+let issue_token key account =
+  let layers =
+    Layer.merge (Layer.merge (ServerApp.keys key) (fixed_clock 1700000000.0)) Crypto.system
+  provide layers { AuthSession.issue account }
+
+run_http_with :
+  HttpEnv -> Layer {IO, State} none {Diagnostics} -> ServerRequest ->{IO, State, Async} RouteResult
+let run_http_with env diag_layer req =
+  let base = Layer.merge env.db (Layer.merge env.clock diag_layer)
+  let layers = Layer.merge base (Layer.merge (ServerApp.keys env.key) env.crypto)
+  provide layers {
+    let maybe_handler =
+      try Some (ServerApp.router None) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_handler with
+    | None -> RouteMissing
+    | Some handler ->
+      let captured = Ref.make None
+      let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+      let exit = Effect.exit (task { handled req })
+      match (Exit.is_success exit, Ref.get captured) with
+      | (true, Some resp) -> RouteOk resp
+      | (false, Some resp) -> RouteFailed resp
+      | _ -> RouteMissing
+  }
+
+run_http_env : HttpEnv -> ServerRequest ->{IO, State, Async} (RouteResult, List FailureEvent)
+let run_http_env env req =
+  let events = Ref.make []
+  let res = run_http_with env (Diagnostics.collector_layer events) req
+  (res, Ref.get events)
+
+default_env : Layer {IO, State} none {Database} -> SigningKey -> HttpEnv
+let default_env db key = {
+  db
+  clock = fixed_clock 1700000000.0
+  crypto = Crypto.system
+  key
+}
+
+run_cancel_http : HttpEnv -> Ref (List FailureEvent) -> ServerRequest ->{IO, State, Async} Bool
+let run_cancel_http env events req =
+  let base = Layer.merge env.db (Layer.merge env.clock (Diagnostics.collector_layer events))
+  let layers = Layer.merge base (Layer.merge (ServerApp.keys env.key) env.crypto)
+  provide layers {
+    let maybe_handler =
+      try Some (ServerApp.router None) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_handler with
+    | None -> false
+    | Some handler -> Exit.has_interrupts (Effect.exit (task { handler req }))
+  }
+
+run_http_stderr :
+  HttpEnv -> ServerRequest ->{IO, State, Async} (RouteResult, List String, List String)
+let run_http_stderr env req =
+  let out_lines = Ref.make []
+  let err_lines = Ref.make []
+  let fake_console =
+    Layer.succeed Host.Console {
+      stdout_line = fun line -> Ref.update out_lines (++ [line])
+      stderr_line = fun line -> Ref.update err_lines (++ [line])
+      stdout_write = fun text -> Ref.update out_lines (++ [text])
+    }
+  let res = run_http_with env (Diagnostics.from_console fake_console) req
+  (res, Ref.get out_lines, Ref.get err_lines)
+
+expect_generic_500 : List String -> RouteResult ->{Async; Test.AssertionFailed} Unit
+let expect_generic_500 forbidden_markers result =
+  let maybe_resp =
+    match result with
+    | RouteFailed resp -> Some resp
+    | RouteOk resp -> Some resp
+    | RouteMissing -> None
+  match maybe_resp with
+  | None -> Test.check (Test.is_true "expected HTTP 500 response" false)
+  | Some resp ->
+    let body = response_text resp
+    expect (Http.ServerResponse.status resp) |> to.equal 500
+    List.each
+      (fun marker -> expect (String.contains marker body) |> to.equal false)
+      forbidden_markers
+
+expect_status : Int -> RouteResult ->{Async; Test.AssertionFailed} ServerResponse
+let expect_status expected result =
+  let maybe_resp =
+    match result with
+    | RouteOk resp -> Some resp
+    | RouteFailed resp -> Some resp
+    | RouteMissing -> None
+  match maybe_resp with
+  | Some resp ->
+    expect (Http.ServerResponse.status resp) |> to.equal expected
+    resp
+  | None ->
+    Test.check (Test.is_true "expected HTTP \{show expected} response" false)
+    Effect.die "unreachable"
+
+host_headers : List (String, String)
+let host_headers = [("host", "127.0.0.1:8037")]
+
+auth_headers : String -> List (String, String)
+let auth_headers token = [("host", "127.0.0.1:8037"), ("authorization", "Token \{token}")]
+
+type alias TxState = {
+  begun : Ref Int
+  committed : Ref Int
+  rolled_back : Ref Int
+  savepoints : Ref Int
+  savepoints_rolled_back : Ref Int
+}
+
+make_tx_state : Unit ->{Alloc} TxState
+let make_tx_state () = {
+  begun = Ref.make 0
+  committed = Ref.make 0
+  rolled_back = Ref.make 0
+  savepoints = Ref.make 0
+  savepoints_rolled_back = Ref.make 0
+}
+
+make_tx_adapter : TxState -> Option DbError -> TxAdapter {State}
+let make_tx_adapter st commit_failure = {
+  run_tx = fun body ->
+    Ref.update st.begun (+ 1)
+    let res =
+      try Ok (body ()) with
+      | DbFailure err ->
+        Ref.update st.rolled_back (+ 1)
+        Err err
+    match res with
+    | Err err -> Fail.fail (DbFailure err)
+    | Ok () ->
+      match commit_failure with
+      | Some err -> Fail.fail (DbFailure (DbCommandError err))
+      | None -> Ref.update st.committed (+ 1)
+  run_savepoint = fun body ->
+    Ref.update st.savepoints (+ 1)
+    try body () with
+    | DbFailure err ->
+      Ref.update st.savepoints_rolled_back (+ 1)
+      Fail.fail (DbFailure err)
+}
+
+type CreateOutcome =
+  | CreateOk ArticleBody
+  | Create401 Problems
+  | Create422 Problems
+  | CreateDefect String
+  deriving Eq, Show
+
+run_create_with_tx :
+  HttpEnv ->
+  TxAdapter {State} ->
+  String ->
+  Option (List String) ->{IO, State, Async}
+  (CreateOutcome, List FailureEvent)
+let run_create_with_tx env tx token tag_list =
+  let events = Ref.make []
+  let req = {
+    path = ()
+    query = ()
+    headers = { authorization = Some ("Token " ++ token) }
+    payload = {
+      article = {
+        title = Some "Hello World"
+        description = Some "Desc"
+        body = Some "Secret body 276"
+        tagList = tag_list
+      }
+    }
+  }
+  let base = Layer.merge env.db (Layer.merge env.clock (Diagnostics.collector_layer events))
+  let layers = Layer.merge base (Layer.merge (ServerApp.keys env.key) env.crypto)
+  let outcome = provide layers {
+    Effect.catch_defect
+      CreateDefect
+      (task {
+        try
+          let session_impl = AuthSession.check req
+          provide (Layer.succeed AuthSession.Session session_impl) {
+            CreateOk (Publishing.create_article_with tx req)
+          }
+        with
+        | Unauthorized p -> Create401 p
+        | Unprocessable p -> Create422 p
+      })
+  }
+  (outcome, Ref.get events)
+
+suite "Conduit.Server Session diagnostics (#276)" {
+  test "Session.check and Session.maybe emit SessionAccountReadFailed on People.by_id DbError and DecodeError" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let req_user =
+        make_request Http.Method.GET "http://127.0.0.1:8037/api/user" (auth_headers token) None
+      let req_articles =
+        make_request Http.Method.GET "http://127.0.0.1:8037/api/articles" (auth_headers token) None
+      let markers = [token, "raw-session-pg-276", "raw-session-decode-276", "alice@example.com"]
+
+      List.each
+        (fun req ->
+          List.each
+            (fun step ->
+              let log = make_db_log ()
+              let db = scripted_db log (Ref.make [step]) (Ref.make [])
+              let (res, events) = run_http_env (default_env db key) req
+              expect_generic_500 markers res
+              expect events |> to.equal [SessionFailure SessionAccountReadFailed]
+              expect (List.length (Ref.get log.queries), List.length (Ref.get log.executes))
+                |> to.equal (1, 0)
+            )
+            [
+              QFailDb (db_err "08006" "raw-session-pg-276" None),
+              QFailDecode (decode_err "id" "raw-session-decode-276"),
+            ]
+        )
+        [req_user, req_articles]
+    )
+  }
+
+  test "Session.check and Session.maybe emit SessionCryptoUnavailable while strictly preserving SESS08 401" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let req_user =
+        make_request Http.Method.GET "http://127.0.0.1:8037/api/user" (auth_headers token) None
+      let req_articles =
+        make_request Http.Method.GET "http://127.0.0.1:8037/api/articles" (auth_headers token) None
+
+      List.each
+        (fun req ->
+          let log = make_db_log ()
+          let db = scripted_db log (Ref.make [QAccount alice]) (Ref.make [])
+          let env = { ...(default_env db key); crypto = failing_crypto }
+          let (res, events) = run_http_env env req
+          let resp = expect_status 401 res
+          expect (response_text resp) |> to.equal "{\"errors\":{\"token\":[\"is invalid\"]}}"
+          expect events |> to.equal [SessionFailure SessionCryptoUnavailable]
+          expect (List.length (Ref.get log.queries), List.length (Ref.get log.executes))
+            |> to.equal (0, 0)
+        )
+        [req_user, req_articles]
+    )
+  }
+
+  test "Session emits zero events on 200, missing/malformed/expired/revoked 401, and fiber cancellation" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/user"
+
+      // 200 valid session -> 0 events.
+      let db_ok = scripted_db (make_db_log ()) (Ref.make [QAccount alice]) (Ref.make [])
+      let (res_ok, ev_ok) =
+        run_http_env (default_env db_ok key) (make_request Http.Method.GET url (auth_headers token) None)
+      ignore (expect_status 200 res_ok)
+      expect ev_ok |> to.equal []
+
+      // Missing, malformed, revoked, expired -> 401 and 0 events.
+      let (_, ev_miss) =
+        run_http_env
+          (default_env (scripted_db (make_db_log ()) (Ref.make []) (Ref.make [])) key)
+          (make_request Http.Method.GET url host_headers None)
+      expect ev_miss |> to.equal []
+
+      let (_, ev_mal) =
+        run_http_env
+          (default_env (scripted_db (make_db_log ()) (Ref.make []) (Ref.make [])) key)
+          (make_request Http.Method.GET url (auth_headers "bad.jwt.value") None)
+      expect ev_mal |> to.equal []
+
+      let (_, ev_rev) =
+        run_http_env
+          (default_env (scripted_db (make_db_log ()) (Ref.make [QEmpty]) (Ref.make [])) key)
+          (make_request Http.Method.GET url (auth_headers token) None)
+      expect ev_rev |> to.equal []
+
+      let expired_env = {
+        ...(default_env (scripted_db (make_db_log ()) (Ref.make [QAccount alice]) (Ref.make [])) key)
+        clock = fixed_clock (1700000000.0 + 2592000.0)
+      }
+      let (res_exp, ev_exp) =
+        run_http_env expired_env (make_request Http.Method.GET url (auth_headers token) None)
+      ignore (expect_status 401 res_exp)
+      expect ev_exp |> to.equal []
+
+      // Cancellation during People.by_id propagates interrupt with 0 diagnostic events.
+      let events = Ref.make []
+      let int_db = scripted_db (make_db_log ()) (Ref.make [QInterrupt]) (Ref.make [])
+      let req = {
+        path = ()
+        query = ()
+        headers = { authorization = Some ("Token " ++ token) }
+        payload = ()
+      }
+      let layers =
+        Layer.merge
+          (Layer.merge int_db (Layer.merge (fixed_clock 1700000000.0) (Diagnostics.collector_layer events)))
+          (Layer.merge (ServerApp.keys key) Crypto.system)
+      let exit = provide layers { Effect.exit (task { AuthSession.check req }) }
+      expect (Exit.has_interrupts exit) |> to.be_true
+      expect (Ref.get events) |> to.equal []
+    )
+  }
+}
+
+suite "Conduit.Server read-only GET route diagnostics (#276)" {
+  test "GET /api/tags records TagsList PrimaryReadFailed on DbError/DecodeError and zero events on 200 or cancellation" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/tags"
+      let req = make_request Http.Method.GET url host_headers None
+      let markers = ["raw-tags-outage-276", "raw-tags-decode-276"]
+
+      List.each
+        (fun step ->
+          let log = make_db_log ()
+          let db = scripted_db log (Ref.make [step]) (Ref.make [])
+          let (res, events) = run_http_env (default_env db key) req
+          expect_generic_500 markers res
+          expect events |> to.equal [ReadFailure { op = TagsList; cause = PrimaryReadFailed }]
+          expect (List.length (Ref.get log.queries), List.length (Ref.get log.executes))
+            |> to.equal (1, 0)
+        )
+        [
+          QFailDb (db_err "08006" "raw-tags-outage-276" None),
+          QFailDb (db_err "57014" "raw-tags-outage-276" None),
+          QFailDecode (decode_err "name" "raw-tags-decode-276"),
+        ]
+
+      let ok_db = scripted_db (make_db_log ()) (Ref.make [QTags ["flick", "void"]]) (Ref.make [])
+      let (res_ok, ev_ok) = run_http_env (default_env ok_db key) req
+      let resp_ok = expect_status 200 res_ok
+      expect (response_text resp_ok) |> to.equal "{\"tags\":[\"flick\",\"void\"]}"
+      expect ev_ok |> to.equal []
+
+      let cancel_events = Ref.make []
+      let int_db = scripted_db (make_db_log ()) (Ref.make [QInterrupt]) (Ref.make [])
+      let exit =
+        provide (Layer.merge int_db (Diagnostics.collector_layer cancel_events)) {
+          Effect.exit (task { Publishing.tags { path = (); query = (); headers = (); payload = () } })
+        }
+      expect (Exit.has_interrupts exit) |> to.be_true
+      expect (Ref.get cancel_events) |> to.equal []
+    )
+  }
+
+  test "GET /api/profiles/:username records ProfileGet PrimaryReadFailed for guest and viewer with zero events on 200/404" {
+    with_test_key (fun key ->
+      let token = issue_token key bob
+      let url = "http://127.0.0.1:8037/api/profiles/alice"
+      let guest_req = make_request Http.Method.GET url host_headers None
+      let viewer_req = make_request Http.Method.GET url (auth_headers token) None
+      let markers = ["raw-profile-pg-276", "raw-profile-decode-276"]
+
+      // Guest failure (DbError and DecodeError).
+      List.each
+        (fun step ->
+          let db = scripted_db (make_db_log ()) (Ref.make [step]) (Ref.make [])
+          let (res, events) = run_http_env (default_env db key) guest_req
+          expect_generic_500 markers res
+          expect events |> to.equal [ReadFailure { op = ProfileGet; cause = PrimaryReadFailed }]
+        )
+        [
+          QFailDb (db_err "57P01" "raw-profile-pg-276" None),
+          QFailDecode (decode_err "username" "raw-profile-decode-276"),
+        ]
+
+      // Signed-in failure.
+      let db_v =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount bob, QFailDb (db_err "08006" "raw-profile-pg-276" None)])
+          (Ref.make [])
+      let (res_v, ev_v) = run_http_env (default_env db_v key) viewer_req
+      expect_generic_500 markers res_v
+      expect ev_v |> to.equal [ReadFailure { op = ProfileGet; cause = PrimaryReadFailed }]
+
+      // Normal 200 (guest & viewer) and 404 -> 0 events.
+      let db_200 =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QGuestProfile { username = "alice"; bio = alice.bio; image = alice.image }])
+          (Ref.make [])
+      let (res_200, ev_200) = run_http_env (default_env db_200 key) guest_req
+      ignore (expect_status 200 res_200)
+      expect ev_200 |> to.equal []
+
+      let db_404 = scripted_db (make_db_log ()) (Ref.make [QEmpty]) (Ref.make [])
+      let (res_404, ev_404) = run_http_env (default_env db_404 key) guest_req
+      ignore (expect_status 404 res_404)
+      expect ev_404 |> to.equal []
+    )
+  }
+
+  test "GET /api/articles distinguishes PrimaryReadFailed, HydrationReadFailed, and CountOverflowFailed with zero events on 200/400" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/articles"
+      let req = make_request Http.Method.GET url host_headers None
+      let req_page2 = make_request Http.Method.GET (url ++ "?offset=20") host_headers None
+      let markers = ["raw-list-pg-276", "raw-list-decode-276"]
+
+      // Primary preview read failure (DbError and DecodeError).
+      List.each
+        (fun step ->
+          let db = scripted_db (make_db_log ()) (Ref.make [step]) (Ref.make [])
+          let (res, events) = run_http_env (default_env db key) req
+          expect_generic_500 markers res
+          expect events |> to.equal [ReadFailure { op = ArticleList; cause = PrimaryReadFailed }]
+        )
+        [
+          QFailDb (db_err "08006" "raw-list-pg-276" None),
+          QFailDecode (decode_err "favorites" "raw-list-decode-276"),
+        ]
+
+      // Primary total count query failure on page 2.
+      let db_cnt =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QEmpty, QFailDb (db_err "57014" "raw-list-pg-276" None)])
+          (Ref.make [])
+      let (res_cnt, ev_cnt) = run_http_env (default_env db_cnt key) req_page2
+      expect_generic_500 markers res_cnt
+      expect ev_cnt |> to.equal [ReadFailure { op = ArticleList; cause = PrimaryReadFailed }]
+
+      // Hydration tags_of failure.
+      let db_hyd =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QPreviews [sample_preview 1n], QFailDb (db_err "08006" "raw-list-pg-276" None)])
+          (Ref.make [])
+      let (res_hyd, ev_hyd) = run_http_env (default_env db_hyd key) req
+      expect_generic_500 markers res_hyd
+      expect ev_hyd |> to.equal [ReadFailure { op = ArticleList; cause = HydrationReadFailed }]
+
+      // CountOverflow on articlesCount and favoritesCount.
+      let db_ovf_tot =
+        scripted_db (make_db_log ()) (Ref.make [QEmpty, QCount 2147483648n]) (Ref.make [])
+      let (res_ot, ev_ot) = run_http_env (default_env db_ovf_tot key) req_page2
+      expect_generic_500 markers res_ot
+      expect ev_ot |> to.equal [ReadFailure { op = ArticleList; cause = CountOverflowFailed }]
+
+      let db_ovf_fav =
+        scripted_db (make_db_log ()) (Ref.make [QPreviews [sample_preview 2147483648n], QTags []]) (Ref.make [])
+      let (res_of, ev_of) = run_http_env (default_env db_ovf_fav key) req
+      expect_generic_500 markers res_of
+      expect ev_of |> to.equal [ReadFailure { op = ArticleList; cause = CountOverflowFailed }]
+
+      // Normal 200 and 400 -> 0 events.
+      let db_ok =
+        scripted_db (make_db_log ()) (Ref.make [QPreviews [sample_preview 2n], QTags ["flick"]]) (Ref.make [])
+      let (res_ok, ev_ok) = run_http_env (default_env db_ok key) req
+      ignore (expect_status 200 res_ok)
+      expect ev_ok |> to.equal []
+
+      let req_400 = make_request Http.Method.GET (url ++ "?offset=2147483648") host_headers None
+      let (res_400, ev_400) =
+        run_http_env (default_env (scripted_db (make_db_log ()) (Ref.make []) (Ref.make [])) key) req_400
+      ignore (expect_status 400 res_400)
+      expect ev_400 |> to.equal []
+    )
+  }
+
+  test "GET /api/articles/feed distinguishes PrimaryReadFailed, HydrationReadFailed, and CountOverflowFailed with zero events on 200/401" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/articles/feed"
+      let req = make_request Http.Method.GET url (auth_headers token) None
+      let req_page2 = make_request Http.Method.GET (url ++ "?offset=20") (auth_headers token) None
+      let markers = ["raw-feed-pg-276", "raw-feed-decode-276"]
+
+      // Primary preview failure.
+      let db_p =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QFailDecode (decode_err "slug" "raw-feed-decode-276")])
+          (Ref.make [])
+      let (res_p, ev_p) = run_http_env (default_env db_p key) req
+      expect_generic_500 markers res_p
+      expect ev_p |> to.equal [ReadFailure { op = ArticleFeed; cause = PrimaryReadFailed }]
+
+      // Hydration tags failure.
+      let db_h =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [
+            QAccount alice,
+            QPreviews [sample_preview 1n],
+            QFailDb (db_err "08006" "raw-feed-pg-276" None),
+          ])
+          (Ref.make [])
+      let (res_h, ev_h) = run_http_env (default_env db_h key) req
+      expect_generic_500 markers res_h
+      expect ev_h |> to.equal [ReadFailure { op = ArticleFeed; cause = HydrationReadFailed }]
+
+      // CountOverflow on articlesCount and favoritesCount.
+      let db_ot =
+        scripted_db (make_db_log ()) (Ref.make [QAccount alice, QEmpty, QCount (-1n)]) (Ref.make [])
+      let (res_ot, ev_ot) = run_http_env (default_env db_ot key) req_page2
+      expect_generic_500 markers res_ot
+      expect ev_ot |> to.equal [ReadFailure { op = ArticleFeed; cause = CountOverflowFailed }]
+
+      let db_of =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QPreviews [sample_preview 2147483648n], QTags []])
+          (Ref.make [])
+      let (res_of, ev_of) = run_http_env (default_env db_of key) req
+      expect_generic_500 markers res_of
+      expect ev_of |> to.equal [ReadFailure { op = ArticleFeed; cause = CountOverflowFailed }]
+
+      // Normal 200 and 401 -> 0 events.
+      let db_ok =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QPreviews [sample_preview 1n], QTags ["void"]])
+          (Ref.make [])
+      let (res_ok, ev_ok) = run_http_env (default_env db_ok key) req
+      ignore (expect_status 200 res_ok)
+      expect ev_ok |> to.equal []
+
+      let (res_401, ev_401) =
+        run_http_env
+          (default_env (scripted_db (make_db_log ()) (Ref.make []) (Ref.make [])) key)
+          (make_request Http.Method.GET url host_headers None)
+      ignore (expect_status 401 res_401)
+      expect ev_401 |> to.equal []
+    )
+  }
+
+  test "GET /api/articles/:slug and GET /api/articles/:slug/comments distinguish primary, hydration, and count-overflow failures" {
+    with_test_key (fun key ->
+      let art_url = "http://127.0.0.1:8037/api/articles/hello-world"
+      let cmt_url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let art_req = make_request Http.Method.GET art_url host_headers None
+      let cmt_req = make_request Http.Method.GET cmt_url host_headers None
+      let markers = ["raw-get-pg-276", "raw-get-decode-276"]
+
+      // ArticleGet: Primary, Hydration, CountOverflow.
+      let db_ap =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QFailDb (db_err "08006" "raw-get-pg-276" None)])
+          (Ref.make [])
+      let (res_ap, ev_ap) = run_http_env (default_env db_ap key) art_req
+      expect_generic_500 markers res_ap
+      expect ev_ap |> to.equal [ReadFailure { op = ArticleGet; cause = PrimaryReadFailed }]
+
+      let db_ah =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QFindRow (sample_find_row 1n), QFailDecode (decode_err "name" "raw-get-decode-276")])
+          (Ref.make [])
+      let (res_ah, ev_ah) = run_http_env (default_env db_ah key) art_req
+      expect_generic_500 markers res_ah
+      expect ev_ah |> to.equal [ReadFailure { op = ArticleGet; cause = HydrationReadFailed }]
+
+      let db_ac =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QFindRow (sample_find_row 2147483648n), QTags []])
+          (Ref.make [])
+      let (res_ac, ev_ac) = run_http_env (default_env db_ac key) art_req
+      expect_generic_500 markers res_ac
+      expect ev_ac |> to.equal [ReadFailure { op = ArticleGet; cause = CountOverflowFailed }]
+
+      // ArticleGet normal 200 and 404 -> 0 events.
+      let db_aok =
+        scripted_db (make_db_log ()) (Ref.make [QFindRow (sample_find_row 1n), QTags ["flick"]]) (Ref.make [])
+      let (res_aok, ev_aok) = run_http_env (default_env db_aok key) art_req
+      ignore (expect_status 200 res_aok)
+      expect ev_aok |> to.equal []
+
+      let (res_a404, ev_a404) =
+        run_http_env (default_env (scripted_db (make_db_log ()) (Ref.make [QEmpty]) (Ref.make [])) key) art_req
+      ignore (expect_status 404 res_a404)
+      expect ev_a404 |> to.equal []
+
+      // CommentList: Primary (article key) and Hydration (comments query).
+      let db_cp =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QFailDb (db_err "57014" "raw-get-pg-276" None)])
+          (Ref.make [])
+      let (res_cp, ev_cp) = run_http_env (default_env db_cp key) cmt_req
+      expect_generic_500 markers res_cp
+      expect ev_cp |> to.equal [ReadFailure { op = CommentList; cause = PrimaryReadFailed }]
+
+      let db_ch =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QId 100n, QFailDecode (decode_err "body" "raw-get-decode-276")])
+          (Ref.make [])
+      let (res_ch, ev_ch) = run_http_env (default_env db_ch key) cmt_req
+      expect_generic_500 markers res_ch
+      expect ev_ch |> to.equal [ReadFailure { op = CommentList; cause = HydrationReadFailed }]
+
+      // CommentList normal 200 and 404 -> 0 events.
+      let db_cok =
+        scripted_db (make_db_log ()) (Ref.make [QId 100n, QComments [sample_comment]]) (Ref.make [])
+      let (res_cok, ev_cok) = run_http_env (default_env db_cok key) cmt_req
+      ignore (expect_status 200 res_cok)
+      expect ev_cok |> to.equal []
+
+      let (res_c404, ev_c404) =
+        run_http_env (default_env (scripted_db (make_db_log ()) (Ref.make [QEmpty]) (Ref.make [])) key) cmt_req
+      ignore (expect_status 404 res_c404)
+      expect ev_c404 |> to.equal []
+    )
+  }
+}
+
+suite "Conduit.Server ArticleCreate diagnostics (#276)" {
+  test "POST /api/articles distinguishes pre-mutation CryptoError, WriteRejected, WriteOutcomeUncertain (incl. commit_unknown), and PostCommitReadFailed" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+
+      // 1. Pre-mutation CryptoError on random_uuid_v4 -> BeforeMutationFailed, 0 tx begun.
+      let tx_pre = make_tx_state ()
+      let log_pre = make_db_log ()
+      let env_pre = {
+        ...(default_env (scripted_db log_pre (Ref.make [QAccount alice]) (Ref.make [])) key)
+        crypto = crypto_with_uuid_outage
+      }
+      let (out_pre, ev_pre) =
+        run_create_with_tx env_pre (make_tx_adapter tx_pre None) token (Some ["flick"])
+      match out_pre with
+      | CreateDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected CreateDefect on uuid outage, got \{show other}" false)
+      expect ev_pre |> to.equal [PublishingFailure { op = ArticleCreate; outcome = BeforeMutationFailed }]
+      expect (Ref.get tx_pre.begun, List.length (Ref.get log_pre.executes)) |> to.equal (0, 0)
+
+      // 2. WriteRejected on established SQLSTATE rejection (23505 / 23503 / 23514).
+      List.each
+        (fun code ->
+          let tx_r = make_tx_state ()
+          let log_r = make_db_log ()
+          let db_r =
+            scripted_db
+              log_r
+              (Ref.make [QAccount alice, QFailDb (db_err code "raw-art-create-276" (Some "articles_slug_key"))])
+              (Ref.make [])
+          let (out_r, ev_r) =
+            run_create_with_tx (default_env db_r key) (make_tx_adapter tx_r None) token None
+          match out_r with
+          | CreateDefect _ -> expect true |> to.be_true
+          | other -> Test.check (Test.is_true "expected CreateDefect on rejection, got \{show other}" false)
+          expect ev_r |> to.equal [PublishingFailure { op = ArticleCreate; outcome = WriteRejected }]
+          expect (Ref.get tx_r.begun, Ref.get tx_r.committed, Ref.get tx_r.rolled_back)
+            |> to.equal (1, 0, 1)
+        )
+        ["23505", "23503", "23514"]
+
+      // 3a. WriteOutcomeUncertain on commit_unknown at tx commit boundary (no retry!).
+      let tx_cu = make_tx_state ()
+      let log_cu = make_db_log ()
+      let db_cu = scripted_db log_cu (Ref.make [QAccount alice, QId 100n]) (Ref.make [])
+      let (out_cu, ev_cu) =
+        run_create_with_tx
+          (default_env db_cu key)
+          (make_tx_adapter tx_cu (Some (db_err "commit_unknown" "lost commit ack" None)))
+          token
+          None
+      match out_cu with
+      | CreateDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected CreateDefect on commit_unknown, got \{show other}" false)
+      expect ev_cu |> to.equal [PublishingFailure { op = ArticleCreate; outcome = WriteOutcomeUncertain }]
+      expect (Ref.get tx_cu.begun, Ref.get tx_cu.committed) |> to.equal (1, 0)
+
+      // 3b. WriteOutcomeUncertain on unestablished DbError (08006, 57014, ""), DecodeError, and empty RETURNING.
+      List.each
+        (fun step ->
+          let tx_u = make_tx_state ()
+          let db_u = scripted_db (make_db_log ()) (Ref.make [QAccount alice, step]) (Ref.make [])
+          let (out_u, ev_u) =
+            run_create_with_tx (default_env db_u key) (make_tx_adapter tx_u None) token None
+          match out_u with
+          | CreateDefect _ -> expect true |> to.be_true
+          | other -> Test.check (Test.is_true "expected CreateDefect on uncertain write, got \{show other}" false)
+          expect ev_u
+            |> to.equal [PublishingFailure { op = ArticleCreate; outcome = WriteOutcomeUncertain }]
+          expect (Ref.get tx_u.begun) |> to.equal 1
+        )
+        [
+          QFailDb (db_err "" "eof" None),
+          QFailDb (db_err "08006" "conn" None),
+          QFailDb (db_err "57014" "timeout" None),
+          QFailDecode (decode_err "id" "bad-id"),
+          QEmpty,
+        ]
+    )
+  }
+
+  test "POST /api/articles covers post-commit read/missing-row/tags/overflow, savepoint tag recovery, 201/422, and cancellation" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+
+      // 4a. Post-commit Articles.find DbError -> PostCommitReadFailed (tx already committed).
+      let tx_p1 = make_tx_state ()
+      let db_p1 =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QId 100n, QFailDb (db_err "08006" "reload-fail" None)])
+          (Ref.make [])
+      let (out_p1, ev_p1) =
+        run_create_with_tx (default_env db_p1 key) (make_tx_adapter tx_p1 None) token None
+      match out_p1 with
+      | CreateDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected CreateDefect, got \{show other}" false)
+      expect ev_p1 |> to.equal [PublishingFailure { op = ArticleCreate; outcome = PostCommitReadFailed }]
+      expect (Ref.get tx_p1.committed) |> to.equal 1
+
+      // 4b. Post-commit Articles.find returns None (missing row) -> PostCommitReadFailed.
+      let tx_p2 = make_tx_state ()
+      let db_p2 = scripted_db (make_db_log ()) (Ref.make [QAccount alice, QId 100n, QEmpty]) (Ref.make [])
+      let (out_p2, ev_p2) =
+        run_create_with_tx (default_env db_p2 key) (make_tx_adapter tx_p2 None) token None
+      match out_p2 with
+      | CreateDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected CreateDefect, got \{show other}" false)
+      expect ev_p2 |> to.equal [PublishingFailure { op = ArticleCreate; outcome = PostCommitReadFailed }]
+      expect (Ref.get tx_p2.committed) |> to.equal 1
+
+      // 4c. Post-commit tags_of failure and favoritesCount CountOverflow -> PostCommitReadFailed.
+      let tx_p3 = make_tx_state ()
+      let db_p3 =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [
+            QAccount alice,
+            QId 100n,
+            QFindRow (sample_find_row 0n),
+            QFailDb (db_err "57014" "tags-timeout" None),
+          ])
+          (Ref.make [])
+      let (out_p3, ev_p3) =
+        run_create_with_tx (default_env db_p3 key) (make_tx_adapter tx_p3 None) token None
+      match out_p3 with
+      | CreateDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected CreateDefect, got \{show other}" false)
+      expect ev_p3 |> to.equal [PublishingFailure { op = ArticleCreate; outcome = PostCommitReadFailed }]
+
+      let tx_p4 = make_tx_state ()
+      let db_p4 =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QId 100n, QFindRow (sample_find_row 2147483648n), QTags []])
+          (Ref.make [])
+      let (out_p4, ev_p4) =
+        run_create_with_tx (default_env db_p4 key) (make_tx_adapter tx_p4 None) token None
+      match out_p4 with
+      | CreateDefect _ -> expect true |> to.be_true
+      | other -> Test.check (Test.is_true "expected CreateDefect on overflow, got \{show other}" false)
+      expect ev_p4 |> to.equal [PublishingFailure { op = ArticleCreate; outcome = PostCommitReadFailed }]
+
+      // 4d. Normal HTTP 401 and 422 emit zero events and zero writes.
+      let art_url = "http://127.0.0.1:8037/api/articles"
+      let (res_401, ev_401) =
+        run_http_env
+          (default_env (scripted_db (make_db_log ()) (Ref.make []) (Ref.make [])) key)
+          (make_request
+            Http.Method.POST
+            art_url
+            host_headers
+            (Some "{\"article\":{\"title\":\"T\",\"description\":\"D\",\"body\":\"B\"}}"))
+      ignore (expect_status 401 res_401)
+      expect ev_401 |> to.equal []
+
+      let (res_422, ev_422) =
+        run_http_env
+          (default_env (scripted_db (make_db_log ()) (Ref.make [QAccount alice]) (Ref.make [])) key)
+          (make_request
+            Http.Method.POST
+            art_url
+            (auth_headers token)
+            (Some "{\"article\":{\"title\":\" \",\"description\":\"D\",\"body\":\"B\"}}"))
+      ignore (expect_status 422 res_422)
+      expect ev_422 |> to.equal []
+
+      // 4e. Savepoint recovery on 23505 tags_name_key succeeds with 0 diagnostic events.
+      let tx_sp = make_tx_state ()
+      let db_sp =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [
+            QAccount alice,
+            QId 100n,
+            QEmpty,
+            QFailDb (db_err "23505" "dup tag" (Some "tags_name_key")),
+            QId 77n,
+            QFindRow (sample_find_row 0n),
+            QTags ["flick"],
+          ])
+          (Ref.make [EOk])
+      let (out_sp, ev_sp) =
+        run_create_with_tx (default_env db_sp key) (make_tx_adapter tx_sp None) token (Some ["flick"])
+      match out_sp with
+      | CreateOk body -> expect body.article.tagList |> to.equal ["flick"]
+      | other -> Test.check (Test.is_true "expected CreateOk, got \{show other}" false)
+      expect ev_sp |> to.equal []
+      expect (Ref.get tx_sp.committed, Ref.get tx_sp.savepoints, Ref.get tx_sp.savepoints_rolled_back)
+        |> to.equal (1, 1, 1)
+
+      // 5. Cancellation inside tx propagates without emitting a diagnostic event.
+      let cancel_events = Ref.make []
+      let cancel_tx : TxAdapter {IO, State} = {
+        run_tx = fun _body -> Effect.interrupt ()
+        run_savepoint = (_ ())
+      }
+      let req = {
+        path = ()
+        query = ()
+        headers = { authorization = Some ("Token " ++ token) }
+        payload = {
+          article = { title = Some "T"; description = Some "D"; body = Some "B"; tagList = None }
+        }
+      }
+      let layers =
+        Layer.merge
+          (Layer.merge
+            (scripted_db (make_db_log ()) (Ref.make [QAccount alice]) (Ref.make []))
+            (Layer.merge (fixed_clock 1700000000.0) (Diagnostics.collector_layer cancel_events)))
+          (Layer.merge (ServerApp.keys key) Crypto.system)
+      let exit =
+        provide layers {
+          Effect.exit
+            (task {
+              let s = AuthSession.check req
+              provide (Layer.succeed AuthSession.Session s) { Publishing.create_article_with cancel_tx req }
+            })
+        }
+      expect (Exit.has_interrupts exit) |> to.be_true
+      expect (Ref.get cancel_events) |> to.equal []
+    )
+  }
+}
+
+suite "Conduit.Server follow/unfollow and favorite/unfavorite diagnostics (#276)" {
+  test "POST and DELETE /api/profiles/:username/follow distinguish pre-mutation, rejected, uncertain, idempotent 23505, and 200/404" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/profiles/bob/follow"
+      let post_req = make_request Http.Method.POST url (auth_headers token) None
+      let del_req = make_request Http.Method.DELETE url (auth_headers token) None
+      let markers = [token, "raw-follow-276", "follows_fkey"]
+
+      List.each
+        (fun (req, op) ->
+          // Pre-mutation People.by_username failure (DbError & DecodeError) -> FollowBeforeMutationFailed, 0 executes.
+          List.each
+            (fun step ->
+              let log = make_db_log ()
+              let db = scripted_db log (Ref.make [QAccount alice, step]) (Ref.make [])
+              let (res, events) = run_http_env (default_env db key) req
+              expect_generic_500 markers res
+              expect events |> to.equal [FollowFailure { op; outcome = FollowBeforeMutationFailed }]
+              expect (List.length (Ref.get log.executes)) |> to.equal 0
+            )
+            [
+              QFailDb (db_err "08006" "raw-follow-276" None),
+              QFailDecode (decode_err "username" "raw-follow-276"),
+            ]
+
+          // Established SQLSTATE write rejection -> FollowWriteRejected, 1 execute (no retry).
+          let log_r = make_db_log ()
+          let db_r =
+            scripted_db
+              log_r
+              (Ref.make [QAccount alice, QAccount bob])
+              (Ref.make [EFailDb (db_err "23503" "raw-follow-276" (Some "follows_fkey"))])
+          let (res_r, ev_r) = run_http_env (default_env db_r key) req
+          expect_generic_500 markers res_r
+          expect ev_r |> to.equal [FollowFailure { op; outcome = FollowWriteRejected }]
+          expect (List.length (Ref.get log_r.executes)) |> to.equal 1
+
+          // Uncertain write failure ("", commit_unknown, 08006, 57014, EncodeError) -> FollowWriteOutcomeUncertain, 1 execute.
+          List.each
+            (fun exec_step ->
+              let log_u = make_db_log ()
+              let db_u =
+                scripted_db log_u (Ref.make [QAccount alice, QAccount bob]) (Ref.make [exec_step])
+              let (res_u, ev_u) = run_http_env (default_env db_u key) req
+              expect_generic_500 markers res_u
+              expect ev_u |> to.equal [FollowFailure { op; outcome = FollowWriteOutcomeUncertain }]
+              expect (List.length (Ref.get log_u.executes)) |> to.equal 1
+            )
+            [
+              EFailDb (db_err "" "raw-follow-276" None),
+              EFailDb (db_err "commit_unknown" "raw-follow-276" None),
+              EFailDb (db_err "08006" "raw-follow-276" None),
+              EFailDb (db_err "57014" "raw-follow-276" None),
+              EFailEncode (encode_err "$1" "raw-follow-276"),
+            ]
+
+          // Normal 200 and 404 -> 0 events.
+          let db_200 =
+            scripted_db (make_db_log ()) (Ref.make [QAccount alice, QAccount bob]) (Ref.make [EOk])
+          let (res_200, ev_200) = run_http_env (default_env db_200 key) req
+          ignore (expect_status 200 res_200)
+          expect ev_200 |> to.equal []
+
+          let db_404 =
+            scripted_db (make_db_log ()) (Ref.make [QAccount alice, QEmpty]) (Ref.make [])
+          let (res_404, ev_404) = run_http_env (default_env db_404 key) req
+          ignore (expect_status 404 res_404)
+          expect ev_404 |> to.equal []
+        )
+        [(post_req, ProfileFollow), (del_req, ProfileUnfollow)]
+
+      // Idempotent 23505 on POST /follow -> 200 with following: true and 0 events.
+      let db_dup =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QAccount bob])
+          (Ref.make [EFailDb (db_err "23505" "already following" (Some "follows_pkey"))])
+      let (res_dup, ev_dup) = run_http_env (default_env db_dup key) post_req
+      let resp_dup = expect_status 200 res_dup
+      expect (String.contains "\"following\":true" (response_text resp_dup)) |> to.be_true
+      expect ev_dup |> to.equal []
+    )
+  }
+
+  test "POST and DELETE /api/articles/:slug/favorite distinguish pre-mutation, rejected, uncertain, post-commit read, idempotent 23505, and 200/404" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/favorite"
+      let post_req = make_request Http.Method.POST url (auth_headers token) None
+      let del_req = make_request Http.Method.DELETE url (auth_headers token) None
+      let markers = [token, "raw-fav-276", "favorites_fkey"]
+
+      List.each
+        (fun (req, op) ->
+          // Pre-mutation find_key failure -> BeforeMutationFailed, 0 executes.
+          let log_b = make_db_log ()
+          let db_b =
+            scripted_db
+              log_b
+              (Ref.make [QAccount alice, QFailDb (db_err "08006" "raw-fav-276" None)])
+              (Ref.make [])
+          let (res_b, ev_b) = run_http_env (default_env db_b key) req
+          expect_generic_500 markers res_b
+          expect ev_b |> to.equal [PublishingFailure { op; outcome = BeforeMutationFailed }]
+          expect (List.length (Ref.get log_b.executes)) |> to.equal 0
+
+          // Established rejection -> WriteRejected, 1 execute.
+          let log_r = make_db_log ()
+          let db_r =
+            scripted_db
+              log_r
+              (Ref.make [QAccount alice, QId 100n])
+              (Ref.make [EFailDb (db_err "23503" "raw-fav-276" (Some "favorites_fkey"))])
+          let (res_r, ev_r) = run_http_env (default_env db_r key) req
+          expect_generic_500 markers res_r
+          expect ev_r |> to.equal [PublishingFailure { op; outcome = WriteRejected }]
+          expect (List.length (Ref.get log_r.executes)) |> to.equal 1
+
+          // Uncertain write failure -> WriteOutcomeUncertain, 1 execute.
+          List.each
+            (fun code ->
+              let log_u = make_db_log ()
+              let db_u =
+                scripted_db
+                  log_u
+                  (Ref.make [QAccount alice, QId 100n])
+                  (Ref.make [EFailDb (db_err code "raw-fav-276" None)])
+              let (res_u, ev_u) = run_http_env (default_env db_u key) req
+              expect_generic_500 markers res_u
+              expect ev_u |> to.equal [PublishingFailure { op; outcome = WriteOutcomeUncertain }]
+              expect (List.length (Ref.get log_u.executes)) |> to.equal 1
+            )
+            ["", "commit_unknown", "08006", "57014"]
+
+          // Post-commit read failures: Articles.find DbError, tags_of DbError, CountOverflow -> PostCommitReadFailed.
+          let db_p1 =
+            scripted_db
+              (make_db_log ())
+              (Ref.make [QAccount alice, QId 100n, QFailDb (db_err "08006" "raw-fav-276" None)])
+              (Ref.make [EOk])
+          let (res_p1, ev_p1) = run_http_env (default_env db_p1 key) req
+          expect_generic_500 markers res_p1
+          expect ev_p1 |> to.equal [PublishingFailure { op; outcome = PostCommitReadFailed }]
+
+          let db_p2 =
+            scripted_db
+              (make_db_log ())
+              (Ref.make [
+                QAccount alice,
+                QId 100n,
+                QFindRow (sample_find_row 1n),
+                QFailDb (db_err "57014" "raw-fav-276" None),
+              ])
+              (Ref.make [EOk])
+          let (res_p2, ev_p2) = run_http_env (default_env db_p2 key) req
+          expect_generic_500 markers res_p2
+          expect ev_p2 |> to.equal [PublishingFailure { op; outcome = PostCommitReadFailed }]
+
+          let db_p3 =
+            scripted_db
+              (make_db_log ())
+              (Ref.make [QAccount alice, QId 100n, QFindRow (sample_find_row 2147483648n), QTags []])
+              (Ref.make [EOk])
+          let (res_p3, ev_p3) = run_http_env (default_env db_p3 key) req
+          expect_generic_500 markers res_p3
+          expect ev_p3 |> to.equal [PublishingFailure { op; outcome = PostCommitReadFailed }]
+
+          // Post-commit missing article (concurrent delete) -> 404 with 0 events.
+          let db_gone =
+            scripted_db (make_db_log ()) (Ref.make [QAccount alice, QId 100n, QEmpty]) (Ref.make [EOk])
+          let (res_gone, ev_gone) = run_http_env (default_env db_gone key) req
+          ignore (expect_status 404 res_gone)
+          expect ev_gone |> to.equal []
+
+          // Normal 200 -> 0 events.
+          let db_ok =
+            scripted_db
+              (make_db_log ())
+              (Ref.make [QAccount alice, QId 100n, QFindRow (sample_find_row 1n), QTags ["flick"]])
+              (Ref.make [EOk])
+          let (res_ok, ev_ok) = run_http_env (default_env db_ok key) req
+          ignore (expect_status 200 res_ok)
+          expect ev_ok |> to.equal []
+        )
+        [(post_req, ArticleFavorite), (del_req, ArticleUnfavorite)]
+
+      // Idempotent 23505 on POST /favorite -> 200 with 0 events.
+      let db_dup =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QId 100n, QFindRow (sample_find_row 1n), QTags ["flick"]])
+          (Ref.make [EFailDb (db_err "23505" "already fav" (Some "favorites_pkey"))])
+      let (res_dup, ev_dup) = run_http_env (default_env db_dup key) post_req
+      ignore (expect_status 200 res_dup)
+      expect ev_dup |> to.equal []
+
+      // Fiber cancellation on follow write and favorite write propagates without diagnostics.
+      let cancel_events = Ref.make []
+      let cancel_follow_db =
+        scripted_db (make_db_log ()) (Ref.make [QAccount alice, QAccount bob]) (Ref.make [EInterrupt])
+      let cancel_fav_db =
+        scripted_db (make_db_log ()) (Ref.make [QAccount alice, QId 100n]) (Ref.make [EInterrupt])
+      let follow_req =
+        make_request
+          Http.Method.POST
+          "http://127.0.0.1:8037/api/profiles/bob/follow"
+          (auth_headers token)
+          None
+      expect (run_cancel_http (default_env cancel_follow_db key) cancel_events follow_req)
+        |> to.be_true
+      expect (run_cancel_http (default_env cancel_fav_db key) cancel_events post_req) |> to.be_true
+      expect (Ref.get cancel_events) |> to.equal []
+    )
+  }
+}
+
+suite "Conduit.Server register and update_user pre-/post-write diagnostics (#276)" {
+  test "POST /api/users records AccountAvailabilityCheckFailed, AccountPasswordHashFailed, and AccountSessionIssueFailed" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/users"
+      let req =
+        make_request
+          Http.Method.POST
+          url
+          host_headers
+          (Some "{\"user\":{\"username\":\"nova\",\"email\":\"nova@example.com\",\"password\":\"supersecret276\"}}")
+      let markers = ["supersecret276", "raw-avail-276", "raw-hash-outage-secret-276", "raw-digest-outage-secret-276"]
+
+      // 1a. Pre-write username availability check failure -> AccountAvailabilityCheckFailed, 1 query (no insert).
+      let log_u = make_db_log ()
+      let db_u =
+        scripted_db
+          log_u
+          (Ref.make [QFailDb (db_err "08006" "raw-avail-276" None)])
+          (Ref.make [])
+      let (res_u, ev_u) = run_http_env (default_env db_u key) req
+      expect_generic_500 markers res_u
+      expect ev_u |> to.equal [AccountWriteFailure AccountAvailabilityCheckFailed]
+      expect (List.length (Ref.get log_u.queries)) |> to.equal 1
+
+      // 1b. Pre-write email availability check DecodeError -> AccountAvailabilityCheckFailed, 2 queries (no insert).
+      let log_e = make_db_log ()
+      let db_e =
+        scripted_db
+          log_e
+          (Ref.make [QEmpty, QFailDecode (decode_err "id" "raw-avail-276")])
+          (Ref.make [])
+      let (res_e, ev_e) = run_http_env (default_env db_e key) req
+      expect_generic_500 markers res_e
+      expect ev_e |> to.equal [AccountWriteFailure AccountAvailabilityCheckFailed]
+      expect (List.length (Ref.get log_e.queries)) |> to.equal 2
+
+      // 2. Pre-write password hashing CryptoError -> AccountPasswordHashFailed, 2 queries (0 inserts).
+      let log_h = make_db_log ()
+      let db_h = scripted_db log_h (Ref.make [QEmpty, QEmpty]) (Ref.make [])
+      let env_h = { ...(default_env db_h key); crypto = crypto_with_random_bytes_outage }
+      let (res_h, ev_h) = run_http_env env_h req
+      expect_generic_500 markers res_h
+      expect ev_h |> to.equal [AccountWriteFailure AccountPasswordHashFailed]
+      expect (List.length (Ref.get log_h.queries)) |> to.equal 2
+
+      // 3a. Post-commit Auth.try_issue failure (NaN clock -> NonFiniteTimestamp) -> AccountSessionIssueFailed, 3 queries (1 insert).
+      let log_i1 = make_db_log ()
+      let db_i1 = scripted_db log_i1 (Ref.make [QEmpty, QEmpty, QAccount alice]) (Ref.make [])
+      let env_i1 = { ...(default_env db_i1 key); clock = fixed_clock (0.0 / 0.0) }
+      let (res_i1, ev_i1) = run_http_env env_i1 req
+      expect_generic_500 markers res_i1
+      expect ev_i1 |> to.equal [AccountWriteFailure AccountSessionIssueFailed]
+      expect (List.length (Ref.get log_i1.queries)) |> to.equal 3
+
+      // 3b. Post-commit Auth.try_issue failure (CryptoFailure on digest) -> AccountSessionIssueFailed, 3 queries (1 insert).
+      let log_i2 = make_db_log ()
+      let db_i2 = scripted_db log_i2 (Ref.make [QEmpty, QEmpty, QAccount alice]) (Ref.make [])
+      let env_i2 = { ...(default_env db_i2 key); crypto = crypto_with_digest_outage }
+      let (res_i2, ev_i2) = run_http_env env_i2 req
+      expect_generic_500 markers res_i2
+      expect ev_i2 |> to.equal [AccountWriteFailure AccountSessionIssueFailed]
+      expect (List.length (Ref.get log_i2.queries)) |> to.equal 3
+    )
+  }
+
+  test "PUT /api/user records AccountAvailabilityCheckFailed and AccountPasswordHashFailed and emits zero events on empty no-op" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+      let url = "http://127.0.0.1:8037/api/user"
+      let markers = [token, "newsecretpw276", "raw-upd-avail-276", "raw-hash-outage-secret-276"]
+
+      // 1. Pre-write availability check failure -> AccountAvailabilityCheckFailed, 0 executes.
+      let log_a = make_db_log ()
+      let db_a =
+        scripted_db
+          log_a
+          (Ref.make [QAccount alice, QFailDb (db_err "08006" "raw-upd-avail-276" None)])
+          (Ref.make [])
+      let req_a =
+        make_request
+          Http.Method.PUT
+          url
+          (auth_headers token)
+          (Some "{\"user\":{\"username\":\"alice2\"}}")
+      let (res_a, ev_a) = run_http_env (default_env db_a key) req_a
+      expect_generic_500 markers res_a
+      expect ev_a |> to.equal [AccountWriteFailure AccountAvailabilityCheckFailed]
+      expect (List.length (Ref.get log_a.executes)) |> to.equal 0
+
+      // 2. Pre-write password hashing CryptoError -> AccountPasswordHashFailed, 0 executes.
+      let log_h = make_db_log ()
+      let db_h = scripted_db log_h (Ref.make [QAccount alice]) (Ref.make [])
+      let env_h = { ...(default_env db_h key); crypto = crypto_with_random_bytes_outage }
+      let req_h =
+        make_request
+          Http.Method.PUT
+          url
+          (auth_headers token)
+          (Some "{\"user\":{\"password\":\"newsecretpw276\"}}")
+      let (res_h, ev_h) = run_http_env env_h req_h
+      expect_generic_500 markers res_h
+      expect ev_h |> to.equal [AccountWriteFailure AccountPasswordHashFailed]
+      expect (List.length (Ref.get log_h.executes)) |> to.equal 0
+
+      // 3. Empty {} update emits zero events and zero writes.
+      let log_noop = make_db_log ()
+      let db_noop = scripted_db log_noop (Ref.make [QAccount alice]) (Ref.make [])
+      let req_noop =
+        make_request Http.Method.PUT url (auth_headers token) (Some "{\"user\":{}}")
+      let (res_noop, ev_noop) = run_http_env (default_env db_noop key) req_noop
+      ignore (expect_status 200 res_noop)
+      expect ev_noop |> to.equal []
+      expect (List.length (Ref.get log_noop.executes)) |> to.equal 0
+    )
+  }
+
+  test "Diagnostics.from_console emits only static [conduit.failure] <tag> stderr lines across new routes" {
+    with_test_key (fun key ->
+      let token = issue_token key alice
+
+      // Session CryptoUnavailable -> 401 + static stderr tag.
+      let env_sess = {
+        ...(default_env (scripted_db (make_db_log ()) (Ref.make []) (Ref.make [])) key)
+        crypto = failing_crypto
+      }
+      let (res_s, out_s, err_s) =
+        run_http_stderr
+          env_sess
+          (make_request Http.Method.GET "http://127.0.0.1:8037/api/user" (auth_headers token) None)
+      ignore (expect_status 401 res_s)
+      expect out_s |> to.equal []
+      expect err_s |> to.equal ["[conduit.failure] session.crypto_unavailable"]
+
+      // GET /api/tags failure -> 500 + static stderr tag.
+      let db_t =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QFailDb (db_err "08006" "secret-tags-sql-276" None)])
+          (Ref.make [])
+      let (res_t, out_t, err_t) =
+        run_http_stderr
+          (default_env db_t key)
+          (make_request Http.Method.GET "http://127.0.0.1:8037/api/tags" host_headers None)
+      ignore (expect_status 500 res_t)
+      expect out_t |> to.equal []
+      expect err_t |> to.equal ["[conduit.failure] read.tags.primary_read"]
+
+      // POST /api/profiles/bob/follow uncertain failure -> 500 + static stderr tag.
+      let db_f =
+        scripted_db
+          (make_db_log ())
+          (Ref.make [QAccount alice, QAccount bob])
+          (Ref.make [EFailDb (db_err "commit_unknown" "secret-follow-sql-276" None)])
+      let (res_f, out_f, err_f) =
+        run_http_stderr
+          (default_env db_f key)
+          (make_request
+            Http.Method.POST
+            "http://127.0.0.1:8037/api/profiles/bob/follow"
+            (auth_headers token)
+            None)
+      ignore (expect_status 500 res_f)
+      expect out_f |> to.equal []
+      expect err_f |> to.equal ["[conduit.failure] profile.follow.outcome_uncertain"]
+    )
+  }
+}

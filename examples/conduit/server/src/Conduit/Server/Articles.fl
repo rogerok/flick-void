@@ -16,17 +16,14 @@ module Conduit.Server.Articles exposing (
   everything,
   is_complete_first_page,
   checked_page,
-  page,
   find,
-  find_checked,
   find_key,
-  find_key_checked,
   find_delete_target,
-  find_delete_target_checked,
   tags_of,
-  tags_of_checked,
   all_tags,
+  CreateSpec,
   create,
+  create_with,
   save,
   apply_edit,
   apply_edit_with,
@@ -37,12 +34,7 @@ module Conduit.Server.Articles exposing (
 
 import BigInt
 import Conduit.Server.Db as Db exposing (DbFailure(..), DbFailureKind(..), TxAdapter)
-import Conduit.Server.Diagnostics as Diagnostics exposing (
-  Diagnostics,
-  FailureEvent(..),
-  PublishingFailureOutcome(..),
-  PublishingOp(..),
-)
+import Conduit.Server.Diagnostics as Diagnostics exposing (Diagnostics, PublishingOp(..))
 import Conduit.Server.Schema exposing (ArticleTags, Articles, Favorites, Follows, Tags, Users)
 import Conduit.Server.Validate as Validate exposing (
   ArticleChanges,
@@ -51,7 +43,6 @@ import Conduit.Server.Validate as Validate exposing (
   Edit,
 )
 import Database exposing (Database)
-import Effect
 import Sql exposing (Pg)
 import Void.Policy as Policy exposing (Permit)
 
@@ -319,7 +310,7 @@ let is_complete_first_page at row_count = at.offset == 0 && at.limit > 0 && row_
 checked_page :
   Option BigInt ->
   Filter ->
-  { limit : Int; offset : Int } ->{Async, Database}
+  { limit : Int; offset : Int } ->{Async, Database; DbFailure}
   Result CountOverflow (List PreviewRow, Int)
 let checked_page reader f at =
   let found = Db.rows (preview_rows reader f at.limit at.offset)
@@ -330,29 +321,11 @@ let checked_page reader f at =
     let n = Option.map .n (Db.first (total f)) |> Option.with_default 0n
     Result.map (found, _) (checked_count n)
 
-/// Loads one article preview page and dies explicitly if `articlesCount` falls
-/// outside `[0, 2147483647]` instead of returning a wrapped or clamped count (`#190`).
-page :
-  Option BigInt ->
-  Filter ->
-  { limit : Int; offset : Int } ->{Async, Database}
-  (List PreviewRow, Int)
-let page reader f at =
-  match checked_page reader f at with
-  | Ok result -> result
-  | Err err -> Effect.die (count_overflow_message "articlesCount" err)
-
-find : Option BigInt -> String ->{Async, Database} Option Row
+find : Option BigInt -> String ->{Async, Database; DbFailure} Option Row
 let find reader slug =
   match reader with
   | Some viewer -> Option.map to_full_row (Db.first (find_for_reader viewer slug))
   | None -> Option.map to_full_row (Db.first (find_for_guest slug))
-
-find_checked : Option BigInt -> String ->{Async, Database; DbFailure} Option Row
-let find_checked reader slug =
-  match reader with
-  | Some viewer -> Option.map to_full_row (Db.first_checked (find_for_reader viewer slug))
-  | None -> Option.map to_full_row (Db.first_checked (find_for_guest slug))
 
 find_key_query : String -> Sql.Template Pg {} { id : BigInt }
 let find_key_query slug = sql {
@@ -362,11 +335,8 @@ let find_key_query slug = sql {
 }
 
 /// Looks up only the article primary key by unique slug (`#181`, `#199`).
-find_key : String ->{Async, Database} Option ArticleKey
+find_key : String ->{Async, Database; DbFailure} Option ArticleKey
 let find_key slug = Option.map ArticleKey (Db.first (find_key_query slug))
-
-find_key_checked : String ->{Async, Database; DbFailure} Option ArticleKey
-let find_key_checked slug = Option.map ArticleKey (Db.first_checked (find_key_query slug))
 
 find_delete_target_query : String -> Sql.Template Pg {} { id : BigInt; author_id : BigInt }
 let find_delete_target_query slug = sql {
@@ -376,13 +346,9 @@ let find_delete_target_query slug = sql {
 }
 
 /// Looks up only the keys needed to authorize and delete an article (`#183`).
-find_delete_target : String ->{Async, Database} Option DeleteTarget
+find_delete_target : String ->{Async, Database; DbFailure} Option DeleteTarget
 let find_delete_target slug =
   Option.map ArticleDeleteTarget (Db.first (find_delete_target_query slug))
-
-find_delete_target_checked : String ->{Async, Database; DbFailure} Option DeleteTarget
-let find_delete_target_checked slug =
-  Option.map ArticleDeleteTarget (Db.first_checked (find_delete_target_query slug))
 
 tags_of_query : BigInt -> Sql.Template Pg {} { name : String }
 let tags_of_query id = sql {
@@ -393,13 +359,10 @@ let tags_of_query id = sql {
   select t.name
 }
 
-tags_of : BigInt ->{Async, Database} List String
+tags_of : BigInt ->{Async, Database; DbFailure} List String
 let tags_of id = List.map .name (Db.rows (tags_of_query id))
 
-tags_of_checked : BigInt ->{Async, Database; DbFailure} List String
-let tags_of_checked id = List.map .name (Db.rows_checked (tags_of_query id))
-
-all_tags : Unit ->{Async, Database} List String
+all_tags : Unit ->{Async, Database; DbFailure} List String
 let all_tags () =
   let q = sql {
     from t in Tags
@@ -420,11 +383,8 @@ let lookup_tag_id_query name = sql {
   select t.id
 }
 
-lookup_tag_id : String ->{Async, Database} Option BigInt
+lookup_tag_id : String ->{Async, Database; DbFailure} Option BigInt
 let lookup_tag_id name = Option.map .id (Db.first (lookup_tag_id_query name))
-
-lookup_tag_id_checked : String ->{Async, Database; DbFailure} Option BigInt
-let lookup_tag_id_checked name = Option.map .id (Db.first_checked (lookup_tag_id_query name))
 
 create_tag_query : String -> Sql.Template Pg {} { id : BigInt }
 let create_tag_query name = sql {
@@ -433,35 +393,23 @@ let create_tag_query name = sql {
   returning { id = Tags.id }
 }
 
-tag_id : String ->{Async, Database} BigInt
-let tag_id name =
+tag_id : TxAdapter r -> String ->{Async, Database | r; DbFailure} BigInt
+let tag_id tx name =
   match lookup_tag_id name with
-  | Some id -> id
-  | None ->
-    match Db.try_insert_id tags_name_unique_constraint (create_tag_query name) with
-    | Some id -> id
-    | None ->
-      match lookup_tag_id name with
-      | Some id -> id
-      | None -> Effect.die "tag missing after unique conflict"
-
-tag_id_checked : TxAdapter r -> String ->{Async, Database | r; DbFailure} BigInt
-let tag_id_checked tx name =
-  match lookup_tag_id_checked name with
   | Some id -> id
   | None ->
     match Db.try_insert_id_in tx tags_name_unique_constraint (create_tag_query name) with
     | Some id -> id
     | None ->
-      match lookup_tag_id_checked name with
+      match lookup_tag_id name with
       | Some id -> id
       | None -> Fail.fail (DbFailure DbUnexpectedRowCount)
 
-insert_tags : BigInt -> List String ->{Async, Database} Unit
-let insert_tags article names =
+insert_tags : TxAdapter r -> BigInt -> List String ->{Async, Database | r; DbFailure} Unit
+let insert_tags tx article names =
   List.each
     (fun (position, name) ->
-      let tag = tag_id name
+      let tag = tag_id tx name
       let link = sql {
         insert_into ArticleTags
         values { article_id = $article; tag_id = $tag; position = $position }
@@ -470,29 +418,16 @@ let insert_tags article names =
     )
     (List.map_indexed (fun i name -> (i, name)) names)
 
-insert_tags_checked : TxAdapter r -> BigInt -> List String ->{Async, Database | r; DbFailure} Unit
-let insert_tags_checked tx article names =
-  List.each
-    (fun (position, name) ->
-      let tag = tag_id_checked tx name
-      let link = sql {
-        insert_into ArticleTags
-        values { article_id = $article; tag_id = $tag; position = $position }
-      }
-      Db.run_checked link
-    )
-    (List.map_indexed (fun i name -> (i, name)) names)
-
-replace_tags_checked : TxAdapter r -> BigInt -> List String ->{Async, Database | r; DbFailure} Unit
-let replace_tags_checked tx article names =
+replace_tags : TxAdapter r -> BigInt -> List String ->{Async, Database | r; DbFailure} Unit
+let replace_tags tx article names =
   let clear = sql {
     delete_from ArticleTags
     where ArticleTags.article_id == $article
   }
-  Db.run_checked clear
-  insert_tags_checked tx article names
+  Db.run clear
+  insert_tags tx article names
 
-insert : BigInt -> String -> DraftFields -> String ->{Async, Database} BigInt
+insert : BigInt -> String -> DraftFields -> String ->{Async, Database; DbFailure} BigInt
 let insert author slug fields now =
   let q = sql {
     insert_into Articles
@@ -565,36 +500,42 @@ let save_query permit changes now =
   | None -> save_without_title_query id changes now
 
 /// Updates only the explicitly supplied article columns and `updated_at` at SQL UPDATE time (`#194`).
-save : Permit Row -> ArticleChanges -> String ->{Async, Database} Unit
+save : Permit Row -> ArticleChanges -> String ->{Async, Database; DbFailure} Unit
 let save permit changes now = Db.run (save_query permit changes now)
 
-save_checked : Permit Row -> ArticleChanges -> String ->{Async, Database; DbFailure} Unit
-let save_checked permit changes now = Db.run_checked (save_query permit changes now)
+/// Parameters for creating an article and its ordered tag links in one transaction.
+type alias CreateSpec = {
+  author : BigInt
+  slug : String
+  draft : Draft
+  now : String
+}
+
+/// Atomically creates an article and its ordered tag links in one transaction using `tx`,
+/// preserving `DbFailure` (including `commit_unknown`) without retrying.
+create_with : TxAdapter r -> CreateSpec ->{Async, Database | r; DbFailure} Unit
+let create_with tx spec =
+  let fields = Validate.draft_fields spec.draft
+  tx.run_tx (fun () ->
+    let id = insert spec.author spec.slug fields spec.now
+    insert_tags tx id fields.tags
+  )
 
 /// Atomically creates an article and its ordered tag links in one PostgreSQL transaction.
 create : BigInt -> String -> Draft -> String ->{Async, Database} BigInt
 let create author slug parsed_draft now =
   let draft = Validate.draft_fields parsed_draft
-  Db.transaction
-    (task {
+  Db.or_die "article create failed" (fun () ->
+    Db.transaction (fun () ->
       let id = insert author slug draft now
-      insert_tags id draft.tags
+      insert_tags Db.pg_tx id draft.tags
       id
-    })
+    )
+  )
 
 /// Explicit outcome of applying a validated article `Edit` (`VOID-06`).
 type EditOutcome = Unchanged | Updated
   deriving Eq, Show
-
-record_publishing_write_failure : PublishingOp -> DbFailureKind ->{Diagnostics} a
-let record_publishing_write_failure op failure =
-  let outcome =
-    match failure with
-    | DbCommandError err -> Diagnostics.publishing_write_outcome err
-    | DbEncodeFailed -> WriteOutcomeUncertain
-    | DbDecodeFailed -> WriteOutcomeUncertain
-    | DbUnexpectedRowCount -> WriteOutcomeUncertain
-  Diagnostics.record_and_die (PublishingFailure { op; outcome }) "publishing write failed"
 
 /// Applies a validated `Edit` to a `Permit`-protected article using `tx`.
 /// An empty `{}` edit issues zero database writes (`Unchanged`); a non-empty edit
@@ -607,17 +548,13 @@ let apply_edit_with tx permit parsed_edit now =
     Unchanged
     (fun changes ->
       let article_id = (Policy.permitted permit).id
-      try
+      Diagnostics.guard_publishing_write ArticleEdit (fun () ->
         tx.run_tx (fun () ->
-          save_checked permit changes now
-          Validate.fold_tag_plan
-            ()
-            (replace_tags_checked tx article_id)
-            (Validate.change_tags changes)
+          save permit changes now
+          Validate.fold_tag_plan () (replace_tags tx article_id) (Validate.change_tags changes)
         )
         Updated
-      with
-      | DbFailure failure -> record_publishing_write_failure ArticleEdit failure
+      )
     )
     parsed_edit
 
@@ -634,10 +571,9 @@ let delete permit =
     delete_from Articles
     where Articles.id == $id
   }
-  try Db.run_checked q with
-  | DbFailure failure -> record_publishing_write_failure ArticleDelete failure
+  Diagnostics.guard_publishing_write ArticleDelete (fun () -> Db.run q)
 
-favorite : BigInt -> BigInt ->{Async, Database} Unit
+favorite : BigInt -> BigInt ->{Async, Database; DbFailure} Unit
 let favorite user article =
   let q = sql {
     insert_into Favorites
@@ -645,7 +581,7 @@ let favorite user article =
   }
   Db.run_once q
 
-unfavorite : BigInt -> BigInt ->{Async, Database} Unit
+unfavorite : BigInt -> BigInt ->{Async, Database; DbFailure} Unit
 let unfavorite user article =
   let q = sql {
     delete_from Favorites

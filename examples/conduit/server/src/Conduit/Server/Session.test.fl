@@ -3,6 +3,10 @@
 module Conduit.Server.Session
 
 import Conduit.Problem as Problem exposing (Problems, Unauthorized(..))
+import Conduit.Server.Diagnostics as Diagnostics exposing (
+  FailureEvent(..),
+  SessionFailureStage(..),
+)
 import Conduit.Server.People exposing (Account)
 import Crypto
 import Host
@@ -44,13 +48,17 @@ let eval_reader viewer = provide (Layer.succeed Session (session viewer)) { read
 accept_signed : Signed -> Unit -> Attempt AuthMethod Signed String
 let accept_signed signed_user _ = Accepted TokenHeader signed_user
 
-eval_refusal : SessionError -> SessionOutcome
+eval_refusal : SessionError ->{State} (SessionOutcome, List FailureEvent)
 let eval_refusal err =
-  try
-    let _ : Unit = refuse_session_error err
-    GotUnauthorized []
-  with
-  | Unauthorized p -> GotUnauthorized p
+  let events = Ref.make []
+  let outcome = provide (Diagnostics.collector_layer events) {
+    try
+      let _ : Unit = refuse_session_error err
+      GotUnauthorized []
+    with
+    | Unauthorized p -> GotUnauthorized p
+  }
+  (outcome, Ref.get events)
 
 with_test_keys :
   String ->
@@ -103,11 +111,13 @@ suite "Conduit.Server.Session internals" {
     | Err reason -> Test.check (Test.is_true "expected Ok viewer, got \{reason}" false)
   }
 
-  test "SESS08: every SessionError maps to uniform 401 token: is invalid (no oracle)" {
+  test "SESS08: every SessionError maps to uniform 401 token: is invalid (no oracle) and only CryptoUnavailable records diagnostics" {
     let expected = GotUnauthorized (Problem.problem "token" "is invalid")
     List.each
-      (fun err -> expect (eval_refusal err) |> to.equal expected)
-      [Malformed, Tampered, Expired, Revoked, Superseded, CryptoUnavailable]
+      (fun err -> expect (eval_refusal err) |> to.equal (expected, []))
+      [Malformed, Tampered, Expired, Revoked, Superseded]
+    expect (eval_refusal CryptoUnavailable)
+      |> to.equal (expected, [SessionFailure SessionCryptoUnavailable])
   }
 
   test "SESS08: issue/verify round-trips Stateless HS256 JWT, enforces Token-only scheme, rejects versioned JWT" {

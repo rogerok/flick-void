@@ -248,7 +248,7 @@ suite "Conduit.Server narrow account availability queries (#164)" {
   test "People.taken executes only narrow ID queries and skips omitted fields" {
     let queries = Ref.make []
     let writes = Ref.make 0
-    provide (recording_db queries writes) {
+    provide (Layer.merge (recording_db queries writes) Diagnostics.noop_layer) {
       expect (People.taken None (Some "alice") (Some "alice@example.com")) |> to.equal []
       expect (Ref.get writes) |> to.equal 0
       match Ref.get queries with
@@ -1355,7 +1355,9 @@ let resolve_profile_session key now session_account req =
     | None -> Ref.make [PEmpty]
   let db = profile_step_db s_queries s_execs s_steps
   let layers =
-    Layer.merge (Layer.merge db (fixed_clock now)) (Layer.merge (ServerApp.keys key) Crypto.system)
+    Layer.merge
+      (Layer.merge db (Layer.merge (fixed_clock now) Diagnostics.noop_layer))
+      (Layer.merge (ServerApp.keys key) Crypto.system)
   let resolved = provide layers {
     try Ok (AuthSession.maybe req) with
     | Unauthorized problems -> Err problems
@@ -1376,7 +1378,10 @@ let run_get_profile_separated session_impl steps req =
   let p_queries = Ref.make []
   let p_execs = Ref.make []
   let db = profile_step_db p_queries p_execs (Ref.make steps)
-  let layers = Layer.merge db (Layer.succeed AuthSession.Session session_impl)
+  let layers =
+    Layer.merge
+      db
+      (Layer.merge (Layer.succeed AuthSession.Session session_impl) Diagnostics.noop_layer)
   let outcome = provide layers {
     Effect.catch_defect
       GotProfileDefect
@@ -1743,7 +1748,7 @@ suite "Conduit.Server profile single-query read (#241)" {
         let int_layers =
           Layer.merge
             (interrupting_profile_db int_q)
-            (Layer.succeed AuthSession.Session signed_session)
+            (Layer.merge (Layer.succeed AuthSession.Session signed_session) Diagnostics.noop_layer)
         let int_exit =
           provide int_layers { Effect.exit (task { Accounts.get_profile signed_h_req }) }
         expect (Exit.has_interrupts int_exit) |> to.be_true
@@ -1762,7 +1767,7 @@ suite "Conduit.Server profile single-query read (#241)" {
         let g_int_layers =
           Layer.merge
             (interrupting_profile_db g_int_q)
-            (Layer.succeed AuthSession.Session guest_session)
+            (Layer.merge (Layer.succeed AuthSession.Session guest_session) Diagnostics.noop_layer)
         let g_int_exit =
           provide g_int_layers { Effect.exit (task { Accounts.get_profile guest_h_req }) }
         expect (Exit.has_interrupts g_int_exit) |> to.be_true
