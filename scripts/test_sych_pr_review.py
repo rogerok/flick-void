@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -473,6 +476,95 @@ class PublisherTests(unittest.TestCase):
             self.assertIn(f"rules: `{'6' * 12}`", rendered)
             self.assertEqual(fake_gh.requests, [])
 
+    EXPECTED_RULE_IDS = [
+        "VOID-01",
+        "VOID-02",
+        "VOID-03",
+        "VOID-04",
+        "VOID-05",
+        "VOID-06",
+        "VOID-07",
+        "VOID-08",
+        "VOID-10",
+    ]
+
+    @staticmethod
+    def _parse_repo_rules_yaml(text: str) -> list[dict[str, object]]:
+        rules: list[dict[str, object]] = []
+        current: dict[str, object] | None = None
+        in_contract_refs = False
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m_id = re.match(r"^  - id:\s*(\S+)\s*$", raw_line)
+            if m_id:
+                current = {"id": m_id.group(1).strip("\"'"), "contract_refs": []}
+                rules.append(current)
+                in_contract_refs = False
+                continue
+            if current is None:
+                continue
+            if in_contract_refs:
+                m_item = re.match(r"^\s+-\s+(.+?)\s*$", raw_line)
+                if m_item and len(raw_line) - len(raw_line.lstrip(" ")) >= 6:
+                    refs = current["contract_refs"]
+                    assert isinstance(refs, list)
+                    refs.append(m_item.group(1).strip("\"'"))
+                    continue
+                in_contract_refs = False
+            m_field = re.match(r"^    ([a-z_]+):\s*(.*)$", raw_line)
+            if not m_field:
+                continue
+            key, val = m_field.group(1), m_field.group(2).strip()
+            if key == "contract_refs":
+                if val.startswith("[") and val.endswith("]"):
+                    items = [x.strip().strip("\"'") for x in val[1:-1].split(",") if x.strip()]
+                    current["contract_refs"] = items
+                else:
+                    in_contract_refs = True
+            elif key in ("version", "kind", "required", "severity_on_violation"):
+                current[key] = val.strip("\"'")
+        return rules
+
+    def test_repo_sych_policy_files_promote_only_void_08_and_void_10_and_retire_duplicates(self):
+        rules = self._parse_repo_rules_yaml(
+            (ROOT / ".sych/rules.yaml").read_text(encoding="utf-8")
+        )
+        self.assertEqual([r["id"] for r in rules], self.EXPECTED_RULE_IDS)
+        by_id = {r["id"]: r for r in rules}
+        for rid, contract in (
+            ("VOID-08", ".sych/contracts/void-08.md"),
+            ("VOID-10", ".sych/contracts/void-10.md"),
+        ):
+            rule = by_id[rid]
+            self.assertEqual(rule.get("version"), "1")
+            self.assertEqual(rule.get("kind"), "invariant")
+            self.assertEqual(rule.get("required"), "true")
+            self.assertEqual(rule.get("severity_on_violation"), "high")
+            self.assertIn(contract, rule["contract_refs"])
+            self.assertTrue((ROOT / contract).is_file())
+        self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-08.md").exists())
+        self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-10.md").exists())
+        q3_rules = (ROOT / "tests/sych-eval/candidates/q3/rules.yaml").read_text(encoding="utf-8")
+        self.assertIn("id: VOID-09", q3_rules)
+        self.assertNotIn("id: VOID-08", q3_rules)
+        self.assertNotIn("id: VOID-10", q3_rules)
+        # Q7 no-go: expected_reports stays off in active YAML config.
+        for cfg_rel in (".sych/config.yaml", "scripts/sych-ci.yaml"):
+            active_lines = [
+                line.split("#", 1)[0]
+                for line in (ROOT / cfg_rel).read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertFalse(
+                any(re.search(r"\bexpected_reports\s*:", line) for line in active_lines),
+                f"{cfg_rel} must not enable expected_reports",
+            )
+
+    @unittest.skipUnless(
+        shutil.which("sych") is not None or os.environ.get("VOID_REQUIRE_SYCH_BIN") == "1",
+        "requires sych binary on PATH",
+    )
     def test_live_sych_policy_promotes_only_void_08_and_void_10_and_retires_duplicates(self):
         raw = subprocess.check_output(
             ["sych", "config", "validate", "--config", "scripts/sych-ci.yaml", "--repo", "."],
@@ -480,20 +572,7 @@ class PublisherTests(unittest.TestCase):
         )
         repo_cfg = json.loads(raw)["repository"]
         rule_ids = [r["id"] for r in repo_cfg["rules"]]
-        self.assertEqual(
-            rule_ids,
-            [
-                "VOID-01",
-                "VOID-02",
-                "VOID-03",
-                "VOID-04",
-                "VOID-05",
-                "VOID-06",
-                "VOID-07",
-                "VOID-08",
-                "VOID-10",
-            ],
-        )
+        self.assertEqual(rule_ids, self.EXPECTED_RULE_IDS)
         by_id = {r["id"]: r for r in repo_cfg["rules"]}
         for rid in ("VOID-08", "VOID-10"):
             rule = by_id[rid]
@@ -503,12 +582,6 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(rule["severity_on_violation"], "high")
         self.assertIn(".sych/contracts/void-08.md", repo_cfg["contracts"])
         self.assertIn(".sych/contracts/void-10.md", repo_cfg["contracts"])
-        self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-08.md").exists())
-        self.assertFalse((ROOT / "tests/sych-eval/candidates/q3/void-10.md").exists())
-        q3_rules = (ROOT / "tests/sych-eval/candidates/q3/rules.yaml").read_text(encoding="utf-8")
-        self.assertIn("id: VOID-09", q3_rules)
-        self.assertNotIn("id: VOID-08", q3_rules)
-        self.assertNotIn("id: VOID-10", q3_rules)
         # Q7 no-go: expected_reports stays off.
         ci_cfg = (repo_cfg.get("config") or {}).get("ci") or {}
         self.assertFalse(ci_cfg.get("expected_reports"))
