@@ -259,10 +259,34 @@ class EphemeralPortAllocationTests(unittest.TestCase):
                 sock.bind(("127.0.0.1", port))
 
     def test_respects_excluded_ports(self) -> None:
-        reserved = self.mod.allocate_ephemeral_ports(1)[0]
-        ports = self.mod.allocate_ephemeral_ports(2, exclude={reserved})
-        self.assertEqual(len(set(ports)), 2)
-        self.assertNotIn(reserved, ports)
+        # Deterministic check: fake socket hands out the excluded port first, then two distinct ports.
+        sequence = iter([41000, 41001, 41000, 41002])
+        closed_count = 0
+
+        class _FakeSocket:
+            def __init__(self) -> None:
+                self._port = 0
+
+            def bind(self, addr: tuple[str, int]) -> None:
+                assert addr == ("127.0.0.1", 0)
+                self._port = next(sequence)
+
+            def getsockname(self) -> tuple[str, int]:
+                return ("127.0.0.1", self._port)
+
+            def close(self) -> None:
+                nonlocal closed_count
+                closed_count += 1
+
+        ports = self.mod.allocate_ephemeral_ports(
+            2, exclude={41000}, socket_factory=_FakeSocket
+        )
+        self.assertEqual(ports, [41001, 41002])
+        self.assertEqual(closed_count, 4)
+
+    def test_build_database_url_percent_encodes_credentials_and_db(self) -> None:
+        url = self.mod.build_database_url("u:ser", "p@ss/word#1", "127.0.0.1", 54321, "my/db")
+        self.assertEqual(url, "postgres://u%3Aser:p%40ss%2Fword%231@127.0.0.1:54321/my%2Fdb")
 
     def test_zero_count_returns_empty_and_negative_raises(self) -> None:
         self.assertEqual(self.mod.allocate_ephemeral_ports(0), [])
@@ -335,12 +359,17 @@ class RunWithPgLifecycleTests(unittest.TestCase):
 
         # First docker call must be `docker run` — never `docker rm -f <static>`.
         self.assertEqual(docker.calls[0][:2], ["docker", "run"])
+        assigned_name = docker.calls[0][docker.calls[0].index("--name") + 1]
+        self.assertTrue(assigned_name.startswith("void-conduit-api-"), assigned_name)
+        self.assertNotEqual(assigned_name, "void-conduit-api-db")
+        self.assertIn("POSTGRES_USER=postgres", docker.calls[0])
+        self.assertIn("POSTGRES_PASSWORD=conduit", docker.calls[0])
+        self.assertIn("POSTGRES_DB=postgres", docker.calls[0])
         self.assertIn("127.0.0.1:0:5432", docker.calls[0])
         self.assertNotIn("0.0.0.0:0:5432", docker.calls[0])
-        # Cleanup must target ONLY own_cid and leave other_cid untouched.
+        # Cleanup must target ONLY own_cid with zero `docker rm` calls on happy stop.
         self.assertEqual(docker.stopped_targets, [own_cid])
-        self.assertNotIn(other_cid, docker.stopped_targets)
-        self.assertNotIn(other_cid, docker.removed_targets)
+        self.assertEqual(docker.removed_targets, [])
         self.assertEqual(docker.running_containers, {other_cid})
 
     def test_dual_server_allocates_two_distinct_ports_and_exports_harness_env(self) -> None:
@@ -395,22 +424,27 @@ class RunWithPgLifecycleTests(unittest.TestCase):
             def flush(self) -> None:
                 return
 
-        config = self.mod.RunConfig(
-            mode="conduit-api-regressions",
-            postgres_image="postgres:17-alpine",
-            jwt_secret="super-secret-jwt-should-not-leak",
-            pg_password="super-secret-pg-password",
-            static_dir="examples/conduit/app/public",
-            capture_server_log=True,
-            server_cmd=(sys.executable, "-c", "import time, sys; time.sleep(0.05); sys.exit(1)"),
-            command=(sys.executable, "-c", "import sys; sys.exit(0)"),
-            ready_timeout=10.0,
-            probe_timeout=1.0,
-            ready_interval=0.05,
-        )
-        started = time.monotonic()
-        rc = self.mod.run_with_pg(config, runner=docker, stderr=_Buf())
-        elapsed = time.monotonic() - started
+        with tempfile.TemporaryDirectory() as log_dir:
+            config = self.mod.RunConfig(
+                mode="conduit-api-regressions",
+                postgres_image="postgres:17-alpine",
+                jwt_secret="super-secret-jwt-should-not-leak",
+                pg_password="super-secret-pg-password",
+                static_dir="examples/conduit/app/public",
+                capture_server_log=True,
+                server_cmd=(sys.executable, "-c", "import time, sys; time.sleep(0.05); sys.exit(1)"),
+                command=(sys.executable, "-c", "import sys; sys.exit(0)"),
+                ready_timeout=10.0,
+                probe_timeout=1.0,
+                ready_interval=0.05,
+            )
+            started = time.monotonic()
+            rc = self.mod.run_with_pg(
+                config, runner=docker, stderr=_Buf(), log_dir=Path(log_dir)
+            )
+            elapsed = time.monotonic() - started
+            # Temporary server log must be removed even on early child failure.
+            self.assertEqual(list(Path(log_dir).iterdir()), [])
 
         self.assertEqual(rc, 1)
         self.assertLess(elapsed, 2.0)
@@ -652,6 +686,31 @@ class RunWithPgLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(bad_port.returncode, 2)
         self.assertIn("port", bad_port.stderr)
+
+        bad_timeout = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--mode",
+                "conduit-run",
+                "--postgres-image",
+                "postgres:17-alpine",
+                "--jwt-secret",
+                "dev",
+                "--static-dir",
+                "examples/conduit/app/dist",
+                "--server-bin",
+                sys.executable,
+                "--timeout",
+                "-1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(bad_timeout.returncode, 2)
+        self.assertIn("ready_timeout", bad_timeout.stderr)
 
     def test_normalize_exit_code_converts_negative_signal_to_posix_status(self) -> None:
         self.assertEqual(self.mod._normalize_exit_code(0), 0)

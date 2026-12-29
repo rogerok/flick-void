@@ -19,6 +19,7 @@ recipes while guaranteeing isolation between concurrent runs:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import secrets
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -180,6 +182,7 @@ def allocate_ephemeral_ports(
     *,
     host: str = "127.0.0.1",
     exclude: AbstractSet[int] = frozenset(),
+    socket_factory: Callable[[], socket.socket] | None = None,
 ) -> list[int]:
     """Allocate `count` distinct free TCP ports on `host` while holding sockets open."""
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
@@ -187,6 +190,7 @@ def allocate_ephemeral_ports(
     if count == 0:
         return []
 
+    make_socket = socket_factory or (lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM))
     held_sockets: list[socket.socket] = []
     ports: list[int] = []
     seen: set[int] = set(exclude)
@@ -195,7 +199,7 @@ def allocate_ephemeral_ports(
         for _ in range(max_attempts):
             if len(ports) == count:
                 break
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock = make_socket()
             held_sockets.append(sock)
             sock.bind((host, 0))
             port = _validate_port(int(sock.getsockname()[1]), label="ephemeral port")
@@ -348,20 +352,36 @@ def _validate_config(config: RunConfig) -> None:
         _validate_port(config.port, label="port")
     if not config.server_cmd:
         raise ValueError("server_cmd must be non-empty")
+    if not math.isfinite(config.ready_timeout) or config.ready_timeout <= 0:
+        raise ValueError("ready_timeout must be a finite number > 0")
+    if not math.isfinite(config.probe_timeout) or config.probe_timeout <= 0:
+        raise ValueError("probe_timeout must be a finite number > 0")
+    if not math.isfinite(config.ready_interval) or config.ready_interval < 0:
+        raise ValueError("ready_interval must be a finite number >= 0")
 
 
-def _allocate_server_ports(config: RunConfig) -> tuple[int, int | None]:
+def _allocate_server_ports(
+    config: RunConfig, *, exclude: AbstractSet[int] = frozenset()
+) -> tuple[int, int | None]:
     if config.port is not None:
         server_port = _validate_port(config.port, label="port")
         if config.harness_static_dir is not None:
-            harness_port = allocate_ephemeral_ports(1, exclude={server_port})[0]
+            harness_port = allocate_ephemeral_ports(1, exclude=set(exclude) | {server_port})[0]
             return server_port, harness_port
         return server_port, None
 
     if config.harness_static_dir is not None:
-        server_port, harness_port = allocate_ephemeral_ports(2)
+        server_port, harness_port = allocate_ephemeral_ports(2, exclude=exclude)
         return server_port, harness_port
-    return allocate_ephemeral_ports(1)[0], None
+    return allocate_ephemeral_ports(1, exclude=exclude)[0], None
+
+
+def build_database_url(user: str, password: str, host: str, port: int, db: str) -> str:
+    """Build a percent-encoded PostgreSQL connection URL."""
+    enc_user = urllib.parse.quote(user, safe="")
+    enc_pass = urllib.parse.quote(password, safe="")
+    enc_db = urllib.parse.quote(db, safe="")
+    return f"postgres://{enc_user}:{enc_pass}@{host}:{port}/{enc_db}"
 
 
 def run_with_pg(
@@ -369,12 +389,12 @@ def run_with_pg(
     *,
     runner: CommandRunner = _default_runner,
     stderr: TextIO = sys.stderr,
+    log_dir: Path | None = None,
 ) -> int:
     """Run PostgreSQL + Conduit server(s) with isolated container & ephemeral ports."""
     _validate_config(config)
 
     container_name = generate_container_name(config.mode)
-    server_port, harness_port = _allocate_server_ports(config)
     redacted_secrets = (config.pg_password, config.jwt_secret)
 
     docker_run_started = False
@@ -406,7 +426,11 @@ def run_with_pg(
             "--name",
             container_name,
             "--env",
+            f"POSTGRES_USER={config.pg_user}",
+            "--env",
             f"POSTGRES_PASSWORD={config.pg_password}",
+            "--env",
+            f"POSTGRES_DB={config.pg_db}",
             "--publish",
             "127.0.0.1:0:5432",
             config.postgres_image,
@@ -500,12 +524,19 @@ def run_with_pg(
             print(wait_ready.format_failure(pg_result), file=stderr)
             return 1
 
-        database_url = (
-            f"postgres://{config.pg_user}:{config.pg_password}@{pg_host}:{pg_port}/{config.pg_db}"
+        database_url = build_database_url(
+            config.pg_user, config.pg_password, pg_host, pg_port, config.pg_db
         )
+        # Allocate ephemeral HTTP port(s) right before spawning servers to minimize
+        # the window between port selection and server bind.
+        server_port, harness_port = _allocate_server_ports(config, exclude={pg_port})
 
         if config.capture_server_log:
-            fd, raw_path = tempfile.mkstemp(prefix=f"void-{config.mode}-", suffix=".log")
+            fd, raw_path = tempfile.mkstemp(
+                prefix=f"void-{config.mode}-",
+                suffix=".log",
+                dir=str(log_dir) if log_dir is not None else None,
+            )
             os.close(fd)
             server_log_path = Path(raw_path)
 
