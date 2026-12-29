@@ -142,8 +142,14 @@ let delete_article_http tok slug =
   | NotFound _ -> DeleteHttpFailed DeleteNotFound
   | HttpApi.ClientError e -> classify_client_error e.status
 
-settle_delete : ArticleDelete.DeleteAttempt -> DeleteHttpOutcome ->{Async, Atom.Write} Unit
-let settle_delete attempt outcome =
+scope_epoch_of : ScopeInput -> Int
+let scope_epoch_of scope_input =
+  match scope_input with
+  | ArticleRoute info -> info.session_epoch
+  | OtherRoute info -> info.session_epoch
+
+settle_delete : Int -> ArticleDelete.DeleteAttempt -> DeleteHttpOutcome ->{Async, Atom.Write} Unit
+let settle_delete started_epoch attempt outcome =
   let live = current_scope ()
   match outcome with
   | DeleteHttpOk ->
@@ -155,8 +161,8 @@ let settle_delete attempt outcome =
   | DeleteHttpUnauthorized ->
     match Atom.modify delete_store (ArticleDelete.complete_delete_unauthorized live attempt) with
     | DeleteSettledUnauthorized ->
-      Session.clear_unauthenticated ()
-      Atom.set Route.current Login
+      ignore (Session.invalidate_expired_session started_epoch)
+      Route.replace Login
     | DeleteSettledOk | DeleteSettledFailed _ | DeleteSettledStale -> ()
   | DeleteHttpFailed err ->
     ignore (Atom.modify delete_store (ArticleDelete.complete_delete_failed live attempt err))
@@ -170,7 +176,7 @@ let run_delete slug =
     | DeleteIgnoredBusy | DeleteIgnoredOutOfScope -> ()
     | DeleteAccepted attempt ->
       let outcome = delete_article_http tok slug
-      settle_delete attempt outcome
+      settle_delete (scope_epoch_of live) attempt outcome
   | SessionLoading | SessionUnavailable | GuestSession -> ()
 
 remove : Action.Action (Paths.Slug, Ui.ClickSnapshot)
@@ -292,11 +298,20 @@ component page (slug : String) =
         Atom.update delete_store (ArticleDelete.sync_scope (scope_of epoch_id route_page))
       })
   ui {
-    let key = Key (Atom.value Session.epoch) (Session.read_auth_mode ()) slug
+    let epoch_id = Atom.value Session.epoch
+    let auth_mode = Session.read_auth_mode ()
+    let key = Key epoch_id auth_mode slug
     match Session.read_view_of (Atom.get (Atom.at articles key)) with
     | ReadViewReady body -> render shown { article = body.article; reader = Session.signed_in () }
     | ReadViewLoading ->
       div { class_name = "article-page" }
         div { class_name = "container page" } (text "Loading article...")
-    | ReadViewFailed failure -> render_read_failure failure (Action.with retry_article key)
+    | ReadViewFailed failure ->
+      if Session.should_recover_expired_read auth_mode failure then
+        fragment
+          Session.recover_expired_read auth_mode epoch_id
+          div { class_name = "article-page" }
+            div { class_name = "container page" } (text "Loading article...")
+      else
+        render_read_failure failure (Action.with retry_article key)
   }

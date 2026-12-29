@@ -10,6 +10,7 @@ module Conduit.App.Settings exposing (
   classify_save_settlement,
   instance_key,
   matches_active_settlement,
+  render_session_expired_banner,
   page,
 )
 
@@ -23,7 +24,7 @@ import Conduit.App.Session as Session exposing (SessionUser)
 import Conduit.App.View as View
 import Conduit.Problem exposing (Conflict(..), Problems, Unauthorized(..), Unprocessable(..))
 import HttpApi
-import Ui exposing (plugin component, plugin ui)
+import Ui exposing (Ui, plugin component, plugin ui)
 import Void.Submit.Identity exposing (
   CommandGeneration,
   FormInstanceId,
@@ -38,8 +39,8 @@ import Void.Submit.Identity exposing (
 type SettingsMount = SettingsMounting | SettingsMounted FormInstanceId
   deriving Eq, Show
 
-/// Authoritative in-flight save phase for one mounted settings form (`VOID-06`, `VOID-10`).
-type SubmitPhase = SubmitIdle | Submitting
+/// Authoritative save lifecycle for one mounted settings form (`VOID-06`, `VOID-10`).
+type SubmitPhase = SubmitIdle | Submitting | SessionExpired
   deriving Eq, Show
 
 /// Atomic result of claiming the per-instance save slot (`VOID-06`, `VOID-10`).
@@ -129,12 +130,14 @@ let classify_save_settlement check =
   else
     DiscardStale
 
-/// Atomically claims the per-instance save slot when idle (`VOID-10`).
+/// Atomically claims the per-instance save slot when idle (`VOID-06`, `VOID-10`).
+/// Blocks both overlapping saves (`Submitting`) and dead-token retries (`SessionExpired`).
 begin_submit : SubmitPhase -> (SubmitStart, SubmitPhase)
 let begin_submit current_phase =
   match current_phase with
   | SubmitIdle -> (SubmitAccepted, Submitting)
   | Submitting -> (SubmitBlocked, Submitting)
+  | SessionExpired -> (SubmitBlocked, SessionExpired)
 
 ensure_mounted : Atom.Writable SettingsMount ->{Atom.Write} SettingsMount
 let ensure_mounted mount_atom =
@@ -176,7 +179,9 @@ let apply_saved_user fields attempt user =
     Atom.set Route.current (Profile viewer.username None { page = None })
   | Err found -> Atom.set fields.problems found
 
-send_update : SettingsFields ->{Async, Atom.Write} Result Problems User
+type UpdateOutcome = UpdateOk User | UpdateUnauthorized | UpdateFailed Problems
+
+send_update : SettingsFields ->{Async, Atom.Write} UpdateOutcome
 let send_update fields =
   let jwt = Session.read_auth_token ()
   let current_password = Atom.current fields.password
@@ -189,11 +194,15 @@ let send_update fields =
       password = if current_password == "" then None else Some (Some current_password)
     }
   }
-  try Ok (Session.call (Session.at jwt () change) Api.Users.endpoints.update_user).user with
-  | Unauthorized found -> Err found
-  | Conflict found -> Err found
-  | Unprocessable found -> Err found
-  | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
+  try UpdateOk (Session.call (Session.at jwt () change) Api.Users.endpoints.update_user).user with
+  | Unauthorized _ -> UpdateUnauthorized
+  | Conflict found -> UpdateFailed found
+  | Unprocessable found -> UpdateFailed found
+  | HttpApi.ClientError e ->
+    if e.status == 401 then
+      UpdateUnauthorized
+    else
+      UpdateFailed (Session.unreachable (HttpApi.ClientError e))
 
 apply_background_saved_user : SettingsFields -> CommandGeneration -> User ->{Async, Atom.Write} Unit
 let apply_background_saved_user fields attempt user =
@@ -207,6 +216,28 @@ let apply_background_saved_user fields attempt user =
     Atom.set Session.auth_state (Session.AuthAuthenticated (Session.session_user_of user))
     ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
   | _ -> ()
+
+settle_save_outcome :
+  SettingsFields -> CommandGeneration -> SaveSettlement -> UpdateOutcome ->{Async, Atom.Write} Unit
+let settle_save_outcome fields started_attempt decision outcome =
+  match outcome with
+  | UpdateOk user ->
+    Atom.set fields.submit_phase SubmitIdle
+    match decision with
+    | SettleActive -> apply_saved_user fields started_attempt user
+    | SettleBackgroundSameEpoch -> apply_background_saved_user fields started_attempt user
+    | DiscardStale -> Atom.set fields.password ""
+  | UpdateUnauthorized ->
+    match decision with
+    | SettleActive -> Atom.set fields.submit_phase SessionExpired
+    | SettleBackgroundSameEpoch | DiscardStale ->
+      Atom.set fields.password ""
+      Atom.set fields.submit_phase SubmitIdle
+  | UpdateFailed found ->
+    Atom.set fields.submit_phase SubmitIdle
+    match decision with
+    | SettleActive -> Atom.set fields.problems found
+    | SettleBackgroundSameEpoch | DiscardStale -> Atom.set fields.password ""
 
 /// Settles `PUT /api/user` strictly for the active settings instance (`VOID-10`).
 /// If the user navigated away within the same session epoch and no newer save attempt
@@ -226,31 +257,29 @@ let save fields =
       )
     Atom.set fields.problems []
     let outcome = send_update fields
-    let check : SettingsSettlementCheck = {
-      started_mount
-      active_mount = Atom.current active_form_instance
-      started_epoch
-      active_epoch = Atom.current Session.epoch
-      active_page = Atom.current Route.current
-      started_attempt
-      latest_attempt = Atom.current latest_save_attempt
-      settled_attempt = Atom.current latest_settled_save
-    }
-    let decision = classify_save_settlement check
-    Atom.set fields.submit_phase SubmitIdle
-    match outcome with
-    | Ok user ->
-      match decision with
-      | SettleActive -> apply_saved_user fields started_attempt user
-      | SettleBackgroundSameEpoch -> apply_background_saved_user fields started_attempt user
-      | DiscardStale -> Atom.set fields.password ""
-    | Err found ->
-      match decision with
-      | SettleActive -> Atom.set fields.problems found
-      | SettleBackgroundSameEpoch | DiscardStale -> Atom.set fields.password ""
+    let decision =
+      classify_save_settlement {
+        started_mount
+        active_mount = Atom.current active_form_instance
+        started_epoch
+        active_epoch = Atom.current Session.epoch
+        active_page = Atom.current Route.current
+        started_attempt
+        latest_attempt = Atom.current latest_save_attempt
+        settled_attempt = Atom.current latest_settled_save
+      }
+    settle_save_outcome fields started_attempt decision outcome
 
 save_action : Action.Action (SettingsFields, Unit)
 let save_action = Action.concurrent 16 (fun (fields, _) -> task { save fields })
+
+sign_in_again_action : Action.Action (SettingsFields, Ui.ClickSnapshot)
+let sign_in_again_action =
+  Action.exhaust (fun (fields, _) -> task {
+    Atom.set fields.password ""
+    Atom.set fields.problems []
+    Session.sign_out_and_go_login ()
+  })
 
 sign_out_action : Action.Action (SettingsFields, Ui.ClickSnapshot)
 let sign_out_action =
@@ -260,6 +289,36 @@ let sign_out_action =
     Session.sign_out ()
     Route.replace Route.home
   })
+
+/// Renders an accessible `role="alert"` prompt with an actionable `Sign in`
+/// button when `submit_phase` is `SessionExpired`, keeping the user's unsent
+/// settings edits intact until they choose to sign in again (`#287`, `VOID-06`).
+render_session_expired_banner : SubmitPhase -> Action.Action Ui.ClickSnapshot -> Ui
+let render_session_expired_banner submit_phase on_sign_in = ui {
+  match submit_phase with
+  | SessionExpired ->
+    div { class_name = "settings-session-expired" }
+      with_host
+        {
+          ...host
+          class_name = Some "alert alert-warning"
+          role = Some "alert"
+          aria_live = Some Ui.Assertive
+          data = [("void-role", "session-expired-alert")]
+        }
+        div { class_name = "alert alert-warning" }
+          span { class_name = "" }
+            text "Your session has expired. Your edits are preserved here — copy them if needed, then sign in again. "
+          with_host
+            {
+              ...host
+              class_name = Some "btn btn-sm btn-outline-primary"
+              aria_label = Some "Sign in again"
+              data = [("void-role", "session-expired-signin")]
+            }
+            button { disabled = false; on_click = on_sign_in } (text "Sign in")
+  | SubmitIdle | Submitting -> empty
+}
 
 component page (user : SessionUser) =
   let fields = fresh_fields user
@@ -287,13 +346,15 @@ component page (user : SessionUser) =
         Atom.set fields.problems []
       })
   ui {
-    let submitting = Atom.value fields.submit_phase == Submitting
+    let submit_phase = Atom.value fields.submit_phase
+    let submit_disabled = submit_phase != SubmitIdle
     div { class_name = "settings-page" }
       div { class_name = "container page" }
         div { class_name = "row" }
           (div
             { class_name = "col-md-6 offset-md-3 col-xs-12" }
             (View.classed "text-xs-center" (heading_at H1 (text "Your Settings")))
+            (render_session_expired_banner submit_phase (Action.with sign_in_again_action fields))
             (View.problems (Atom.value fields.problems))
             (form
               { on_submit = Action.with save_action fields }
@@ -304,7 +365,7 @@ component page (user : SessionUser) =
               (Auth.form_input "password" PasswordInput "New Password" fields.password)
               (View.classed
                 "btn btn-lg btn-primary pull-xs-right"
-                (submit { disabled = submitting } (text "Update Settings"))))
+                (submit { disabled = submit_disabled } (text "Update Settings"))))
             hr
             (View.classed
               "btn btn-outline-danger"

@@ -18,6 +18,7 @@ module Conduit.App.Editor exposing (
   matches_active_load,
   matches_active_settlement,
   parse_target,
+  render_session_expired_banner,
   page,
 )
 
@@ -70,8 +71,8 @@ type EditorLoadState =
   | LoadFailed Paths.Slug String
   deriving Eq, Show
 
-/// Authoritative in-flight publish phase for one mounted editor instance (`VOID-06`, `VOID-10`).
-type SubmitPhase = SubmitIdle | Submitting
+/// Authoritative publish lifecycle for one mounted editor instance (`VOID-06`, `VOID-10`).
+type SubmitPhase = SubmitIdle | Submitting | SessionExpired
   deriving Eq, Show
 
 /// Atomic result of claiming the per-instance publish slot (`VOID-06`, `VOID-10`).
@@ -252,17 +253,42 @@ let fill fields article =
     Atom.set fields.tags []
   Atom.set fields.tag ""
 
-fetch_article : Paths.Slug ->{Async} Result String Article
+type ArticleFetchOutcome = FetchOk Article | FetchUnauthorized | FetchFailed String
+
+type PublishOutcome = PublishOk Article | PublishUnauthorized | PublishFailed Problems
+
+fetch_article : Paths.Slug ->{Async} ArticleFetchOutcome
 let fetch_article path =
   let jwt = Session.read_auth_token ()
   // `Api.Articles.endpoints.get_article` declares `{Unauthorized, NotFound}`;
   // 403/5xx/network failures arrive via `HttpApi.ClientError` with `e.status`.
   try
-    Ok (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
+    FetchOk
+      (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
   with
-  | NotFound _ -> Err (load_error_message_for_status 404)
-  | Unauthorized _ -> Err (load_error_message_for_status 401)
-  | HttpApi.ClientError e -> Err (load_error_message_for_status e.status)
+  | NotFound _ -> FetchFailed (load_error_message_for_status 404)
+  | Unauthorized _ -> FetchUnauthorized
+  | HttpApi.ClientError e ->
+    if e.status == 401 then
+      FetchUnauthorized
+    else
+      FetchFailed (load_error_message_for_status e.status)
+
+apply_load_outcome : EditorFields -> Paths.Slug -> Int -> ArticleFetchOutcome ->{Atom.Write} Unit
+let apply_load_outcome fields path started_epoch outcome =
+  match outcome with
+  | FetchOk article ->
+    fill fields (Some article)
+    Atom.set fields.load_state (ReadyToEdit path)
+  | FetchUnauthorized ->
+    fill fields None
+    match Session.invalidate_expired_session started_epoch with
+    | Session.SessionInvalidated | Session.SessionInvalidationStale -> ()
+    | Session.SessionAlreadyInactive ->
+      Atom.set fields.load_state (LoadFailed path (load_error_message_for_status 401))
+  | FetchFailed message ->
+    fill fields None
+    Atom.set fields.load_state (LoadFailed path message)
 
 load : EditorFields -> Paths.Slug ->{Async, Atom.Write} Unit
 let load fields path =
@@ -289,14 +315,7 @@ let load fields path =
       started_attempt
       active_attempt = Atom.current fields.load_attempt
     }
-  if still_active then
-    match outcome with
-    | Ok article ->
-      fill fields (Some article)
-      Atom.set fields.load_state (ReadyToEdit path)
-    | Err message ->
-      fill fields None
-      Atom.set fields.load_state (LoadFailed path message)
+  if still_active then apply_load_outcome fields path started_epoch outcome
 
 retry_load : Action.Action (PublishPayload, Ui.ClickSnapshot)
 let retry_load =
@@ -372,6 +391,24 @@ let is_still_active payload started_mount started_epoch =
     active_page = Atom.current Route.current
   }
 
+settle_publish_outcome :
+  PublishPayload -> EditorMount -> Int -> PublishOutcome ->{Async, Atom.Write} Unit
+let settle_publish_outcome payload started_mount started_epoch outcome =
+  let still_active = is_still_active payload started_mount started_epoch
+  match outcome with
+  | PublishOk article ->
+    ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
+    if still_active then Atom.set Route.current (Article article.slug)
+    Atom.set payload.fields.submit_phase SubmitIdle
+  | PublishUnauthorized ->
+    if still_active then
+      Atom.set payload.fields.submit_phase SessionExpired
+    else
+      Atom.set payload.fields.submit_phase SubmitIdle
+  | PublishFailed found ->
+    Atom.set payload.fields.submit_phase SubmitIdle
+    if still_active then Atom.set payload.fields.problems found
+
 publish : PublishPayload ->{Async, Atom.Write} Unit
 let publish payload =
   let load_state = Atom.current payload.fields.load_state
@@ -381,23 +418,18 @@ let publish payload =
     let started_mount = Atom.current payload.fields.mount
     let started_epoch = Atom.current Session.epoch
     Atom.set payload.fields.problems []
-    let outcome : Result Problems Article =
-      try Ok (send payload.fields payload.target) with
-      | Unprocessable found -> Err found
-      | Unauthorized found -> Err found
-      | Forbidden found -> Err found
-      | NotFound found -> Err found
-      | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
-    match outcome with
-    | Ok article ->
-      ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
-      if is_still_active payload started_mount started_epoch then
-        Atom.set Route.current (Article article.slug)
-      Atom.set payload.fields.submit_phase SubmitIdle
-    | Err found ->
-      Atom.set payload.fields.submit_phase SubmitIdle
-      if is_still_active payload started_mount started_epoch then
-        Atom.set payload.fields.problems found
+    let outcome =
+      try PublishOk (send payload.fields payload.target) with
+      | Unprocessable found -> PublishFailed found
+      | Unauthorized _ -> PublishUnauthorized
+      | Forbidden found -> PublishFailed found
+      | NotFound found -> PublishFailed found
+      | HttpApi.ClientError e ->
+        if e.status == 401 then
+          PublishUnauthorized
+        else
+          PublishFailed (Session.unreachable (HttpApi.ClientError e))
+    settle_publish_outcome payload started_mount started_epoch outcome
 
 publish_action : Action.Action (PublishPayload, s)
 let publish_action = Action.concurrent 16 (fun (payload, _) -> task { publish payload })
@@ -446,6 +478,36 @@ let load_banner payload state = ui {
       View.classed
         "btn btn-sm btn-outline-secondary"
         button { disabled = false; on_click = Action.with retry_load payload } (text "Retry")
+}
+
+/// Renders an accessible `role="alert"` prompt with an actionable `Sign in`
+/// button when `submit_phase` is `SessionExpired`, keeping the user's unsent
+/// article draft intact until they choose to sign in again (`#287`, `VOID-06`).
+render_session_expired_banner : SubmitPhase -> Action.Action Ui.ClickSnapshot -> Ui
+let render_session_expired_banner submit_phase on_sign_in = ui {
+  match submit_phase with
+  | SessionExpired ->
+    div { class_name = "editor-session-expired" }
+      with_host
+        {
+          ...host
+          class_name = Some "alert alert-warning"
+          role = Some "alert"
+          aria_live = Some Ui.Assertive
+          data = [("void-role", "session-expired-alert")]
+        }
+        div { class_name = "alert alert-warning" }
+          span { class_name = "" }
+            text "Your session has expired. Your article draft is preserved here — copy it if needed, then sign in again. "
+          with_host
+            {
+              ...host
+              class_name = Some "btn btn-sm btn-outline-primary"
+              aria_label = Some "Sign in again"
+              data = [("void-role", "session-expired-signin")]
+            }
+            button { disabled = false; on_click = on_sign_in } (text "Sign in")
+  | SubmitIdle | Submitting -> empty
 }
 
 editor_forms : PublishPayload -> Bool -> Ui
@@ -515,6 +577,7 @@ component page (target : EditorTarget) =
         div { class_name = "row" }
           div { class_name = "col-md-10 offset-md-1 col-xs-12" }
             load_banner publish_payload load_state
+            render_session_expired_banner submit_phase Session.sign_out_to_login
             View.problems (Atom.value fields.problems)
             editor_forms publish_payload editable
             View.classed "btn btn-lg pull-xs-right btn-primary"
