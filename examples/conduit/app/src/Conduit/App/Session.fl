@@ -387,30 +387,45 @@ let sign_out () =
   | ClearKeepEpoch -> ()
   | ClearBumpEpoch -> Atom.update epoch (+ 1)
 
-/// Purely decides whether an observed `401 Unauthorized` response from an
-/// authenticated request started in `started_epoch` should invalidate the live
-/// session (`#287`, `VOID-06`, `VOID-10`). Returns `true` only when
-/// `started_epoch` matches `active_epoch` and `active_auth` is `AuthAuthenticated _`.
-should_invalidate_expired_session : Int -> Int -> AuthState -> Bool
-let should_invalidate_expired_session started_epoch active_epoch active_auth =
+/// Explicit settlement outcome of `invalidate_expired_session` (`#287`, `VOID-06`, `VOID-10`).
+type SessionInvalidation = SessionInvalidated | SessionInvalidationStale | SessionAlreadyInactive
+  deriving Eq, Show
+
+/// Purely classifies how an observed `401 Unauthorized` response from an
+/// authenticated request started in `started_epoch` should settle against
+/// `active_epoch` and `active_auth` (`#287`, `VOID-06`, `VOID-10`).
+classify_expired_session_invalidation : Int -> Int -> AuthState -> SessionInvalidation
+let classify_expired_session_invalidation started_epoch active_epoch active_auth =
   if started_epoch != active_epoch then
-    false
+    SessionInvalidationStale
   else
     match active_auth with
-    | AuthAuthenticated _ -> true
-    | AuthLoading | AuthUnauthenticated | AuthUnavailable -> false
+    | AuthAuthenticated _ -> SessionInvalidated
+    | AuthLoading | AuthUnauthenticated | AuthUnavailable -> SessionAlreadyInactive
+
+/// Pure predicate returning `true` only when `started_epoch` matches
+/// `active_epoch` and `active_auth` is `AuthAuthenticated _` (`#287`, `VOID-10`).
+should_invalidate_expired_session : Int -> Int -> AuthState -> Bool
+let should_invalidate_expired_session started_epoch active_epoch active_auth =
+  classify_expired_session_invalidation started_epoch active_epoch active_auth == SessionInvalidated
 
 /// Clears an expired or revoked browser session when an authenticated request
-/// started in `started_epoch` fails with `401 Unauthorized` (`#287`, `VOID-10`).
-/// Ignores stale `401` replies from older epochs or non-authenticated states,
-/// and returns `true` only when this call invalidated the live session.
-invalidate_expired_session : Int ->{Atom.Write} Bool
+/// started in `started_epoch` fails with `401 Unauthorized` (`#287`, `VOID-06`, `VOID-10`).
+/// Returns an explicit `SessionInvalidation` ADT distinguishing live
+/// invalidation from stale-epoch and already-inactive calls.
+invalidate_expired_session : Int ->{Atom.Write} SessionInvalidation
 let invalidate_expired_session started_epoch =
-  if should_invalidate_expired_session started_epoch (Atom.current epoch) (Atom.current auth_state) then
+  let outcome =
+    classify_expired_session_invalidation
+      started_epoch
+      (Atom.current epoch)
+      (Atom.current auth_state)
+  match outcome with
+  | SessionInvalidated ->
     clear_unauthenticated ()
-    true
-  else
-    false
+    SessionInvalidated
+  | SessionInvalidationStale -> SessionInvalidationStale
+  | SessionAlreadyInactive -> SessionAlreadyInactive
 
 /// Explicitly clears the local session and replaces the active route with `/login`
 /// without leaving a Back-button trap (`#287`).

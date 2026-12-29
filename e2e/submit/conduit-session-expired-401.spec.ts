@@ -571,7 +571,7 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
     );
     await expect(page.locator('input[name="username"]')).toHaveValue(user.username);
     await expect(page.locator('input[name="email"]')).toHaveValue(user.email);
-    await expect(page.locator('input[name="password"]')).toHaveValue("");
+    await expect(page.locator('input[name="password"]')).toHaveValue("temporary-secret-pass");
     await expect(updateBtn).toBeDisabled();
 
     // Programmatic form.requestSubmit() must not send a second dead-token PUT.
