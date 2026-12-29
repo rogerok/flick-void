@@ -140,20 +140,110 @@ component preview (article : ArticlePreview) = ui {
       tag_list article.tagList
 }
 
+/// A single rendered slot in a windowed pagination bar (`VOID-06`).
+type PaginationItem = PageNumber Int | PageEllipsis
+  deriving Eq, Show
+
+/// Number of articles displayed per feed page.
+page_size : Int
+let page_size = 10
+
+/// Maximum page count rendered directly without ellipsis windowing.
+pagination_unwindowed_limit : Int
+let pagination_unwindowed_limit = 9
+
+/// Number of neighbor pages shown on each side of the active page when windowed.
+pagination_window_radius : Int
+let pagination_window_radius = 2
+
+max_int : Int -> Int -> Int
+let max_int a b = if a > b then a else b
+
+min_int : Int -> Int -> Int
+let min_int a b = if a < b then a else b
+
+/// Total number of pages for `count` articles (`0` when `count <= 0`; avoids `count + 9` overflow).
+total_pages : Int -> Int
+let total_pages count = if count <= 0 then 0 else ((count - 1) / page_size) + 1
+
+clamp_page : Int -> Int -> Int
+let clamp_page total current = if current < 1 then 1 else if current > total then total else current
+
+page_range : Int -> Int -> List PaginationItem
+let page_range first last = List.map PageNumber (List.range first (last + 1))
+
+windowed_pagination_items : Int -> Int -> List PaginationItem
+let windowed_pagination_items total current =
+  let active = clamp_page total current
+  let win_start = max_int 2 (active - pagination_window_radius)
+  let win_end = min_int (total - 1) (active + pagination_window_radius)
+  let left_bridge =
+    if win_start == 3 then [PageNumber 2] else if win_start > 3 then [PageEllipsis] else []
+  let right_bridge =
+    if win_end == total - 2 then
+      [PageNumber (total - 1)]
+    else if win_end < total - 2 then
+      [PageEllipsis]
+    else
+      []
+  [PageNumber 1]
+    ++ left_bridge
+    ++ page_range win_start win_end
+    ++ right_bridge
+    ++ [PageNumber total]
+
+/// Pure windowed pagination sequence for `count` articles at `current` page.
+/// Returns `[]` when `total_pages count <= 1`, all pages `1..total` when `total <= 9`,
+/// and at most 9 items (`<= 11`) around clamped `current` when `total > 9`, never
+/// replacing a single missing page with an ellipsis.
+pagination_items : Int -> Int -> List PaginationItem
+let pagination_items count current =
+  let total = total_pages count
+  if total <= 1 then
+    []
+  else if total <= pagination_unwindowed_limit then
+    page_range 1 total
+  else
+    windowed_pagination_items total current
+
 page_link : Int -> (Int -> Page) -> Int -> Ui
 let page_link current page_of n = ui {
   let style = if n == current then "page-item active" else "page-item"
   classed style (item (anchor "page-link" (page_of n) (text (Int.to_string n))))
 }
 
+page_ellipsis : Ui
+let page_ellipsis = ui {
+  classed
+    "page-item disabled"
+    item
+      with_host { ...host; aria_hidden = Some true }
+        span { class_name = "page-link" } (text "...")
+}
+
+render_pagination_entries : Int -> (Int -> Page) -> List PaginationItem -> List Ui
+let render_pagination_entries current page_of entries =
+  let (_, nodes) =
+    List.map_accum
+      0
+      (fun idx entry ->
+        let node =
+          match entry with
+          | PageNumber n -> Ui.keyed "page-\{Int.to_string n}" (page_link current page_of n)
+          | PageEllipsis -> Ui.keyed "ellipsis-\{Int.to_string idx}" page_ellipsis
+        (idx + 1, node)
+      )
+      entries
+  nodes
+
 pagination : Int -> Int -> (Int -> Page) -> Ui
 let pagination count current page_of = ui {
-  let pages = (count + 9) / 10
-  if pages <= 1 then
+  let items = pagination_items count current
+  if List.is_empty items then
     empty
   else
     nav { class_name = "" }
-      classed "pagination" (list (List.map (page_link current page_of) (List.range 1 (pages + 1))))
+      classed "pagination" (list (render_pagination_entries current page_of items))
 }
 
 previews : List ArticlePreview -> Ui
