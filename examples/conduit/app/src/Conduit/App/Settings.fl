@@ -1,11 +1,13 @@
 /// User settings and logout page.
 @when "js"
 module Conduit.App.Settings exposing (
+  SaveSettlement(..),
   SettingsMount(..),
   SettingsSettlementCheck,
   SubmitPhase(..),
   SubmitStart(..),
   begin_submit,
+  classify_save_settlement,
   instance_key,
   matches_active_settlement,
   page,
@@ -35,6 +37,10 @@ type SubmitPhase = SubmitIdle | Submitting
 
 /// Atomic result of claiming the per-instance save slot (`VOID-06`, `VOID-10`).
 type SubmitStart = SubmitAccepted | SubmitBlocked
+  deriving Eq, Show
+
+/// Explicit settlement decision for a confirmed `PUT /api/user` response (`VOID-06`, `VOID-10`).
+type SaveSettlement = SettleActive | SettleBackgroundSameEpoch | DiscardStaleEpoch
   deriving Eq, Show
 
 /// Inputs checked before settling an async `PUT /api/user` response (`VOID-10`).
@@ -81,12 +87,36 @@ let matches_active_settlement check =
       && check.active_page == Settings
   | SettingsMounting -> false
 
+/// Classifies how a confirmed `PUT /api/user` response should settle (`VOID-06`, `VOID-10`).
+classify_save_settlement : SettingsSettlementCheck -> SaveSettlement
+let classify_save_settlement check =
+  if matches_active_settlement check then
+    SettleActive
+  else if check.started_epoch == check.active_epoch then
+    SettleBackgroundSameEpoch
+  else
+    DiscardStaleEpoch
+
 /// Atomically claims the per-instance save slot when idle (`VOID-10`).
 begin_submit : SubmitPhase -> (SubmitStart, SubmitPhase)
 let begin_submit current_phase =
   match current_phase with
   | SubmitIdle -> (SubmitAccepted, Submitting)
   | Submitting -> (SubmitBlocked, Submitting)
+
+ensure_mounted : Atom.Writable SettingsMount ->{Atom.Write} SettingsMount
+let ensure_mounted mount_atom =
+  match Atom.current mount_atom with
+  | SettingsMounted id -> SettingsMounted id
+  | SettingsMounting ->
+    let mounted_id =
+      Atom.modify active_form_instance (fun current ->
+        let next = next_form_instance current
+        (next, next)
+      )
+    let mounted = SettingsMounted mounted_id
+    Atom.set mount_atom mounted
+    mounted
 
 fresh_fields : SessionUser -> SettingsFields
 let fresh_fields user = {
@@ -132,40 +162,49 @@ let send_update fields =
   | Unprocessable found -> Err found
   | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
 
+apply_background_saved_user : SettingsFields -> User ->{Async, Atom.Write} Unit
+let apply_background_saved_user fields user =
+  Atom.set fields.password ""
+  match (Atom.current Session.auth_state, Session.parse_stored_token (Some user.token)) with
+  | (Session.AuthAuthenticated _, Some _) ->
+    // Refresh the signed-in projection in place without bumping `Session.epoch` so active
+    // routes such as `/editor` keep their drafts while future `/settings` mounts see the
+    // confirmed user instead of stale fields (`VOID-10`).
+    Atom.set Session.auth_state (Session.AuthAuthenticated (Session.session_user_of user))
+    ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
+  | _ -> ()
+
 /// Settles `PUT /api/user` strictly for the active settings instance (`VOID-10`).
-/// If the user navigated away within the same session epoch, only invalidates
-/// user/profile/article caches without bumping `Session.epoch` (which would
-/// remount active pages such as `/editor`) or hijacking `Route.current`.
+/// If the user navigated away within the same session epoch, refreshes the signed-in
+/// projection and caches without bumping `Session.epoch` or hijacking `Route.current`.
 save : SettingsFields ->{Async, Atom.Write} Unit
 let save fields =
   match Atom.modify fields.submit_phase begin_submit with
   | SubmitBlocked -> ()
   | SubmitAccepted ->
-    let started_mount = Atom.current fields.mount
+    let started_mount = ensure_mounted fields.mount
     let started_epoch = Atom.current Session.epoch
     Atom.set fields.problems []
     let outcome = send_update fields
-    let active_epoch = Atom.current Session.epoch
-    let still_active =
-      matches_active_settlement {
-        started_mount
-        active_mount = Atom.current active_form_instance
-        started_epoch
-        active_epoch
-        active_page = Atom.current Route.current
-      }
+    let check : SettingsSettlementCheck = {
+      started_mount
+      active_mount = Atom.current active_form_instance
+      started_epoch
+      active_epoch = Atom.current Session.epoch
+      active_page = Atom.current Route.current
+    }
+    let decision = classify_save_settlement check
     Atom.set fields.submit_phase SubmitIdle
     match outcome with
     | Ok user ->
-      if still_active then
-        apply_saved_user fields user
-      else if started_epoch == active_epoch then
-        Atom.set fields.password ""
-        ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
-      else
-        Atom.set fields.password ""
+      match decision with
+      | SettleActive -> apply_saved_user fields user
+      | SettleBackgroundSameEpoch -> apply_background_saved_user fields user
+      | DiscardStaleEpoch -> Atom.set fields.password ""
     | Err found ->
-      if still_active then Atom.set fields.problems found else Atom.set fields.password ""
+      match decision with
+      | SettleActive -> Atom.set fields.problems found
+      | SettleBackgroundSameEpoch | DiscardStaleEpoch -> Atom.set fields.password ""
 
 save_action : Action.Action (SettingsFields, Unit)
 let save_action = Action.concurrent 16 (fun (fields, _) -> task { save fields })
@@ -201,12 +240,7 @@ component page (user : SessionUser) =
   let _mount =
     Ui.on_mount
       (task {
-        let mounted_id =
-          Atom.modify active_form_instance (fun current ->
-            let next = next_form_instance current
-            (next, next)
-          )
-        Atom.set fields.mount (SettingsMounted mounted_id)
+        ignore (ensure_mounted fields.mount)
         Atom.set fields.password ""
         Atom.set fields.problems []
       })

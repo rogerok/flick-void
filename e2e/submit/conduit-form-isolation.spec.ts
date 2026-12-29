@@ -110,7 +110,7 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page.locator('input[name="password"]')).toHaveValue("");
     await expect(page.locator(".error-messages")).toHaveCount(0);
 
-    await page.click('a[href="/register"]');
+    await page.click('.auth-page a[href="/register"]');
     await expect(page).toHaveURL(/\/register$/);
     await expect(page.locator('input[name="username"]')).toHaveValue("");
     await expect(page.locator('input[name="email"]')).toHaveValue("");
@@ -118,7 +118,7 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page.locator(".error-messages")).toHaveCount(0);
 
     // Re-login and visit /settings -> password input must still be empty.
-    await page.click('a[href="/login"]');
+    await page.click('.auth-page a[href="/login"]');
     await expect(page).toHaveURL(/\/login$/);
     await page.fill('input[name="email"]', email);
     await page.fill('input[name="password"]', password);
@@ -196,7 +196,12 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page).toHaveURL(/\/register$/);
     expect(await readSpaDocumentMarker(page)).toBe("login-401-bleed");
 
+    const responsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/users/login") && resp.request().method() === "POST",
+    );
     releaseLogin.resolve();
+    const resp = await responsePromise;
+    expect(resp.status()).toBe(401);
     await loginSettled.promise;
     await flushFrames(page);
 
@@ -253,7 +258,12 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page.locator('input[name="email"]')).toHaveValue("");
     await expect(page.locator('input[name="password"]')).toHaveValue("");
 
+    const firstResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/users/login") && resp.request().method() === "POST",
+    );
     releaseFirstLogin.resolve();
+    const firstResp = await firstResponsePromise;
+    expect(firstResp.status()).toBe(401);
     await firstLoginSettled.promise;
     await flushFrames(page);
 
@@ -307,7 +317,12 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page).toHaveURL(/\/editor$/);
     expect(await readSpaDocumentMarker(page)).toBe("settings-422-bleed");
 
+    const putResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/user") && resp.request().method() === "PUT",
+    );
     releasePut.resolve();
+    const putResp = await putResponsePromise;
+    expect(putResp.status()).toBe(422);
     await putSettled.promise;
     await flushFrames(page);
 
@@ -358,7 +373,12 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page).toHaveURL(/\/settings$/);
     expect(await readSpaDocumentMarker(page)).toBe("editor-422-bleed");
 
+    const postResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/articles") && resp.request().method() === "POST",
+    );
     releasePost.resolve();
+    const postResp = await postResponsePromise;
+    expect(postResp.status()).toBe(422);
     await postSettled.promise;
     await flushFrames(page);
 
@@ -401,7 +421,12 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page).toHaveURL(/\/register$/);
     expect(await readSpaDocumentMarker(page)).toBe("login-200-hijack");
 
+    const loginResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/users/login") && resp.request().method() === "POST",
+    );
     releaseLogin.resolve();
+    const loginResp = await loginResponsePromise;
+    expect(loginResp.status()).toBe(200);
     await loginSettled.promise;
     await flushFrames(page);
 
@@ -414,7 +439,7 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     expect(storedToken).toBeNull();
   });
 
-  test("abandoned slow 200 from /settings after navigating to /editor does not hijack navigation or wipe the editor draft", async ({
+  test("abandoned slow 200 from /settings after navigating to /editor does not hijack navigation, keeps editor draft, and refreshes confirmed user on revisit", async ({
     page,
     request,
   }) => {
@@ -451,13 +476,24 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await expect(page).toHaveURL(/\/editor$/);
     await page.fill('input[name="title"]', "Keep My Editor Draft");
 
+    const putResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/user") && resp.request().method() === "PUT",
+    );
     releasePut.resolve();
+    const putResp = await putResponsePromise;
+    expect(putResp.status()).toBe(200);
     await putSettled.promise;
     await flushFrames(page);
 
     await expect(page).toHaveURL(/\/editor$/);
     expect(await readSpaDocumentMarker(page)).toBe("settings-200-hijack");
     await expect(page.locator('input[name="title"]')).toHaveValue("Keep My Editor Draft");
+
+    // Revisiting /settings must populate the confirmed bio rather than stale pre-save SessionUser (VOID-10).
+    await page.click('nav a[href="/settings"]');
+    await expect(page).toHaveURL(/\/settings$/);
+    await expect(page.locator('textarea[name="bio"]')).toHaveValue("Updated bio before leaving");
+    await expect(page.locator('input[name="password"]')).toHaveValue("");
   });
 
   test("abandoned slow 201 from /editor after navigating to /settings does not hijack navigation", async ({
@@ -497,7 +533,12 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
     await page.click('nav a[href="/settings"]');
     await expect(page).toHaveURL(/\/settings$/);
 
+    const postResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes("/api/articles") && resp.request().method() === "POST",
+    );
     releasePost.resolve();
+    const postResp = await postResponsePromise;
+    expect(postResp.status()).toBe(201);
     await postSettled.promise;
     await flushFrames(page);
 
