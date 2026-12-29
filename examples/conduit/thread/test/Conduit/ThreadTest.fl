@@ -102,6 +102,52 @@ let v3 = next_read_version v2
 v4 : ReadVersion
 let v4 = next_read_version v3
 
+make_ascending_scopes : SessionId -> String -> Int -> List ThreadScope
+let make_ascending_scopes session prefix count =
+  List.filter_map
+    (fun i ->
+      let slug = prefix ++ "-" ++ String.pad_start 5 "0" (show i)
+      match parse_article_slug slug with
+      | Ok article -> Some { session; article }
+      | Err _ -> None
+    )
+    (List.range 0 count)
+
+request_all_scopes : List ThreadScope -> ThreadStore -> ThreadStore
+let request_all_scopes scopes initial_store =
+  List.fold_left (fun store ts -> (update (SnapshotRequested ts) store).store) initial_store scopes
+
+load_all_scopes : List Comment -> List ThreadScope -> ThreadStore -> ThreadStore
+let load_all_scopes comments scopes initial_store =
+  List.fold_left
+    (fun store ts ->
+      (update (SnapshotLoaded { thread_scope = ts; read_version = v0; comments }) store).store
+    )
+    initial_store
+    scopes
+
+appears_before : String -> String -> String -> Bool
+let appears_before first second text =
+  match (String.index_of first text, String.index_of second text) with
+  | (Some a, Some b) -> a < b
+  | _ -> false
+
+with_scope_list :
+  List (SessionId, String) ->
+  (List ThreadScope ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed}
+  Unit
+let with_scope_list specs body =
+  let scopes =
+    List.filter_map
+      (fun (session, raw_slug) ->
+        match parse_article_slug raw_slug with
+        | Ok article -> Some { session; article }
+        | Err _ -> None
+      )
+      specs
+  expect (List.length scopes) |> to.equal (List.length specs)
+  body scopes
+
 suite "Conduit.Thread contract and initial state" {
   test "links pinned S0 contract version and preserves Cold scaffold constant" {
     expect pinned_contract_version |> to.equal contract_version
@@ -822,6 +868,296 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
         expect t_old_failed.settlement |> to.equal NoReadSettled
         expect (scope_view ts t_old_failed.store).read_state |> to.equal (ReadLoading v3)
       )
+    )
+  }
+}
+
+suite "Conduit.Thread: canonical ordering, eviction tombstones, and scaling (#281)" {
+  test "preserves order-independent Eq and Show across Unicode slugs, users, updates, and evictions" {
+    with_session "alice" (fun alice ->
+      with_session "bob" (fun bob ->
+        with_session "anonymous" (fun anon_user ->
+          with_session "пользователь" (fun unicode_user ->
+            with_session "temp-user" (fun temp_user ->
+              with_scope_list
+                [
+                  (Anonymous, "anon-z"),
+                  (Anonymous, "статья-β"),
+                  (Anonymous, "статья-α"),
+                  (Anonymous, "post-🚀"),
+                  (Anonymous, "post-🔥"),
+                  (anon_user, "auth-anon-post"),
+                  (alice, "記事-2"),
+                  (alice, "記事-1"),
+                  (bob, "bob-a-post"),
+                  (unicode_user, "unicode-user-post"),
+                ]
+                (fun scopes ->
+                  with_scope temp_user "ephemeral" (fun temp_scope ->
+                    let c1 = make_comment 1 "alice" "Initial"
+                    let c1_edited = make_comment 1 "alice" "Edited"
+                    let apply_all ordered =
+                      load_all_scopes [c1] ordered (request_all_scopes ordered empty_store)
+
+                    let store_fwd = apply_all scopes
+                    let store_rev = apply_all (List.reverse scopes)
+                    let with_temp =
+                      run_events
+                        [
+                          SnapshotRequested temp_scope,
+                          SnapshotLoaded {
+                            thread_scope = temp_scope
+                            read_version = v0
+                            comments = [c1]
+                          },
+                        ]
+                        store_rev
+                    let store_after_evict = evict_session temp_user with_temp.store
+                    let rendered = show store_fwd
+
+                    expect (show empty_store) |> to.equal "ThreadStore []"
+                    expect (String.starts_with "ThreadStore [" rendered) |> to.be_true
+                    expect store_fwd |> to.equal store_rev
+                    expect rendered |> to.equal (show store_rev)
+                    expect store_fwd |> to.equal store_after_evict
+                    expect rendered |> to.equal (show store_after_evict)
+                    expect (appears_before "anon-z" "статья-α" rendered) |> to.be_true
+                    expect (appears_before "статья-α" "статья-β" rendered) |> to.be_true
+                    expect (appears_before "post-🔥" "post-🚀" rendered) |> to.be_true
+                    expect (appears_before "post-🚀" "記事-1" rendered) |> to.be_true
+                    expect (appears_before "記事-1" "記事-2" rendered) |> to.be_true
+                    expect (appears_before "記事-2" "auth-anon-post" rendered) |> to.be_true
+                    expect (appears_before "auth-anon-post" "bob-a-post" rendered) |> to.be_true
+                    expect (appears_before "bob-a-post" "unicode-user-post" rendered) |> to.be_true
+
+                    match List.head scopes with
+                    | Some first_scope ->
+                      let upd_fwd =
+                        (update
+                          (CommittedMutation {
+                            thread_scope = first_scope
+                            mutation = ReplaceComment c1_edited
+                          })
+                          store_fwd).store
+                      let upd_rev =
+                        (update
+                          (CommittedMutation {
+                            thread_scope = first_scope
+                            mutation = ReplaceComment c1_edited
+                          })
+                          store_rev).store
+                      expect upd_fwd |> to.equal upd_rev
+                      expect (show upd_fwd) |> to.equal (show upd_rev)
+                      expect (snapshot_for first_scope upd_fwd) |> to.equal (Warm [c1_edited])
+                    | None -> expect false |> to.be_true
+                  )
+                )
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "isolates collision-prone viewer/slug boundaries without key aliasing" {
+    with_session "anonymous" (fun anon_named ->
+      with_session "a-b" (fun ab ->
+        with_session "a" (fun a ->
+          with_scope Anonymous "shared" (fun s_anon ->
+            with_scope anon_named "shared" (fun s_named ->
+              with_scope ab "c" (fun s_ab_c ->
+                with_scope a "b-c" (fun s_a_bc ->
+                  let c_anon = make_comment 1 "anon" "Anon"
+                  let c_named = make_comment 2 "named" "Named"
+                  let c_ab = make_comment 3 "ab" "AB"
+                  let c_a = make_comment 4 "a" "A"
+                  let tr =
+                    run_events
+                      [
+                        SnapshotRequested s_anon,
+                        SnapshotLoaded {
+                          thread_scope = s_anon
+                          read_version = v0
+                          comments = [c_anon]
+                        },
+                        SnapshotRequested s_named,
+                        SnapshotLoaded {
+                          thread_scope = s_named
+                          read_version = v0
+                          comments = [c_named]
+                        },
+                        SnapshotRequested s_ab_c,
+                        SnapshotLoaded {
+                          thread_scope = s_ab_c
+                          read_version = v0
+                          comments = [c_ab]
+                        },
+                        SnapshotRequested s_a_bc,
+                        SnapshotLoaded {
+                          thread_scope = s_a_bc
+                          read_version = v0
+                          comments = [c_a]
+                        },
+                      ]
+                      empty_store
+                  expect (snapshot_for s_anon tr.store) |> to.equal (Warm [c_anon])
+                  expect (snapshot_for s_named tr.store) |> to.equal (Warm [c_named])
+                  expect (snapshot_for s_ab_c tr.store) |> to.equal (Warm [c_ab])
+                  expect (snapshot_for s_a_bc tr.store) |> to.equal (Warm [c_a])
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "evict_session drops idle and failed scopes while retaining loading and coalesced tombstones" {
+    with_session "alice" (fun alice ->
+      with_session "bob" (fun bob ->
+        with_scope alice "idle-ok" (fun s_idle ->
+          with_scope alice "idle-fail" (fun s_fail ->
+            with_scope alice "loading" (fun s_load ->
+              with_scope alice "coalesced" (fun s_coal ->
+                with_scope bob "keep-me" (fun s_bob ->
+                  let c1 = make_comment 1 "alice" "Idle"
+                  let c2 = make_comment 2 "alice" "Coalesced"
+                  let c3 = make_comment 3 "bob" "Bob"
+                  let tr =
+                    run_events
+                      [
+                        SnapshotRequested s_idle,
+                        SnapshotLoaded { thread_scope = s_idle; read_version = v0; comments = [c1] },
+                        SnapshotRequested s_fail,
+                        SnapshotLoadFailed {
+                          thread_scope = s_fail
+                          read_version = v0
+                          cause = TransportFailure "offline"
+                        },
+                        SnapshotRequested s_load,
+                        SnapshotRequested s_coal,
+                        CommittedMutation { thread_scope = s_coal; mutation = AppendComment c2 },
+                        SnapshotRequested s_bob,
+                        SnapshotLoaded { thread_scope = s_bob; read_version = v0; comments = [c3] },
+                      ]
+                      empty_store
+
+                  let evicted_once = evict_session alice tr.store
+                  let evicted_twice = evict_session alice evicted_once
+
+                  expect evicted_once |> to.equal evicted_twice
+                  expect (show evicted_once) |> to.equal (show evicted_twice)
+
+                  expect (snapshot_for s_idle evicted_once) |> to.equal Cold
+                  expect (scope_view s_idle evicted_once).read_version |> to.equal v0
+                  expect (snapshot_for s_fail evicted_once) |> to.equal Cold
+                  expect (scope_view s_fail evicted_once).read_state |> to.equal ReadIdle
+
+                  expect (snapshot_for s_load evicted_once) |> to.equal Cold
+                  expect (scope_view s_load evicted_once).read_version |> to.equal v1
+                  expect (scope_view s_load evicted_once).read_state |> to.equal ReadIdle
+
+                  expect (snapshot_for s_coal evicted_once) |> to.equal Cold
+                  expect (scope_view s_coal evicted_once).read_version |> to.equal v2
+                  expect (scope_view s_coal evicted_once).read_state |> to.equal ReadIdle
+
+                  expect (snapshot_for s_bob evicted_once) |> to.equal (Warm [c3])
+
+                  let clean_only_bob =
+                    (run_events
+                      [
+                        SnapshotRequested s_bob,
+                        SnapshotLoaded { thread_scope = s_bob; read_version = v0; comments = [c3] },
+                      ]
+                      empty_store).store
+                  let idle_only =
+                    (run_events
+                      [
+                        SnapshotRequested s_idle,
+                        SnapshotLoaded { thread_scope = s_idle; read_version = v0; comments = [c1] },
+                        SnapshotRequested s_fail,
+                        SnapshotLoadFailed {
+                          thread_scope = s_fail
+                          read_version = v0
+                          cause = TransportFailure "offline"
+                        },
+                        SnapshotRequested s_bob,
+                        SnapshotLoaded { thread_scope = s_bob; read_version = v0; comments = [c3] },
+                      ]
+                      empty_store).store
+                  expect (evict_session alice idle_only) |> to.equal clean_only_bob
+                  expect (show (evict_session alice idle_only)) |> to.equal (show clean_only_bob)
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "scales to 1,000 ascending scopes across lookup, update, Eq, and mixed eviction" {
+    with_session "alice" (fun alice ->
+      with_session "bob" (fun bob ->
+        let scopes = make_ascending_scopes alice "scale" 1000
+        expect (List.length scopes) |> to.equal 1000
+        with_scope bob "keeper" (fun bob_scope ->
+          let c_tail = make_comment 999 "alice" "Tail loaded"
+          let c_bob = make_comment 1 "bob" "Keeper"
+          let built_asc = request_all_scopes scopes empty_store
+          let built_desc = request_all_scopes (List.reverse scopes) empty_store
+          expect built_asc |> to.equal built_desc
+          expect (built_asc == empty_store) |> to.equal false
+
+          let with_bob =
+            (run_events
+              [
+                SnapshotRequested bob_scope,
+                SnapshotLoaded {
+                  thread_scope = bob_scope
+                  read_version = v0
+                  comments = [c_bob]
+                },
+              ]
+              built_asc).store
+          expect (built_asc == with_bob) |> to.equal false
+
+          let first_half = List.take 500 scopes
+          let half_loaded = load_all_scopes [c_tail] first_half with_bob
+
+          match (List.head scopes, List.last scopes) with
+          | (Some first_scope, Some last_scope) ->
+            expect (snapshot_for first_scope half_loaded) |> to.equal (Warm [c_tail])
+            expect (scope_view first_scope half_loaded).read_state |> to.equal ReadIdle
+            expect (scope_view last_scope half_loaded).read_state |> to.equal (ReadLoading v0)
+
+            let after_evict = evict_session alice half_loaded
+            expect (snapshot_for bob_scope after_evict) |> to.equal (Warm [c_bob])
+            expect (snapshot_for first_scope after_evict) |> to.equal Cold
+            expect (scope_view first_scope after_evict).read_version |> to.equal v0
+            expect (snapshot_for last_scope after_evict) |> to.equal Cold
+            expect (scope_view last_scope after_evict).read_version |> to.equal v1
+            expect (evict_session alice after_evict) |> to.equal after_evict
+
+            let all_idle = load_all_scopes [c_tail] scopes built_asc
+            let fully_evicted = evict_session alice all_idle
+            expect fully_evicted |> to.equal empty_store
+            expect (show fully_evicted) |> to.equal "ThreadStore []"
+          | _ -> expect false |> to.be_true
+        )
+      )
+    )
+  }
+
+  test "handles tail insert into a 10,000-scope store without stack overflow" {
+    let scopes = make_ascending_scopes Anonymous "deep" 10000
+    expect (List.length scopes) |> to.equal 10000
+    let store_10k = request_all_scopes scopes empty_store
+    with_scope Anonymous "deep-99999" (fun tail_scope ->
+      let tr = update (SnapshotRequested tail_scope) store_10k
+      expect tr.effects |> to.equal [FetchThread { thread_scope = tail_scope; read_version = v0 }]
+      expect (scope_view tail_scope tr.store).read_state |> to.equal (ReadLoading v0)
     )
   }
 }
