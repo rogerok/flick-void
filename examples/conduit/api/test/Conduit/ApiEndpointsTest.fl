@@ -17,7 +17,7 @@ import Conduit.ApiModel exposing (
 )
 import Conduit.Comment exposing (api_prefix)
 import Conduit.Input exposing (Credentials, ListQuery, Page)
-import Conduit.Model exposing (Comment, CommentBody, CommentsBody, Profile)
+import Conduit.Model as Model exposing (Comment, CommentBody, CommentsBody, Profile)
 import Conduit.Problem as Problem exposing (
   Conflict(..),
   Forbidden(..),
@@ -28,6 +28,8 @@ import Conduit.Problem as Problem exposing (
 import Conduit.Route as ConduitRoute exposing (CommentId, Slug, Username)
 import Effect
 import Fail
+import Http.Body
+import Http.ClientRequest
 import Http.Method as Method
 import Http.Router
 import Http.ServerRequest
@@ -182,7 +184,10 @@ let make_stub_handlers = {
     favorite = fun _ -> sample_article_body
     unfavorite = fun _ -> sample_article_body
     list_comments = fun _ -> sample_comments_body
-    add_comment = fun _ -> sample_comment_body
+    add_comment = fun req ->
+      match req.payload.comment.body with
+      | Some text when String.trim text != "" -> sample_comment_body
+      | _ -> Fail.fail (Unprocessable (Problem.problem "body" "can't be blank"))
     delete_comment = fun _ -> ()
   }
 }
@@ -201,6 +206,41 @@ let make_recorded_app () =
       }
     resp
   (recorded, last_call)
+
+let make_post_json url headers json_body =
+  Http.ClientRequest.make Method.POST url Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ClientRequest.body_text json_body (Some "application/json")
+  |> Http.ServerRequest.from_client_request
+
+let send_raw_post json_body =
+  let handler_called = Ref.make false
+  let handlers = {
+    ...make_stub_handlers
+    articles = {
+      ...make_stub_handlers.articles
+      add_comment = fun req ->
+        Ref.set handler_called true
+        make_stub_handlers.articles.add_comment req
+    }
+  }
+  let route = HttpApi.route (api_prefix ++ "/*") make_conduit_api handlers
+  let app = Http.Router.router Http.Router.config [route]
+  let req =
+    make_post_json
+      "http://example.test/api/articles/hello-world/comments"
+      [("authorization", "Token valid")]
+      json_body
+  let resp =
+    try Some (app req) with
+    | _ -> None
+  match resp with
+  | Some r -> (
+    Http.ServerResponse.status r,
+    Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body r)),
+    Ref.get handler_called,
+  )
+  | None -> (0, "", Ref.get handler_called)
 
 suite "Conduit.Api derived endpoint URLs (Go/JS)" {
   test "Api.Public.endpoints build exact URLs for register, login, and tags" {
@@ -561,5 +601,64 @@ suite "Conduit.Api derived endpoint HTTP methods, paths, and statuses via Inject
       | _ -> ProbeOther
     expect got_422 |> to.equal Probe422
     expect (Ref.get last).status |> to.equal 422
+  }
+}
+
+suite "Conduit.Api add_comment new_comment_body wiring and OpenAPI (#303)" {
+  test "HttpApi.Inject add_comment with None body reaches handler and returns 422" {
+    let (app, last) = make_recorded_app ()
+    let got =
+      try
+        let _ =
+          HttpApi.Inject.call
+            app
+            api_prefix
+            Api.Articles.endpoints.add_comment
+            {
+              path = { slug = parse_slug "hello-world" }
+              query = ()
+              headers = authed_headers
+              payload = { comment = { body = None } }
+            }
+        ProbeOk
+      with
+      | Unprocessable [("body", ["can't be blank"])] -> Probe422
+      | _ -> ProbeOther
+    expect got |> to.equal Probe422
+    expect (Ref.get last).status |> to.equal 422
+  }
+
+  test "HttpApi.route add_comment returns 422 for omitted and null body and 400 for wrong types" {
+    let encoded_none =
+      match Model.encode_new_comment_json { comment = { body = None } } with
+      | Ok text -> text
+      | Err err -> Effect.die "expected Ok encoded json, got \{show err}"
+    expect encoded_none |> to.equal "{\"comment\":{}}"
+
+    let (st_encoded, body_encoded, called_encoded) = send_raw_post encoded_none
+    expect st_encoded |> to.equal 422
+    expect body_encoded |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+    expect called_encoded |> to.be_true
+
+    let (st_null, body_null, called_null) = send_raw_post "{\"comment\":{\"body\":null}}"
+    expect st_null |> to.equal 422
+    expect body_null |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+    expect called_null |> to.be_true
+
+    let (st_ok, _body_ok, called_ok) = send_raw_post "{\"comment\":{\"body\":\"hi\"}}"
+    expect st_ok |> to.equal 201
+    expect called_ok |> to.be_true
+
+    let (st_num, _body_num, called_num) = send_raw_post "{\"comment\":{\"body\":123}}"
+    expect st_num |> to.equal 400
+    expect called_num |> to.equal false
+
+    let (st_bool, _body_bool, called_bool) = send_raw_post "{\"comment\":{\"body\":true}}"
+    expect st_bool |> to.equal 400
+    expect called_bool |> to.equal false
+
+    let (st_empty, _body_empty, called_empty) = send_raw_post "{}"
+    expect st_empty |> to.equal 400
+    expect called_empty |> to.equal false
   }
 }
