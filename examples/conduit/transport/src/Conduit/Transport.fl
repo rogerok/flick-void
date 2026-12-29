@@ -44,6 +44,7 @@ module Conduit.Transport exposing (
   ReloadCommand,
   FetchCommand,
   DeleteCommand,
+  DeleteOutcome(..),
   ReloadResult,
   to_reload_completed,
   comments_url,
@@ -173,6 +174,11 @@ type alias DeleteCommand = {
   thread_scope : ThreadScope
   comment_id : CommentId
 }
+
+/// Outcome of `DELETE /api/articles/{slug}/comments/{id}` when the comment is
+/// confirmed absent (`2xx` or a comment-level `404` keyed by `"comment"`).
+type DeleteOutcome = Deleted | CommentAlreadyDeleted
+  deriving Eq, Show
 
 /// Correlated outcome of `GET /api/articles/{slug}/comments`.
 /// Feeds both `S1` (`to_reload_completed`) and `S5` (`SnapshotLoaded` / `SnapshotLoadFailed`).
@@ -458,12 +464,31 @@ let classify_read_error slug (HttpClientError reason) =
   | EmptyBodyError d ->
     classify_read_body_error slug d.status (detail_or "empty response body" d.description)
 
+has_problem_key : String -> ErrorProblems -> Bool
+let has_problem_key target problems = List.any (fun (key, _) -> key == target) problems
+
+classify_delete_not_found : ArticleSlug -> String -> Result CommentOperationError DeleteOutcome
+let classify_delete_not_found slug body =
+  match decode_error_body_json body with
+  | Ok decoded ->
+    if has_problem_key "comment" decoded.errors && not (has_problem_key "article" decoded.errors) then
+      Ok CommentAlreadyDeleted
+    else
+      Err (ArticleNotFound slug)
+  | Err _ -> Err (ArticleNotFound slug)
+
 /// Classifies a raw HTTP response to `DELETE /api/articles/{slug}/comments/{id}`.
-/// Accepts any `2xx` status (`204`, `200`, etc.) per RFC 9110 and RealWorld specs.
-classify_delete_response : ArticleSlug -> RawHttpResponse -> Result CommentOperationError Unit
+/// Accepts any `2xx` status (`204`, `200`, etc.) as `Ok Deleted`, treats a `404`
+/// with structured problem key `"comment"` (and not `"article"`) as
+/// `Ok CommentAlreadyDeleted`, and preserves `Err (ArticleNotFound slug)` for
+/// article-level, missing, empty, or malformed `404` bodies.
+classify_delete_response :
+  ArticleSlug -> RawHttpResponse -> Result CommentOperationError DeleteOutcome
 let classify_delete_response slug response =
   if is_success_status response.status then
-    Ok ()
+    Ok Deleted
+  else if response.status == 404 then
+    classify_delete_not_found slug response.body
   else if response.status == 422 then
     match decode_error_body_json response.body with
     | Ok decoded -> Err (UnmappedValidation decoded.errors)
@@ -568,7 +593,7 @@ execute_delete_with :
   (ClientRequest ->{Async | r; HttpClientError} RawHttpResponse) ->
   Option AuthToken ->
   DeleteCommand ->{Async | r}
-  Result CommentOperationError Unit
+  Result CommentOperationError DeleteOutcome
 let execute_delete_with config send auth_token cmd =
   let slug = cmd.thread_scope.article
   let effective_token = session_token cmd.thread_scope.session auth_token
@@ -577,7 +602,7 @@ let execute_delete_with config send auth_token cmd =
     try classify_delete_response slug (send req) with
     | HttpClientError reason -> Err (classify_delete_error slug (HttpClientError reason))
   match raw_result with
-  | Ok () -> Ok ()
+  | Ok outcome -> Ok outcome
   | Err err -> Err (sanitize_op_error effective_token err)
 
 /// Executes one `POST /api/articles/{slug}/comments` command over `Http.Client`.
@@ -616,6 +641,6 @@ execute_delete :
   Client none {HttpClientError} ->
   Option AuthToken ->
   DeleteCommand ->{Async}
-  Result CommentOperationError Unit
+  Result CommentOperationError DeleteOutcome
 let execute_delete config client auth_token cmd =
   execute_delete_with config (send_with_client client) auth_token cmd
