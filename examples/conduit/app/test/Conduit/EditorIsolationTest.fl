@@ -1,0 +1,228 @@
+/// Unit tests for `Conduit.App.Editor` parsed target, instance key isolation,
+/// and stale-settlement guards (`#290`, `VOID-04`, `VOID-06`, `VOID-10`).
+@when "js"
+module Conduit.EditorIsolationTest
+
+import Atom
+import Conduit.App.Editor as Editor exposing (EditorMount(..), EditorTarget(..))
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.Route as Paths
+import String
+import Test exposing (expect, to)
+import Ui
+import Ui.Server
+import Void.Submit.Identity exposing (initial_form_instance, next_form_instance)
+
+with_slug :
+  String -> (Paths.Slug ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed} Unit
+let with_slug raw body =
+  match Paths.Slug.parse raw with
+  | Ok parsed -> body parsed
+  | Err _ -> expect false |> to.be_true
+
+suite "Conduit.App.Editor: parsed target, instance key, and settlement isolation (#290)" {
+  test "parse_target collapses missing and blank slugs to CreateArticle and parses non-empty slugs once (VOID-06)" {
+    expect (Editor.parse_target None) |> to.equal CreateArticle
+    expect (Editor.parse_target (Some "")) |> to.equal CreateArticle
+    expect (Editor.parse_target (Some "   \t\n  ")) |> to.equal CreateArticle
+
+    with_slug "article-a" (fun slug_a ->
+      expect (Editor.parse_target (Some "article-a")) |> to.equal (EditArticle slug_a)
+    )
+    with_slug "create" (fun slug_create ->
+      expect (Editor.parse_target (Some "create")) |> to.equal (EditArticle slug_create)
+    )
+    with_slug "new" (fun slug_new ->
+      expect (Editor.parse_target (Some "new")) |> to.equal (EditArticle slug_new)
+    )
+  }
+
+  test "instance_key distinguishes create mode from distinct slugs and reserved slug names" {
+    let create_key = Editor.instance_key 0 CreateArticle
+    expect create_key |> to.equal "editor:0:create"
+    expect (Editor.instance_key 0 (Editor.parse_target (Some ""))) |> to.equal create_key
+    expect (Editor.instance_key 0 (Editor.parse_target (Some "   "))) |> to.equal create_key
+
+    with_slug "article-a" (fun slug_a ->
+      with_slug "article-b" (fun slug_b ->
+        with_slug "create" (fun slug_create ->
+          with_slug "new" (fun slug_new ->
+            let edit_a = Editor.instance_key 0 (EditArticle slug_a)
+            let edit_b = Editor.instance_key 0 (EditArticle slug_b)
+            let edit_create = Editor.instance_key 0 (EditArticle slug_create)
+            let edit_new = Editor.instance_key 0 (EditArticle slug_new)
+
+            expect edit_a |> to.equal "editor:0:edit:article-a"
+            expect edit_b |> to.equal "editor:0:edit:article-b"
+            expect (edit_a != create_key) |> to.be_true
+            expect (edit_a != edit_b) |> to.be_true
+            expect (edit_create != create_key) |> to.be_true
+            expect (edit_new != create_key) |> to.be_true
+          )
+        )
+      )
+    )
+  }
+
+  test "instance_key partitions deterministically across session epochs using only non-secret epoch and target (VOID-04)" {
+    let epoch0_create = Editor.instance_key 0 CreateArticle
+    let epoch1_create = Editor.instance_key 1 CreateArticle
+
+    expect (epoch0_create != epoch1_create) |> to.be_true
+    expect epoch0_create |> to.equal "editor:0:create"
+    expect epoch1_create |> to.equal "editor:1:create"
+
+    with_slug "article-a" (fun slug_a ->
+      let epoch0_slug = Editor.instance_key 0 (EditArticle slug_a)
+      let epoch1_slug = Editor.instance_key 1 (EditArticle slug_a)
+      expect (epoch0_slug != epoch1_slug) |> to.be_true
+      expect epoch0_slug |> to.equal "editor:0:edit:article-a"
+      expect epoch1_slug |> to.equal "editor:1:edit:article-a"
+    )
+  }
+
+  test "matches_active_settlement rejects stale mount, return visit to same route/epoch, slug change, route exit, and epoch change (VOID-10)" {
+    let inst1 = next_form_instance initial_form_instance
+    let inst2 = next_form_instance inst1
+
+    with_slug "article-a" (fun slug_a ->
+      let target_a = EditArticle slug_a
+
+      // Exact matching mount, epoch, and route settles.
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Editor (Some "article-a")
+        })
+        |> to.be_true
+
+      // Create mode matches None and blank slug on the same mount and epoch.
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = CreateArticle
+          active_epoch = 1
+          active_page = Editor None
+        })
+        |> to.be_true
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = CreateArticle
+          active_epoch = 1
+          active_page = Editor (Some "")
+        })
+        |> to.be_true
+
+      // Return visit to the exact same (epoch, slug) advances active_mount -> stale settlement rejected!
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst2
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Editor (Some "article-a")
+        })
+        |> to.equal false
+
+      // Unmounted/mounting instance cannot settle.
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounting
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Editor (Some "article-a")
+        })
+        |> to.equal false
+
+      // Switching to create mode, different slug, different epoch, or leaving editor rejects settlement.
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Editor None
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Editor (Some "article-b")
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 2
+          active_page = Editor (Some "article-a")
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Route.home
+        })
+        |> to.equal false
+      expect
+        (Editor.matches_active_settlement {
+          started_mount = EditorMounted inst1
+          active_mount = inst1
+          started_epoch = 1
+          started_target = target_a
+          active_epoch = 1
+          active_page = Article "article-a"
+        })
+        |> to.equal false
+    )
+  }
+
+  test "Editor.page renders empty initial field values and zero tag pills per mounted instance" {
+    let html_create =
+      provide Atom.layer {
+        Ui.Server.to_html
+          (Ui.keyed (Editor.instance_key 0 CreateArticle) (Ui.render Editor.page CreateArticle))
+      }
+
+    expect (String.contains "name=\"title\"" html_create) |> to.be_true
+    expect (String.contains "value=\"\"" html_create) |> to.be_true
+    expect (String.contains "></textarea>" html_create) |> to.be_true
+    expect (String.contains "<ul class=\"tag-list\"></ul>" html_create) |> to.be_true
+    expect (String.contains "tag-pill" html_create) |> to.equal false
+
+    with_slug "article-a" (fun slug_a ->
+      let target_a = EditArticle slug_a
+      let html_edit =
+        provide Atom.layer {
+          Ui.Server.to_html
+            (Ui.keyed (Editor.instance_key 0 target_a) (Ui.render Editor.page target_a))
+        }
+      expect (String.contains "Publish Article" html_edit) |> to.be_true
+      expect (String.contains "<ul class=\"tag-list\"></ul>" html_edit) |> to.be_true
+      expect (String.contains "tag-pill" html_edit) |> to.equal false
+    )
+  }
+}
