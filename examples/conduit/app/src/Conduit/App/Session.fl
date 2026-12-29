@@ -241,3 +241,70 @@ let unreachable = fun
       | None -> generic_request_problem e.status
     else
       generic_request_problem e.status
+
+/// Typed read failure classification for page and sidebar data queries (`VOID-06`).
+/// Distinguishes missing resources (`404`), authentication failures (`401`),
+/// network failures (`status == 0`), server errors (`5xx`), unexpected HTTP
+/// statuses, and generic query-atom failures without leaking raw bodies,
+/// decode details, or credentials (`VOID-04`).
+type ReadFailure =
+  | ReadNotFound
+  | ReadUnauthorized
+  | ReadNetworkError
+  | ReadServerError Int
+  | ReadUnexpectedStatus Int
+  | ReadLoadFailed
+  deriving Eq, Show
+
+/// Explicit read outcome stored inside `Atom.query` so views match every failure
+/// variant exhaustively instead of flattening failures into `Atom.Failed _` (`VOID-06`).
+type ReadOutcome a = ReadReady a | ReadFailed ReadFailure
+  deriving Eq, Show
+
+/// View-level read state projected from `Atom.Async (ReadOutcome a) e`,
+/// mapping any uncaught `Atom.Failed _` to `ReadViewFailed ReadLoadFailed`
+/// rather than confusing it with `ReadNotFound` (`VOID-06`).
+type ReadView a = ReadViewLoading | ReadViewReady a | ReadViewFailed ReadFailure
+  deriving Eq, Show
+
+/// Projects an `Atom.Async (ReadOutcome a) e` into an exhaustive `ReadView a`.
+read_view_of : Atom.Async (ReadOutcome a) e -> ReadView a
+let read_view_of state =
+  match state with
+  | Atom.Loading -> ReadViewLoading
+  | Atom.Loaded (ReadReady value) -> ReadViewReady value
+  | Atom.Loaded (ReadFailed failure) -> ReadViewFailed failure
+  | Atom.Failed _ -> ReadViewFailed ReadLoadFailed
+
+/// Classifies an `HttpApi.ClientError` into a typed `ReadFailure` (`VOID-06`)
+/// while discarding raw response text, decode diagnostics, and credentials (`VOID-04`).
+classify_client_read_error : HttpApi.ClientError -> ReadFailure
+let classify_client_read_error = fun
+  | HttpApi.ClientError e ->
+    match e.status with
+    | 404 -> ReadNotFound
+    | 401 -> ReadUnauthorized
+    | 0 -> ReadNetworkError
+    | status ->
+      if status >= 500 && status <= 599 then
+        ReadServerError status
+      else if status > 0 then
+        ReadUnexpectedStatus status
+      else
+        ReadLoadFailed
+
+/// Formats a user-safe message for a `ReadFailure` on `resource`
+/// (e.g. `"article"`, `"profile"`, `"articles"`, `"tags"`) without echoing
+/// raw HTML, JSON, stack traces, decode errors, or credentials (`VOID-04`).
+read_failure_message : String -> ReadFailure -> String
+let read_failure_message resource failure =
+  match failure with
+  | ReadNotFound -> "The \{resource} cannot be found."
+  | ReadUnauthorized -> "Unable to load \{resource}: sign in required (401)."
+  | ReadNetworkError ->
+    "Unable to load \{resource}: unable to connect to the server. Please check your connection and try again."
+  | ReadServerError status ->
+    "Unable to load \{resource}: server error (\{Int.to_string status}). Please try again."
+  | ReadUnexpectedStatus status ->
+    "Unable to load \{resource}: request failed (status \{Int.to_string status}). Please try again."
+  | ReadLoadFailed -> "Unable to load \{resource}. Please try again."

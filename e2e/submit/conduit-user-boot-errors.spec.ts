@@ -341,7 +341,10 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
     await expect.poll(() => status500Count).toBeGreaterThanOrEqual(1);
     await expect(page.locator("nav.navbar")).toBeVisible();
     await expect(page.locator(".banner")).toBeVisible();
-    await expect(page.locator(".article-preview")).toContainText("The articles cannot be loaded.");
+    await expect(page.locator('.article-preview [role="alert"]')).toContainText(
+      "Unable to load articles",
+    );
+    await expect(page.locator(".article-preview button", { hasText: "Retry" })).toBeVisible();
 
     // App stays mounted and interactive after feed 500.
     await page.click('nav a[href="/login"]');
@@ -365,7 +368,10 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
     await page.goto("/", { waitUntil: "load" });
     await expect.poll(() => abortCount).toBeGreaterThanOrEqual(1);
     await expect(page.locator("nav.navbar")).toBeVisible();
-    await expect(page.locator(".article-preview")).toContainText("The articles cannot be loaded.");
+    await expect(page.locator('.article-preview [role="alert"]')).toContainText(
+      "Unable to load articles",
+    );
+    await expect(page.locator(".article-preview button", { hasText: "Retry" })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });
@@ -395,7 +401,10 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
     await expect.poll(() => tags500Count).toBeGreaterThanOrEqual(1);
     await expect(page.locator("nav.navbar")).toBeVisible();
     await expect(page.locator(".feed-toggle")).toBeVisible();
-    await expect(page.locator(".sidebar .tag-list")).toContainText("The tags cannot be loaded.");
+    await expect(page.locator('.sidebar .tag-list [role="alert"]')).toContainText(
+      "Unable to load tags",
+    );
+    await expect(page.locator(".sidebar .tag-list button", { hasText: "Retry" })).toBeVisible();
     await expect(page.locator(".article-preview", { hasText: articleTitle })).toBeVisible();
 
     await page.unroute("**/api/tags", failTags500);
@@ -410,7 +419,10 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
 
     await page.reload({ waitUntil: "load" });
     await expect.poll(() => tagsAbortCount).toBeGreaterThanOrEqual(1);
-    await expect(page.locator(".sidebar .tag-list")).toContainText("The tags cannot be loaded.");
+    await expect(page.locator('.sidebar .tag-list [role="alert"]')).toContainText(
+      "Unable to load tags",
+    );
+    await expect(page.locator(".sidebar .tag-list button", { hasText: "Retry" })).toBeVisible();
     await expect(page.locator(".article-preview", { hasText: articleTitle })).toBeVisible();
 
     expect(pageErrors).toEqual([]);

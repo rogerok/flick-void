@@ -11,6 +11,8 @@ module Conduit.App.Home exposing (
   visible_tags,
   render_tag_toggle,
   render_sidebar_tags,
+  render_feed_failure,
+  render_tags_failure,
   page,
   tags,
   feeds,
@@ -21,7 +23,7 @@ import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticlesBody)
 import Conduit.App.Route as Route exposing (Page(..))
-import Conduit.App.Session as Session
+import Conduit.App.Session as Session exposing (ReadFailure(..), ReadOutcome(..), ReadView(..))
 import Conduit.App.View as View
 import Conduit.Problem exposing (Unauthorized(..))
 import HttpApi
@@ -41,8 +43,8 @@ let listing_of tag offset =
     { path = (); query; headers = Session.current_credentials (); payload = () }
     Api.Articles.endpoints.list_articles
 
-load : Feed -> Eff {Async} {HttpApi.ClientError, Unauthorized} ArticlesBody
-let load feed = task {
+load_feed_body : Feed ->{Async; HttpApi.ClientError, Unauthorized} ArticlesBody
+let load_feed_body feed =
   match feed with
   | Feed _epoch_id listing number ->
     let offset = Some (Int.to_float ((number - 1) * 10))
@@ -54,14 +56,32 @@ let load feed = task {
         Api.Articles.endpoints.feed
     | Global -> listing_of None offset
     | Tagged t -> listing_of (Some t) offset
+
+load : Feed -> Eff {Async} none (ReadOutcome ArticlesBody)
+let load feed = task {
+  try ReadReady (load_feed_body feed) with
+  | Unauthorized _ -> ReadFailed ReadUnauthorized
+  | HttpApi.ClientError e -> ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
 }
 
-feeds : Atom.Family Feed (Atom.Atom (Atom.Async ArticlesBody {HttpApi.ClientError, Unauthorized}))
+feeds : Atom.Family Feed (Atom.Atom (Atom.Async (ReadOutcome ArticlesBody) none))
 let feeds = Atom.family (fun feed -> Atom.query ["articles"] (load feed))
 
-tags : Atom.Atom (Atom.Async (List String) {HttpApi.ClientError})
+tags : Atom.Atom (Atom.Async (ReadOutcome (List String)) none)
 let tags =
-  Atom.query ["tags"] (task { (Session.call Session.public_asking Api.Public.endpoints.tags).tags })
+  Atom.query
+    ["tags"]
+    (task {
+      try ReadReady (Session.call Session.public_asking Api.Public.endpoints.tags).tags with
+      | HttpApi.ClientError e ->
+        ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
+    })
+
+retry_feed : Action.Action (Feed, Ui.ClickSnapshot)
+let retry_feed = Action.exhaust (fun (key, _) -> task { Atom.refresh (Atom.at feeds key) })
+
+retry_tags : Action.Action Ui.ClickSnapshot
+let retry_tags = Action.exhaust (fun _ -> task { Atom.refresh tags })
 
 page_of : Listing -> Int -> Page
 let page_of listing n =
@@ -168,16 +188,70 @@ let render_tag_toggle overflow on_toggle = ui {
         button { disabled = false; on_click = on_toggle } (text "Show fewer tags")
 }
 
-/// Renders the bounded `.tag-list` pills and optional overflow toggle for loaded tags.
+/// Renders the bounded `.tag-list` pills and optional overflow toggle for loaded tags,
+/// or an explicit empty-state message when `found` is empty.
 render_sidebar_tags : TagListDisplay -> List String -> Action.Action Ui.ClickSnapshot -> Ui
 let render_sidebar_tags display found on_toggle = ui {
-  let projection = visible_tags display found
-  let links =
-    List.map
-      (fun t -> View.anchor "tag-pill tag-default" (Tag t { page = None }) (text t))
-      projection.shown
-  div { class_name = "tag-list" } links
-  render_tag_toggle projection.overflow on_toggle
+  if List.is_empty found then
+    div { class_name = "tag-list" }
+      span { class_name = "empty-tags-message" } (text "No tags yet.")
+  else
+    let projection = visible_tags display found
+    let links =
+      List.map
+        (fun t -> View.anchor "tag-pill tag-default" (Tag t { page = None }) (text t))
+        projection.shown
+    fragment
+      div { class_name = "tag-list" } links
+      render_tag_toggle projection.overflow on_toggle
+}
+
+/// Renders the sidebar tags failure state with `role="alert"` and a Retry button.
+render_tags_failure : ReadFailure -> Action.Action Ui.ClickSnapshot -> Ui
+let render_tags_failure failure on_retry = ui {
+  div { class_name = "tag-list" }
+    with_host
+      {
+        ...host
+        class_name = Some "error-messages"
+        role = Some "alert"
+        aria_live = Some Ui.Assertive
+        data = [("void-role", "tags-read-error")]
+      }
+      div { class_name = "error-messages" }
+        text (Session.read_failure_message "tags" failure)
+    with_host
+      {
+        ...host
+        class_name = Some "btn btn-sm btn-outline-secondary"
+        aria_label = Some "Retry loading tags"
+        data = [("void-action", "retry-tags-load")]
+      }
+      button { disabled = false; on_click = on_retry } (text "Retry")
+}
+
+/// Renders the Home feed failure state inside `.article-preview` with `role="alert"` and a Retry button.
+render_feed_failure : ReadFailure -> Action.Action Ui.ClickSnapshot -> Ui
+let render_feed_failure failure on_retry = ui {
+  div { class_name = "article-preview" }
+    with_host
+      {
+        ...host
+        class_name = Some "error-messages"
+        role = Some "alert"
+        aria_live = Some Ui.Assertive
+        data = [("void-role", "feed-read-error")]
+      }
+      div { class_name = "error-messages" }
+        text (Session.read_failure_message "articles" failure)
+    with_host
+      {
+        ...host
+        class_name = Some "btn btn-sm btn-outline-secondary"
+        aria_label = Some "Retry loading articles"
+        data = [("void-action", "retry-feed-load")]
+      }
+      button { disabled = false; on_click = on_retry } (text "Retry")
 }
 
 component sidebar () =
@@ -185,11 +259,11 @@ component sidebar () =
   ui {
     let current_display = Atom.value display
     let tag_content =
-      match Atom.get tags with
-      | Atom.Loaded found ->
+      match Session.read_view_of (Atom.get tags) with
+      | ReadViewReady found ->
         render_sidebar_tags current_display found (Action.with toggle_tags_action display)
-      | Atom.Loading -> div { class_name = "tag-list" } (text "Loading tags...")
-      | Atom.Failed _ -> div { class_name = "tag-list" } (text "The tags cannot be loaded.")
+      | ReadViewLoading -> div { class_name = "tag-list" } (text "Loading tags...")
+      | ReadViewFailed failure -> render_tags_failure failure retry_tags
     div { class_name = "sidebar" }
       paragraph (text "Popular Tags")
       tag_content
@@ -200,17 +274,18 @@ component sidebar () =
   }
 
 component listed (props : { listing : Listing; number : Int }) = ui {
-  let feed = Atom.at feeds (Feed (Atom.value Session.epoch) props.listing props.number)
-  match Atom.get feed with
-  | Atom.Loaded body ->
+  let key = Feed (Atom.value Session.epoch) props.listing props.number
+  let feed = Atom.at feeds key
+  match Session.read_view_of (Atom.get feed) with
+  | ReadViewReady body ->
     let shown =
       if props.listing == Following then
         View.followed body.articles
       else
         View.articles body.articles
     fragment shown (View.pagination body.articlesCount props.number (page_of props.listing))
-  | Atom.Loading -> div { class_name = "article-preview" } (text "Loading articles...")
-  | Atom.Failed _ -> div { class_name = "article-preview" } (text "The articles cannot be loaded.")
+  | ReadViewLoading -> div { class_name = "article-preview" } (text "Loading articles...")
+  | ReadViewFailed failure -> render_feed_failure failure (Action.with retry_feed key)
 }
 
 banner : Ui

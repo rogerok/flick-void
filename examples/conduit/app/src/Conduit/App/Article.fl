@@ -2,7 +2,7 @@
 /// `default_edit_policy` (`LockDuringSubmit`), scoped article delete feedback (`#291`),
 /// and zero legacy comment submit code.
 @when "js"
-module Conduit.App.Article exposing (page, articles, follow_button)
+module Conduit.App.Article exposing (page, articles, follow_button, render_read_failure)
 
 import Action
 import Atom
@@ -18,7 +18,12 @@ import Conduit.App.ArticleDelete as ArticleDelete exposing (
 )
 import Conduit.App.Comments as Comments
 import Conduit.App.Route as Route exposing (Page(..))
-import Conduit.App.Session as Session exposing (SessionUser)
+import Conduit.App.Session as Session exposing (
+  ReadFailure(..),
+  ReadOutcome(..),
+  ReadView(..),
+  SessionUser,
+)
 import Conduit.App.Social as Social
 import Conduit.App.View as View
 import Conduit.Comment exposing (parse_article_slug)
@@ -36,26 +41,61 @@ type Key = Key Int String
 
 type DeleteHttpOutcome = DeleteHttpOk | DeleteHttpUnauthorized | DeleteHttpFailed ArticleDeleteError
 
-slug_of : String ->{; NotFound} Paths.Slug
-let slug_of text =
-  match Paths.Slug.parse text with
-  | Ok slug -> slug
-  | Err _ -> Fail.fail (NotFound [("article", ["not found"])])
+fetch_article : String ->{Async} ReadOutcome ArticleBody
+let fetch_article slug =
+  match Paths.Slug.parse slug with
+  | Err _ -> ReadFailed ReadNotFound
+  | Ok parsed ->
+    let jwt = Session.read_auth_token ()
+    try
+      ReadReady
+        (Session.call (Session.at jwt { slug = parsed } ()) Api.Articles.endpoints.get_article)
+    with
+    | NotFound _ -> ReadFailed ReadNotFound
+    | Unauthorized _ -> ReadFailed ReadUnauthorized
+    | HttpApi.ClientError e ->
+      ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
 
-articles :
-  Atom.Family Key (Atom.Atom (Atom.Async ArticleBody {HttpApi.ClientError, NotFound, Unauthorized}))
+articles : Atom.Family Key (Atom.Atom (Atom.Async (ReadOutcome ArticleBody) none))
 let articles =
   Atom.family (fun
-    | Key _epoch_id slug ->
-      Atom.query
-        ["articles"]
-        (task {
-          let jwt = Session.read_auth_token ()
-          Session.call
-            (Session.at jwt { slug = slug_of slug } ())
-            Api.Articles.endpoints.get_article
-        })
+    | Key _epoch_id slug -> Atom.query ["articles"] (task { fetch_article slug })
   )
+
+retry_article : Action.Action (Key, Ui.ClickSnapshot)
+let retry_article = Action.exhaust (fun (key, _) -> task { Atom.refresh (Atom.at articles key) })
+
+/// Renders the article page failure state: plain 404 copy for `ReadNotFound`,
+/// or a `role="alert"` load-failure banner with a Retry button for all other failures.
+render_read_failure : ReadFailure -> Action.Action Ui.ClickSnapshot -> Ui
+let render_read_failure failure on_retry = ui {
+  match failure with
+  | ReadNotFound ->
+    div { class_name = "article-page" }
+      div { class_name = "container page" }
+        text (Session.read_failure_message "article" ReadNotFound)
+  | _ ->
+    div { class_name = "article-page" }
+      div { class_name = "container page" }
+        with_host
+          {
+            ...host
+            class_name = Some "error-messages"
+            role = Some "alert"
+            aria_live = Some Ui.Assertive
+            data = [("void-role", "article-read-error")]
+          }
+          div { class_name = "error-messages" }
+            text (Session.read_failure_message "article" failure)
+        with_host
+          {
+            ...host
+            class_name = Some "btn btn-sm btn-outline-secondary"
+            aria_label = Some "Retry loading article"
+            data = [("void-action", "retry-article-load")]
+          }
+          button { disabled = false; on_click = on_retry } (text "Retry")
+}
 
 follow_button : Profile -> Ui
 let follow_button author = Social.follow_button author
@@ -247,13 +287,10 @@ component page (slug : String) =
       })
   ui {
     let key = Key (Atom.value Session.epoch) slug
-    let state = Atom.get (Atom.at articles key)
-    match state with
-    | Atom.Loaded body -> render shown { article = body.article; reader = Session.signed_in () }
-    | Atom.Loading ->
+    match Session.read_view_of (Atom.get (Atom.at articles key)) with
+    | ReadViewReady body -> render shown { article = body.article; reader = Session.signed_in () }
+    | ReadViewLoading ->
       div { class_name = "article-page" }
         div { class_name = "container page" } (text "Loading article...")
-    | Atom.Failed _ ->
-      div { class_name = "article-page" }
-        div { class_name = "container page" } (text "The article cannot be found.")
+    | ReadViewFailed failure -> render_read_failure failure (Action.with retry_article key)
   }

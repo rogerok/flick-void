@@ -1,0 +1,191 @@
+/// Unit and SSR tests for typed read failure classification (`VOID-06`),
+/// sanitized user-safe copy (`VOID-04`), Retry controls, and empty tags state (`#293`).
+@when "js"
+module Conduit.ReadErrorStateTest
+
+import Action
+import Atom
+import Conduit.App.Article as Article
+import Conduit.App.Home as Home exposing (TagListDisplay(..))
+import Conduit.App.Profile as Profile
+import Conduit.App.Session as Session exposing (
+  ReadFailure(..),
+  ReadOutcome(..),
+  ReadView(..),
+  classify_client_read_error,
+  read_failure_message,
+  read_view_of,
+)
+import HttpApi
+import List
+import String
+import Test exposing (expect, to)
+import Ui exposing (Ui)
+import Ui.Server
+
+noop_click : Action.Action Ui.ClickSnapshot
+let noop_click = Action.exhaust (fun _ -> task { () })
+
+render_html : Ui ->{Async} String
+let render_html node = provide Atom.layer { Ui.Server.render node }
+
+suite "Session read failure classification and formatting (#293)" {
+  test "classifies 404, 401, network (0), 5xx, unexpected 4xx, and negative statuses distinctly" {
+    expect (classify_client_read_error (HttpApi.ClientError { status = 404; message = "not found" }))
+      |> to.equal ReadNotFound
+    expect (classify_client_read_error (HttpApi.ClientError { status = 401; message = "unauth" }))
+      |> to.equal ReadUnauthorized
+    expect (classify_client_read_error (HttpApi.ClientError { status = 0; message = "Failed to fetch" }))
+      |> to.equal ReadNetworkError
+    expect (classify_client_read_error (HttpApi.ClientError { status = 500; message = "<html>500</html>" }))
+      |> to.equal (ReadServerError 500)
+    expect (classify_client_read_error (HttpApi.ClientError { status = 503; message = "down" }))
+      |> to.equal (ReadServerError 503)
+    expect (classify_client_read_error (HttpApi.ClientError { status = 599; message = "edge" }))
+      |> to.equal (ReadServerError 599)
+    expect (classify_client_read_error (HttpApi.ClientError { status = 403; message = "forbidden" }))
+      |> to.equal (ReadUnexpectedStatus 403)
+    expect (classify_client_read_error (HttpApi.ClientError { status = 429; message = "rate limit" }))
+      |> to.equal (ReadUnexpectedStatus 429)
+    expect (classify_client_read_error (HttpApi.ClientError { status = -1; message = "bogus" }))
+      |> to.equal ReadLoadFailed
+  }
+
+  test "formats user-safe copy without leaking raw HTML, JSON, decode errors, or tokens (VOID-04)" {
+    let raw_secret = "Token eyJhbGciOiJIUzI1NiJ9.secret.payload"
+    let raw_html = "<html><body>Internal SQL stack trace: SELECT * FROM users</body></html>"
+    let raw_decode = "DecodeError: Body is unusable: locked at 127.0.0.1:8037"
+    let inputs = [
+      (404, raw_secret),
+      (401, raw_secret),
+      (0, raw_decode),
+      (500, raw_html),
+      (502, raw_secret),
+      (403, raw_html),
+      (-1, raw_decode),
+    ]
+    let messages =
+      List.map
+        (fun (status, msg) ->
+          read_failure_message
+            "article"
+            (classify_client_read_error (HttpApi.ClientError { status; message = msg }))
+        )
+        inputs
+
+    expect (read_failure_message "article" ReadNotFound) |> to.equal "The article cannot be found."
+    expect (read_failure_message "profile" ReadNotFound) |> to.equal "The profile cannot be found."
+    expect (read_failure_message "articles" ReadUnauthorized) |> to.equal
+      "Unable to load articles: sign in required (401)."
+    expect (read_failure_message "article" ReadNetworkError) |> to.equal
+      "Unable to load article: unable to connect to the server. Please check your connection and try again."
+    expect (read_failure_message "profile" (ReadServerError 500)) |> to.equal
+      "Unable to load profile: server error (500). Please try again."
+    expect (read_failure_message "tags" (ReadUnexpectedStatus 429)) |> to.equal
+      "Unable to load tags: request failed (status 429). Please try again."
+    expect (read_failure_message "tags" ReadLoadFailed) |> to.equal
+      "Unable to load tags. Please try again."
+
+    expect (List.any (String.contains "eyJhbGci") messages) |> to.equal false
+    expect (List.any (String.contains "<html>") messages) |> to.equal false
+    expect (List.any (String.contains "SELECT *") messages) |> to.equal false
+    expect (List.any (String.contains "DecodeError") messages) |> to.equal false
+    expect (List.any (String.contains "127.0.0.1") messages) |> to.equal false
+    expect (List.any (String.contains "status 0") messages) |> to.equal false
+  }
+
+  test "read_view_of maps Loading, ReadReady, ReadFailed, and uncaught Atom.Failed safely" {
+    let loading_state : Atom.Async (ReadOutcome String) none = Atom.Loading
+    let ready_state : Atom.Async (ReadOutcome String) none = Atom.Loaded (ReadReady "ok")
+    let failed_404 : Atom.Async (ReadOutcome String) none = Atom.Loaded (ReadFailed ReadNotFound)
+    let failed_500 : Atom.Async (ReadOutcome String) none =
+      Atom.Loaded (ReadFailed (ReadServerError 500))
+
+    expect (read_view_of loading_state) |> to.equal ReadViewLoading
+    expect (read_view_of ready_state) |> to.equal (ReadViewReady "ok")
+    expect (read_view_of failed_404) |> to.equal (ReadViewFailed ReadNotFound)
+    expect (read_view_of failed_500) |> to.equal (ReadViewFailed (ReadServerError 500))
+
+    let failing_atom : Atom.Atom (Atom.Async (ReadOutcome String) {HttpApi.ClientError}) =
+      Atom.task (task { Fail.fail (HttpApi.ClientError { status = 500; message = "uncaught" }) })
+    let raw_failed = provide Atom.layer { Atom.Write.current failing_atom }
+    let expected_failed : ReadView String = ReadViewFailed ReadLoadFailed
+    expect (read_view_of raw_failed) |> to.equal expected_failed
+  }
+}
+
+suite "Article, Profile, and Home read error and empty-tag SSR markup (#293)" {
+  test "Article renders 404 without Retry and renders 500/network/401 with role=alert and Retry" {
+    let html_404 = render_html (Article.render_read_failure ReadNotFound noop_click)
+    expect (String.contains "article-page" html_404) |> to.be_true
+    expect (String.contains "The article cannot be found." html_404) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_404) |> to.equal false
+    expect (String.contains "<button" html_404) |> to.equal false
+
+    let html_500 = render_html (Article.render_read_failure (ReadServerError 500) noop_click)
+    expect (String.contains "article-page" html_500) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_500) |> to.be_true
+    expect (String.contains "Unable to load article: server error (500)." html_500) |> to.be_true
+    expect (String.contains "data-void-action=\"retry-article-load\"" html_500) |> to.be_true
+    expect (String.contains ">Retry</button>" html_500) |> to.be_true
+    expect (String.contains "cannot be found" html_500) |> to.equal false
+
+    let html_net = render_html (Article.render_read_failure ReadNetworkError noop_click)
+    expect (String.contains "role=\"alert\"" html_net) |> to.be_true
+    expect (String.contains "Unable to load article: unable to connect" html_net) |> to.be_true
+    expect (String.contains ">Retry</button>" html_net) |> to.be_true
+
+    let html_401 = render_html (Article.render_read_failure ReadUnauthorized noop_click)
+    expect (String.contains "role=\"alert\"" html_401) |> to.be_true
+    expect (String.contains "Unable to load article: sign in required (401)." html_401) |> to.be_true
+    expect (String.contains ">Retry</button>" html_401) |> to.be_true
+  }
+
+  test "Profile renders 404 without Retry and renders profile/articles failures with role=alert and Retry" {
+    let html_404 = render_html (Profile.render_profile_failure ReadNotFound noop_click)
+    expect (String.contains "profile-page" html_404) |> to.be_true
+    expect (String.contains "The profile cannot be found." html_404) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_404) |> to.equal false
+    expect (String.contains "<button" html_404) |> to.equal false
+
+    let html_500 = render_html (Profile.render_profile_failure (ReadServerError 500) noop_click)
+    expect (String.contains "profile-page" html_500) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_500) |> to.be_true
+    expect (String.contains "Unable to load profile: server error (500)." html_500) |> to.be_true
+    expect (String.contains "data-void-action=\"retry-profile-load\"" html_500) |> to.be_true
+    expect (String.contains ">Retry</button>" html_500) |> to.be_true
+    expect (String.contains "cannot be found" html_500) |> to.equal false
+
+    let html_articles_net = render_html (Profile.render_articles_failure ReadNetworkError noop_click)
+    expect (String.contains "article-preview" html_articles_net) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_articles_net) |> to.be_true
+    expect (String.contains "Unable to load articles: unable to connect" html_articles_net)
+      |> to.be_true
+    expect (String.contains "data-void-action=\"retry-profile-articles-load\"" html_articles_net)
+      |> to.be_true
+    expect (String.contains ">Retry</button>" html_articles_net) |> to.be_true
+  }
+
+  test "Home renders feed/tags failures with role=alert and Retry, and renders explicit empty tags state" {
+    let html_feed_401 = render_html (Home.render_feed_failure ReadUnauthorized noop_click)
+    expect (String.contains "article-preview" html_feed_401) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_feed_401) |> to.be_true
+    expect (String.contains "Unable to load articles: sign in required (401)." html_feed_401)
+      |> to.be_true
+    expect (String.contains "data-void-action=\"retry-feed-load\"" html_feed_401) |> to.be_true
+    expect (String.contains ">Retry</button>" html_feed_401) |> to.be_true
+
+    let html_tags_500 = render_html (Home.render_tags_failure (ReadServerError 500) noop_click)
+    expect (String.contains "tag-list" html_tags_500) |> to.be_true
+    expect (String.contains "role=\"alert\"" html_tags_500) |> to.be_true
+    expect (String.contains "Unable to load tags: server error (500)." html_tags_500) |> to.be_true
+    expect (String.contains "data-void-action=\"retry-tags-load\"" html_tags_500) |> to.be_true
+    expect (String.contains ">Retry</button>" html_tags_500) |> to.be_true
+
+    let html_empty_tags = render_html (Home.render_sidebar_tags TagListCollapsed [] noop_click)
+    expect (String.contains "class=\"tag-list\"" html_empty_tags) |> to.be_true
+    expect (String.contains "No tags yet." html_empty_tags) |> to.be_true
+    expect (String.contains "tag-pill" html_empty_tags) |> to.equal false
+    expect (String.contains "<button" html_empty_tags) |> to.equal false
+  }
+}
