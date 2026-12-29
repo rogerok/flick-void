@@ -440,8 +440,9 @@ class CompileFailRunnerTests(unittest.TestCase):
             "let trigger_decoy draft = decoy draft\n"
             "let reject_unvalidated_comment draft = valid_encode draft\n"
         ).encode("utf-8")
-        decoy_same_start = decoy_same_var_src.index(b"decoy draft") + len(b"decoy ")
+        decoy_same_start = decoy_same_var_src.index(b"= decoy draft") + len(b"= decoy ")
         decoy_same_end = decoy_same_start + len(b"draft")
+        self.assertEqual(decoy_same_var_src[decoy_same_start:decoy_same_end], b"draft")
         decoy_same_errors = runner.evaluate_diagnostics(
             t12_case,
             1,
@@ -491,6 +492,7 @@ class CompileFailRunnerTests(unittest.TestCase):
 
         # 3. sec07-raw-string-trusted-origin: no related message + same span `raw_origin` fails line check.
         origin_case = cases_by_name["sec07-raw-string-trusted-origin"]
+        self.assertEqual(origin_case.expected_related_substrings, ())
         origin_decoy_src = (
             "module Sec07RawStringTrustedOrigin exposing (reject_raw_origin)\n"
             "let trigger_decoy raw_origin = decoy [raw_origin]\n"
@@ -709,13 +711,15 @@ class CompileFailRunnerTests(unittest.TestCase):
             assert case.expected_line_substring is not None
             self.assertIn(
                 case.expected_span_text,
-                source_text,
-                f"{case.name}: expected_span_text not found in {case.expected_path}",
-            )
-            self.assertIn(
                 case.expected_line_substring,
-                source_text,
-                f"{case.name}: expected_line_substring not found in {case.expected_path}",
+                f"{case.name}: expected_span_text must appear inside expected_line_substring",
+            )
+            self.assertTrue(
+                any(
+                    case.expected_line_substring in line
+                    for line in source_text.splitlines()
+                ),
+                f"{case.name}: expected_line_substring not found on any line of {case.expected_path}",
             )
 
     def test_all_registered_fixture_directories_exist(self) -> None:
