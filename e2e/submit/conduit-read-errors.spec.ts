@@ -97,8 +97,8 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route(`**/api/articles/${slug}`, article500Handler);
 
     await page.goto(`/article/${slug}`, { waitUntil: "load" });
-    // Wait for initial boot epoch transition (0 -> 1) and failed article query to settle.
-    await expect.poll(() => articleGetCount).toBeGreaterThanOrEqual(2);
+    // Single cold-anonymous GET without a duplicate boot epoch transition (#286).
+    await expect.poll(() => articleGetCount).toBe(1);
     await expect(page.locator(".article-page")).toBeVisible();
     const articleAlert = page.locator('.article-page [role="alert"]');
     await expect(articleAlert).toBeVisible();
@@ -131,7 +131,7 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route(`**/api/articles/${slug}`, articleAbortHandler);
 
     await page.reload({ waitUntil: "load" });
-    await expect.poll(() => abortGetCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => abortGetCount).toBe(1);
     await expect(articleAlert).toBeVisible();
     await expect(articleAlert).toContainText("Unable to load article");
     await expect(articleAlert).toContainText("unable to connect");
@@ -185,7 +185,7 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route(`**/api/profiles/${author.username}`, profile500Handler);
 
     await page.goto(`/profile/${author.username}`, { waitUntil: "load" });
-    await expect.poll(() => profile500Count).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => profile500Count).toBe(1);
     await expect(page.locator(".profile-page")).toBeVisible();
     const profileAlert = page.locator('.profile-page [data-void-role="profile-read-error"]');
     await expect(profileAlert).toBeVisible();
@@ -219,7 +219,7 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route(`**/api/profiles/${author.username}`, profileAbortHandler);
 
     await page.reload({ waitUntil: "load" });
-    await expect.poll(() => profileAbortCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => profileAbortCount).toBe(1);
     await expect(profileAlert).toBeVisible();
     await expect(profileAlert).toContainText("Unable to load profile");
     await expect(profileAlert).toContainText("unable to connect");
@@ -301,7 +301,7 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route("**/api/articles*", feed500Handler);
 
     await page.goto("/", { waitUntil: "load" });
-    await expect.poll(() => feed500Count).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => feed500Count).toBe(1);
     const feedAlert = page.locator('.article-preview [data-void-role="feed-read-error"]');
     await expect(feedAlert).toBeVisible();
     await expect(feedAlert).toHaveAttribute("role", "alert");
@@ -332,7 +332,7 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route("**/api/articles*", feedAbortHandler);
 
     await page.reload({ waitUntil: "load" });
-    await expect.poll(() => feedAbortCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => feedAbortCount).toBe(1);
     await expect(feedAlert).toBeVisible();
     await expect(feedAlert).toContainText("Unable to load articles");
     await expect(feedAlert).toContainText("unable to connect");
@@ -364,7 +364,7 @@ test.describe("Issue #293: Typed read failures, Retry recovery, and empty tags s
     await page.route("**/api/articles*", feed401Handler);
 
     await page.reload({ waitUntil: "load" });
-    await expect.poll(() => feed401Count).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => feed401Count).toBe(1);
     await expect(feedAlert).toBeVisible();
     await expect(feedAlert).toContainText("Unable to load articles: sign in required (401).");
 

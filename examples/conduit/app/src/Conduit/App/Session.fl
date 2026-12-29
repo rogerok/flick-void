@@ -21,7 +21,13 @@ import Conduit.Model exposing (decode_error_body_json)
 import Conduit.Problem exposing (Problems, Unauthorized(..))
 import HttpApi
 import Redacted
-import Void.Submit.Identity exposing (SessionId(..), parse_viewer_key)
+import Void.Submit.Identity exposing (
+  CommandGeneration,
+  SessionId(..),
+  initial_command_generation,
+  next_command_generation,
+  parse_viewer_key,
+)
 
 /// Non-secret signed-in viewer projection stored in reactive UI state (`VOID-04`).
 /// Structurally omits `User.token` so credentials never enter model state or UI props.
@@ -45,6 +51,58 @@ let session_user_of user = {
 type AuthState = AuthLoading | AuthAuthenticated SessionUser | AuthUnauthenticated | AuthUnavailable
   deriving Eq, Show
 
+/// Non-secret deterministic digest of a validated `AuthToken` (two independent
+/// 32-bit FNV-1a hashes plus UTF-16 length) used strictly to compare storage
+/// updates against settled session state without retaining raw credential text
+/// or `AuthToken` values in reactive atoms (`VOID-04`).
+opaque type TokenFingerprint = TokenFingerprint Int Int Int
+  deriving Eq, Show
+
+/// Explicit session synchronization lifecycle tracking whether browser storage
+/// matches the last settled auth state or requires `/api/user` verification
+/// (`VOID-04`, `VOID-06`).
+type SessionSyncState =
+  | SyncBootPending TokenFingerprint
+  | SyncPendingVerification TokenFingerprint
+  | SyncSettledAnonymous
+  | SyncSettledAuthenticated TokenFingerprint
+  | SyncSettledUnavailable TokenFingerprint
+  deriving Eq, Show
+
+/// Pure, non-secret synchronization decision produced by `plan_auth_sync`
+/// (`VOID-04`, `VOID-06`). Never embeds raw tokens or `AuthToken` values.
+type SyncDecision =
+  | SyncNoop
+  | SyncClearMalformedOnly
+  | SyncBecomeAnonymous
+  | SyncClearAndBecomeAnonymous
+  | SyncStartVerification TokenFingerprint
+  deriving Eq, Show
+
+/// Explicit epoch-bump decision when clearing or signing out a session (`VOID-06`).
+type ClearEpochAction = ClearKeepEpoch | ClearBumpEpoch
+  deriving Eq, Show
+
+/// Outcome of an asynchronous `GET /api/user` verification request (`VOID-06`).
+type VerifyHttpOutcome = VerifyOk SessionUser | VerifyRejected | VerifyUnavailable
+  deriving Eq, Show
+
+/// Settlement decision after `verify_auth_token` completes, gated by monotonic
+/// `CommandGeneration` (`VOID-06`, `VOID-10`).
+type VerifySettlement =
+  | VerifyDiscardStale
+  | VerifyApplyAuthenticated SessionUser TokenFingerprint
+  | VerifyApplyRejected
+  | VerifyApplyUnavailable TokenFingerprint
+  deriving Eq, Show
+
+type ParsedStoredToken = TokenAbsent | TokenMalformed | TokenPresent AuthToken
+
+type alias BootstrapState = {
+  auth : AuthState
+  sync : SessionSyncState
+}
+
 /// Browser token persisted under RealWorld's `jwtToken` localStorage key.
 token : Atom.Writable (Option String)
 let token = Atom.on_server None (Atom.stored "jwtToken")
@@ -52,10 +110,6 @@ let token = Atom.on_server None (Atom.stored "jwtToken")
 /// Non-secret monotonic epoch incremented whenever authentication state changes.
 epoch : Atom.Writable Int
 let epoch = Atom.make 0
-
-/// Reactive authentication state updated by `sync_auth_state` in `Main.shell`.
-auth_state : Atom.Writable AuthState
-let auth_state = Atom.make AuthLoading
 
 read_local_storage_token : Unit -> Option String
 foreign pure read_local_storage_token from inline """
@@ -82,6 +136,60 @@ let parse_stored_token maybe_raw =
     match parse_auth_token_string raw with
     | Ok auth_token -> Some auth_token
     | Err _ -> None
+
+fnv1a_loop : String -> Int -> Int -> Int -> TokenFingerprint
+let rec fnv1a_loop raw idx h1 h2 =
+  match String.char_code_at idx raw with
+  | None -> TokenFingerprint h1 h2 idx
+  | Some code ->
+    let next_h1 = (Int.bit_xor h1 code) * 16777619
+    let next_h2 = (Int.bit_xor h2 (Int.bit_xor code idx)) * 668265263
+    fnv1a_loop raw (idx + 1) next_h1 next_h2
+
+/// Computes the non-secret deterministic `TokenFingerprint` of a validated
+/// `AuthToken` (`VOID-04`). Uses Flick's 32-bit wrapping `Int` arithmetic
+/// intentionally for two independent FNV-1a passes plus UTF-16 length.
+token_fingerprint : AuthToken -> TokenFingerprint
+let token_fingerprint auth_token =
+  let raw = Redacted.reveal (auth_token_secret auth_token)
+  fnv1a_loop raw 0 (-2128831035) 374761393
+
+initial_bootstrap_state : Option String -> BootstrapState
+let initial_bootstrap_state maybe_raw =
+  match parse_stored_token maybe_raw with
+  | Some auth_token -> {
+    auth = AuthLoading
+    sync = SyncBootPending (token_fingerprint auth_token)
+  }
+  | None -> { auth = AuthUnauthenticated; sync = SyncSettledAnonymous }
+
+/// Initial `AuthState` derived synchronously from stored `jwtToken`.
+/// Returns `AuthLoading` only when a syntactically valid stored token needs
+/// initial `GET /api/user` verification; otherwise `AuthUnauthenticated`.
+initial_auth_state : Option String -> AuthState
+let initial_auth_state maybe_raw = (initial_bootstrap_state maybe_raw).auth
+
+/// Initial `SessionSyncState` derived synchronously from stored `jwtToken`.
+initial_sync_state : Option String -> SessionSyncState
+let initial_sync_state maybe_raw = (initial_bootstrap_state maybe_raw).sync
+
+bootstrap_state : BootstrapState
+let bootstrap_state = initial_bootstrap_state (read_local_storage_token ())
+
+/// Reactive authentication state initialized synchronously from stored `jwtToken`
+/// and updated by authoritative local transitions or `sync_auth_state` in `Main.shell`.
+auth_state : Atom.Writable AuthState
+let auth_state = Atom.make bootstrap_state.auth
+
+/// Non-secret session synchronization state separating authoritative local
+/// transitions from external boot and cross-tab `storage` verification (`VOID-04`, `VOID-06`).
+sync_state : Atom.Writable SessionSyncState
+let sync_state = Atom.make bootstrap_state.sync
+
+/// Monotonic generation counter invalidating stale `verify_auth_token` replies
+/// whenever a newer local login, logout, or storage update supersedes them (`VOID-10`).
+sync_generation : Atom.Writable CommandGeneration
+let sync_generation = Atom.make initial_command_generation
 
 /// Reads and parses the current browser auth token as an opaque `AuthToken` for HTTP adapters.
 read_auth_token : Unit -> Option AuthToken
@@ -130,20 +238,75 @@ call :
   s
 let call = (HttpApi.call api_prefix _2 _1)
 
+advance_sync_generation : Unit ->{Atom.Write} CommandGeneration
+let advance_sync_generation () =
+  Atom.modify sync_generation (fun current ->
+    let next = next_command_generation current
+    (next, next)
+  )
+
+/// Determines whether `clear_unauthenticated` must advance `Session.epoch`.
+/// Clearing an already-settled anonymous session (e.g. removing malformed
+/// storage at boot) preserves `epoch` so initial anonymous reads do not re-fire.
+clear_epoch_action : SessionSyncState -> AuthState -> ClearEpochAction
+let clear_epoch_action current_sync current_auth =
+  match (current_sync, current_auth) with
+  | (SyncSettledAnonymous, AuthUnauthenticated) -> ClearKeepEpoch
+  | _ -> ClearBumpEpoch
+
+/// Determines whether explicit `Session.sign_out` must advance `Session.epoch`:
+/// bumps once when leaving any non-anonymous state or clearing a stored token.
+sign_out_epoch_action : SessionSyncState -> AuthState -> Option String -> ClearEpochAction
+let sign_out_epoch_action current_sync current_auth current_token =
+  match (current_sync, current_auth, current_token) with
+  | (SyncSettledAnonymous, AuthUnauthenticated, None) -> ClearKeepEpoch
+  | _ -> ClearBumpEpoch
+
+/// Clears persisted credentials and transitions to `AuthUnauthenticated`,
+/// cancelling any in-flight `/api/user` verification and bumping `epoch` only
+/// when leaving a non-anonymous state (`VOID-06`, `VOID-10`).
 clear_unauthenticated : Unit ->{Atom.Write} Unit
 let clear_unauthenticated () =
+  ignore (advance_sync_generation ())
+  let prev_sync = Atom.current sync_state
+  let prev_auth = Atom.current auth_state
+  Atom.set sync_state SyncSettledAnonymous
   Atom.set token None
   Atom.set auth_state AuthUnauthenticated
-  Atom.update epoch (+ 1)
+  match clear_epoch_action prev_sync prev_auth with
+  | ClearKeepEpoch -> ()
+  | ClearBumpEpoch -> Atom.update epoch (+ 1)
 
-/// Parses `user.token` into an `AuthToken` and updates `auth_state` and persisted
-/// storage atomically. Returns `Ok session_user` on success or `Err problems` after
-/// clearing the session on an invalid token.
+/// Authoritatively signs out the local browser session, cancelling any in-flight
+/// `/api/user` verification, settling anonymous sync state, clearing `jwtToken`,
+/// and advancing `epoch` once if transitioning from a non-anonymous state or
+/// clearing a stored token (`VOID-06`, `VOID-10`).
+sign_out : Unit ->{Atom.Write} Unit
+let sign_out () =
+  ignore (advance_sync_generation ())
+  let prev_sync = Atom.current sync_state
+  let prev_auth = Atom.current auth_state
+  let prev_token = Atom.current token
+  Atom.set sync_state SyncSettledAnonymous
+  Atom.set auth_state AuthUnauthenticated
+  Atom.set token None
+  match sign_out_epoch_action prev_sync prev_auth prev_token with
+  | ClearKeepEpoch -> ()
+  | ClearBumpEpoch -> Atom.update epoch (+ 1)
+
+/// Parses `user.token` into an `AuthToken`, cancels any in-flight `/api/user`
+/// verification, settles the non-secret fingerprint so `sync_auth_state` is a
+/// no-op for this authoritative write, and updates `auth_state`, `token`, and
+/// `epoch` once. Returns `Ok session_user` on success or `Err problems` after
+/// clearing the session on an invalid token (`VOID-04`, `VOID-10`).
 accept_user : User ->{Atom.Write} Result Problems SessionUser
 let accept_user user =
   match parse_auth_token_string user.token with
   | Ok auth_token ->
     let viewer = session_user_of user
+    let fp = token_fingerprint auth_token
+    ignore (advance_sync_generation ())
+    Atom.set sync_state (SyncSettledAuthenticated fp)
     Atom.set auth_state (AuthAuthenticated viewer)
     set_token (Some auth_token)
     Ok viewer
@@ -151,36 +314,157 @@ let accept_user user =
     clear_unauthenticated ()
     Err [("", ["Received an invalid authentication token."])]
 
-verify_auth_token : AuthToken ->{Async, Atom.Write} Unit
-let verify_auth_token auth_token =
+sync_matches_fingerprint : SessionSyncState -> TokenFingerprint -> Bool
+let sync_matches_fingerprint current_sync fp =
+  match current_sync with
+  | SyncPendingVerification active_fp -> active_fp == fp
+  | SyncSettledAuthenticated settled_fp -> settled_fp == fp
+  | SyncSettledUnavailable failed_fp -> failed_fp == fp
+  | SyncBootPending _ | SyncSettledAnonymous -> false
+
+plan_missing_sync : SessionSyncState -> SyncDecision
+let plan_missing_sync current_sync =
+  match current_sync with
+  | SyncSettledAnonymous -> SyncNoop
+  | SyncBootPending _
+    | SyncPendingVerification _
+    | SyncSettledAuthenticated _
+    | SyncSettledUnavailable _ ->
+    SyncBecomeAnonymous
+
+plan_malformed_sync : SessionSyncState -> SyncDecision
+let plan_malformed_sync current_sync =
+  match current_sync with
+  | SyncSettledAnonymous -> SyncClearMalformedOnly
+  | SyncBootPending _
+    | SyncPendingVerification _
+    | SyncSettledAuthenticated _
+    | SyncSettledUnavailable _ ->
+    SyncClearAndBecomeAnonymous
+
+plan_valid_sync : SessionSyncState -> TokenFingerprint -> SyncDecision
+let plan_valid_sync current_sync fp =
+  if sync_matches_fingerprint current_sync fp then SyncNoop else SyncStartVerification fp
+
+parse_sync_input : Option String -> ParsedStoredToken
+let parse_sync_input maybe_jwt =
+  match maybe_jwt with
+  | None -> TokenAbsent
+  | Some raw ->
+    match parse_auth_token_string raw with
+    | Ok auth_token -> TokenPresent auth_token
+    | Err _ -> TokenMalformed
+
+/// Purely decides how `sync_auth_state` should react to an observed `Session.token`
+/// value given the current `SessionSyncState` (`VOID-04`, `VOID-06`, `VOID-10`).
+plan_auth_sync : SessionSyncState -> Option String -> SyncDecision
+let plan_auth_sync current_sync maybe_jwt =
+  match parse_sync_input maybe_jwt with
+  | TokenAbsent -> plan_missing_sync current_sync
+  | TokenMalformed -> plan_malformed_sync current_sync
+  | TokenPresent auth_token -> plan_valid_sync current_sync (token_fingerprint auth_token)
+
+/// Pure settlement decision for an in-flight `verify_auth_token` response,
+/// rejecting stale replies whose `started_gen` no longer matches `current_gen`
+/// (`VOID-06`, `VOID-10`).
+classify_verify_settlement :
+  CommandGeneration ->
+  CommandGeneration ->
+  TokenFingerprint ->
+  VerifyHttpOutcome ->
+  VerifySettlement
+let classify_verify_settlement started_gen current_gen fp outcome =
+  if started_gen != current_gen then
+    VerifyDiscardStale
+  else
+    match outcome with
+    | VerifyOk viewer -> VerifyApplyAuthenticated viewer fp
+    | VerifyRejected -> VerifyApplyRejected
+    | VerifyUnavailable -> VerifyApplyUnavailable fp
+
+become_anonymous_without_storage_write : Unit ->{Atom.Write} Unit
+let become_anonymous_without_storage_write () =
+  ignore (advance_sync_generation ())
+  let prev_sync = Atom.current sync_state
+  let prev_auth = Atom.current auth_state
+  Atom.set sync_state SyncSettledAnonymous
+  Atom.set auth_state AuthUnauthenticated
+  match clear_epoch_action prev_sync prev_auth with
+  | ClearKeepEpoch -> ()
+  | ClearBumpEpoch -> Atom.update epoch (+ 1)
+
+apply_verify_settlement : VerifySettlement ->{Atom.Write} Unit
+let apply_verify_settlement settlement =
+  match settlement with
+  | VerifyDiscardStale -> ()
+  | VerifyApplyAuthenticated viewer fp ->
+    Atom.set sync_state (SyncSettledAuthenticated fp)
+    Atom.set auth_state (AuthAuthenticated viewer)
+    Atom.update epoch (+ 1)
+  | VerifyApplyRejected -> clear_unauthenticated ()
+  | VerifyApplyUnavailable fp ->
+    Atom.set sync_state (SyncSettledUnavailable fp)
+    Atom.set auth_state AuthUnavailable
+    Atom.update epoch (+ 1)
+
+/// Marks a new `/api/user` verification attempt in flight for `fp`, advancing
+/// `sync_generation` and transitioning `auth_state` to `AuthLoading` (`VOID-10`).
+begin_verify_auth_token : TokenFingerprint ->{Atom.Write} CommandGeneration
+let begin_verify_auth_token fp =
+  let started_gen = advance_sync_generation ()
+  Atom.set sync_state (SyncPendingVerification fp)
   Atom.set auth_state AuthLoading
+  started_gen
+
+/// Applies a completed `/api/user` verification outcome only if `started_gen`
+/// is still the latest `sync_generation` (`VOID-06`, `VOID-10`).
+settle_verify_auth_token :
+  CommandGeneration -> TokenFingerprint -> VerifyHttpOutcome ->{Atom.Write} VerifySettlement
+let settle_verify_auth_token started_gen fp outcome =
+  let current_gen = Atom.current sync_generation
+  let settlement = classify_verify_settlement started_gen current_gen fp outcome
+  apply_verify_settlement settlement
+  settlement
+
+fetch_verify_outcome : AuthToken ->{Async} VerifyHttpOutcome
+let fetch_verify_outcome auth_token =
   let outcome =
     try Ok (call (asking (Some auth_token)) Api.Users.endpoints.current_user).user with
     | Unauthorized _ -> Err 401
     | HttpApi.ClientError e -> Err e.status
   match outcome with
-  | Ok me ->
-    Atom.set auth_state (AuthAuthenticated (session_user_of me))
-    Atom.update epoch (+ 1)
-  | Err status ->
-    if status == 401 || status == 403 then
-      clear_unauthenticated ()
-    else
-      Atom.set auth_state AuthUnavailable
-      Atom.update epoch (+ 1)
+  | Ok me -> VerifyOk (session_user_of me)
+  | Err status -> if status == 401 || status == 403 then VerifyRejected else VerifyUnavailable
 
-/// Refreshes `auth_state` from `/api/user` whenever `token` changes.
-/// Clears blank/malformed or `401`/`403` tokens and bumps non-secret `epoch`.
+verify_auth_token : AuthToken -> TokenFingerprint ->{Async, Atom.Write} Unit
+let verify_auth_token auth_token fp =
+  let started_gen = begin_verify_auth_token fp
+  let outcome = fetch_verify_outcome auth_token
+  ignore (settle_verify_auth_token started_gen fp outcome)
+
+/// Synchronizes `auth_state` with external boot or cross-tab `storage` changes
+/// without re-verifying or double-bumping `epoch` after authoritative local
+/// `accept_user` / `sign_out` transitions (`VOID-04`, `VOID-06`, `VOID-10`).
 sync_auth_state : Option String ->{Async, Atom.Write} Unit
 let sync_auth_state maybe_jwt =
-  match maybe_jwt with
-  | None ->
-    Atom.set auth_state AuthUnauthenticated
-    Atom.update epoch (+ 1)
-  | Some raw ->
-    match parse_auth_token_string raw with
-    | Err _ -> clear_unauthenticated ()
-    | Ok auth_token -> verify_auth_token auth_token
+  let current_sync = Atom.current sync_state
+  match parse_sync_input maybe_jwt with
+  | TokenAbsent ->
+    match plan_missing_sync current_sync with
+    | SyncNoop -> ()
+    | SyncBecomeAnonymous -> become_anonymous_without_storage_write ()
+    | SyncClearMalformedOnly | SyncClearAndBecomeAnonymous | SyncStartVerification _ -> ()
+  | TokenMalformed ->
+    match plan_malformed_sync current_sync with
+    | SyncClearMalformedOnly -> Atom.set token None
+    | SyncClearAndBecomeAnonymous -> clear_unauthenticated ()
+    | SyncNoop | SyncBecomeAnonymous | SyncStartVerification _ -> ()
+  | TokenPresent auth_token ->
+    let fp = token_fingerprint auth_token
+    match plan_valid_sync current_sync fp with
+    | SyncNoop -> ()
+    | SyncStartVerification _ -> verify_auth_token auth_token fp
+    | SyncClearMalformedOnly | SyncBecomeAnonymous | SyncClearAndBecomeAnonymous -> ()
 
 /// The signed-in viewer projection (without auth token) when authenticated.
 signed_in : Unit ->{Atom.Read} Option SessionUser

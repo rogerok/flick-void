@@ -238,12 +238,13 @@ test.describe("Issue #326: /api/user boot error handling", () => {
 
     await page.goto("/", { waitUntil: "load" });
     await first500Served.promise;
-    // Wait for `verify_auth_token` to finish its 500 branch and advance `Session.epoch`,
-    // which triggers the post-settlement feed query (2nd GET /api/articles).
-    await expect.poll(() => articlesGetCount).toBeGreaterThanOrEqual(2);
+    // Wait for `verify_auth_token` to finish its 500 branch and settle `AuthUnavailable`,
+    // which mounts `Home.page` once for a single GET /api/articles.
+    await expect.poll(() => articlesGetCount).toBe(1);
 
     await expect(page.locator("nav.navbar")).toBeVisible();
     await expect(page.locator(".article-preview", { hasText: articleTitle })).toBeVisible();
+    expect(articlesGetCount).toBe(1);
     // Transient 500 must NOT silently log the user out by deleting jwtToken.
     expect(await readStoredJwtToken(page)).toBe(user.token);
 
@@ -251,8 +252,9 @@ test.describe("Issue #326: /api/user boot error handling", () => {
     const articlesBeforeReload = articlesGetCount;
     await page.reload({ waitUntil: "load" });
     await expect.poll(() => userGetCount).toBeGreaterThanOrEqual(2);
-    await expect.poll(() => articlesGetCount).toBeGreaterThanOrEqual(articlesBeforeReload + 2);
+    await expect.poll(() => articlesGetCount).toBe(articlesBeforeReload + 1);
     await expect(page.locator(".article-preview", { hasText: articleTitle })).toBeVisible();
+    expect(articlesGetCount).toBe(articlesBeforeReload + 1);
     expect(await readStoredJwtToken(page)).toBe(user.token);
 
     // Once transient server error clears, reloading recovers the authenticated session using the preserved token.
@@ -300,9 +302,10 @@ test.describe("Issue #326: /api/user boot error handling", () => {
     await firstAbortSeen.promise;
 
     await expect.poll(() => userAbortCount).toBeGreaterThanOrEqual(1);
-    await expect.poll(() => articlesGetCount).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => articlesGetCount).toBe(1);
     await expect(page.locator("nav.navbar")).toBeVisible();
     await expect(page.locator(".article-preview", { hasText: articleTitle })).toBeVisible();
+    expect(articlesGetCount).toBe(1);
     expect(await readStoredJwtToken(page)).toBe(user.token);
 
     // Restore network and reload -> preserved token restores signed-in navbar without re-login.

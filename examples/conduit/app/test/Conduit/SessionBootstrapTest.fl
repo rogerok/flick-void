@@ -1,0 +1,375 @@
+/// Deterministic unit and atom-state tests for `Conduit.App.Session` bootstrap,
+/// fingerprint deduplication, unified `sign_out`, and generation-guarded verification
+/// settlement (`#286`, `VOID-04`, `VOID-06`, `VOID-10`).
+@when "js"
+module Conduit.SessionBootstrapTest
+
+import Atom
+import Conduit.ApiModel exposing (User)
+import Conduit.App.Session as Session exposing (
+  AuthState(..),
+  ClearEpochAction(..),
+  SessionSyncState(..),
+  SessionUser,
+  SyncDecision(..),
+  TokenFingerprint,
+  VerifyHttpOutcome(..),
+  VerifySettlement(..),
+)
+import Conduit.AuthToken exposing (parse_auth_token_string)
+import String
+import Test exposing (expect, to)
+import Void.Submit.Identity exposing (initial_command_generation, next_command_generation)
+
+with_fingerprint :
+  String ->
+  (TokenFingerprint ->{Async; Test.AssertionFailed} Unit) ->{Async; Test.AssertionFailed}
+  Unit
+let with_fingerprint raw body =
+  match parse_auth_token_string raw with
+  | Ok tok -> body (Session.token_fingerprint tok)
+  | Err _ -> Test.check (Test.is_true "expected valid test token" false)
+
+alice_jwt : String
+let alice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig-alice-286"
+
+bob_jwt : String
+let bob_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.sig-bob-286"
+
+alice_user : User
+let alice_user = {
+  email = "alice@example.test"
+  token = alice_jwt
+  username = "alice"
+  bio = Some "Alice bio"
+  image = None
+}
+
+bob_user : User
+let bob_user = {
+  email = "bob@example.test"
+  token = bob_jwt
+  username = "bob"
+  bio = Some "Bob bio"
+  image = None
+}
+
+alice_viewer : SessionUser
+let alice_viewer = Session.session_user_of alice_user
+
+bob_viewer : SessionUser
+let bob_viewer = Session.session_user_of bob_user
+
+suite "Conduit.App.Session synchronous bootstrap and fingerprint (#286)" {
+  test "initial_auth_state and initial_sync_state stay unauthenticated for missing, blank, or malformed tokens" {
+    let invalid_inputs = [
+      None,
+      Some "",
+      Some "   \t\n",
+      Some "bad\ntoken",
+      Some "bad\r\nHeader: injected",
+      Some " leading-space",
+      Some "trailing-space ",
+    ]
+    List.each
+      (fun raw ->
+        expect (Session.initial_auth_state raw) |> to.equal AuthUnauthenticated
+        expect (Session.initial_sync_state raw) |> to.equal SyncSettledAnonymous
+      )
+      invalid_inputs
+  }
+
+  test "initial_auth_state returns AuthLoading and SyncBootPending only for syntactically valid tokens" {
+    with_fingerprint "valid.jwt.token" (fun fp ->
+      expect (Session.initial_auth_state (Some "valid.jwt.token")) |> to.equal AuthLoading
+      expect (Session.initial_sync_state (Some "valid.jwt.token")) |> to.equal (SyncBootPending fp)
+    )
+  }
+
+  test "token_fingerprint is deterministic, distinguishes close tokens, and never leaks raw secret text (VOID-04)" {
+    with_fingerprint "header.payload.sig-1" (fun fp1 ->
+      with_fingerprint "header.payload.sig-1" (fun fp1_again ->
+        with_fingerprint "header.payload.sig-2" (fun fp2 ->
+          with_fingerprint "header.payload.sgi-1" (fun fp_swapped ->
+            with_fingerprint "header.payload.sig-10" (fun fp_longer ->
+              expect fp1 |> to.equal fp1_again
+              expect (fp1 == fp2) |> to.equal false
+              expect (fp1 == fp_swapped) |> to.equal false
+              expect (fp1 == fp_longer) |> to.equal false
+
+              let rendered = show fp1
+              expect (String.contains "header.payload" rendered) |> to.equal false
+              expect (String.contains "sig-1" rendered) |> to.equal false
+            )
+          )
+        )
+      )
+    )
+  }
+}
+
+suite "Conduit.App.Session pure sync decisions and generation guards (#286)" {
+  test "plan_auth_sync covers cold anonymous, boot pending, pending verify, settled auth, and unavailable states" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      with_fingerprint bob_jwt (fun fp_bob ->
+        // Cold anonymous: None -> None is a pure no-op; malformed clears without epoch bump; valid verifies.
+        expect (Session.plan_auth_sync SyncSettledAnonymous None) |> to.equal SyncNoop
+        expect (Session.plan_auth_sync SyncSettledAnonymous (Some "")) |> to.equal
+          SyncClearMalformedOnly
+        expect (Session.plan_auth_sync SyncSettledAnonymous (Some "bad\ntoken")) |> to.equal
+          SyncClearMalformedOnly
+        expect (Session.plan_auth_sync SyncSettledAnonymous (Some alice_jwt)) |> to.equal
+          (SyncStartVerification fp_alice)
+
+        // Initial boot with valid stored token must verify once (not short-circuit).
+        expect (Session.plan_auth_sync (SyncBootPending fp_alice) (Some alice_jwt)) |> to.equal
+          (SyncStartVerification fp_alice)
+        expect (Session.plan_auth_sync (SyncBootPending fp_alice) (Some bob_jwt)) |> to.equal
+          (SyncStartVerification fp_bob)
+        expect (Session.plan_auth_sync (SyncBootPending fp_alice) None) |> to.equal
+          SyncBecomeAnonymous
+        expect (Session.plan_auth_sync (SyncBootPending fp_alice) (Some "bad\ntoken")) |> to.equal
+          SyncClearAndBecomeAnonymous
+
+        // Pending verification deduplicates the same token and supersedes on different token or logout.
+        expect (Session.plan_auth_sync (SyncPendingVerification fp_alice) (Some alice_jwt))
+          |> to.equal SyncNoop
+        expect (Session.plan_auth_sync (SyncPendingVerification fp_alice) (Some bob_jwt))
+          |> to.equal (SyncStartVerification fp_bob)
+        expect (Session.plan_auth_sync (SyncPendingVerification fp_alice) None) |> to.equal
+          SyncBecomeAnonymous
+        expect (Session.plan_auth_sync (SyncPendingVerification fp_alice) (Some "bad\ntoken"))
+          |> to.equal SyncClearAndBecomeAnonymous
+
+        // Settled authenticated skips matching local token and verifies cross-tab changes.
+        expect (Session.plan_auth_sync (SyncSettledAuthenticated fp_alice) (Some alice_jwt))
+          |> to.equal SyncNoop
+        expect (Session.plan_auth_sync (SyncSettledAuthenticated fp_alice) (Some bob_jwt))
+          |> to.equal (SyncStartVerification fp_bob)
+        expect (Session.plan_auth_sync (SyncSettledAuthenticated fp_alice) None) |> to.equal
+          SyncBecomeAnonymous
+        expect (Session.plan_auth_sync (SyncSettledAuthenticated fp_alice) (Some "bad\ntoken"))
+          |> to.equal SyncClearAndBecomeAnonymous
+
+        // Settled unavailable skips same token and reacts to cross-tab logout or new token.
+        expect (Session.plan_auth_sync (SyncSettledUnavailable fp_alice) (Some alice_jwt))
+          |> to.equal SyncNoop
+        expect (Session.plan_auth_sync (SyncSettledUnavailable fp_alice) (Some bob_jwt))
+          |> to.equal (SyncStartVerification fp_bob)
+        expect (Session.plan_auth_sync (SyncSettledUnavailable fp_alice) None) |> to.equal
+          SyncBecomeAnonymous
+        expect (Session.plan_auth_sync (SyncSettledUnavailable fp_alice) (Some "bad\ntoken"))
+          |> to.equal SyncClearAndBecomeAnonymous
+      )
+    )
+  }
+
+  test "classify_verify_settlement discards stale generations for all outcomes and applies fresh replies (VOID-10)" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      let g1 = next_command_generation initial_command_generation
+      let g2 = next_command_generation g1
+
+      expect (Session.classify_verify_settlement g1 g1 fp_alice (VerifyOk alice_viewer)) |> to.equal
+        (VerifyApplyAuthenticated alice_viewer fp_alice)
+      expect (Session.classify_verify_settlement g1 g1 fp_alice VerifyRejected) |> to.equal
+        VerifyApplyRejected
+      expect (Session.classify_verify_settlement g1 g1 fp_alice VerifyUnavailable) |> to.equal
+        (VerifyApplyUnavailable fp_alice)
+
+      expect (Session.classify_verify_settlement g1 g2 fp_alice (VerifyOk alice_viewer)) |> to.equal
+        VerifyDiscardStale
+      expect (Session.classify_verify_settlement g1 g2 fp_alice VerifyRejected) |> to.equal
+        VerifyDiscardStale
+      expect (Session.classify_verify_settlement g1 g2 fp_alice VerifyUnavailable) |> to.equal
+        VerifyDiscardStale
+    )
+  }
+
+  test "clear_epoch_action and sign_out_epoch_action preserve epoch only on already-anonymous no-ops" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      expect (Session.clear_epoch_action SyncSettledAnonymous AuthUnauthenticated) |> to.equal
+        ClearKeepEpoch
+      expect (Session.clear_epoch_action (SyncBootPending fp_alice) AuthLoading) |> to.equal
+        ClearBumpEpoch
+      expect
+        (Session.clear_epoch_action (SyncSettledAuthenticated fp_alice) (AuthAuthenticated alice_viewer))
+        |> to.equal ClearBumpEpoch
+      expect (Session.clear_epoch_action (SyncSettledUnavailable fp_alice) AuthUnavailable)
+        |> to.equal ClearBumpEpoch
+
+      expect (Session.sign_out_epoch_action SyncSettledAnonymous AuthUnauthenticated None)
+        |> to.equal ClearKeepEpoch
+      expect (Session.sign_out_epoch_action SyncSettledAnonymous AuthUnauthenticated (Some "leftover"))
+        |> to.equal ClearBumpEpoch
+      expect
+        (Session.sign_out_epoch_action
+          (SyncSettledAuthenticated fp_alice)
+          (AuthAuthenticated alice_viewer)
+          (Some alice_jwt))
+        |> to.equal ClearBumpEpoch
+    )
+  }
+}
+
+suite "Conduit.App.Session atom transitions and stale verification races (#286)" {
+  test "cold anonymous sync_auth_state None and malformed storage never bump epoch" {
+    provide Atom.layer {
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal 0
+
+      Session.sync_auth_state None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal 0
+
+      Atom.set Session.token (Some "bad\ntoken")
+      Session.sync_auth_state (Some "bad\ntoken")
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal 0
+
+      Session.clear_unauthenticated ()
+      expect (Atom.current Session.epoch) |> to.equal 0
+    }
+  }
+
+  test "accept_user settles fingerprint so matching sync_auth_state is a no-op without AuthLoading or second epoch bump" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      provide Atom.layer {
+        expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+        expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+        expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_alice)
+        expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+        expect (Atom.current Session.epoch) |> to.equal 1
+
+        // Watcher fires with the exact token written by accept_user -> strict no-op (no HTTP call, no AuthLoading, no epoch bump).
+        Session.sync_auth_state (Some alice_jwt)
+        expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+        expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_alice)
+        expect (Atom.current Session.epoch) |> to.equal 1
+      }
+    )
+  }
+
+  test "sign_out settles anonymous with single epoch bump, matching sync_auth_state None is a no-op, and repeated sign_out preserves epoch" {
+    provide Atom.layer {
+      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+      let e_signed_in = Atom.current Session.epoch
+
+      Session.sign_out ()
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
+
+      // Watcher firing for None after sign_out must not bump epoch again.
+      Session.sync_auth_state None
+      expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
+
+      // Repeated sign_out when already anonymous with no token does not bump epoch.
+      Session.sign_out ()
+      expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
+    }
+  }
+
+  test "cross-tab logout via sync_auth_state None transitions authenticated session to guest with single epoch bump" {
+    provide Atom.layer {
+      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+      let e_signed_in = Atom.current Session.epoch
+
+      Session.sync_auth_state None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
+
+      // Second None stays a no-op.
+      Session.sync_auth_state None
+      expect (Atom.current Session.epoch) |> to.equal (e_signed_in + 1)
+    }
+  }
+
+  test "in-flight verify_auth_token replies are discarded after newer accept_user or sign_out (VOID-10)" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      with_fingerprint bob_jwt (fun fp_bob ->
+        provide Atom.layer {
+          let gen_alice = Session.begin_verify_auth_token fp_alice
+          expect (Atom.current Session.auth_state) |> to.equal AuthLoading
+          expect (Atom.current Session.sync_state) |> to.equal (SyncPendingVerification fp_alice)
+
+          // Newer local login as Bob supersedes Alice's in-flight verification.
+          expect (Session.accept_user bob_user) |> to.equal (Ok bob_viewer)
+          let e_bob = Atom.current Session.epoch
+
+          // Stale replies for Alice (200, 401/403, or 500) must all be discarded without touching Bob's session.
+          expect (Session.settle_verify_auth_token gen_alice fp_alice (VerifyOk alice_viewer))
+            |> to.equal VerifyDiscardStale
+          expect (Session.settle_verify_auth_token gen_alice fp_alice VerifyRejected) |> to.equal
+            VerifyDiscardStale
+          expect (Session.settle_verify_auth_token gen_alice fp_alice VerifyUnavailable) |> to.equal
+            VerifyDiscardStale
+
+          expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated bob_viewer)
+          expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_bob)
+          expect (Atom.current Session.token) |> to.equal (Some bob_jwt)
+          expect (Atom.current Session.epoch) |> to.equal e_bob
+
+          // Now start a new verification and supersede it with local sign_out.
+          let gen_bob = Session.begin_verify_auth_token fp_bob
+          Session.sign_out ()
+          let e_signed_out = Atom.current Session.epoch
+
+          expect (Session.settle_verify_auth_token gen_bob fp_bob (VerifyOk bob_viewer)) |> to.equal
+            VerifyDiscardStale
+          expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+          expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+          expect (Atom.current Session.token) |> to.equal None
+          expect (Atom.current Session.epoch) |> to.equal e_signed_out
+        }
+      )
+    )
+  }
+
+  test "fresh verify_auth_token settlements update sync_state, auth_state, and epoch once for Ok, Rejected, and Unavailable" {
+    with_fingerprint alice_jwt (fun fp_alice ->
+      provide Atom.layer {
+        // 1. VerifyOk settles authenticated and deduplicates matching sync_auth_state.
+        let gen1 = Session.begin_verify_auth_token fp_alice
+        let e0 = Atom.current Session.epoch
+        expect (Session.settle_verify_auth_token gen1 fp_alice (VerifyOk alice_viewer)) |> to.equal
+          (VerifyApplyAuthenticated alice_viewer fp_alice)
+        expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+        expect (Atom.current Session.sync_state) |> to.equal (SyncSettledAuthenticated fp_alice)
+        expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
+        Session.sync_auth_state (Some alice_jwt)
+        expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
+
+        // 2. VerifyUnavailable settles AuthUnavailable and preserves token.
+        Atom.set Session.token (Some alice_jwt)
+        let gen2 = Session.begin_verify_auth_token fp_alice
+        let e1 = Atom.current Session.epoch
+        expect (Session.settle_verify_auth_token gen2 fp_alice VerifyUnavailable) |> to.equal
+          (VerifyApplyUnavailable fp_alice)
+        expect (Atom.current Session.auth_state) |> to.equal AuthUnavailable
+        expect (Atom.current Session.sync_state) |> to.equal (SyncSettledUnavailable fp_alice)
+        expect (Atom.current Session.token) |> to.equal (Some alice_jwt)
+        expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
+        Session.sync_auth_state (Some alice_jwt)
+        expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
+
+        // 3. VerifyRejected clears token, settles anonymous, and deduplicates subsequent None.
+        let gen3 = Session.begin_verify_auth_token fp_alice
+        let e2 = Atom.current Session.epoch
+        expect (Session.settle_verify_auth_token gen3 fp_alice VerifyRejected) |> to.equal
+          VerifyApplyRejected
+        expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+        expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+        expect (Atom.current Session.token) |> to.equal None
+        expect (Atom.current Session.epoch) |> to.equal (e2 + 1)
+        Session.sync_auth_state None
+        expect (Atom.current Session.epoch) |> to.equal (e2 + 1)
+      }
+    )
+  }
+}
