@@ -2,8 +2,8 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Single-sourced PostgreSQL image for all Conduit Docker recipes (digest pin tracked in #319).
-POSTGRES_IMAGE := env("POSTGRES_IMAGE", "postgres:17-alpine")
+# Single-sourced PostgreSQL image for all Conduit Docker recipes and CI (17.12-alpine3.25 multi-arch OCI index digest).
+POSTGRES_IMAGE := env("POSTGRES_IMAGE", "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325")
 
 # Fetch pinned Flick packages and backends into the local store from the committed flick.lock files.
 # Members with their own package.json (examples/conduit/api, examples/conduit/app) are skipped:
