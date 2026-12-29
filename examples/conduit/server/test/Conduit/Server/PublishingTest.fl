@@ -1483,4 +1483,59 @@ suite "Conduit.Server comment follow presence without GROUP BY (#249)" {
         |> to.equal (4, 0)
     )
   }
+
+  test "POST /api/articles/:slug/comments returns 422 for omitted and null body and 400 for wrong JSON types (#303)" {
+    with_test_key (fun key ->
+      let url = "http://127.0.0.1:8037/api/articles/hello-world/comments"
+      let alice_tok = issue_token key author_account
+      let headers = [
+        ("host", "127.0.0.1:8037"),
+        ("authorization", "Token " ++ Redacted.reveal alice_tok),
+      ]
+      let encoded_none =
+        match Model.encode_new_comment_json { comment = { body = None } } with
+        | Ok text -> text
+        | Err err -> Effect.die "expected Ok encode_new_comment_json, got \{show err}"
+      expect encoded_none |> to.equal "{\"comment\":{}}"
+
+      // Omitted body (`{"comment":{}}` from encode_new_comment_json) reaches handler -> 422, no insert.
+      let log_omit = make_recorder ()
+      let q_omit = Ref.make [ResAccount author_account, ResId 100n]
+      let resp_omit =
+        expect_http_status
+          422
+          (run_http (scripted_db log_omit q_omit) key (make_post_json url headers encoded_none))
+      expect (resp_body resp_omit) |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+      expect (List.length (Ref.get log_omit.queries), List.length (Ref.get log_omit.executes))
+        |> to.equal (2, 0)
+
+      // Explicit null body (`{"comment":{"body":null}}`) reaches handler -> 422, no insert.
+      let log_null = make_recorder ()
+      let q_null = Ref.make [ResAccount author_account, ResId 100n]
+      let resp_null =
+        expect_http_status
+          422
+          (run_http
+            (scripted_db log_null q_null)
+            key
+            (make_post_json url headers "{\"comment\":{\"body\":null}}"))
+      expect (resp_body resp_null) |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
+      expect (List.length (Ref.get log_null.queries), List.length (Ref.get log_null.executes))
+        |> to.equal (2, 0)
+
+      // Wrong JSON types and missing "comment" envelope still fail at decode time -> 400, no article/comment DB calls.
+      List.each
+        (fun bad_json ->
+          let log_bad = make_recorder ()
+          let q_bad = Ref.make [ResAccount author_account, ResId 100n]
+          let _ =
+            expect_http_status
+              400
+              (run_http (scripted_db log_bad q_bad) key (make_post_json url headers bad_json))
+          expect (has_article_query (Ref.get log_bad.queries)) |> to.equal false
+          expect (List.length (Ref.get log_bad.executes)) |> to.equal 0
+        )
+        ["{\"comment\":{\"body\":123}}", "{\"comment\":{\"body\":true}}", "{}"]
+    )
+  }
 }

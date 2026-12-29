@@ -1,0 +1,67 @@
+/// Strict OpenAPI 3.1 export tests for `Conduit.Api.{Public,Users}` and
+/// `Conduit.Api.Articles.endpoints.add_comment` (`#303`).
+/// Gated to `@when "js && effect"` because `Conduit.Problem` error codecs use
+/// `Codec.entries` (backed by Effect's Schema AST for strict OpenAPI export on
+/// `--runtime effect`, whereas Go and JS `rt` report an `ExportError` on
+/// `error0.errors`). The `new_comment_body` payload schema itself is also
+/// verified unconditionally across Go, JS `rt`, and JS `effect` in
+/// `Conduit.ApiEndpointsTest` and `Conduit.ContractTest`.
+@when "js && effect"
+module Conduit.ApiOpenApiEffectTest
+
+import Conduit.Api as Api
+import Conduit.Comment exposing (api_prefix)
+import Conduit.Input exposing (Credentials)
+import Conduit.Problem as Problem exposing (Unauthorized(..))
+import Fail
+import HttpApi
+import HttpApi.Mount
+import Json
+import Test exposing (expect, to)
+
+service OpenApiSession =
+  id : Unit -> String
+
+auth_check : HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} OpenApiSession.Impl
+let auth_check req =
+  match req.headers.authorization with
+  | Some _ -> { id = fun () -> "user" }
+  | None -> Fail.fail (Unauthorized (Problem.problem "token" "is missing"))
+
+optional_auth_check :
+  HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} OpenApiSession.Impl
+let optional_auth_check _req = { id = fun () -> "guest" }
+
+suite "Conduit.Api OpenAPI 3.1 export on JS effect (#303)" {
+  test "HttpApi.openapi succeeds on Public.api + Users.api and derived Articles.endpoints.add_comment" {
+    let token = HttpApi.api_key "token" { key = "authorization"; location = HttpApi.InHeader }
+    let public_and_users =
+      HttpApi.api "conduit"
+      |> HttpApi.add_group Api.Public.api
+      |> HttpApi.add_group (Api.Users.api token OpenApiSession auth_check optional_auth_check)
+      |> HttpApi.Mount.under api_prefix
+    match HttpApi.openapi public_and_users with
+    | Ok spec ->
+      expect (Result.is_ok (Json.parse spec)) |> to.be_true
+      expect (String.contains "/api/users" spec) |> to.be_true
+      expect (String.contains "/api/user" spec) |> to.be_true
+    | Err err ->
+      Test.check (Test.is_true "expected Ok OpenAPI for Public+Users, got \{show err}" false)
+
+    let derived_add_comment =
+      HttpApi.api "conduit-add-comment"
+      |> HttpApi.add_group
+        (HttpApi.group (Record.label : Record.Label "articles")
+        |> HttpApi.add Api.Articles.endpoints.add_comment)
+      |> HttpApi.Mount.under api_prefix
+    match HttpApi.openapi derived_add_comment with
+    | Ok spec ->
+      expect (Result.is_ok (Json.parse spec)) |> to.be_true
+      expect (String.contains "/api/articles/{slug}/comments" spec) |> to.be_true
+      expect (String.contains "\"comment\"" spec) |> to.be_true
+      expect (String.contains "\"body\"" spec) |> to.be_true
+    | Err err ->
+      Test.check
+        (Test.is_true "expected Ok OpenAPI for derived add_comment, got \{show err}" false)
+  }
+}
