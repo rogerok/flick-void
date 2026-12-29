@@ -163,7 +163,15 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 disable_seed=False,
             )
             self.assertEqual(env_online["FLICK_STORE"], str(base / "store"))
+            self.assertEqual(env_online["FLICK_STORE_DIR"], str(base / "store"))
             self.assertEqual(env_online["HOME"], str(base / "home"))
+            self.assertEqual(env_online["XDG_CACHE_HOME"], str(base / "xdg-cache"))
+            self.assertEqual(env_online["XDG_DATA_HOME"], str(base / "xdg-data"))
+            self.assertEqual(env_online["XDG_CONFIG_HOME"], str(base / "xdg-config"))
+            self.assertEqual(env_online["FLICK_CONFIG_DIR"], str(base / "xdg-config" / "flick"))
+            self.assertEqual(
+                env_online["FLICK_WASMTIME_CACHE_DIR"], str(base / "xdg-cache" / "wasmtime")
+            )
             self.assertEqual(env_online["GOPROXY"], "off")
             self.assertNotIn("FLICK_STD_PATH", env_online)
             self.assertNotIn("FLICK_BACKENDS_PATH", env_online)
@@ -275,12 +283,46 @@ class ExternalConsumerUnitTests(unittest.TestCase):
             )
 
     def test_assert_missing_artifact_failure_checks_exit_code_and_diagnostic(self) -> None:
-        ok_res = runner.CommandResult(
-            cmd=("flick", "install"), returncode=0, stdout="Done!", stderr=""
+        # Zero exit code must fail even when diagnostic text contains an expected token.
+        ok_with_token = runner.CommandResult(
+            cmd=("flick", "install"),
+            returncode=0,
+            stdout="FLICK-P034 not in the package store",
+            stderr="",
         )
         with self.assertRaises(runner.VerificationError):
             runner.assert_missing_artifact_failure(
-                ok_res, expected_tokens=("FLICK-P034",), label="unexpected-pass"
+                ok_with_token,
+                expected_tokens=("FLICK-P034",),
+                label="unexpected-zero-exit",
+            )
+
+        # Non-zero exit code with empty diagnostic output must fail.
+        empty_fail = runner.CommandResult(
+            cmd=("flick", "install", "--locked", "--offline"),
+            returncode=1,
+            stdout="",
+            stderr="",
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_missing_artifact_failure(
+                empty_fail,
+                expected_tokens=("FLICK-P034",),
+                label="empty-diagnostic",
+            )
+
+        # Non-zero exit code with an unrelated diagnostic must fail token matching.
+        unrelated_fail = runner.CommandResult(
+            cmd=("flick", "install", "--locked", "--offline"),
+            returncode=1,
+            stdout="",
+            stderr="error[FLICK-S001]: unrelated syntax error",
+        )
+        with self.assertRaises(runner.VerificationError):
+            runner.assert_missing_artifact_failure(
+                unrelated_fail,
+                expected_tokens=("FLICK-P034", "not in the package store"),
+                label="wrong-diagnostic",
             )
 
         expected_fail = runner.CommandResult(
