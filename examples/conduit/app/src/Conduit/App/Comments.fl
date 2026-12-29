@@ -5,6 +5,11 @@
 @when "js"
 module Conduit.App.Comments exposing (
   PanelProps,
+  BoundCommand,
+  DispatchOutcome(..),
+  bind_command,
+  bound_command_origin,
+  dispatch_bound_command,
   comment_form_config,
   form_needs_sign_in,
   render_form_sign_in_recovery,
@@ -42,8 +47,13 @@ import Conduit.App.Coordinator exposing (
   thread_list_view,
 )
 import Conduit.App.Route as Route exposing (Page(..))
-import Conduit.App.Session as Session exposing (SessionUser)
+import Conduit.App.Session as Session exposing (
+  DispatchBindingDecision(..),
+  SessionBinding,
+  SessionUser,
+)
 import Conduit.App.View as View
+import Conduit.AuthToken exposing (AuthToken)
 import Conduit.Comment exposing (
   ArticleSlug,
   CommentDraft,
@@ -95,7 +105,85 @@ type alias PanelProps = {
   edit_policy : EditPolicy
 }
 
-type CommandSink = Buffering (List AppCommand) | Mounted (Queue.Queue none AppCommand)
+/// Opaque queued comment command bound to the originating non-secret
+/// `SessionBinding` captured at enqueue time (`#44`, `VOID-03`, `VOID-04`).
+/// Constructible exclusively inside `Conduit.App.Comments` so callers cannot
+/// pair an arbitrary command with a forged `SessionBinding`; never stores
+/// `AuthToken` or raw JWTs.
+opaque type BoundCommand =
+  | BoundCommand {
+    origin : SessionBinding
+    command : AppCommand
+  }
+
+/// Explicit outcome of executing one session-bound queued comment command (`#44`, `VOID-06`).
+type DispatchOutcome = Dispatched | DroppedSessionChanged | DroppedDelayedStorage
+  deriving Eq, Show
+
+type CommandSink = Buffering (List BoundCommand) | Mounted (Queue.Queue none BoundCommand)
+
+/// Binds an `AppCommand` to the active tab's non-secret `SessionBinding` at enqueue time (`#44`).
+bind_command : AppCommand ->{Atom.Write} BoundCommand
+let bind_command command = BoundCommand { origin = Session.capture_session_binding (); command }
+
+/// Returns the non-secret originating `SessionBinding` attached to a `BoundCommand`.
+bound_command_origin : BoundCommand -> SessionBinding
+let bound_command_origin (BoundCommand item) = item.origin
+
+/// Verifies `bound`'s originating `SessionBinding` against a single atomic
+/// `CredentialSnapshot` and invokes `execute` with the snapshot's `auth_token`
+/// strictly when the originating session binding still matches
+/// (`#44`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-10`).
+dispatch_bound_command :
+  BoundCommand ->
+  (Option AuthToken -> AppCommand ->{Async, Atom.Write | r} Unit) ->{Async, Atom.Write | r}
+  DispatchOutcome
+let dispatch_bound_command (BoundCommand bound) execute =
+  let snap = Session.read_credential_snapshot ()
+  match Session.classify_dispatch_binding bound.origin snap with
+  | DispatchAllowed auth_token ->
+    execute auth_token bound.command
+    Dispatched
+  | DispatchDroppedSessionChanged -> DroppedSessionChanged
+  | DispatchDroppedDelayedStorage ->
+    Session.reconcile_delayed_storage_change snap
+    DroppedDelayedStorage
+
+has_dispatch_hook : Unit ->{Atom.Write} Bool
+foreign has_dispatch_hook from inline """
+  () => typeof window !== "undefined" && typeof window.__voidCommentDispatchHook === "function"
+"""
+
+/// Opt-in test seam allowing browser tests to pause a queued comment command
+/// deterministically after enqueue and strictly before credential lookup (`#44`).
+/// Never receives credentials or secrets (`VOID-04`), swallows hook rejections
+/// safely, and is skipped when uninstalled.
+await_dispatch_hook : String ->{Async} Unit
+foreign await_dispatch_hook from inline """
+  (kind) => {
+    try {
+      if (
+        typeof window !== "undefined" &&
+        typeof window.__voidCommentDispatchHook === "function"
+      ) {
+        return Promise.resolve(window.__voidCommentDispatchHook(kind)).then(
+          () => undefined,
+          () => undefined,
+        );
+      }
+    } catch {
+      return Promise.resolve(undefined);
+    }
+    return Promise.resolve(undefined);
+  }
+"""
+
+command_kind_label : AppCommand -> String
+let command_kind_label cmd =
+  match cmd with
+  | RunWrite _ -> "write"
+  | RunFetch _ -> "fetch"
+  | RunDelete _ -> "delete"
 
 type alias DeleteActionPayload = {
   state_atom : Atom.Writable CoordinatorState
@@ -121,17 +209,19 @@ let scope_for reader slug = { session = Session.session_of_user reader; article 
 enqueue_commands : Atom.Writable CommandSink -> List AppCommand ->{Async, Atom.Write} Unit
 let enqueue_commands sink_atom commands =
   if not (List.is_empty commands) then
+    let origin = Session.capture_session_binding ()
+    let bound = List.map (fun command -> BoundCommand { origin; command }) commands
     let target_queue =
       Atom.modify sink_atom (fun sink ->
         match sink with
-        | Buffering pending -> (None, Buffering (List.concat [pending, commands]))
+        | Buffering pending -> (None, Buffering (List.concat [pending, bound]))
         | Mounted q -> (Some q, sink)
       )
     match target_queue with
     | None -> ()
-    | Some q -> List.each (fun cmd -> ignore (Queue.offer cmd q)) commands
+    | Some q -> List.each (fun item -> ignore (Queue.offer item q)) bound
 
-mount_queue : Atom.Writable CommandSink -> Queue.Queue none AppCommand ->{Async, Atom.Write} Unit
+mount_queue : Atom.Writable CommandSink -> Queue.Queue none BoundCommand ->{Async, Atom.Write} Unit
 let mount_queue sink_atom cmd_queue =
   let buffered =
     Atom.modify sink_atom (fun sink ->
@@ -139,7 +229,7 @@ let mount_queue sink_atom cmd_queue =
       | Buffering pending -> (pending, Mounted cmd_queue)
       | Mounted _ -> ([], Mounted cmd_queue)
     )
-  List.each (fun cmd -> ignore (Queue.offer cmd cmd_queue)) buffered
+  List.each (fun item -> ignore (Queue.offer item cmd_queue)) buffered
 
 apply_transition :
   Atom.Writable CoordinatorState ->
@@ -156,15 +246,15 @@ let apply_transition state_atom sink_atom step =
 
 type alias RunnerEnv = {
   config : TransportConfig
-  cmd_queue : Queue.Queue none AppCommand
+  cmd_queue : Queue.Queue none BoundCommand
   state_atom : Atom.Writable CoordinatorState
   sink_atom : Atom.Writable CommandSink
 }
 
-run_one_command : RunnerEnv -> AppCommand ->{Async, Atom.Write, Http.Client.HttpClient} Unit
-let run_one_command env cmd =
+execute_command :
+  RunnerEnv -> Option AuthToken -> AppCommand ->{Async, Atom.Write, Http.Client.HttpClient} Unit
+let execute_command env auth_token cmd =
   let client = Http.Client.current ()
-  let auth_token = Session.read_auth_token ()
   match cmd with
   | RunWrite write_cmd ->
     let msg = execute_write env.config client auth_token write_cmd
@@ -175,6 +265,12 @@ let run_one_command env cmd =
   | RunDelete del_req ->
     let res = execute_delete env.config client auth_token del_req.command
     apply_transition env.state_atom env.sink_atom (on_delete_completed del_req res)
+
+run_one_command : RunnerEnv -> BoundCommand ->{Async, Atom.Write, Http.Client.HttpClient} Unit
+let run_one_command env bound =
+  let (BoundCommand item) = bound
+  if has_dispatch_hook () then await_dispatch_hook (command_kind_label item.command)
+  ignore (dispatch_bound_command bound (execute_command env))
 
 run_command_loop :
   Fiber.Provided {Atom.Write, Http.Client.HttpClient} s =>
