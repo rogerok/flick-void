@@ -338,6 +338,7 @@ test.describe("Issue #279: Isolate comment card rendering from draft keystrokes"
 
     const afterAppend = await getRenderCounts(page);
     expect(afterAppend.counts["Conduit.App.Comments.comment_card"] ?? 0).toBe(1);
+    expect(postAttempts).toBe(1);
 
     const intactAfterAppend = await page.evaluate((n) => {
       const nodes = document.querySelectorAll(".card:not(.comment-form)");
@@ -412,6 +413,7 @@ test.describe("Issue #279: Isolate comment card rendering from draft keystrokes"
       "data-void-status",
       "awaiting-user-decision",
     );
+    expect(postAttempts).toBe(2);
 
     const firstCardKeptDomNode = await page.evaluate(() => {
       const first = document.querySelector(".card:not(.comment-form)") as
