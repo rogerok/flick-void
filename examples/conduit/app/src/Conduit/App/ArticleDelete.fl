@@ -1,8 +1,8 @@
 /// Pure scoped ADT state machine for article deletion (`#291`).
 ///
 /// Enforces:
-/// - `VOID-03`: `DeleteScope` and `DeleteStore` are `opaque` types so callers
-///   cannot forge scope generations or mutate monotonic attempt counters;
+/// - `VOID-03`: `DeleteScope`, `DeleteAttempt`, and `DeleteStore` are `opaque` types so callers
+///   cannot forge scope generations, fabricate attempt tokens, or mutate monotonic counters;
 /// - `VOID-04`: zero credentials/tokens in state or messages, and never auto-retries writes;
 /// - `VOID-06`: targets carry boundary-parsed `Conduit.Route.Slug` values and
 ///   delete lifecycle/errors are explicit closed ADTs;
@@ -15,6 +15,7 @@ module Conduit.App.ArticleDelete exposing (
   DeleteScope,
   ScopeInput(..),
   DeleteAttempt,
+  attempt_generation,
   DeleteStart(..),
   DeleteSettlement(..),
   DeleteStore,
@@ -55,11 +56,18 @@ opaque type DeleteScope =
   }
   deriving Eq, Show
 
-/// Identity of an in-flight delete attempt checked before applying any reply (`VOID-10`).
-type alias DeleteAttempt = {
-  started_scope : DeleteScope
-  generation : Int
-}
+/// Opaque identity of an in-flight delete attempt issued exclusively by `begin_delete`
+/// and checked before applying any reply (`VOID-03`, `VOID-10`).
+opaque type DeleteAttempt =
+  | DeleteAttempt {
+    started_scope : DeleteScope
+    generation : Int
+  }
+  deriving Eq, Show
+
+/// Returns the monotonic command generation of a `DeleteAttempt`.
+attempt_generation : DeleteAttempt -> Int
+let attempt_generation (DeleteAttempt info) = info.generation
 
 /// Result of attempting to begin a delete for an article slug.
 type DeleteStart = DeleteAccepted DeleteAttempt | DeleteIgnoredBusy | DeleteIgnoredOutOfScope
@@ -161,10 +169,10 @@ let begin_delete live slug store =
           next_generation = generation + 1
           state = Deleting generation
         }
-      (DeleteAccepted { started_scope = data.active_scope; generation }, next_store)
+      (DeleteAccepted (DeleteAttempt { started_scope = data.active_scope; generation }), next_store)
 
 matches_active : DeleteAttempt -> StoreData -> Bool
-let matches_active attempt data =
+let matches_active (DeleteAttempt attempt) data =
   data.active_scope == attempt.started_scope && data.state == Deleting attempt.generation
 
 /// Settles a `204` success reply if and only if its scope and generation are still current.
