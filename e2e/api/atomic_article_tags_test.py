@@ -11,27 +11,29 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
-import os
 import secrets
-import subprocess
 import time
 import unittest
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+
+if __package__:
+    from ._support import (
+        BarrierHandle,
+        ConduitApiClient,
+        PostgresPsqlHelper,
+        require_env,
+    )
+else:
+    from _support import (
+        BarrierHandle,
+        ConduitApiClient,
+        PostgresPsqlHelper,
+        require_env,
+    )
 
 BARRIER_CLASS_ID = 4646
-
-ApiResponse = tuple[int, dict[str, Any], str]
-
-
-@dataclass(frozen=True)
-class BarrierHandle:
-    wait_for_waiters: Callable[[int], None]
-    release: Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -46,136 +48,7 @@ class ArticleSnapshot:
     xmin: str
 
 
-def _env(name: str, default: str | None = None) -> str:
-    value = os.environ.get(name, default)
-    if not value:
-        raise RuntimeError(f"required environment variable {name} is not set")
-    return value
-
-
-def _try_json(raw: str) -> dict[str, Any]:
-    if not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {}
-
-
-class ConduitApiClient:
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url.rstrip("/")
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-        token: str | None = None,
-    ) -> ApiResponse:
-        data = None if payload is None else json.dumps(payload).encode("utf-8")
-        headers = {"Accept": "application/json"}
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        if token is not None:
-            headers["Authorization"] = f"Token {token}"
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=data,
-            headers=headers,
-            method=method,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                raw = resp.read().decode("utf-8")
-                return resp.status, _try_json(raw), raw
-        except urllib.error.HTTPError as err:
-            with err:
-                raw = err.read().decode("utf-8")
-            return err.code, _try_json(raw), raw
-
-    def register(self, username: str, email: str, password: str) -> ApiResponse:
-        return self.request(
-            "POST",
-            "/api/users",
-            {"user": {"username": username, "email": email, "password": password}},
-        )
-
-    def create_article(
-        self,
-        token: str,
-        *,
-        title: str,
-        description: str,
-        body: str,
-        tag_list: list[str] | None = None,
-    ) -> ApiResponse:
-        article: dict[str, Any] = {
-            "title": title,
-            "description": description,
-            "body": body,
-        }
-        if tag_list is not None:
-            article["tagList"] = tag_list
-        return self.request("POST", "/api/articles", {"article": article}, token=token)
-
-    def get_article(self, slug: str, token: str | None = None) -> ApiResponse:
-        return self.request("GET", f"/api/articles/{slug}", token=token)
-
-    def update_article(
-        self,
-        token: str | None,
-        slug: str,
-        article_fields: dict[str, Any],
-    ) -> ApiResponse:
-        return self.request(
-            "PUT",
-            f"/api/articles/{slug}",
-            {"article": article_fields},
-            token=token,
-        )
-
-    def list_articles(self, query: str = "") -> ApiResponse:
-        suffix = f"?{query}" if query else ""
-        return self.request("GET", f"/api/articles{suffix}")
-
-    def list_tags(self) -> ApiResponse:
-        return self.request("GET", "/api/tags")
-
-
-class PostgresArticleHelper:
-    def __init__(self, container: str) -> None:
-        self.container = container
-
-    def _psql_cmd(self, variables: dict[str, str] | None = None) -> list[str]:
-        cmd = [
-            "docker",
-            "exec",
-            "-i",
-            self.container,
-            "psql",
-            "-h",
-            "127.0.0.1",
-            "-U",
-            "postgres",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-tA",
-        ]
-        for key, value in (variables or {}).items():
-            cmd.extend(["-v", f"{key}={value}"])
-        return cmd
-
-    def psql(self, sql: str, variables: dict[str, str] | None = None) -> str:
-        proc = subprocess.run(
-            self._psql_cmd(variables),
-            input=sql + "\n",
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return proc.stdout.strip()
+class PostgresArticleHelper(PostgresPsqlHelper):
 
     def count_articles_by_title(self, title: str) -> int:
         return int(
@@ -367,19 +240,6 @@ class PostgresArticleHelper:
                 """
             )
 
-    def _waiting_advisory_lock_count(self, case_id: int) -> int:
-        out = self.psql(
-            f"""
-            SELECT count(*) FROM pg_locks
-            WHERE locktype = 'advisory'
-              AND classid = {BARRIER_CLASS_ID}
-              AND objid = {case_id}
-              AND objsubid = 2
-              AND NOT granted;
-            """
-        )
-        return int(out)
-
     @contextmanager
     def tag_insert_barrier(
         self, *, case_id: int, tag_name: str
@@ -387,105 +247,33 @@ class PostgresArticleHelper:
         """Hold an advisory lock so concurrent INSERT INTO tags for `tag_name` overlap."""
         trigger_name = f"void_race46_tag_{case_id}"
         func_name = f"void_race46_tag_fn_{case_id}"
-
-        holder = subprocess.Popen(
-            self._psql_cmd(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        holder_stdin = holder.stdin
-        holder_stdout = holder.stdout
-        if holder_stdin is None or holder_stdout is None:
-            raise RuntimeError("psql barrier process missing stdio pipes")
-        released = False
-
-        def release() -> None:
-            nonlocal released
-            if released:
-                return
-            released = True
-            try:
-                holder_stdin.write(
-                    f"SELECT pg_advisory_unlock({BARRIER_CLASS_ID}, {case_id});\n"
-                    "SELECT 'UNLOCKED';\n"
-                )
-                holder_stdin.flush()
-                holder_stdout.readline()
-                holder_stdin.write("\\q\n")
-                holder_stdin.flush()
-            except BrokenPipeError:
-                pass
-            finally:
-                for stream in (holder.stdin, holder.stdout, holder.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                try:
-                    holder.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    holder.kill()
-                    holder.wait(timeout=5)
-
-        def wait_for_waiters(expected: int, timeout_s: float = 15.0) -> None:
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                if self._waiting_advisory_lock_count(case_id) >= expected:
-                    return
-                time.sleep(0.05)
-            observed = self._waiting_advisory_lock_count(case_id)
-            raise AssertionError(
-                f"timed out waiting for {expected} backends on barrier {case_id}; "
-                f"observed {observed}"
-            )
-
-        try:
-            holder_stdin.write(
-                f"SELECT pg_advisory_lock({BARRIER_CLASS_ID}, {case_id});\n"
-                "SELECT 'LOCKED';\n"
-            )
-            holder_stdin.flush()
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                line = holder_stdout.readline()
-                if not line:
-                    err = holder.stderr.read() if holder.stderr else ""
-                    raise RuntimeError(f"barrier holder exited early: {err}")
-                if line.strip() == "LOCKED":
-                    break
-            else:
-                raise RuntimeError("barrier lock did not confirm")
-
-            escaped_tag = tag_name.replace("'", "''")
-            self.psql(
-                f"""
-                CREATE OR REPLACE FUNCTION {func_name}() RETURNS trigger AS $$
-                BEGIN
-                  IF NEW.name = '{escaped_tag}' THEN
-                    PERFORM pg_advisory_xact_lock({BARRIER_CLASS_ID}, {case_id});
-                  END IF;
-                  RETURN NEW;
-                END;
-                $$ LANGUAGE plpgsql;
-                DROP TRIGGER IF EXISTS {trigger_name} ON tags;
-                CREATE TRIGGER {trigger_name}
-                  BEFORE INSERT ON tags
-                  FOR EACH ROW
-                  EXECUTE FUNCTION {func_name}();
-                """
-            )
-            yield BarrierHandle(wait_for_waiters=wait_for_waiters, release=release)
-        finally:
-            release()
-            self.psql(
-                f"""
-                DROP TRIGGER IF EXISTS {trigger_name} ON tags;
-                DROP FUNCTION IF EXISTS {func_name}();
-                """
-            )
+        escaped_tag = tag_name.replace("'", "''")
+        setup_sql = f"""
+            CREATE OR REPLACE FUNCTION {func_name}() RETURNS trigger AS $$
+            BEGIN
+              IF NEW.name = '{escaped_tag}' THEN
+                PERFORM pg_advisory_xact_lock({BARRIER_CLASS_ID}, {case_id});
+              END IF;
+              RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+            DROP TRIGGER IF EXISTS {trigger_name} ON tags;
+            CREATE TRIGGER {trigger_name}
+              BEFORE INSERT ON tags
+              FOR EACH ROW
+              EXECUTE FUNCTION {func_name}();
+        """
+        teardown_sql = f"""
+            DROP TRIGGER IF EXISTS {trigger_name} ON tags;
+            DROP FUNCTION IF EXISTS {func_name}();
+        """
+        with self.advisory_lock_barrier(
+            class_id=BARRIER_CLASS_ID,
+            case_id=case_id,
+            setup_sql=setup_sql,
+            teardown_sql=teardown_sql,
+        ) as barrier:
+            yield barrier
 
 
 class AtomicArticleTagsTest(unittest.TestCase):
@@ -495,8 +283,8 @@ class AtomicArticleTagsTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.client = ConduitApiClient(_env("BASE_URL"))
-        cls.pg = PostgresArticleHelper(_env("PG_CONTAINER"))
+        cls.client = ConduitApiClient(require_env("BASE_URL"))
+        cls.pg = PostgresArticleHelper(require_env("PG_CONTAINER"))
         cls.run_uid = secrets.token_hex(4)
 
     def _prefix(self, label: str) -> str:
