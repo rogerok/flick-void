@@ -1,0 +1,165 @@
+/// Unit and SSR-markup tests for `Conduit.App.Profile` pagination, canonical
+/// profile URLs, non-positive page clamping, and overflow-safe `BigInt` offset
+/// calculation (`#294`, `VOID-08`).
+@when "js"
+module Conduit.ProfilePaginationTest
+
+import Atom
+import BigInt
+import Conduit.ApiModel exposing (ArticlePreview, ArticlesBody)
+import Conduit.App.Profile as Profile exposing (
+  clamp_page,
+  page_offset_string,
+  profile_page_of,
+  render_articles_ready,
+)
+import Conduit.App.Route as Route exposing (Page(..), Tab(..))
+import List
+import Route as UrlRoute
+import String
+import Test exposing (expect, to)
+import Ui.Server
+
+count_substring : String -> String -> Int
+let count_substring needle haystack = List.length (String.split needle haystack) - 1
+
+has_active_page_link : String -> String -> String -> Bool
+let has_active_page_link expected_href expected_label html =
+  List.any
+    (fun segment ->
+      String.contains "class=\"page-item active\"" segment
+        && String.contains "class=\"page-link\"" segment
+        && String.contains "href=\"\{expected_href}\"" segment
+        && String.contains ">\{expected_label}</a>" segment
+    )
+    (String.split "<li " html)
+
+sample_preview : String -> String -> ArticlePreview
+let sample_preview slug title = {
+  slug
+  title
+  description = "Summary for \{title}"
+  tagList = ["flick"]
+  createdAt = "2026-01-01T00:00:00.000Z"
+  updatedAt = "2026-01-01T00:00:00.000Z"
+  favorited = false
+  favoritesCount = 0
+  author = { username = "alice"; bio = None; image = None; following = false }
+}
+
+sample_body : Int -> ArticlesBody
+let sample_body total_count = {
+  articles = [sample_preview "alice-article-1" "Alice Article 1"]
+  articlesCount = total_count
+}
+
+render_ready_html : String -> Bool -> Int -> ArticlesBody ->{Async} String
+let render_ready_html name favorites number body = provide Atom.layer {
+  Ui.Server.render (render_articles_ready name favorites number body)
+}
+
+suite "Conduit.App.Route.Profile canonical formatting and roundtrip (#294)" {
+  test.each [
+    (Profile "alice" None { page = None }, "/profile/alice"),
+    (Profile "alice" (Some Favorites) { page = None }, "/profile/alice/favorites"),
+    (Profile "alice" None { page = Some 2 }, "/profile/alice?page=2"),
+    (Profile "alice" (Some Favorites) { page = Some 2 }, "/profile/alice/favorites?page=2"),
+    (Profile "alice" None { page = Some 0 }, "/profile/alice?page=0"),
+    (Profile "alice" (Some Favorites) { page = Some (-3) }, "/profile/alice/favorites?page=-3"),
+  ] "formats and parses {1} cleanly" (target, expected_url) {
+    let printed = Route.url_of target
+    expect printed |> to.equal expected_url
+    expect printed |> to.equal (UrlRoute.print Page.url target)
+    expect (UrlRoute.parse Page.url printed) |> to.equal (Some target)
+  }
+
+  test "profile_page_of omits ?page= for page 1 and non-positive values while emitting ?page=n for n > 1" {
+    expect (profile_page_of "alice" false (-3)) |> to.equal (Profile "alice" None { page = None })
+    expect (profile_page_of "alice" false 0) |> to.equal (Profile "alice" None { page = None })
+    expect (profile_page_of "alice" false 1) |> to.equal (Profile "alice" None { page = None })
+    expect (profile_page_of "alice" false 2) |> to.equal (Profile "alice" None { page = Some 2 })
+    expect (profile_page_of "alice" true 1)
+      |> to.equal (Profile "alice" (Some Favorites) { page = None })
+    expect (profile_page_of "alice" true 2)
+      |> to.equal (Profile "alice" (Some Favorites) { page = Some 2 })
+
+    expect (Route.url_of (profile_page_of "alice" false 1)) |> to.equal "/profile/alice"
+    expect (Route.url_of (profile_page_of "alice" false 2)) |> to.equal "/profile/alice?page=2"
+    expect (Route.url_of (profile_page_of "alice" true 1)) |> to.equal "/profile/alice/favorites"
+    expect (Route.url_of (profile_page_of "alice" true 2))
+      |> to.equal "/profile/alice/favorites?page=2"
+  }
+}
+
+suite "Conduit.App.Profile page clamping and overflow-safe BigInt offset (#294, VOID-08)" {
+  test.each [
+    (Int.min_value, 1, "0"),
+    (-3, 1, "0"),
+    (-1, 1, "0"),
+    (0, 1, "0"),
+    (1, 1, "0"),
+    (2, 2, "10"),
+    (4, 4, "30"),
+    (214748365, 214748365, "2147483640"),
+    (214748366, 214748366, "2147483650"),
+    (2147483647, 2147483647, "21474836460"),
+  ] "clamps page {0} to {1} with exact offset {2}" (raw_page, expected_page, expected_offset) {
+    expect (clamp_page raw_page) |> to.equal expected_page
+    expect (page_offset_string raw_page) |> to.equal expected_offset
+  }
+
+  test "page_offset_string handles Int.max_value via exact BigInt arithmetic without wrapping" {
+    let expected = BigInt.to_string ((into Int.max_value - 1n) * 10n)
+    expect (clamp_page Int.max_value) |> to.equal Int.max_value
+    expect (page_offset_string Int.max_value) |> to.equal expected
+  }
+}
+
+suite "Conduit.App.Profile SSR pagination markup (#294)" {
+  test "omits pagination bar when articlesCount fits on a single page" {
+    let html = render_ready_html "alice" false 1 (sample_body 10)
+    expect (String.contains "Alice Article 1" html) |> to.be_true
+    expect (String.contains "class=\"pagination\"" html) |> to.equal false
+  }
+
+  test "renders My Articles pagination with canonical page 1 link and ?page=n links" {
+    let html = render_ready_html "alice" false 1 (sample_body 35)
+    expect (count_substring "class=\"page-item" html) |> to.equal 4
+    expect (count_substring "class=\"page-item active\"" html) |> to.equal 1
+    expect (String.contains "href=\"/profile/alice\"" html) |> to.be_true
+    expect (String.contains "href=\"/profile/alice?page=1\"" html) |> to.equal false
+    expect (String.contains "href=\"/profile/alice?page=2\"" html) |> to.be_true
+    expect (String.contains "href=\"/profile/alice?page=4\"" html) |> to.be_true
+  }
+
+  test "renders Favorited Articles pagination with canonical page 1 link and active page 2" {
+    let html = render_ready_html "alice" true 2 (sample_body 35)
+    expect (count_substring "class=\"page-item" html) |> to.equal 4
+    expect (count_substring "class=\"page-item active\"" html) |> to.equal 1
+    expect (String.contains "href=\"/profile/alice/favorites\"" html) |> to.be_true
+    expect (String.contains "href=\"/profile/alice/favorites?page=1\"" html) |> to.equal false
+    expect (String.contains "href=\"/profile/alice/favorites?page=2\"" html) |> to.be_true
+    expect (has_active_page_link "/profile/alice/favorites?page=2" "2" html) |> to.be_true
+  }
+
+  test "clamps non-positive page numbers to active page 1 in rendered pagination" {
+    let html_zero = render_ready_html "alice" false 0 (sample_body 35)
+    let html_neg = render_ready_html "alice" true (-2) (sample_body 35)
+
+    expect (count_substring "class=\"page-item active\"" html_zero) |> to.equal 1
+    expect (has_active_page_link "/profile/alice" "1" html_zero) |> to.be_true
+
+    expect (count_substring "class=\"page-item active\"" html_neg) |> to.equal 1
+    expect (has_active_page_link "/profile/alice/favorites" "1" html_neg) |> to.be_true
+  }
+
+  test "reuses windowed View.pagination for large profile articlesCount" {
+    let html = render_ready_html "alice" false 5000 (sample_body 100000)
+    expect (count_substring "class=\"page-item" html) |> to.equal 9
+    expect (count_substring "class=\"page-item active\"" html) |> to.equal 1
+    expect (count_substring "class=\"page-item disabled\"" html) |> to.equal 2
+    expect (String.contains "href=\"/profile/alice\"" html) |> to.be_true
+    expect (String.contains "href=\"/profile/alice?page=5000\"" html) |> to.be_true
+    expect (String.contains "href=\"/profile/alice?page=10000\"" html) |> to.be_true
+  }
+}

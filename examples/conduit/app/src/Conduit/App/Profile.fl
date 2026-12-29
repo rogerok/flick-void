@@ -1,9 +1,18 @@
-/// Profile page partitioned by non-secret session epoch and username (`VOID-04`).
+/// Profile page partitioned by non-secret session epoch, username, tab, and page (`VOID-04`).
 @when "js"
-module Conduit.App.Profile exposing (page, render_profile_failure, render_articles_failure)
+module Conduit.App.Profile exposing (
+  clamp_page,
+  page_offset_string,
+  profile_page_of,
+  render_articles_ready,
+  render_profile_failure,
+  render_articles_failure,
+  page,
+)
 
 import Action
 import Atom
+import BigInt
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticlesBody, ProfileBody)
 import Conduit.App.Article as Article
@@ -25,8 +34,29 @@ import Ui exposing (Ui, plugin component, plugin ui)
 type Key = Key Int String
   deriving Eq, Hash, Show
 
-type Listed = Listed Int String Bool
+type Listed = Listed Int String Bool Int
   deriving Eq, Hash, Show
+
+/// Clamps a 1-based page number to at least `1`.
+clamp_page : Int -> Int
+let clamp_page number = if number < 1 then 1 else number
+
+/// Computes the exact decimal `offset` query string for a 1-based page number using
+/// `BigInt` arithmetic after clamping non-positive pages to `1` (`VOID-08`).
+page_offset_string : Int -> String
+let page_offset_string number =
+  let safe_page = clamp_page number
+  BigInt.to_string ((into safe_page - 1n) * 10n)
+
+/// Builds the canonical `Route.Page` for a profile tab and 1-based page number,
+/// omitting `?page=` for page `1` so `/profile/:user` and `/profile/:user/favorites`
+/// stay canonical.
+profile_page_of : String -> Bool -> Int -> Page
+let profile_page_of name favorites number =
+  let safe_page = clamp_page number
+  let tab = if favorites then Some Favorites else None
+  let page = if safe_page == 1 then None else Some safe_page
+  Profile name tab { page }
 
 fetch_profile : String ->{Async} ReadOutcome ProfileBody
 let fetch_profile name =
@@ -48,14 +78,14 @@ let profiles =
     | Key _epoch_id name -> Atom.query ["profiles"] (task { fetch_profile name })
   )
 
-fetch_listed : String -> Bool ->{Async} ReadOutcome ArticlesBody
-let fetch_listed name favorites =
+fetch_listed : String -> Bool -> Int ->{Async} ReadOutcome ArticlesBody
+let fetch_listed name favorites number =
   let query = {
     tag = None
     author = if favorites then None else Some name
     favorited = if favorites then Some name else None
     limit = Some "10"
-    offset = None
+    offset = Some (page_offset_string number)
   }
   try
     ReadReady
@@ -70,8 +100,8 @@ let fetch_listed name favorites =
 listed : Atom.Family Listed (Atom.Atom (Atom.Async (ReadOutcome ArticlesBody) none))
 let listed =
   Atom.family (fun
-    | Listed _epoch_id name favorites ->
-      Atom.query ["articles"] (task { fetch_listed name favorites })
+    | Listed _epoch_id name favorites number ->
+      Atom.query ["articles"] (task { fetch_listed name favorites number })
   )
 
 retry_profile : Action.Action (Key, Ui.ClickSnapshot)
@@ -148,15 +178,26 @@ let article_tabs name favorites = ui {
     View.classed
       "nav nav-pills outline-active"
       list
-        profile_tab (not favorites) (Profile name None) "My Articles"
-        profile_tab favorites (Profile name (Some Favorites)) "Favorited Articles"
+        profile_tab (not favorites) (profile_page_of name false 1) "My Articles"
+        profile_tab favorites (profile_page_of name true 1) "Favorited Articles"
 }
 
+/// Renders loaded profile article previews together with windowed pagination controls.
+render_articles_ready : String -> Bool -> Int -> ArticlesBody -> Ui
+let render_articles_ready name favorites number body =
+  let safe_page = clamp_page number
+  ui {
+    View.articles body.articles
+    View.pagination body.articlesCount safe_page (profile_page_of name favorites)
+  }
+
 component articles (key : Listed) = ui {
-  match Session.read_view_of (Atom.get (Atom.at listed key)) with
-  | ReadViewReady body -> View.articles body.articles
-  | ReadViewLoading -> div { class_name = "article-preview" } (text "Loading articles...")
-  | ReadViewFailed failure -> render_articles_failure failure (Action.with retry_listed key)
+  match key with
+  | Listed _epoch_id name favorites number ->
+    match Session.read_view_of (Atom.get (Atom.at listed key)) with
+    | ReadViewReady body -> render_articles_ready name favorites number body
+    | ReadViewLoading -> div { class_name = "article-preview" } (text "Loading articles...")
+    | ReadViewFailed failure -> render_articles_failure failure (Action.with retry_listed key)
 }
 
 action : Profile -> Option SessionUser -> Ui
@@ -182,8 +223,9 @@ component user_info (props : { profile : Profile; reader : Option SessionUser })
           Social.feedback_for_follow profile.username
 }
 
-component page (props : { name : String; favorites : Bool }) = ui {
+component page (props : { name : String; favorites : Bool; number : Int }) = ui {
   let epoch_id = Atom.value Session.epoch
+  let safe_page = clamp_page props.number
   let key = Key epoch_id props.name
   match Session.read_view_of (Atom.get (Atom.at profiles key)) with
   | ReadViewReady body ->
@@ -194,7 +236,7 @@ component page (props : { name : String; favorites : Bool }) = ui {
         div { class_name = "row" }
           div { class_name = "col-xs-12 col-md-10 offset-md-1" }
             article_tabs profile.username props.favorites
-            render articles (Listed epoch_id profile.username props.favorites)
+            render articles (Listed epoch_id profile.username props.favorites safe_page)
   | ReadViewLoading ->
     div { class_name = "profile-page" }
       div { class_name = "container" } (text "Loading profile...")
