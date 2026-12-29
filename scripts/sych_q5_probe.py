@@ -514,11 +514,11 @@ def evaluate_probe_outcome(
                 "reason": "non-zero or non-integer marginal charge reported on subscription route",
             }
         raw_billing_source = attempt.get("billing_source")
-        if raw_billing_source is not None and raw_billing_source not in ("go", "go-plus"):
+        if raw_billing_source not in ("go", "go-plus"):
             return {
                 "status": "UNEXPECTED_BILLING_SOURCE",
                 "ok": False,
-                "reason": "billing_source is outside OpenCode Go subscription sources",
+                "reason": "billing_source is missing or outside OpenCode Go subscription sources",
             }
 
     last = attempts[-1]
@@ -557,11 +557,7 @@ def evaluate_probe_outcome(
             "reason": "attempt recorded non-null failure",
         }
 
-    billed_to_subscription = (
-        last.get("billing_source") in ("go", "go-plus")
-        if isinstance(last.get("billing_source"), str)
-        else None
-    )
+    billed_to_subscription = True
 
     return {
         "status": "MAX_SUCCESS",
@@ -1824,8 +1820,12 @@ def main(argv: list[str]) -> int:
         output["optional_glm_catalog_metadata"] = extract_glm_catalog_metadata(items)
     if args.loopback_suite:
         output["loopback_suite"] = run_loopback_suite(args.sych_bin)
+    exit_code = 0
     if args.live_probe:
-        output["live_probe_run"] = run_live_probe(args.sych_bin, args.config)
+        live_result = run_live_probe(args.sych_bin, args.config)
+        output["live_probe_run"] = live_result
+        if not live_result["live_probe"].get("ok"):
+            exit_code = 1
 
     if not output:
         print(
@@ -1835,7 +1835,7 @@ def main(argv: list[str]) -> int:
         )
         return 2
     print(json.dumps(strip_reasoning_text(output), indent=2, sort_keys=True))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

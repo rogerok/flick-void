@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import os
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import sych_budget as budget
 import sych_q5_probe as q5
@@ -235,12 +238,25 @@ class WireAndNegativeControlTests(unittest.TestCase):
         self.assertTrue(res["independently_confirmed"]["zero_marginal_charge"])
         self.assertNotIn("billing_source", res["independently_confirmed"])
 
-        # Non-subscription billing source or non-zero marginal charge must be rejected.
-        balance_rep = copy.deepcopy(_valid_probe_report())
-        balance_rep["attempts"][0]["billing_source"] = "balance"
-        res_bal = q5.evaluate_probe_outcome(exit_code=0, probe_report=balance_rep)
-        self.assertFalse(res_bal["ok"])
-        self.assertEqual(res_bal["status"], "UNEXPECTED_BILLING_SOURCE")
+        # Missing or non-subscription billing source or non-zero marginal charge must be rejected.
+        for bad_source in (None, "balance"):
+            balance_rep = copy.deepcopy(_valid_probe_report())
+            balance_rep["attempts"][0]["billing_source"] = bad_source
+            res_bal = q5.evaluate_probe_outcome(exit_code=0, probe_report=balance_rep)
+            self.assertFalse(res_bal["ok"])
+            self.assertEqual(res_bal["status"], "UNEXPECTED_BILLING_SOURCE")
+
+        # CLI `--live-probe` must exit non-zero whenever `live_probe.ok` is False.
+        failed_live = {
+            "catalog": {},
+            "optional_glm_catalog_metadata": None,
+            "live_probe": {"status": "DENIED_AUTH_OR_REGION", "ok": False, "reason": "HTTP 403"},
+        }
+        buf = io.StringIO()
+        with patch.object(q5, "run_live_probe", return_value=failed_live), redirect_stdout(buf):
+            rc = q5.main(["--live-probe", "--sych-bin", "/nonexistent/sych"])
+        self.assertEqual(rc, 1)
+        self.assertIn("DENIED_AUTH_OR_REGION", buf.getvalue())
 
         overage_rep = copy.deepcopy(_valid_probe_report())
         overage_rep["attempts"][0]["charge"] = 500
