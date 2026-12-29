@@ -1,6 +1,14 @@
 /// Article editor page for creating and updating Conduit articles.
 @when "js"
-module Conduit.App.Editor exposing (page)
+module Conduit.App.Editor exposing (
+  EditorMount(..),
+  EditorTarget(..),
+  SettlementCheck,
+  parse_target,
+  instance_key,
+  matches_active_settlement,
+  page,
+)
 
 import Action
 import Atom
@@ -20,158 +28,280 @@ import Conduit.Problem exposing (
 import Conduit.Route as Paths
 import HttpApi
 import Ui exposing (Ui, plugin component, plugin ui)
+import Void.Submit.Identity exposing (FormInstanceId, initial_form_instance, next_form_instance)
 
-title : Atom.Writable String
-let title = Atom.make ""
+/// Parsed editor mode derived once at the route boundary (`VOID-06`).
+/// `CreateArticle` represents `/editor` (and blank slugs); `EditArticle slug`
+/// holds an already-validated `Paths.Slug` so `load` and `send` never re-parse
+/// raw strings.
+type EditorTarget = CreateArticle | EditArticle Paths.Slug
+  deriving Eq, Show
 
-description : Atom.Writable String
-let description = Atom.make ""
+/// Per-instance mount identity distinguishing repeated visits to the exact same
+/// `(Session.epoch, EditorTarget)` across unmount/remount cycles (`VOID-06`, `VOID-10`).
+type EditorMount = EditorMounting | EditorMounted FormInstanceId
+  deriving Eq, Show
 
-body : Atom.Writable String
-let body = Atom.make ""
+/// Inputs checked before settling an async `publish` response (`VOID-10`).
+type alias SettlementCheck = {
+  started_mount : EditorMount
+  active_mount : FormInstanceId
+  started_epoch : Int
+  started_target : EditorTarget
+  active_epoch : Int
+  active_page : Page
+}
 
-tag : Atom.Writable String
-let tag = Atom.make ""
+/// Per-instance writable atoms isolating one mounted editor's draft fields from
+/// every other route target or session epoch (`VOID-10`).
+type alias EditorFields = {
+  mount : Atom.Writable EditorMount
+  title : Atom.Writable String
+  description : Atom.Writable String
+  body : Atom.Writable String
+  tag : Atom.Writable String
+  tags : Atom.Writable (List String)
+}
 
-tags : Atom.Writable (List String)
-let tags = Atom.make []
+type alias RemoveTagPayload = {
+  tags : Atom.Writable (List String)
+  tag : String
+}
 
-fill : Option Article ->{Atom.Write} Unit
-let fill article =
+type alias PublishPayload = {
+  target : EditorTarget
+  fields : EditorFields
+}
+
+/// Monotonic mount counter ensuring every mounted `Editor.page` receives a
+/// strictly fresh `FormInstanceId` even on return visits to the same route and epoch.
+active_form_instance : Atom.Writable FormInstanceId
+let active_form_instance = Atom.make initial_form_instance
+
+/// Parses the raw route slug once at the boundary into `EditorTarget` (`VOID-06`).
+/// Missing or blank slugs map to `CreateArticle`; non-empty slugs are parsed
+/// into `Paths.Slug` once so downstream `load` and `send` never re-parse.
+parse_target : Option String -> EditorTarget
+let parse_target slug =
+  match slug with
+  | Some raw ->
+    if String.trim raw == "" then
+      CreateArticle
+    else
+      match Paths.Slug.parse raw with
+      | Ok parsed -> EditArticle parsed
+      | Err _ -> CreateArticle
+  | None -> CreateArticle
+
+/// Builds a non-secret React/Ui instance key isolating editor state by session
+/// epoch and parsed `EditorTarget` (`VOID-04`).
+/// `CreateArticle` uses a distinct `"create"` tag so it never collides with an
+/// article whose slug is `"create"` or `"new"`.
+instance_key : Int -> EditorTarget -> String
+let instance_key epoch target =
+  let prefix = "editor:\{Int.to_string epoch}:"
+  match target with
+  | CreateArticle -> "\{prefix}create"
+  | EditArticle slug -> "\{prefix}edit:\{Paths.Slug.value slug}"
+
+/// Returns `true` only when a `publish` settlement still belongs to the exact
+/// mounted editor instance (`FormInstanceId`), session epoch, and route target
+/// that initiated it (`VOID-10`).
+matches_active_settlement : SettlementCheck -> Bool
+let matches_active_settlement check =
+  match (check.started_mount, check.active_page) with
+  | (EditorMounted started_id, Editor active_slug) ->
+    started_id == check.active_mount
+      && check.started_epoch == check.active_epoch
+      && parse_target active_slug == check.started_target
+  | _ -> false
+
+fresh_fields : Unit -> EditorFields
+let fresh_fields () = {
+  mount = Atom.fresh EditorMounting
+  title = Atom.fresh ""
+  description = Atom.fresh ""
+  body = Atom.fresh ""
+  tag = Atom.fresh ""
+  tags = Atom.fresh []
+}
+
+fill : EditorFields -> Option Article ->{Atom.Write} Unit
+let fill fields article =
   match article with
   | Some a ->
-    Atom.set title a.title
-    Atom.set description a.description
-    Atom.set body a.body
-    Atom.set tags a.tagList
+    Atom.set fields.title a.title
+    Atom.set fields.description a.description
+    Atom.set fields.body a.body
+    Atom.set fields.tags a.tagList
   | None ->
-    Atom.set title ""
-    Atom.set description ""
-    Atom.set body ""
-    Atom.set tags []
-  Atom.set tag ""
+    Atom.set fields.title ""
+    Atom.set fields.description ""
+    Atom.set fields.body ""
+    Atom.set fields.tags []
+  Atom.set fields.tag ""
 
-load : String ->{Async, Atom.Write} Unit
-let load slug =
+load : EditorFields -> Paths.Slug ->{Async, Atom.Write} Unit
+let load fields path =
   let jwt = Session.read_auth_token ()
-  match Paths.Slug.parse slug with
-  | Ok path ->
-    let found =
-      try
-        Some
-          (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
-      with
-      | NotFound _ -> None
-      | Unauthorized _ -> None
-      | HttpApi.ClientError _ -> None
-    fill found
-  | Err _ -> fill None
+  let found =
+    try
+      Some
+        (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
+    with
+    | NotFound _ -> None
+    | Unauthorized _ -> None
+    | HttpApi.ClientError _ -> None
+  fill fields found
 
-add_tag : Action.Action Unit
+add_tag : Action.Action (EditorFields, Unit)
 let add_tag =
-  Action.exhaust (fun _ -> task {
-    let entered = String.trim (Atom.current tag)
+  Action.exhaust (fun (fields, _) -> task {
+    let entered = String.trim (Atom.current fields.tag)
     if entered != "" then
-      Atom.update tags (if List.any (== entered) _1 then _1 else _1 ++ [entered])
-    Atom.set tag ""
+      Atom.update fields.tags (if List.any (== entered) _1 then _1 else _1 ++ [entered])
+    Atom.set fields.tag ""
   })
 
-remove_tag : Action.Action (String, Ui.ClickSnapshot)
-let remove_tag = Action.exhaust (fun (gone, _) -> task { Atom.update tags (List.filter (!= gone)) })
+remove_tag : Action.Action (RemoveTagPayload, Ui.ClickSnapshot)
+let remove_tag =
+  Action.exhaust (fun (payload, _) -> task {
+    Atom.update payload.tags (List.filter (!= payload.tag))
+  })
 
 written :
-  Unit ->{Atom.Write} { title : Option String; description : Option String; body : Option String }
-let written () = {
-  title = Some (Atom.current title)
-  description = Some (Atom.current description)
-  body = Some (Atom.current body)
+  EditorFields ->{Atom.Write}
+  { title : Option String; description : Option String; body : Option String }
+let written fields = {
+  title = Some (Atom.current fields.title)
+  description = Some (Atom.current fields.description)
+  body = Some (Atom.current fields.body)
 }
 
 send :
-  Option String ->{Async, Atom.Write; Unprocessable, Unauthorized, Forbidden, NotFound, HttpApi.ClientError}
+  EditorFields ->
+  EditorTarget ->{Async, Atom.Write; Unprocessable, Unauthorized, Forbidden, NotFound, HttpApi.ClientError}
   Article
-let send slug =
+let send fields target =
   let jwt = Session.read_auth_token ()
-  let fields = written ()
-  match Option.map Paths.Slug.parse slug with
-  | Some (Ok path) ->
+  let values = written fields
+  match target with
+  | EditArticle path ->
     let change = {
       article = {
-        title = fields.title
-        description = fields.description
-        body = fields.body
-        tagList = Some (Some (Atom.current tags))
+        title = values.title
+        description = values.description
+        body = values.body
+        tagList = Some (Some (Atom.current fields.tags))
       }
     }
     (Session.call (Session.at jwt { slug = path } change) Api.Articles.endpoints.update_article).article
-  | _ ->
+  | CreateArticle ->
     let draft = {
       article = {
-        title = fields.title
-        description = fields.description
-        body = fields.body
-        tagList = Some (Atom.current tags)
+        title = values.title
+        description = values.description
+        body = values.body
+        tagList = Some (Atom.current fields.tags)
       }
     }
     (Session.call (Session.at jwt () draft) Api.Articles.endpoints.create_article).article
 
-publish : Option String ->{Async, Atom.Write} Unit
-let publish slug =
+publish : PublishPayload ->{Async, Atom.Write} Unit
+let publish payload =
+  let started_mount = Atom.current payload.fields.mount
+  let started_epoch = Atom.current Session.epoch
   let outcome : Result Problems Article =
-    try Ok (send slug) with
+    try Ok (send payload.fields payload.target) with
     | Unprocessable found -> Err found
     | Unauthorized found -> Err found
     | Forbidden found -> Err found
     | NotFound found -> Err found
     | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
+  let still_active =
+    matches_active_settlement {
+      started_mount
+      active_mount = Atom.current active_form_instance
+      started_epoch
+      started_target = payload.target
+      active_epoch = Atom.current Session.epoch
+      active_page = Atom.current Route.current
+    }
   match outcome with
   | Ok article ->
     ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
-    Atom.set Route.current (Article article.slug)
-  | Err found -> Atom.set View.form_problems found
+    if still_active then Atom.set Route.current (Article article.slug)
+  | Err found -> if still_active then Atom.set View.form_problems found
 
-submitted : Action.Action (Option String, Unit)
-let submitted = Action.exhaust (fun (slug, _) -> task { publish slug })
+submitted : Action.Action (PublishPayload, Unit)
+let submitted = Action.exhaust (fun (payload, _) -> task { publish payload })
 
-clicked : Action.Action (Option String, Ui.ClickSnapshot)
-let clicked = Action.exhaust (fun (slug, _) -> task { publish slug })
+clicked : Action.Action (PublishPayload, Ui.ClickSnapshot)
+let clicked = Action.exhaust (fun (payload, _) -> task { publish payload })
 
-component chosen () = ui { View.classed "tag-list" (list (List.map classed_tag (Atom.value tags))) }
-
-classed_tag : String -> Ui
-let classed_tag t = ui {
+classed_tag : Atom.Writable (List String) -> String -> Ui
+let classed_tag tags_atom t = ui {
   View.classed
     "tag-default tag-pill"
     item
-      button { disabled = false; on_click = Action.with remove_tag t }
+      button { disabled = false; on_click = Action.with remove_tag { tags = tags_atom; tag = t } }
         icon { class_name = "ion-close-round" }
       text " \{t}"
 }
 
-component page (slug : Option String) =
+component chosen (tags_atom : Atom.Writable (List String)) = ui {
+  View.classed
+    "tag-list"
+    list (List.map (fun t -> keyed t (classed_tag tags_atom t)) (Atom.value tags_atom))
+}
+
+component page (target : EditorTarget) =
+  let fields = fresh_fields ()
+  // Pin per-instance `Atom.fresh` nodes synchronously during mount so `Registry.dropLater`
+  // cannot evict them before `Field`'s passive `useSyncExternalStore` subscription attaches.
+  // Returning constant `()` ensures keystrokes never re-trigger the watcher task.
+  let _keep_fields =
+    Ui.watch
+      (fun () ->
+        let _ = Atom.value fields.mount
+        let _ = Atom.value fields.title
+        let _ = Atom.value fields.description
+        let _ = Atom.value fields.body
+        let _ = Atom.value fields.tag
+        let _ = Atom.value fields.tags
+        ())
+      (fun _ -> task { () })
   let _fill =
     Ui.on_mount
       (task {
-        match slug with
-        | Some existing -> load existing
-        | None -> fill None
+        let mounted_id =
+          Atom.modify active_form_instance (fun current ->
+            let next = next_form_instance current
+            (next, next)
+          )
+        Atom.set fields.mount (EditorMounted mounted_id)
+        Atom.set View.form_problems []
+        match target with
+        | EditArticle path -> load fields path
+        | CreateArticle -> fill fields None
       })
+  let publish_payload = { target; fields }
   ui {
     div { class_name = "editor-page" }
       div { class_name = "container page" }
         div { class_name = "row" }
           div { class_name = "col-md-10 offset-md-1 col-xs-12" }
             render View.errors ()
-            form { on_submit = Action.with submitted slug }
-              Auth.form_input "title" TextInput "Article Title" title
-              Auth.form_input "description" TextInput "What's this article about?" description
-              Auth.form_area "body" "Write your article (in markdown)" body
-            form { on_submit = add_tag }
+            form { on_submit = Action.with submitted publish_payload }
+              Auth.form_input "title" TextInput "Article Title" fields.title
+              Auth.form_input "description" TextInput "What's this article about?" fields.description
+              Auth.form_area "body" "Write your article (in markdown)" fields.body
+            form { on_submit = Action.with add_tag fields }
               fieldset { class_name = "form-group" }
                 with_host { ...host; class_name = Some "form-control"; name = Some "tags" }
-                  field { bind = tag; placeholder = "Enter tags"; on_input = None }
-                render chosen ()
+                  field { bind = fields.tag; placeholder = "Enter tags"; on_input = None }
+                render chosen fields.tags
             View.classed "btn btn-lg pull-xs-right btn-primary"
-              button { disabled = false; on_click = Action.with clicked slug }
+              button { disabled = false; on_click = Action.with clicked publish_payload }
                 text "Publish Article"
   }
