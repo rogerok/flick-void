@@ -3,27 +3,88 @@
 /// suffices (`ADR-0001`). Mounted under `Conduit.Comment.api_prefix` (`"/api"`)
 /// by the Conduit server.
 ///
-/// Flick `0.5.0` evaluation note (`#59`):
-/// Keep this algebraic `ApiRoute` (`deriving Url`) tree rather than replacing it
-/// with string `Symbol` path aliases: `ApiRoute` enforces typed path segments
-/// (`Username`, `Slug`, `CommentId`) structurally without duplicating path
-/// strings, while the single `Conduit.Comment.api_prefix` constant keeps `/api`
-/// unified across pure contracts (`VOID-01`), server mount/routing, and SPA calls.
-module Conduit.Route exposing (..)
+/// Flick `0.5.0` evaluation & alignment notes (`#59`, `#308`):
+/// - Keep this algebraic `ApiRoute` (`deriving Url`) tree rather than replacing
+///   it with string `Symbol` path aliases: `ApiRoute` enforces typed path
+///   segments (`Username`, `Slug`, `CommentId`) structurally without duplicating
+///   path strings, while `Conduit.Comment.api_prefix` keeps `/api` unified across
+///   pure contracts (`VOID-01`), server mount/routing, and SPA calls.
+/// - `Username`, `Slug`, and `CommentId` stay on `Checks.non_empty` (matching
+///   `Conduit.Comment.is_non_empty_segment`) because Flick `0.5.0`'s strict JSON
+///   Schema / `HttpApi.openapi` exporter only recognizes the built-in `Checks.*`
+///   predicates (`minLength: 1`); custom `refined type` predicates fail OpenAPI
+///   export with `ExportError`. In addition, RealWorld usernames may contain
+///   percent-encoded spaces and comment ID route segments stay raw strings until
+///   server 64-bit `BigInt` parsing so non-numeric/overflow IDs return `404`.
+/// - For strict canonical single-segment article slug validation, reuse
+///   `is_valid_slug`, `to_article_slug`, and `from_article_slug`, which delegate
+///   directly to `Conduit.Comment.is_valid_slug_segment` and `ArticleSlug`.
+/// - Note the distinct roles of `Conduit.Route.CommentId` (non-empty URL
+///   path-segment `String` for HTTP routing) vs `Conduit.Comment.CommentId`
+///   (opaque `Int` domain ID from decoded `Comment` wire payloads).
+module Conduit.Route exposing (
+  Username,
+  Slug,
+  CommentId,
+  UserAction(..),
+  ProfileAction(..),
+  ArticleAction(..),
+  ArticleRoute(..),
+  ApiRoute(..),
+  is_valid_slug,
+  to_article_slug,
+  from_article_slug,
+)
 
 import Checks
+import Conduit.Comment exposing (
+  ArticleSlug,
+  SlugError(..),
+  article_slug_text,
+  is_non_empty_segment,
+  is_valid_slug_segment,
+  parse_article_slug,
+)
 
-/// Non-empty username path segment.
+/// Non-empty username URL path segment (`Checks.non_empty`; may contain spaces
+/// or other characters percent-encoded by `Route.print`).
 refined type Username = String where Checks.non_empty
   deriving Eq, Show, Schema
 
-/// Non-empty article slug path segment.
+/// Non-empty article slug URL path segment (`Checks.non_empty` for OpenAPI 3.1
+/// JSON Schema export). Use `is_valid_slug` or `to_article_slug` to enforce the
+/// stricter canonical `Conduit.Comment.ArticleSlug` segment rules.
 refined type Slug = String where Checks.non_empty
   deriving Eq, Show, Schema
 
-/// Non-empty comment id path segment parsed to an integer by the server.
+/// Non-empty comment id URL path segment (`String`, `Checks.non_empty`) parsed
+/// to a signed 64-bit `BigInt` by the server (`Conduit.Server.Publishing`) so
+/// invalid or overflowing segments return `404`. Distinct from the opaque `Int`
+/// domain identifier `Conduit.Comment.CommentId`.
 refined type CommentId = String where Checks.non_empty
   deriving Eq, Show, Schema
+
+/// Checks whether a wire `Slug` also satisfies the strict canonical
+/// single-segment rules from `Conduit.Comment.is_valid_slug_segment`.
+is_valid_slug : Slug -> Bool
+let is_valid_slug slug = is_valid_slug_segment (Slug.value slug)
+
+/// Converts a wire `Slug` into a canonical `Conduit.Comment.ArticleSlug` using
+/// the shared `Conduit.Comment.is_valid_slug_segment` rules without silently
+/// trimming outer whitespace.
+to_article_slug : Slug -> Result SlugError ArticleSlug
+let to_article_slug slug =
+  let raw = Slug.value slug
+  if is_valid_slug_segment raw then
+    parse_article_slug raw
+  else if is_non_empty_segment (String.trim raw) then
+    Err InvalidSlugCharacters
+  else
+    Err BlankSlug
+
+/// Converts a canonical `Conduit.Comment.ArticleSlug` into a wire `Slug`.
+from_article_slug : ArticleSlug -> Result SchemaError Slug
+let from_article_slug slug = Slug.parse (article_slug_text slug)
 
 /// Sub-route under `/users`.
 type UserAction = Login

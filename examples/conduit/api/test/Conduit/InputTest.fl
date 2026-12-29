@@ -15,6 +15,13 @@ import Conduit.ApiModel as ApiModel exposing (
   User,
   UserBody,
 )
+import Conduit.Comment as ConduitComment exposing (
+  SlugError(..),
+  article_slug_text,
+  is_non_empty_segment,
+  is_valid_slug_segment,
+  parse_article_slug,
+)
 import Conduit.Input as Input exposing (
   ArticlePath,
   CommentPath,
@@ -850,5 +857,46 @@ suite "Conduit.Route ApiRoute.url print and parse (#309)" {
     ("trailing segment on tags", "/tags/extra"),
   ] "rejects invalid ApiRoute path ({0})" (_label, raw_path) {
     expect (UrlRoute.parse ConduitRoute.ApiRoute.url raw_path) |> to.equal None
+  }
+
+  test "Conduit.Route segment helpers stay aligned with Conduit.Comment validation (#308)" {
+    List.each
+      (fun raw ->
+        let expected_non_empty = is_non_empty_segment raw
+        expect (Result.is_ok (ConduitRoute.Username.parse raw)) |> to.equal expected_non_empty
+        expect (Result.is_ok (ConduitRoute.Slug.parse raw)) |> to.equal expected_non_empty
+        expect (Result.is_ok (ConduitRoute.CommentId.parse raw)) |> to.equal expected_non_empty
+      )
+      ["", " ", "jake", "ada lovelace", "how-to-train-your-dragon", "42", "not-a-number"]
+
+    List.each
+      (fun raw ->
+        let wire_slug = parse_slug raw
+        expect (ConduitRoute.is_valid_slug wire_slug) |> to.equal (is_valid_slug_segment raw)
+        match (ConduitRoute.to_article_slug wire_slug, parse_article_slug raw) with
+        | (Ok from_route, Ok from_comment) ->
+          expect from_route |> to.equal from_comment
+          expect (article_slug_text from_route) |> to.equal raw
+          expect (ConduitRoute.from_article_slug from_route) |> to.equal (Ok wire_slug)
+        | _ -> Test.check (Test.is_true "expected Ok slug roundtrip for \{raw}" false)
+      )
+      ["how-to-train-your-dragon", "v2.0", "caf\u{00e9}-slug", "rocket-\u{1f680}-post"]
+
+    expect (ConduitRoute.is_valid_slug (parse_slug "   ")) |> to.equal false
+    expect (ConduitRoute.to_article_slug (parse_slug "   ")) |> to.equal (Err BlankSlug)
+    expect (ConduitRoute.to_article_slug (parse_slug "\u{00a0}")) |> to.equal (Err BlankSlug)
+
+    List.each
+      (fun bad ->
+        let wire_slug = parse_slug bad
+        expect (ConduitRoute.is_valid_slug wire_slug) |> to.equal false
+        expect (ConduitRoute.to_article_slug wire_slug) |> to.equal (Err InvalidSlugCharacters)
+      )
+      [" padded ", ".", "..", "a/b", "a?x=1", "a#frag", "a%2fb", "a\\b", "a b"]
+
+    let domain_id = ConduitComment.comment_id 42
+    let route_id = parse_comment_id "42"
+    expect (ConduitComment.comment_id_value domain_id) |> to.equal 42
+    expect (ConduitRoute.CommentId.value route_id) |> to.equal "42"
   }
 }
