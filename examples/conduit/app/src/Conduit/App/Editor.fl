@@ -1,6 +1,14 @@
 /// Article editor page for creating and updating Conduit articles.
 @when "js"
-module Conduit.App.Editor exposing (canonical_slug, instance_key, matches_active_target, page)
+module Conduit.App.Editor exposing (
+  EditorMount(..),
+  EditorTarget(..),
+  SettlementCheck,
+  parse_target,
+  instance_key,
+  matches_active_settlement,
+  page,
+)
 
 import Action
 import Atom
@@ -20,10 +28,34 @@ import Conduit.Problem exposing (
 import Conduit.Route as Paths
 import HttpApi
 import Ui exposing (Ui, plugin component, plugin ui)
+import Void.Submit.Identity exposing (FormInstanceId, initial_form_instance, next_form_instance)
+
+/// Parsed editor mode derived once at the route boundary (`VOID-06`).
+/// `CreateArticle` represents `/editor` (and blank slugs); `EditArticle slug`
+/// holds an already-validated `Paths.Slug` so `load` and `send` never re-parse
+/// raw strings.
+type EditorTarget = CreateArticle | EditArticle Paths.Slug
+  deriving Eq, Show
+
+/// Per-instance mount identity distinguishing repeated visits to the exact same
+/// `(Session.epoch, EditorTarget)` across unmount/remount cycles (`VOID-06`, `VOID-10`).
+type EditorMount = EditorMounting | EditorMounted FormInstanceId
+  deriving Eq, Show
+
+/// Inputs checked before settling an async `publish` response (`VOID-10`).
+type alias SettlementCheck = {
+  started_mount : EditorMount
+  active_mount : FormInstanceId
+  started_epoch : Int
+  started_target : EditorTarget
+  active_epoch : Int
+  active_page : Page
+}
 
 /// Per-instance writable atoms isolating one mounted editor's draft fields from
 /// every other route target or session epoch (`VOID-10`).
 type alias EditorFields = {
+  mount : Atom.Writable EditorMount
   title : Atom.Writable String
   description : Atom.Writable String
   body : Atom.Writable String
@@ -37,39 +69,56 @@ type alias RemoveTagPayload = {
 }
 
 type alias PublishPayload = {
-  slug : Option String
+  target : EditorTarget
   fields : EditorFields
 }
 
-/// Normalizes an editor route parameter so missing or blank slugs map to create
-/// mode (`None`) while non-empty slugs stay in edit mode (`Some slug`).
-canonical_slug : Option String -> Option String
-let canonical_slug slug =
+/// Monotonic mount counter ensuring every mounted `Editor.page` receives a
+/// strictly fresh `FormInstanceId` even on return visits to the same route and epoch.
+active_form_instance : Atom.Writable FormInstanceId
+let active_form_instance = Atom.make initial_form_instance
+
+/// Parses the raw route slug once at the boundary into `EditorTarget` (`VOID-06`).
+/// Missing or blank slugs map to `CreateArticle`; non-empty slugs are parsed
+/// into `Paths.Slug` once so downstream `load` and `send` never re-parse.
+parse_target : Option String -> EditorTarget
+let parse_target slug =
   match slug with
-  | Some raw when String.trim raw != "" -> Some raw
-  | _ -> None
+  | Some raw ->
+    if String.trim raw == "" then
+      CreateArticle
+    else
+      match Paths.Slug.parse raw with
+      | Ok parsed -> EditArticle parsed
+      | Err _ -> CreateArticle
+  | None -> CreateArticle
 
 /// Builds a non-secret React/Ui instance key isolating editor state by session
-/// epoch and canonical route target (`VOID-04`).
-/// Create mode uses a distinct `"create"` tag so it never collides with an
+/// epoch and parsed `EditorTarget` (`VOID-04`).
+/// `CreateArticle` uses a distinct `"create"` tag so it never collides with an
 /// article whose slug is `"create"` or `"new"`.
-instance_key : Int -> Option String -> String
-let instance_key epoch slug =
+instance_key : Int -> EditorTarget -> String
+let instance_key epoch target =
   let prefix = "editor:\{Int.to_string epoch}:"
-  match canonical_slug slug with
-  | None -> "\{prefix}create"
-  | Some existing -> "\{prefix}edit:\{existing}"
+  match target with
+  | CreateArticle -> "\{prefix}create"
+  | EditArticle slug -> "\{prefix}edit:\{Paths.Slug.value slug}"
 
-/// Returns `true` only while `active_epoch` and `active_page` still match the
-/// editor instance key that initiated an async settlement (`VOID-10`).
-matches_active_target : String -> Int -> Page -> Bool
-let matches_active_target expected_key active_epoch active_page =
-  match active_page with
-  | Editor active_slug -> instance_key active_epoch active_slug == expected_key
+/// Returns `true` only when a `publish` settlement still belongs to the exact
+/// mounted editor instance (`FormInstanceId`), session epoch, and route target
+/// that initiated it (`VOID-10`).
+matches_active_settlement : SettlementCheck -> Bool
+let matches_active_settlement check =
+  match (check.started_mount, check.active_page) with
+  | (EditorMounted started_id, Editor active_slug) ->
+    started_id == check.active_mount
+      && check.started_epoch == check.active_epoch
+      && parse_target active_slug == check.started_target
   | _ -> false
 
 fresh_fields : Unit -> EditorFields
 let fresh_fields () = {
+  mount = Atom.fresh EditorMounting
   title = Atom.fresh ""
   description = Atom.fresh ""
   body = Atom.fresh ""
@@ -92,21 +141,18 @@ let fill fields article =
     Atom.set fields.tags []
   Atom.set fields.tag ""
 
-load : EditorFields -> String ->{Async, Atom.Write} Unit
-let load fields slug =
+load : EditorFields -> Paths.Slug ->{Async, Atom.Write} Unit
+let load fields path =
   let jwt = Session.read_auth_token ()
-  match Paths.Slug.parse slug with
-  | Ok path ->
-    let found =
-      try
-        Some
-          (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
-      with
-      | NotFound _ -> None
-      | Unauthorized _ -> None
-      | HttpApi.ClientError _ -> None
-    fill fields found
-  | Err _ -> fill fields None
+  let found =
+    try
+      Some
+        (Session.call (Session.at jwt { slug = path } ()) Api.Articles.endpoints.get_article).article
+    with
+    | NotFound _ -> None
+    | Unauthorized _ -> None
+    | HttpApi.ClientError _ -> None
+  fill fields found
 
 add_tag : Action.Action (EditorFields, Unit)
 let add_tag =
@@ -134,13 +180,13 @@ let written fields = {
 
 send :
   EditorFields ->
-  Option String ->{Async, Atom.Write; Unprocessable, Unauthorized, Forbidden, NotFound, HttpApi.ClientError}
+  EditorTarget ->{Async, Atom.Write; Unprocessable, Unauthorized, Forbidden, NotFound, HttpApi.ClientError}
   Article
-let send fields slug =
+let send fields target =
   let jwt = Session.read_auth_token ()
   let values = written fields
-  match Option.map Paths.Slug.parse (canonical_slug slug) with
-  | Some (Ok path) ->
+  match target with
+  | EditArticle path ->
     let change = {
       article = {
         title = values.title
@@ -150,7 +196,7 @@ let send fields slug =
       }
     }
     (Session.call (Session.at jwt { slug = path } change) Api.Articles.endpoints.update_article).article
-  | _ ->
+  | CreateArticle ->
     let draft = {
       article = {
         title = values.title
@@ -163,16 +209,24 @@ let send fields slug =
 
 publish : PublishPayload ->{Async, Atom.Write} Unit
 let publish payload =
-  let expected_key = instance_key (Atom.current Session.epoch) payload.slug
+  let started_mount = Atom.current payload.fields.mount
+  let started_epoch = Atom.current Session.epoch
   let outcome : Result Problems Article =
-    try Ok (send payload.fields payload.slug) with
+    try Ok (send payload.fields payload.target) with
     | Unprocessable found -> Err found
     | Unauthorized found -> Err found
     | Forbidden found -> Err found
     | NotFound found -> Err found
     | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
   let still_active =
-    matches_active_target expected_key (Atom.current Session.epoch) (Atom.current Route.current)
+    matches_active_settlement {
+      started_mount
+      active_mount = Atom.current active_form_instance
+      started_epoch
+      started_target = payload.target
+      active_epoch = Atom.current Session.epoch
+      active_page = Atom.current Route.current
+    }
   match outcome with
   | Ok article ->
     ignore (Atom.mutation ["articles", "tags"] (fun () -> ()) ())
@@ -201,8 +255,7 @@ component chosen (tags_atom : Atom.Writable (List String)) = ui {
     list (List.map (fun t -> keyed t (classed_tag tags_atom t)) (Atom.value tags_atom))
 }
 
-component page (slug : Option String) =
-  let target_slug = canonical_slug slug
+component page (target : EditorTarget) =
   let fields = fresh_fields ()
   // Pin per-instance `Atom.fresh` nodes synchronously during mount so `Registry.dropLater`
   // cannot evict them before `Field`'s passive `useSyncExternalStore` subscription attaches.
@@ -210,6 +263,7 @@ component page (slug : Option String) =
   let _keep_fields =
     Ui.watch
       (fun () ->
+        let _ = Atom.value fields.mount
         let _ = Atom.value fields.title
         let _ = Atom.value fields.description
         let _ = Atom.value fields.body
@@ -220,12 +274,18 @@ component page (slug : Option String) =
   let _fill =
     Ui.on_mount
       (task {
+        let mounted_id =
+          Atom.modify active_form_instance (fun current ->
+            let next = next_form_instance current
+            (next, next)
+          )
+        Atom.set fields.mount (EditorMounted mounted_id)
         Atom.set View.form_problems []
-        match target_slug with
-        | Some existing -> load fields existing
-        | None -> fill fields None
+        match target with
+        | EditArticle path -> load fields path
+        | CreateArticle -> fill fields None
       })
-  let publish_payload = { slug = target_slug; fields }
+  let publish_payload = { target; fields }
   ui {
     div { class_name = "editor-page" }
       div { class_name = "container page" }

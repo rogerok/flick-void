@@ -410,4 +410,91 @@ test.describe("Issue #290: Editor.page isolation by (Session.epoch, slug)", () =
     });
     await expect(page.locator('input[name="tags"]')).toHaveValue("");
   });
+
+  test("late publish PUT settlement after navigating away and returning to the same /editor/:slug in the same session epoch does not hijack the new instance (VOID-10)", async ({
+    page,
+    request,
+  }) => {
+    const user = await registerUserApi(request, "t290ret");
+    const articleA = await createArticleApi(request, user.token, {
+      title: `Return Visit Article ${uniqueSuffix()}`,
+      description: "Return visit description",
+      body: "Return visit body",
+      tagList: ["return-a"],
+    });
+
+    const putStarted = deferred<void>();
+    const releasePut = deferred<void>();
+    const putSettled = deferred<void>();
+    let putCount = 0;
+
+    await signInBrowser(page, user);
+    await openEditorViaArticlePage(page, articleA.slug);
+    await expectEditorValues(page, {
+      title: articleA.title,
+      description: articleA.description,
+      body: articleA.body,
+      tags: articleA.tagList,
+    });
+
+    await page.route(`**/api/articles/${articleA.slug}`, async (route) => {
+      if (route.request().method() === "PUT") {
+        putCount += 1;
+        putStarted.resolve();
+        await releasePut.promise;
+        try {
+          await route.fulfill({
+            status: 422,
+            contentType: "application/json",
+            body: JSON.stringify({ errors: { title: ["stale mount 1 failure"] } }),
+          });
+        } finally {
+          putSettled.resolve();
+        }
+        return;
+      }
+      await route.continue();
+    });
+
+    await markSpaDocument(page, "return-visit-check");
+
+    // Mount 1: trigger Publish while PUT is paused in flight.
+    await page.click('button:has-text("Publish Article")');
+    await putStarted.promise;
+    expect(putCount).toBe(1);
+
+    // Navigate away and return to the exact same /editor/:slug within the same session epoch.
+    await page.click('nav a.navbar-brand');
+    await expect(page).toHaveURL(/\/$/);
+    const articleLink = page.locator(`a.preview-link[href="/article/${articleA.slug}"]`).first();
+    await expect(articleLink).toBeVisible();
+    await articleLink.click();
+    await expect(page).toHaveURL(new RegExp(`/article/${articleA.slug}$`));
+    await page.locator(`a[href="/editor/${articleA.slug}"]`).first().click();
+    await expect(page).toHaveURL(new RegExp(`/editor/${articleA.slug}$`));
+    expect(await readSpaDocumentMarker(page)).toBe("return-visit-check");
+
+    // Mount 2 loads cleanly and user edits the new instance's title.
+    await expectEditorValues(page, {
+      title: articleA.title,
+      description: articleA.description,
+      body: articleA.body,
+      tags: articleA.tagList,
+    });
+    await page.fill('input[name="title"]', "Mount 2 Fresh Draft");
+
+    // Release Mount 1's delayed PUT 422; Mount 2 must ignore the stale error and keep its draft.
+    releasePut.resolve();
+    await putSettled.promise;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+
+    await expect(page).toHaveURL(new RegExp(`/editor/${articleA.slug}$`));
+    await expect(page.locator('input[name="title"]')).toHaveValue("Mount 2 Fresh Draft");
+    await expect(page.locator(".error-messages")).toHaveCount(0);
+  });
 });
