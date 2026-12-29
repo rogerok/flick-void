@@ -18,6 +18,7 @@ import Conduit.Comment exposing (
 import Conduit.Model exposing (Comment, CommentBody)
 import Conduit.ThreadContract exposing (ThreadScope)
 import Conduit.Transport exposing (
+  DeleteOutcome(..),
   RawHttpResponse,
   ReloadResult,
   TransportConfig,
@@ -349,16 +350,48 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
     )
   }
 
-  test "classifies DELETE responses accepting any 2xx and mapping 401/403/404/5xx" {
+  test "classifies DELETE responses accepting any 2xx, mapping comment 404 to CommentAlreadyDeleted, and preserving article/unknown 404 and 401/403/422/5xx" {
     with_slug "hello-world" (fun slug ->
-      expect (classify_delete_response slug { status = 204; body = "" }) |> to.equal (Ok ())
-      expect (classify_delete_response slug { status = 200; body = "{}" }) |> to.equal (Ok ())
+      expect (classify_delete_response slug { status = 204; body = "" }) |> to.equal (Ok Deleted)
+      expect (classify_delete_response slug { status = 200; body = "{}" }) |> to.equal (Ok Deleted)
+      expect (
+        classify_delete_response
+          slug
+          { status = 404; body = "{\"errors\":{\"comment\":[\"not found\"]}}" }
+      )
+      |> to.equal (Ok CommentAlreadyDeleted)
+      expect (
+        classify_delete_response
+          slug
+          { status = 404; body = "{\"errors\":{\"article\":[\"not found\"]}}" }
+      )
+      |> to.equal (Err (ArticleNotFound slug))
+      expect (
+        classify_delete_response
+          slug
+          { status = 404; body = "{\"errors\":{\"article\":[\"comment not found\"]}}" }
+      )
+      |> to.equal (Err (ArticleNotFound slug))
+      expect (
+        classify_delete_response
+          slug
+          { status = 404; body = "{\"errors\":{\"comment\":[\"not found\"],\"article\":[\"not found\"]}}" }
+      )
+      |> to.equal (Err (ArticleNotFound slug))
       expect (classify_delete_response slug { status = 401; body = "" }) |> to.equal
         (Err (Unauthenticated "authentication required"))
       expect (classify_delete_response slug { status = 403; body = "" }) |> to.equal
         (Err (ForbiddenAction "forbidden"))
-      expect (classify_delete_response slug { status = 404; body = "" }) |> to.equal
-        (Err (ArticleNotFound slug))
+      expect (
+        classify_delete_response
+          slug
+          { status = 422; body = "{\"errors\":{\"comment\":[\"cannot delete\"]}}" }
+      )
+      |> to.equal (Err (UnmappedValidation [("comment", ["cannot delete"])]))
+      expect (classify_delete_response slug { status = 422; body = "{broken" }) |> to.equal
+        (Err (ResponseDecodeFailure "invalid 422 error payload"))
+      expect (classify_delete_response slug { status = 500; body = "" }) |> to.equal
+        (Err (ServerError { status = 500; detail = "server error while deleting comment" }))
       expect (classify_delete_response slug { status = 503; body = "" }) |> to.equal
         (Err (ServerError { status = 503; detail = "server error while deleting comment" }))
       let del_err =
@@ -367,7 +400,26 @@ suite "Conduit.Transport HttpClientError, read, and delete classification" {
             req_details Http.Method.DELETE "http://localhost:8037" (Some "fetch failed")
           )
         )
+      let del_status_404 =
+        HttpClientError (StatusCodeError (resp_details Http.Method.DELETE 404 None))
       expect (classify_delete_error slug del_err) |> to.equal (TransportFailure "fetch failed")
+      expect (classify_delete_error slug del_status_404) |> to.equal (ArticleNotFound slug)
+    )
+  }
+
+  test.each [
+    ("empty body", ""),
+    ("whitespace body", "   \n "),
+    ("invalid json", "{broken"),
+    ("missing errors field", "{}"),
+    ("empty errors map", "{\"errors\":{}}"),
+    ("unrelated problem key", "{\"errors\":{\"other\":[\"not found\"]}}"),
+    ("schema mismatch value", "{\"errors\":{\"comment\":\"not found\"}}"),
+    ("bare comment key without errors envelope", "{\"comment\":[\"not found\"]}"),
+  ] "DELETE 404 with {0} never turns into success and maps to ArticleNotFound" (_label, body) {
+    with_slug "hello-world" (fun slug ->
+      expect (classify_delete_response slug { status = 404; body }) |> to.equal
+        (Err (ArticleNotFound slug))
     )
   }
 }
