@@ -16,7 +16,7 @@ import Atom
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (ArticleBody, ArticlePreview, ProfileBody)
 import Conduit.App.Route as Route exposing (Page(..))
-import Conduit.App.Session as Session
+import Conduit.App.Session as Session exposing (AuthTokenGate(..))
 import Conduit.App.SocialFeedback as SocialFeedback exposing (
   FeedbackStore,
   RefreshPhase(..),
@@ -31,6 +31,7 @@ import Conduit.App.SocialFeedback as SocialFeedback exposing (
   WriteSettlement(..),
   WriteStart(..),
 )
+import Conduit.AuthToken exposing (AuthToken)
 import Conduit.Input exposing (ArticlePath, Credentials, ProfilePath)
 import Conduit.Model exposing (Profile)
 import Conduit.Problem exposing (NotFound(..), Unauthorized(..))
@@ -155,80 +156,88 @@ let settle_write comp invalidation_keys outcome =
   | WriteHttpUnknown ->
     ignore (Atom.modify store (SocialFeedback.complete_write_problem live comp OutcomeUnknown))
 
+execute_follow_write : AuthToken -> ValidatedFollow ->{Async, Atom.Write} Unit
+let execute_follow_write tok req =
+  let live = current_scope ()
+  let following_now =
+    SocialFeedback.effective_following live req.username req.following (Atom.current store)
+  let target = FollowTarget req.username
+  let intent = if following_now then UnfollowUser else FollowUser
+  match Atom.modify store (SocialFeedback.begin_write live { target; intent }) with
+  | WriteIgnoredBusy -> ()
+  | WriteAccepted started ->
+    let comp = {
+      started_scope = started.started_scope
+      target = started.target
+      generation = started.generation
+    }
+    let outcome =
+      match
+        toggle_follow_http following_now (Session.at (Some tok) { username = req.username } ())
+      with
+      | WriteHttpOk body ->
+        WriteHttpOk
+          (ReconciledFollow {
+            username = req.username
+            following = body.profile.following
+          })
+      | WriteHttpUnauthorized -> WriteHttpUnauthorized
+      | WriteHttpNotFound -> WriteHttpNotFound
+      | WriteHttpUnknown -> WriteHttpUnknown
+    settle_write comp ["articles", "profiles"] outcome
+
 run_follow_write : ValidatedFollow ->{Async, Atom.Write} Unit
 let run_follow_write req =
-  let jwt = Session.read_auth_token ()
-  match jwt with
-  | None -> redirect_to_register ()
-  | Some _ ->
-    let live = current_scope ()
-    let following_now =
-      SocialFeedback.effective_following live req.username req.following (Atom.current store)
-    let target = FollowTarget req.username
-    let intent = if following_now then UnfollowUser else FollowUser
-    match Atom.modify store (SocialFeedback.begin_write live { target; intent }) with
-    | WriteIgnoredBusy -> ()
-    | WriteAccepted started ->
-      let comp = {
-        started_scope = started.started_scope
-        target = started.target
-        generation = started.generation
-      }
-      let outcome =
-        match toggle_follow_http following_now (Session.at jwt { username = req.username } ()) with
-        | WriteHttpOk body ->
-          WriteHttpOk
-            (ReconciledFollow {
-              username = req.username
-              following = body.profile.following
-            })
-        | WriteHttpUnauthorized -> WriteHttpUnauthorized
-        | WriteHttpNotFound -> WriteHttpNotFound
-        | WriteHttpUnknown -> WriteHttpUnknown
-      settle_write comp ["articles", "profiles"] outcome
+  match Session.auth_token_gate () with
+  | VerifiedToken tok -> execute_follow_write tok req
+  | GuestSession -> redirect_to_register ()
+  | SessionLoading | SessionUnavailable -> ()
+
+execute_favorite_write : AuthToken -> ValidatedFavorite ->{Async, Atom.Write} Unit
+let execute_favorite_write tok req =
+  let live = current_scope ()
+  let current_fav =
+    SocialFeedback.effective_favorite
+      live
+      req.slug
+      { favorited = req.favorited; favorites_count = req.favorites_count }
+      (Atom.current store)
+  let target = FavoriteTarget req.slug
+  let intent = if current_fav.favorited then UnfavoriteArticle else FavoriteArticle
+  match Atom.modify store (SocialFeedback.begin_write live { target; intent }) with
+  | WriteIgnoredBusy -> ()
+  | WriteAccepted started ->
+    let comp = {
+      started_scope = started.started_scope
+      target = started.target
+      generation = started.generation
+    }
+    let outcome =
+      match
+        toggle_favorite_http current_fav.favorited (Session.at (Some tok) { slug = req.slug } ())
+      with
+      | WriteHttpOk body ->
+        WriteHttpOk
+          (ReconciledFavorite {
+            slug = req.slug
+            favorited = body.article.favorited
+            favorites_count = body.article.favoritesCount
+          })
+      | WriteHttpUnauthorized -> WriteHttpUnauthorized
+      | WriteHttpNotFound -> WriteHttpNotFound
+      | WriteHttpUnknown -> WriteHttpUnknown
+    settle_write comp ["articles"] outcome
 
 run_favorite_write : ValidatedFavorite ->{Async, Atom.Write} Unit
 let run_favorite_write req =
-  let jwt = Session.read_auth_token ()
-  match jwt with
-  | None -> redirect_to_register ()
-  | Some _ ->
-    let live = current_scope ()
-    let current_fav =
-      SocialFeedback.effective_favorite
-        live
-        req.slug
-        { favorited = req.favorited; favorites_count = req.favorites_count }
-        (Atom.current store)
-    let target = FavoriteTarget req.slug
-    let intent = if current_fav.favorited then UnfavoriteArticle else FavoriteArticle
-    match Atom.modify store (SocialFeedback.begin_write live { target; intent }) with
-    | WriteIgnoredBusy -> ()
-    | WriteAccepted started ->
-      let comp = {
-        started_scope = started.started_scope
-        target = started.target
-        generation = started.generation
-      }
-      let outcome =
-        match
-          toggle_favorite_http current_fav.favorited (Session.at jwt { slug = req.slug } ())
-        with
-        | WriteHttpOk body ->
-          WriteHttpOk
-            (ReconciledFavorite {
-              slug = req.slug
-              favorited = body.article.favorited
-              favorites_count = body.article.favoritesCount
-            })
-        | WriteHttpUnauthorized -> WriteHttpUnauthorized
-        | WriteHttpNotFound -> WriteHttpNotFound
-        | WriteHttpUnknown -> WriteHttpUnknown
-      settle_write comp ["articles"] outcome
+  match Session.auth_token_gate () with
+  | VerifiedToken tok -> execute_favorite_write tok req
+  | GuestSession -> redirect_to_register ()
+  | SessionLoading | SessionUnavailable -> ()
 
-fetch_profile_snapshot : Paths.Username ->{Async} RefreshHttpOutcome ReconciledSnapshot
+fetch_profile_snapshot : Paths.Username ->{Async, Atom.Write} RefreshHttpOutcome ReconciledSnapshot
 let fetch_profile_snapshot username =
-  let jwt = Session.read_auth_token ()
+  let jwt = Session.verified_auth_token ()
   try
     let body = Session.call (Session.at jwt { username } ()) Api.Users.endpoints.get_profile
     RefreshHttpOk (ReconciledFollow { username; following = body.profile.following })
@@ -237,9 +246,9 @@ let fetch_profile_snapshot username =
   | NotFound _ -> RefreshHttpNotFound
   | HttpApi.ClientError _ -> RefreshHttpFailed
 
-fetch_article_snapshot : Paths.Slug ->{Async} RefreshHttpOutcome ReconciledSnapshot
+fetch_article_snapshot : Paths.Slug ->{Async, Atom.Write} RefreshHttpOutcome ReconciledSnapshot
 let fetch_article_snapshot slug =
-  let jwt = Session.read_auth_token ()
+  let jwt = Session.verified_auth_token ()
   try
     let body = Session.call (Session.at jwt { slug } ()) Api.Articles.endpoints.get_article
     RefreshHttpOk

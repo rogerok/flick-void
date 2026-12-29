@@ -2,9 +2,10 @@
 @when "js"
 module Conduit.App.View exposing (..)
 
+import Action
 import Conduit.ApiModel exposing (ArticlePreview)
 import Conduit.App.Route as Route exposing (Page(..))
-import Conduit.App.Session exposing (SessionUser)
+import Conduit.App.Session exposing (AuthState(..))
 import Conduit.App.Social as Social
 import Conduit.Model exposing (Profile)
 import Conduit.Problem exposing (Problems)
@@ -51,30 +52,124 @@ let date iso =
     | _ -> iso
   | _ -> iso
 
-navbar : Option SessionUser -> Ui
-let navbar user = ui {
-  let links =
-    match user with
-    | None -> [
-      anchor "nav-link" Route.home (text "Home"),
-      anchor "nav-link" Login (text "Sign in"),
-      anchor "nav-link" Register (text "Sign up"),
-    ]
-    | Some me -> [
-      anchor "nav-link" Route.home (text "Home"),
-      anchor "nav-link" (Editor None) (icon { class_name = "ion-compose" }) (text " New Article"),
-      anchor "nav-link" Settings (icon { class_name = "ion-gear-a" }) (text " Settings"),
-      anchor
-        "nav-link"
-        (Profile me.username None { page = None })
-        (avatar "user-pic" me.image)
-        (text " \{me.username}"),
-    ]
+navbar_links : AuthState -> Action.Action Ui.ClickSnapshot -> List Ui
+let navbar_links auth on_sign_out = ui {
+  match auth with
+  | AuthUnauthenticated -> [
+    anchor "nav-link" Route.home (text "Home"),
+    anchor "nav-link" Login (text "Sign in"),
+    anchor "nav-link" Register (text "Sign up"),
+  ]
+  | AuthAuthenticated me -> [
+    anchor "nav-link" Route.home (text "Home"),
+    anchor "nav-link" (Editor None) (icon { class_name = "ion-compose" }) (text " New Article"),
+    anchor "nav-link" Settings (icon { class_name = "ion-gear-a" }) (text " Settings"),
+    anchor
+      "nav-link"
+      (Profile me.username None { page = None })
+      (avatar "user-pic" me.image)
+      (text " \{me.username}"),
+  ]
+  | AuthLoading -> [
+    anchor "nav-link" Route.home (text "Home"),
+    with_host
+      {
+        ...host
+        class_name = Some "nav-link"
+        data = [("void-auth-status", "loading")]
+      }
+      (span { class_name = "nav-link" } (text "Checking session...")),
+  ]
+  | AuthUnavailable -> [
+    anchor "nav-link" Route.home (text "Home"),
+    with_host
+      {
+        ...host
+        class_name = Some "nav-link"
+        data = [("void-auth-status", "unavailable")]
+      }
+      (span { class_name = "nav-link" } (text "Session unavailable")),
+    with_host
+      {
+        ...host
+        class_name = Some "nav-link btn btn-link"
+        aria_label = Some "Sign out"
+        data = [("void-action", "nav-sign-out")]
+      }
+      (button { disabled = false; on_click = on_sign_out } (text "Sign out")),
+  ]
+}
+
+navbar : AuthState -> Action.Action Ui.ClickSnapshot -> Ui
+let navbar auth on_sign_out = ui {
+  let links = navbar_links auth on_sign_out
   nav { class_name = "navbar navbar-light" }
     div { class_name = "container" }
       anchor "navbar-brand" Route.home (text "conduit")
       classed "nav navbar-nav pull-xs-right"
         list (List.map (fun l -> classed "nav-item" (item l)) links)
+}
+
+auth_unavailable_controls : Action.Action Ui.ClickSnapshot -> Action.Action Ui.ClickSnapshot -> Ui
+let auth_unavailable_controls on_retry on_sign_out = ui {
+  span { class_name = "auth-unavailable-actions" }
+    with_host
+      {
+        ...host
+        class_name = Some "btn btn-sm btn-outline-primary"
+        aria_label = Some "Retry verifying session"
+        data = [("void-action", "retry-auth")]
+      }
+      button { disabled = false; on_click = on_retry } (text "Retry")
+    text " "
+    with_host
+      {
+        ...host
+        class_name = Some "btn btn-sm btn-outline-secondary"
+        aria_label = Some "Sign out"
+        data = [("void-action", "sign-out-unavailable")]
+      }
+      button { disabled = false; on_click = on_sign_out } (text "Sign out")
+}
+
+/// Non-blocking accessible `role="alert"` banner rendered on public routes when
+/// `/api/user` verification fails transiently (`AuthUnavailable`, `#323`).
+auth_unavailable_banner : Action.Action Ui.ClickSnapshot -> Action.Action Ui.ClickSnapshot -> Ui
+let auth_unavailable_banner on_retry on_sign_out = ui {
+  div { class_name = "container" }
+    with_host
+      {
+        ...host
+        class_name = Some "alert alert-warning"
+        role = Some "alert"
+        aria_live = Some Ui.Assertive
+        data = [("void-role", "auth-unavailable-banner")]
+      }
+      div { class_name = "alert alert-warning" }
+        span { class_name = "" }
+          text "Could not verify your session right now. You are viewing public content until verification succeeds. "
+        auth_unavailable_controls on_retry on_sign_out
+}
+
+/// Accessible `role="alert"` panel rendered on protected routes (`/settings`,
+/// `/editor`, `/?feed=following`) while `AuthUnavailable`, preserving `jwtToken`
+/// so the user can retry verification or sign out explicitly (`#323`).
+auth_unavailable_panel : Action.Action Ui.ClickSnapshot -> Action.Action Ui.ClickSnapshot -> Ui
+let auth_unavailable_panel on_retry on_sign_out = ui {
+  div { class_name = "container page" }
+    with_host
+      {
+        ...host
+        class_name = Some "alert alert-warning"
+        role = Some "alert"
+        aria_live = Some Ui.Assertive
+        data = [("void-role", "auth-unavailable-panel")]
+      }
+      div { class_name = "alert alert-warning" }
+        heading_at H4 (text "Session verification unavailable")
+        paragraph
+          text "We could not verify your session with the server. Your saved session has been kept — retry verification or sign out."
+        auth_unavailable_controls on_retry on_sign_out
 }
 
 page_footer : Ui

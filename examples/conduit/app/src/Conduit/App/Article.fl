@@ -19,6 +19,8 @@ import Conduit.App.ArticleDelete as ArticleDelete exposing (
 import Conduit.App.Comments as Comments
 import Conduit.App.Route as Route exposing (Page(..))
 import Conduit.App.Session as Session exposing (
+  AuthTokenGate(..),
+  ReadAuthMode,
   ReadFailure(..),
   ReadOutcome(..),
   ReadView(..),
@@ -26,6 +28,7 @@ import Conduit.App.Session as Session exposing (
 )
 import Conduit.App.Social as Social
 import Conduit.App.View as View
+import Conduit.AuthToken exposing (AuthToken)
 import Conduit.Comment exposing (parse_article_slug)
 import Conduit.Model exposing (Profile)
 import Conduit.Problem exposing (Forbidden(..), NotFound(..), Unauthorized(..))
@@ -35,18 +38,18 @@ import Markdown
 import Ui exposing (Ui, plugin component, plugin ui)
 import Void.Submit.Contract exposing (default_edit_policy)
 
-/// Non-secret article query key partitioned by session epoch and slug (`VOID-04`).
-type Key = Key Int String
+/// Non-secret article query key partitioned by session epoch, read auth mode, and slug (`VOID-04`).
+type Key = Key Int ReadAuthMode String
   deriving Eq, Hash, Show
 
 type DeleteHttpOutcome = DeleteHttpOk | DeleteHttpUnauthorized | DeleteHttpFailed ArticleDeleteError
 
-fetch_article : String ->{Async} ReadOutcome ArticleBody
-let fetch_article slug =
+fetch_article : ReadAuthMode -> String ->{Async} ReadOutcome ArticleBody
+let fetch_article auth_mode slug =
   match Paths.Slug.parse slug with
   | Err _ -> ReadFailed ReadNotFound
   | Ok parsed ->
-    let jwt = Session.read_auth_token ()
+    let jwt = Session.read_mode_auth_token auth_mode
     try
       ReadReady
         (Session.call (Session.at jwt { slug = parsed } ()) Api.Articles.endpoints.get_article)
@@ -59,7 +62,8 @@ let fetch_article slug =
 articles : Atom.Family Key (Atom.Atom (Atom.Async (ReadOutcome ArticleBody) none))
 let articles =
   Atom.family (fun
-    | Key _epoch_id slug -> Atom.query ["articles"] (task { fetch_article slug })
+    | Key _epoch_id auth_mode slug ->
+      Atom.query ["articles"] (task { fetch_article auth_mode slug })
   )
 
 retry_article : Action.Action (Key, Ui.ClickSnapshot)
@@ -127,11 +131,10 @@ let classify_client_error status =
   | 404 -> DeleteHttpFailed DeleteNotFound
   | _ -> DeleteHttpFailed DeleteUncertain
 
-delete_article_http : Paths.Slug ->{Async} DeleteHttpOutcome
-let delete_article_http slug =
-  let jwt = Session.read_auth_token ()
+delete_article_http : AuthToken -> Paths.Slug ->{Async} DeleteHttpOutcome
+let delete_article_http tok slug =
   try
-    Session.call (Session.at jwt { slug } ()) Api.Articles.endpoints.delete_article
+    Session.call (Session.at (Some tok) { slug } ()) Api.Articles.endpoints.delete_article
     DeleteHttpOk
   with
   | Unauthorized _ -> DeleteHttpUnauthorized
@@ -160,12 +163,15 @@ let settle_delete attempt outcome =
 
 run_delete : Paths.Slug ->{Async, Atom.Write} Unit
 let run_delete slug =
-  let live = current_scope ()
-  match Atom.modify delete_store (ArticleDelete.begin_delete live slug) with
-  | DeleteIgnoredBusy | DeleteIgnoredOutOfScope -> ()
-  | DeleteAccepted attempt ->
-    let outcome = delete_article_http slug
-    settle_delete attempt outcome
+  match Session.auth_token_gate () with
+  | VerifiedToken tok ->
+    let live = current_scope ()
+    match Atom.modify delete_store (ArticleDelete.begin_delete live slug) with
+    | DeleteIgnoredBusy | DeleteIgnoredOutOfScope -> ()
+    | DeleteAccepted attempt ->
+      let outcome = delete_article_http tok slug
+      settle_delete attempt outcome
+  | SessionLoading | SessionUnavailable | GuestSession -> ()
 
 remove : Action.Action (Paths.Slug, Ui.ClickSnapshot)
 let remove = Action.concurrent 16 (fun (slug, _) -> task { run_delete slug })
@@ -286,7 +292,7 @@ component page (slug : String) =
         Atom.update delete_store (ArticleDelete.sync_scope (scope_of epoch_id route_page))
       })
   ui {
-    let key = Key (Atom.value Session.epoch) slug
+    let key = Key (Atom.value Session.epoch) (Session.read_auth_mode ()) slug
     match Session.read_view_of (Atom.get (Atom.at articles key)) with
     | ReadViewReady body -> render shown { article = body.article; reader = Session.signed_in () }
     | ReadViewLoading ->

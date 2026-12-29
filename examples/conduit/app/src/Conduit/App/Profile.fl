@@ -28,6 +28,7 @@ import Conduit.App.Route as Route exposing (
   parse_page_number,
 )
 import Conduit.App.Session as Session exposing (
+  ReadAuthMode,
   ReadFailure(..),
   ReadOutcome(..),
   ReadView(..),
@@ -41,10 +42,10 @@ import Conduit.Route as Paths
 import HttpApi
 import Ui exposing (Ui, plugin component, plugin ui)
 
-type Key = Key Int String
+type Key = Key Int ReadAuthMode String
   deriving Eq, Hash, Show
 
-type Listed = Listed Int String Bool PageNumber
+type Listed = Listed Int ReadAuthMode String Bool PageNumber
   deriving Eq, Hash, Show
 
 /// Builds the canonical `Route.Page` for a profile tab and validated `PageNumber`,
@@ -55,12 +56,12 @@ let profile_page_of name favorites page_num =
   let tab = if favorites then Some Favorites else None
   Profile name tab { page = page_query_param page_num }
 
-fetch_profile : String ->{Async} ReadOutcome ProfileBody
-let fetch_profile name =
+fetch_profile : ReadAuthMode -> String ->{Async} ReadOutcome ProfileBody
+let fetch_profile auth_mode name =
   match Paths.Username.parse name with
   | Err _ -> ReadFailed ReadNotFound
   | Ok username ->
-    let jwt = Session.read_auth_token ()
+    let jwt = Session.read_mode_auth_token auth_mode
     try
       ReadReady (Session.call (Session.at jwt { username } ()) Api.Users.endpoints.get_profile)
     with
@@ -72,34 +73,34 @@ let fetch_profile name =
 profiles : Atom.Family Key (Atom.Atom (Atom.Async (ReadOutcome ProfileBody) none))
 let profiles =
   Atom.family (fun
-    | Key _epoch_id name -> Atom.query ["profiles"] (task { fetch_profile name })
+    | Key _epoch_id auth_mode name ->
+      Atom.query ["profiles"] (task { fetch_profile auth_mode name })
   )
 
-fetch_listed : String -> Bool -> PageNumber ->{Async} ReadOutcome ArticlesBody
-let fetch_listed name favorites page_num =
-  let query = {
-    tag = None
-    author = if favorites then None else Some name
-    favorited = if favorites then Some name else None
-    limit = Some "10"
-    offset = Some (page_offset_string page_num)
-  }
-  try
-    ReadReady
-      (Session.call
-        { path = (); query; headers = Session.current_credentials (); payload = () }
-        Api.Articles.endpoints.list_articles)
-  with
-  | Unauthorized _ -> ReadFailed ReadUnauthorized
-  | BadRequest _ -> ReadFailed (ReadUnexpectedStatus 400)
-  | HttpApi.ClientError e -> ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
+fetch_listed : Listed ->{Async} ReadOutcome ArticlesBody
+let fetch_listed key =
+  match key with
+  | Listed _epoch_id auth_mode name favorites page_num ->
+    let query = {
+      tag = None
+      author = if favorites then None else Some name
+      favorited = if favorites then Some name else None
+      limit = Some "10"
+      offset = Some (page_offset_string page_num)
+    }
+    try
+      ReadReady
+        (Session.call
+          { path = (); query; headers = Session.read_mode_credentials auth_mode; payload = () }
+          Api.Articles.endpoints.list_articles)
+    with
+    | Unauthorized _ -> ReadFailed ReadUnauthorized
+    | BadRequest _ -> ReadFailed (ReadUnexpectedStatus 400)
+    | HttpApi.ClientError e ->
+      ReadFailed (Session.classify_client_read_error (HttpApi.ClientError e))
 
 listed : Atom.Family Listed (Atom.Atom (Atom.Async (ReadOutcome ArticlesBody) none))
-let listed =
-  Atom.family (fun
-    | Listed _epoch_id name favorites page_num ->
-      Atom.query ["articles"] (task { fetch_listed name favorites page_num })
-  )
+let listed = Atom.family (fun key -> Atom.query ["articles"] (task { fetch_listed key }))
 
 retry_profile : Action.Action (Key, Ui.ClickSnapshot)
 let retry_profile = Action.exhaust (fun (key, _) -> task { Atom.refresh (Atom.at profiles key) })
@@ -190,7 +191,7 @@ let render_articles_ready name favorites page_num body = ui {
 
 component articles (key : Listed) = ui {
   match key with
-  | Listed _epoch_id name favorites page_num ->
+  | Listed _epoch_id _auth_mode name favorites page_num ->
     match Session.read_view_of (Atom.get (Atom.at listed key)) with
     | ReadViewReady body -> render_articles_ready name favorites page_num body
     | ReadViewLoading -> div { class_name = "article-preview" } (text "Loading articles...")
@@ -222,7 +223,8 @@ component user_info (props : { profile : Profile; reader : Option SessionUser })
 
 component page (props : { name : String; favorites : Bool; page : PageNumber }) = ui {
   let epoch_id = Atom.value Session.epoch
-  let key = Key epoch_id props.name
+  let auth_mode = Session.read_auth_mode ()
+  let key = Key epoch_id auth_mode props.name
   match Session.read_view_of (Atom.get (Atom.at profiles key)) with
   | ReadViewReady body ->
     let profile = body.profile
@@ -232,7 +234,7 @@ component page (props : { name : String; favorites : Bool; page : PageNumber }) 
         div { class_name = "row" }
           div { class_name = "col-xs-12 col-md-10 offset-md-1" }
             article_tabs profile.username props.favorites
-            render articles (Listed epoch_id profile.username props.favorites props.page)
+            render articles (Listed epoch_id auth_mode profile.username props.favorites props.page)
   | ReadViewLoading ->
     div { class_name = "profile-page" }
       div { class_name = "container" } (text "Loading profile...")

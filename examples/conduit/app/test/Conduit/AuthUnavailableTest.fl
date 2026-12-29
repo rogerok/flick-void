@@ -1,0 +1,332 @@
+/// Unit, atom-state, and SSR tests for `#323`:
+/// - `GET /api/user` `4xx` token clearing vs `0`/`5xx`/decode `AuthUnavailable` classification;
+/// - verified-auth token gate (`AuthTokenGate` / `verified_auth_token` / `verified_credentials` / `ReadAuthMode`);
+/// - `Session.retry_auth_verification` and `Main.sign_out_from_unavailable`;
+/// - explicit `AuthUnavailable` navbar, public banner, and protected-route panel SSR markup.
+@when "js"
+module Conduit.AuthUnavailableTest
+
+import Action
+import Atom
+import Conduit.ApiModel exposing (User)
+import Conduit.App.Main as Main exposing (RouteAccess(..))
+import Conduit.App.Route as Route exposing (Page(..))
+import Conduit.App.Session as Session exposing (
+  AuthState(..),
+  AuthTokenGate(..),
+  ReadAuthMode(..),
+  RetryAuthPlan(..),
+  SessionSyncState(..),
+  SessionUser,
+  VerifyHttpOutcome(..),
+)
+import Conduit.App.View as View
+import Conduit.AuthToken exposing (parse_auth_token_string)
+import List
+import String
+import Test exposing (expect, to)
+import Ui exposing (Ui)
+import Ui.Server
+
+noop_click : Action.Action Ui.ClickSnapshot
+let noop_click = Action.exhaust (fun _ -> task { () })
+
+render_html : Ui ->{Async} String
+let render_html node = provide Atom.layer { Ui.Server.render node }
+
+alice_jwt : String
+let alice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig-alice-323"
+
+alice_user : User
+let alice_user = {
+  email = "alice@example.test"
+  token = alice_jwt
+  username = "alice"
+  bio = Some "Alice bio"
+  image = None
+}
+
+alice_viewer : SessionUser
+let alice_viewer = Session.session_user_of alice_user
+
+suite "Session /api/user 4xx vs unavailable status classification (#323)" {
+  test "classifies any 4xx status (400, 401, 403, 404, 422, 499) as VerifyRejected" {
+    let rejected_statuses = [400, 401, 403, 404, 405, 422, 429, 499]
+    List.each
+      (fun status -> expect (Session.classify_verify_error_status status) |> to.equal VerifyRejected)
+      rejected_statuses
+  }
+
+  test "classifies transport (0), 5xx, decode (200), and unexpected statuses as VerifyUnavailable" {
+    let unavailable_statuses = [-1, 0, 200, 302, 399, 500, 502, 503, 504, 599, 600]
+    List.each
+      (fun status ->
+        expect (Session.classify_verify_error_status status) |> to.equal VerifyUnavailable
+      )
+      unavailable_statuses
+  }
+}
+
+suite "Session verified-auth token gate and read auth mode (#323)" {
+  test "auth_token_gate_of grants VerifiedToken only for AuthAuthenticated with valid token" {
+    match parse_auth_token_string alice_jwt with
+    | Err _ -> Test.check (Test.is_true "expected valid test token" false)
+    | Ok tok ->
+      let gate_authed = Session.auth_token_gate_of (AuthAuthenticated alice_viewer) (Some tok)
+      expect (Option.is_some (Session.verified_token_of_gate gate_authed)) |> to.be_true
+
+      let gate_authed_missing = Session.auth_token_gate_of (AuthAuthenticated alice_viewer) None
+      match gate_authed_missing with
+      | GuestSession -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected GuestSession when token missing" false)
+
+      let gate_unavailable = Session.auth_token_gate_of AuthUnavailable (Some tok)
+      match gate_unavailable with
+      | SessionUnavailable -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected SessionUnavailable in AuthUnavailable" false)
+      expect (Option.is_some (Session.verified_token_of_gate gate_unavailable)) |> to.equal false
+
+      let gate_loading = Session.auth_token_gate_of AuthLoading (Some tok)
+      match gate_loading with
+      | SessionLoading -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected SessionLoading in AuthLoading" false)
+      expect (Option.is_some (Session.verified_token_of_gate gate_loading)) |> to.equal false
+
+      let gate_guest = Session.auth_token_gate_of AuthUnauthenticated (Some tok)
+      match gate_guest with
+      | GuestSession -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected GuestSession in AuthUnauthenticated" false)
+      expect (Option.is_some (Session.verified_token_of_gate gate_guest)) |> to.equal false
+  }
+
+  test "live auth_token_gate and verified_auth_token block unverified stored token in AuthUnavailable, AuthLoading, and AuthUnauthenticated" {
+    provide Atom.layer {
+      Atom.set Session.token (Some alice_jwt)
+
+      Atom.set Session.auth_state AuthUnavailable
+      match Session.auth_token_gate () with
+      | SessionUnavailable -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected SessionUnavailable" false)
+      expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
+      expect (Session.verified_credentials ()).authorization |> to.equal None
+
+      Atom.set Session.auth_state AuthLoading
+      match Session.auth_token_gate () with
+      | SessionLoading -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected SessionLoading" false)
+      expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
+      expect (Session.verified_credentials ()).authorization |> to.equal None
+
+      Atom.set Session.auth_state AuthUnauthenticated
+      match Session.auth_token_gate () with
+      | GuestSession -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected GuestSession" false)
+      expect (Option.is_some (Session.verified_auth_token ())) |> to.equal false
+      expect (Session.verified_credentials ()).authorization |> to.equal None
+
+      // Only once authenticated via accept_user does the verified gate yield the token.
+      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+      match Session.auth_token_gate () with
+      | VerifiedToken _ -> expect true |> to.be_true
+      | _ -> Test.check (Test.is_true "expected VerifiedToken after accept_user" false)
+      expect (Option.is_some (Session.verified_auth_token ())) |> to.be_true
+      expect (Session.verified_credentials ()).authorization |> to.equal (Some "Token \{alice_jwt}")
+    }
+  }
+
+  test "read_auth_mode_of and read_mode_credentials keep ReadAnonymous credential-free" {
+    expect (Session.read_auth_mode_of (AuthAuthenticated alice_viewer)) |> to.equal
+      ReadAuthenticated
+    expect (Session.read_auth_mode_of AuthUnavailable) |> to.equal ReadAnonymous
+    expect (Session.read_auth_mode_of AuthLoading) |> to.equal ReadAnonymous
+    expect (Session.read_auth_mode_of AuthUnauthenticated) |> to.equal ReadAnonymous
+
+    expect (Option.is_some (Session.read_mode_auth_token ReadAnonymous)) |> to.equal false
+    expect (Session.read_mode_credentials ReadAnonymous).authorization |> to.equal None
+  }
+}
+
+suite "Session retry_auth_verification and Main sign_out_from_unavailable (#323)" {
+  test "plan_retry_auth guards AuthAuthenticated/AuthLoading and clears missing or malformed tokens" {
+    match Session.plan_retry_auth (AuthAuthenticated alice_viewer) (Some alice_jwt) with
+    | RetryNoop -> expect true |> to.be_true
+    | _ -> Test.check (Test.is_true "expected RetryNoop when already authenticated" false)
+
+    match Session.plan_retry_auth AuthLoading (Some alice_jwt) with
+    | RetryNoop -> expect true |> to.be_true
+    | _ -> Test.check (Test.is_true "expected RetryNoop when already loading" false)
+
+    match Session.plan_retry_auth AuthUnavailable None with
+    | RetryClearMissingOrMalformed -> expect true |> to.be_true
+    | _ -> Test.check (Test.is_true "expected clear on missing token" false)
+
+    match Session.plan_retry_auth AuthUnavailable (Some "bad\ntoken") with
+    | RetryClearMissingOrMalformed -> expect true |> to.be_true
+    | _ -> Test.check (Test.is_true "expected clear on malformed token" false)
+
+    match parse_auth_token_string alice_jwt with
+    | Err _ -> Test.check (Test.is_true "expected valid token" false)
+    | Ok tok ->
+      let expected_fp = Session.token_fingerprint tok
+      match Session.plan_retry_auth AuthUnavailable (Some alice_jwt) with
+      | RetryVerifyToken _ fp -> expect fp |> to.equal expected_fp
+      | _ -> Test.check (Test.is_true "expected RetryVerifyToken for valid stored token" false)
+  }
+
+  test "retry_auth_verification clears AuthUnavailable when token is absent or malformed and no-ops when already authenticated" {
+    provide Atom.layer {
+      // Missing token while AuthUnavailable -> transitions cleanly to AuthUnauthenticated.
+      Atom.set Session.token None
+      Atom.set Session.auth_state AuthUnavailable
+      let e0 = Atom.current Session.epoch
+      Session.retry_auth_verification ()
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
+
+      // Malformed token while AuthUnavailable -> clears token and transitions to AuthUnauthenticated.
+      Atom.set Session.token (Some "bad\ntoken")
+      Atom.set Session.auth_state AuthUnavailable
+      let e1 = Atom.current Session.epoch
+      Session.retry_auth_verification ()
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.sync_state) |> to.equal SyncSettledAnonymous
+      expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
+
+      // Already authenticated -> strict no-op (does not flash AuthLoading or bump epoch).
+      expect (Session.accept_user alice_user) |> to.equal (Ok alice_viewer)
+      let e2 = Atom.current Session.epoch
+      Session.retry_auth_verification ()
+      expect (Atom.current Session.auth_state) |> to.equal (AuthAuthenticated alice_viewer)
+      expect (Atom.current Session.epoch) |> to.equal e2
+    }
+  }
+
+  test "Main.route_access separates protected routes from public routes" {
+    expect (Main.route_access Settings) |> to.equal ProtectedRoute
+    expect (Main.route_access (Editor None)) |> to.equal ProtectedRoute
+    expect (Main.route_access (Editor (Some "my-slug"))) |> to.equal ProtectedRoute
+    expect (Main.route_access (Editor (Some ""))) |> to.equal ProtectedRoute
+    expect (Main.route_access (Home { feed = Some "following"; page = None })) |> to.equal
+      ProtectedRoute
+
+    expect (Main.route_access Route.home) |> to.equal PublicRoute
+    expect (Main.route_access (Tag "dragons" { page = None })) |> to.equal PublicRoute
+    expect (Main.route_access Login) |> to.equal PublicRoute
+    expect (Main.route_access Register) |> to.equal PublicRoute
+    expect (Main.route_access (Profile "alice" None { page = None })) |> to.equal PublicRoute
+    expect (Main.route_access (Article "hello-world")) |> to.equal PublicRoute
+  }
+
+  test "Main.sign_out_from_unavailable clears token and replaces protected routes with home while keeping public routes in place" {
+    provide Atom.layer {
+      // Protected route (/settings) -> clears token and replaces route with home.
+      Atom.set Session.token (Some alice_jwt)
+      Atom.set Session.auth_state AuthUnavailable
+      Atom.set Route.current Settings
+      let e0 = Atom.current Session.epoch
+      Main.sign_out_from_unavailable ()
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.epoch) |> to.equal (e0 + 1)
+      expect (Atom.current Route.current) |> to.equal Route.home
+
+      // Public route (/article/demo) -> clears token and stays on the article route.
+      Atom.set Session.token (Some alice_jwt)
+      Atom.set Session.auth_state AuthUnavailable
+      Atom.set Route.current (Article "demo")
+      let e1 = Atom.current Session.epoch
+      Main.sign_out_from_unavailable ()
+      expect (Atom.current Session.token) |> to.equal None
+      expect (Atom.current Session.auth_state) |> to.equal AuthUnauthenticated
+      expect (Atom.current Session.epoch) |> to.equal (e1 + 1)
+      expect (Atom.current Route.current) |> to.equal (Article "demo")
+    }
+  }
+}
+
+suite "View.navbar and Main.render_shell AuthUnavailable SSR markup (#323)" {
+  test "View.navbar preserves RealWorld selectors for guest/authed and shows non-guest status + Sign out in AuthUnavailable" {
+    let guest_html = render_html (View.navbar AuthUnauthenticated noop_click)
+    expect (String.contains "href=\"/login\"" guest_html) |> to.be_true
+    expect (String.contains "Sign in" guest_html) |> to.be_true
+    expect (String.contains "href=\"/register\"" guest_html) |> to.be_true
+    expect (String.contains "Sign up" guest_html) |> to.be_true
+    expect (String.contains "Session unavailable" guest_html) |> to.equal false
+    expect (String.contains "nav-sign-out" guest_html) |> to.equal false
+
+    let authed_html = render_html (View.navbar (AuthAuthenticated alice_viewer) noop_click)
+    expect (String.contains "href=\"/editor\"" authed_html) |> to.be_true
+    expect (String.contains "href=\"/settings\"" authed_html) |> to.be_true
+    expect (String.contains "href=\"/profile/alice\"" authed_html) |> to.be_true
+    expect (String.contains "href=\"/login\"" authed_html) |> to.equal false
+    expect (String.contains "Session unavailable" authed_html) |> to.equal false
+
+    let loading_html = render_html (View.navbar AuthLoading noop_click)
+    expect (String.contains "Checking session..." loading_html) |> to.be_true
+    expect (String.contains "href=\"/login\"" loading_html) |> to.equal false
+    expect (String.contains "href=\"/register\"" loading_html) |> to.equal false
+
+    let unavailable_html = render_html (View.navbar AuthUnavailable noop_click)
+    expect (String.contains "Session unavailable" unavailable_html) |> to.be_true
+    expect (String.contains "data-void-auth-status=\"unavailable\"" unavailable_html) |> to.be_true
+    expect (String.contains "data-void-action=\"nav-sign-out\"" unavailable_html) |> to.be_true
+    expect (String.contains ">Sign out</button>" unavailable_html) |> to.be_true
+    expect (String.contains "href=\"/login\"" unavailable_html) |> to.equal false
+    expect (String.contains "href=\"/register\"" unavailable_html) |> to.equal false
+  }
+
+  test "View.auth_unavailable_banner and View.auth_unavailable_panel render accessible role=alert with Retry and Sign out" {
+    let banner_html = render_html (View.auth_unavailable_banner noop_click noop_click)
+    expect (String.contains "role=\"alert\"" banner_html) |> to.be_true
+    expect (String.contains "aria-live=\"assertive\"" banner_html) |> to.be_true
+    expect (String.contains "data-void-role=\"auth-unavailable-banner\"" banner_html) |> to.be_true
+    expect (String.contains "data-void-action=\"retry-auth\"" banner_html) |> to.be_true
+    expect (String.contains ">Retry</button>" banner_html) |> to.be_true
+    expect (String.contains "data-void-action=\"sign-out-unavailable\"" banner_html) |> to.be_true
+    expect (String.contains ">Sign out</button>" banner_html) |> to.be_true
+
+    let panel_html = render_html (View.auth_unavailable_panel noop_click noop_click)
+    expect (String.contains "role=\"alert\"" panel_html) |> to.be_true
+    expect (String.contains "aria-live=\"assertive\"" panel_html) |> to.be_true
+    expect (String.contains "data-void-role=\"auth-unavailable-panel\"" panel_html) |> to.be_true
+    expect (String.contains "Session verification unavailable" panel_html) |> to.be_true
+    expect (String.contains "data-void-action=\"retry-auth\"" panel_html) |> to.be_true
+    expect (String.contains ">Retry</button>" panel_html) |> to.be_true
+    expect (String.contains "data-void-action=\"sign-out-unavailable\"" panel_html) |> to.be_true
+    expect (String.contains ">Sign out</button>" panel_html) |> to.be_true
+  }
+
+  test "Main.render_shell shows non-blocking banner on public routes and dedicated panel on protected routes during AuthUnavailable" {
+    let home_html = render_html (Main.render_shell 1 Route.home AuthUnavailable)
+    expect (String.contains "data-void-role=\"auth-unavailable-banner\"" home_html) |> to.be_true
+    expect (String.contains "home-page" home_html) |> to.be_true
+    expect (String.contains "Global Feed" home_html) |> to.be_true
+    expect (String.contains "data-void-role=\"auth-unavailable-panel\"" home_html) |> to.equal false
+    expect (String.contains "href=\"/login\"" home_html) |> to.equal false
+
+    let protected_pages = [
+      Settings,
+      Editor None,
+      Editor (Some "some-slug"),
+      Home { feed = Some "following"; page = None },
+    ]
+    List.each
+      (fun page ->
+        let html = render_html (Main.render_shell 1 page AuthUnavailable)
+        expect (String.contains "role=\"alert\"" html) |> to.be_true
+        expect (String.contains "data-void-role=\"auth-unavailable-panel\"" html) |> to.be_true
+        expect (String.contains "data-void-action=\"retry-auth\"" html) |> to.be_true
+        expect (String.contains "data-void-action=\"sign-out-unavailable\"" html) |> to.be_true
+        expect (String.contains "data-void-role=\"auth-unavailable-banner\"" html) |> to.equal false
+        expect (String.contains "href=\"/login\"" html) |> to.equal false
+      )
+      protected_pages
+
+    let loading_html = render_html (Main.render_shell 0 Settings AuthLoading)
+    expect (String.contains "Loading..." loading_html) |> to.be_true
+    expect (String.contains "Checking session..." loading_html) |> to.be_true
+    expect (String.contains "auth-unavailable" loading_html) |> to.equal false
+  }
+}
