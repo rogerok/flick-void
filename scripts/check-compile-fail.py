@@ -40,6 +40,7 @@ class CompileFailCase:
     extra_message_substrings: tuple[str, ...] = ()
     expected_related_substrings: tuple[str, ...] = ()
     expected_span_text: str | None = None
+    expected_line_substring: str | None = None
     target: str | None = None
     overlay_project_dir: str | None = None
 
@@ -59,6 +60,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-binding-encode/src/T12BindingEncode.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `CheckedDraft`, found `CommentDraft`",
+        expected_related_substrings=(
+            "this function takes `CheckedDraft` as its 1st argument",
+        ),
+        expected_span_text="draft",
+        expected_line_substring="sample_binding.encode draft",
     ),
     CompileFailCase(
         name="t12-unvalidated-comment",
@@ -66,6 +72,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-unvalidated-comment/src/T12UnvalidatedComment.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `ValidatedComment`, found `CommentDraft`",
+        expected_related_substrings=(
+            "`encode_comment` takes `ValidatedComment` as its 1st argument",
+        ),
+        expected_span_text="draft",
+        expected_line_substring="encode_comment draft",
     ),
     CompileFailCase(
         name="t12-raw-record-field-error",
@@ -73,6 +84,10 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-raw-record-field-error/src/T12RawRecordFieldError.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `FieldError SampleField`, found `{",
+        expected_span_text='{ field = Body; message = "forged"; depends_on = [Title] }',
+        expected_line_substring=(
+            'let reject_raw_field_error () = { field = Body; message = "forged"; depends_on = [Title] }'
+        ),
     ),
     CompileFailCase(
         name="t12-private-field-error-ctor",
@@ -80,6 +95,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-private-field-error-ctor/src/T12PrivateFieldErrorCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Contract` does not export constructor `FieldError`",
+        expected_span_text="Contract.FieldError",
+        expected_line_substring="| Contract.FieldError _ -> true",
     ),
     CompileFailCase(
         name="t12-private-viewer-key-ctor",
@@ -87,6 +104,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-private-viewer-key-ctor/src/T12PrivateViewerKeyCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Identity` does not export constructor `ViewerKey`",
+        expected_span_text="Identity.ViewerKey",
+        expected_line_substring="| Identity.ViewerKey _ -> true",
     ),
     CompileFailCase(
         name="t12-private-form-instance-id-ctor",
@@ -94,6 +113,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-private-form-instance-id-ctor/src/T12PrivateFormInstanceIdCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Identity` does not export constructor `FormInstanceId`",
+        expected_span_text="Identity.FormInstanceId",
+        expected_line_substring="| Identity.FormInstanceId _ -> true",
     ),
     CompileFailCase(
         name="t12-private-draft-revision-ctor",
@@ -101,6 +122,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-private-draft-revision-ctor/src/T12PrivateDraftRevisionCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Identity` does not export constructor `DraftRevision`",
+        expected_span_text="Identity.DraftRevision",
+        expected_line_substring="| Identity.DraftRevision _ -> true",
     ),
     CompileFailCase(
         name="t12-private-command-generation-ctor",
@@ -108,6 +131,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/t12-private-command-generation-ctor/src/T12PrivateCommandGenerationCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Identity` does not export constructor `CommandGeneration`",
+        expected_span_text="Identity.CommandGeneration",
+        expected_line_substring="| Identity.CommandGeneration _ -> true",
     ),
     CompileFailCase(
         name="p05-unpermitted-write",
@@ -115,6 +140,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/p05-unpermitted-write/src/P05UnpermittedWrite.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Permit CommentRecord`, found `CommentRecord`",
+        expected_related_substrings=(
+            "the 1st argument of `delete_comment` is declared as `Permit CommentRecord` here",
+        ),
+        expected_span_text="comment",
+        expected_line_substring="delete_comment comment",
     ),
     CompileFailCase(
         name="p05-bare-id-write",
@@ -122,6 +152,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/p05-bare-id-write/src/P05BareIdWrite.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Permit CommentRecord`, found `BigInt`",
+        expected_related_substrings=(
+            "the 1st argument of `delete_comment` is declared as `Permit CommentRecord` here",
+        ),
+        expected_span_text="comment_id",
+        expected_line_substring="delete_comment comment_id",
     ),
     CompileFailCase(
         name="p05-private-permit-ctor",
@@ -129,6 +164,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/p05-private-permit-ctor/src/P05PrivatePermitCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Policy.Permit` is a type, not a constructor or a service",
+        expected_span_text="Policy.Permit",
+        expected_line_substring="Policy.Permit 7",
     ),
     CompileFailCase(
         name="a09-raw-string-signing-key",
@@ -136,6 +173,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/a09-raw-string-signing-key/src/A09RawStringSigningKey.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `SigningKey`, found `String`",
+        expected_related_substrings=(
+            "the 1st argument of `key_length` is declared as `SigningKey` here",
+        ),
+        expected_span_text="raw_secret",
+        expected_line_substring="key_length raw_secret",
     ),
     CompileFailCase(
         name="a09-raw-bytes-signing-key",
@@ -143,6 +185,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/a09-raw-bytes-signing-key/src/A09RawBytesSigningKey.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `SigningKey`, found `List Int`",
+        expected_related_substrings=(
+            "the 1st argument of `key_length` is declared as `SigningKey` here",
+        ),
+        expected_span_text="raw_bytes",
+        expected_line_substring="key_length raw_bytes",
     ),
     CompileFailCase(
         name="a09-unverified-subject-identity",
@@ -150,6 +197,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/a09-unverified-subject-identity/src/A09UnverifiedSubjectIdentity.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Identity AuthMethod Account`, found `Account`",
+        expected_related_substrings=(
+            "the 1st argument of `account_id` is declared as `Identity AuthMethod Account` here",
+        ),
+        expected_span_text="account",
+        expected_line_substring="account_id account",
     ),
     CompileFailCase(
         name="a09-private-identity-ctor",
@@ -157,6 +209,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/a09-private-identity-ctor/src/A09PrivateIdentityCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Auth.Identity` is a type, not a constructor or a service",
+        expected_span_text="Auth.Identity",
+        expected_line_substring="Auth.Identity { method = auth_method; subject = account }",
     ),
     CompileFailCase(
         name="a09-private-signing-key-ctor",
@@ -164,6 +218,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/a09-private-signing-key-ctor/src/A09PrivateSigningKeyCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Secret.SigningKey` is a type, not a constructor or a service",
+        expected_span_text="Secret.SigningKey",
+        expected_line_substring="Secret.SigningKey (Redacted.make [])",
     ),
     CompileFailCase(
         name="sess07-raw-string-session-handle",
@@ -171,6 +227,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-string-session-handle/src/Sess07RawStringSessionHandle.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `SessionHandle`, found `String`",
+        expected_related_substrings=(
+            "the 1st argument of `expose_redacted` is declared as `SessionHandle` here",
+        ),
+        expected_span_text="raw",
+        expected_line_substring="expose_redacted raw",
     ),
     CompileFailCase(
         name="sess07-raw-int-token-version",
@@ -178,6 +239,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-int-token-version/src/Sess07RawIntTokenVersion.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `TokenVersion`, found `Int`",
+        expected_related_substrings=(
+            "the 1st argument of `advance_version` is declared as `TokenVersion` here",
+        ),
+        expected_span_text="raw",
+        expected_line_substring="advance_version raw",
     ),
     CompileFailCase(
         name="sess07-raw-float-ttl",
@@ -185,6 +251,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-float-ttl/src/Sess07RawFloatTtl.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Ttl`, found `Float`",
+        expected_related_substrings=(
+            "the 1st argument of `read_ttl` is declared as `Ttl` here",
+        ),
+        expected_span_text="raw",
+        expected_line_substring="read_ttl raw",
     ),
     CompileFailCase(
         name="sess07-raw-int-ttl",
@@ -192,6 +263,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-int-ttl/src/Sess07RawIntTtl.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Ttl`, found `Int`",
+        expected_related_substrings=(
+            "the 1st argument of `read_ttl` is declared as `Ttl` here",
+        ),
+        expected_span_text="raw",
+        expected_line_substring="read_ttl raw",
     ),
     CompileFailCase(
         name="sess07-raw-float-expires-at",
@@ -199,6 +275,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-float-expires-at/src/Sess07RawFloatExpiresAt.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `ExpiresAt`, found `Float`",
+        expected_related_substrings=(
+            "the 1st argument of `read_expiry` is declared as `ExpiresAt` here",
+        ),
+        expected_span_text="raw",
+        expected_line_substring="read_expiry raw",
     ),
     CompileFailCase(
         name="sess07-raw-record-token-claims",
@@ -206,6 +287,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-raw-record-token-claims/src/Sess07RawRecordTokenClaims.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `TokenClaims`, found `RawClaims`",
+        expected_related_substrings=(
+            "`AuthJwt.sign_hs256` takes `TokenClaims` as its 2nd argument",
+        ),
+        expected_span_text="raw",
+        expected_line_substring="AuthJwt.sign_hs256 key raw",
     ),
     CompileFailCase(
         name="sess07-private-accepted-schemes-ctor",
@@ -213,6 +299,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-private-accepted-schemes-ctor/src/Sess07PrivateAcceptedSchemesCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`AuthHttp.AcceptedSchemes` is a type, not a constructor or a service",
+        expected_span_text="AuthHttp.AcceptedSchemes",
+        expected_line_substring="AuthHttp.AcceptedSchemes []",
     ),
     CompileFailCase(
         name="sess07-private-header-credential-ctor",
@@ -220,6 +308,10 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-private-header-credential-ctor/src/Sess07PrivateHeaderCredentialCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`AuthHttp.HeaderCredential` is a type, not a constructor or a service",
+        expected_span_text="AuthHttp.HeaderCredential",
+        expected_line_substring=(
+            'AuthHttp.HeaderCredential { scheme = Bearer; token = Redacted.make "forged.token" }'
+        ),
     ),
     CompileFailCase(
         name="sess07-private-stateless-claims-ctor",
@@ -227,6 +319,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-private-stateless-claims-ctor/src/Sess07PrivateStatelessClaimsCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="cannot find constructor `StatelessClaims`",
+        expected_span_text="StatelessClaims",
+        expected_line_substring='StatelessClaims { sub = "user-1"; exp }',
     ),
     CompileFailCase(
         name="sess07-private-versioned-claims-ctor",
@@ -234,6 +328,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sess07-private-versioned-claims-ctor/src/Sess07PrivateVersionedClaimsCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="cannot find constructor `VersionedClaims`",
+        expected_span_text="VersionedClaims",
+        expected_line_substring='VersionedClaims { sub = "user-1"; exp; ver }',
     ),
     CompileFailCase(
         name="sec07-raw-string-csrf-token",
@@ -241,6 +337,11 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sec07-raw-string-csrf-token/src/Sec07RawStringCsrfToken.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `CsrfToken`, found `String`",
+        expected_related_substrings=(
+            "the 1st argument of `check_csrf` is declared as `CsrfToken` here",
+        ),
+        expected_span_text="raw_token",
+        expected_line_substring="check_csrf raw_token",
     ),
     CompileFailCase(
         name="sec07-raw-string-trusted-origin",
@@ -248,6 +349,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sec07-raw-string-trusted-origin/src/Sec07RawStringTrustedOrigin.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `TrustedOrigin`, found `String`",
+        expected_span_text="raw_origin",
+        expected_line_substring="Origin.with_trusted_origins [raw_origin]",
     ),
     CompileFailCase(
         name="sec07-private-csrf-token-ctor",
@@ -255,6 +358,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sec07-private-csrf-token-ctor/src/Sec07PrivateCsrfTokenCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Csrf` does not export constructor `CsrfToken`",
+        expected_span_text="Csrf.CsrfToken",
+        expected_line_substring="| Csrf.CsrfToken _ -> true",
     ),
     CompileFailCase(
         name="sec07-private-trusted-origin-ctor",
@@ -262,6 +367,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/sec07-private-trusted-origin-ctor/src/Sec07PrivateTrustedOriginCtor.fl",
         expected_code="FLICK-T001",
         expected_message_substring="`Origin` does not export constructor `TrustedOrigin`",
+        expected_span_text="Origin.TrustedOrigin",
+        expected_line_substring="| Origin.TrustedOrigin _ -> true",
     ),
     CompileFailCase(
         name="conduit-raw-redacted-auth-token",
@@ -269,6 +376,13 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/conduit-raw-redacted-auth-token/src/ConduitRawRedactedAuthToken.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Option AuthToken`, found `Option (Redacted String)`",
+        expected_related_substrings=(
+            "`build_list_comments_request` takes `Option AuthToken` as its 3rd argument",
+        ),
+        expected_span_text="Some raw_secret",
+        expected_line_substring=(
+            'build_list_comments_request "http://localhost:8037" slug (Some raw_secret)'
+        ),
     ),
     CompileFailCase(
         name="conduit-raw-string-auth-token",
@@ -276,6 +390,13 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_path="tests/compile-fail/conduit-raw-string-auth-token/src/ConduitRawStringAuthToken.fl",
         expected_code="FLICK-T003",
         expected_message_substring="expected `Option AuthToken`, found `Option String`",
+        expected_related_substrings=(
+            "`build_list_comments_request` takes `Option AuthToken` as its 3rd argument",
+        ),
+        expected_span_text="Some raw_token",
+        expected_line_substring=(
+            'build_list_comments_request "http://localhost:8037" slug (Some raw_token)'
+        ),
     ),
     # Conduit Server Go-target type-boundary checks (#166, #171, #179, #184, #197, #248)
     CompileFailCase(
@@ -287,6 +408,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`People.insert` takes `Registration` as its 1st argument",
         ),
+        expected_span_text="fields",
+        expected_line_substring="People.insert fields password_hash",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -299,6 +422,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`People.save` takes `Change` as its 3rd argument",
         ),
+        expected_span_text="raw_account",
+        expected_line_substring="People.save hash_password current raw_account",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -311,6 +436,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`People.save` takes `Change` as its 3rd argument",
         ),
+        expected_span_text="fields",
+        expected_line_substring="People.save hash_password current fields",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -323,6 +450,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Accounts.hash` takes `NewPassword` as its 1st argument",
         ),
+        expected_span_text="password",
+        expected_line_substring="Accounts.hash password",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -337,6 +466,8 @@ CASES: tuple[CompileFailCase, ...] = (
             "`Articles.apply_edit` takes `Permit ",
             "as its 1st argument",
         ),
+        expected_span_text="article_id",
+        expected_line_substring="Articles.apply_edit article_id edit now",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -351,6 +482,8 @@ CASES: tuple[CompileFailCase, ...] = (
             "`Articles.apply_edit` takes `Permit ",
             "as its 1st argument",
         ),
+        expected_span_text="row",
+        expected_line_substring="Articles.apply_edit row edit now",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -365,6 +498,8 @@ CASES: tuple[CompileFailCase, ...] = (
             "`Articles.apply_edit` takes `Permit ",
             "as its 1st argument",
         ),
+        expected_span_text="permit",
+        expected_line_substring="Articles.apply_edit permit edit now",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -379,6 +514,8 @@ CASES: tuple[CompileFailCase, ...] = (
             "`Articles.apply_edit` takes `Permit ",
             "as its 1st argument",
         ),
+        expected_span_text="permit",
+        expected_line_substring="Articles.apply_edit permit edit now",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -391,6 +528,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Articles.delete` takes `Permit DeleteTarget` as its 1st argument",
         ),
+        expected_span_text="article_id",
+        expected_line_substring="Articles.delete article_id",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -403,6 +542,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Articles.delete` takes `Permit DeleteTarget` as its 1st argument",
         ),
+        expected_span_text="target",
+        expected_line_substring="Articles.delete target",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -415,6 +556,8 @@ CASES: tuple[CompileFailCase, ...] = (
             "expected `Void.Policy.Permit Conduit.Server.Articles.DeleteTarget`, "
             "found `Void.Policy.Permit Conduit.Server.Comments.DeleteTarget`"
         ),
+        expected_span_text="permit",
+        expected_line_substring="Articles.delete permit",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -427,6 +570,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Comments.delete` takes `Permit DeleteTarget` as its 1st argument",
         ),
+        expected_span_text="comment_id",
+        expected_line_substring="Comments.delete comment_id",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -439,6 +584,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Comments.delete` takes `Permit DeleteTarget` as its 1st argument",
         ),
+        expected_span_text="target",
+        expected_line_substring="Comments.delete target",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -451,6 +598,8 @@ CASES: tuple[CompileFailCase, ...] = (
             "expected `Void.Policy.Permit Conduit.Server.Comments.DeleteTarget`, "
             "found `Void.Policy.Permit Conduit.Server.Articles.DeleteTarget`"
         ),
+        expected_span_text="permit",
+        expected_line_substring="Comments.delete permit",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -463,6 +612,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Articles.create` takes `Draft` as its 3rd argument",
         ),
+        expected_span_text="fields",
+        expected_line_substring="Articles.create author slug fields now",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -475,6 +626,8 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_related_substrings=(
             "`Articles.apply_edit` takes `Edit` as its 2nd argument",
         ),
+        expected_span_text="Validate.view_edit parsed",
+        expected_line_substring="Articles.apply_edit permit (Validate.view_edit parsed) now",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -488,6 +641,7 @@ CASES: tuple[CompileFailCase, ...] = (
             "`Comments.insert` takes `ValidatedCommentText` as its 3rd argument",
         ),
         expected_span_text='"unvalidated comment"',
+        expected_line_substring='Comments.insert article author "unvalidated comment" now',
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -500,6 +654,7 @@ CASES: tuple[CompileFailCase, ...] = (
             "`Validate.ValidatedCommentText` is a type, not a constructor or a service"
         ),
         expected_span_text="Validate.ValidatedCommentText",
+        expected_line_substring="Validate.ValidatedCommentText raw_body",
         target="go",
         overlay_project_dir="examples/conduit/server",
     ),
@@ -515,8 +670,144 @@ POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (
 )
 
 FORBIDDEN_PREFIXES: tuple[str, ...] = ("FLICK-R", "FLICK-S", "FLICK-P")
+FIXTURES_ROOT: str = "tests/compile-fail"
+ALLOWED_ROOT_FILES: frozenset[str] = frozenset({"README.md"})
 _SECTION_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 _DEP_PATH_RE = re.compile(r'(\bpath\s*=\s*)"([^"]+)"')
+
+
+def _normalize_rel_path(raw: str) -> str:
+    return raw.replace("\\", "/").strip("/")
+
+
+def validate_fixture_registry(
+    repo_root: Path,
+    cases: tuple[CompileFailCase, ...] = CASES,
+    controls: tuple[PositiveControlCase, ...] = POSITIVE_CONTROLS,
+    fixtures_root: str = FIXTURES_ROOT,
+) -> list[str]:
+    """Validate bidirectional completeness between `tests/compile-fail/` on disk and the registry."""
+    errors: list[str] = []
+    norm_root = _normalize_rel_path(fixtures_root)
+    root_prefix = f"{norm_root}/"
+
+    seen_case_names: set[str] = set()
+    seen_case_paths: set[str] = set()
+    registered_project_dirs: set[str] = set()
+    standalone_project_dirs: set[str] = set()
+    registered_fl_files: set[str] = set()
+
+    for case in cases:
+        if case.name in seen_case_names:
+            errors.append(f"Duplicate compile-fail case name: {case.name}")
+        seen_case_names.add(case.name)
+
+        norm_project_dir = _normalize_rel_path(case.project_dir)
+        norm_expected_path = _normalize_rel_path(case.expected_path)
+
+        if norm_expected_path in seen_case_paths:
+            errors.append(
+                f"Duplicate compile-fail expected_path for {case.name}: {norm_expected_path}"
+            )
+        seen_case_paths.add(norm_expected_path)
+
+        if not case.expected_span_text or not case.expected_span_text.strip():
+            errors.append(f"{case.name}: expected_span_text must be non-empty")
+        if not case.expected_line_substring or not case.expected_line_substring.strip():
+            errors.append(f"{case.name}: expected_line_substring must be non-empty")
+
+        project_dir_path = repo_root / norm_project_dir
+        expected_file_path = repo_root / norm_expected_path
+
+        if not project_dir_path.is_dir():
+            errors.append(f"{case.name}: missing fixture directory {norm_project_dir}")
+        if not expected_file_path.is_file():
+            errors.append(f"{case.name}: missing fixture source file {norm_expected_path}")
+        if not norm_expected_path.startswith(f"{norm_project_dir}/"):
+            errors.append(
+                f"{case.name}: expected_path {norm_expected_path} is outside project_dir {norm_project_dir}"
+            )
+
+        if case.overlay_project_dir is not None:
+            overlay_manifest = repo_root / _normalize_rel_path(case.overlay_project_dir) / "flick.toml"
+            if not overlay_manifest.is_file():
+                errors.append(
+                    f"{case.name}: missing overlay manifest {case.overlay_project_dir}/flick.toml"
+                )
+        else:
+            standalone_manifest = project_dir_path / "flick.toml"
+            if not standalone_manifest.is_file():
+                errors.append(
+                    f"{case.name}: missing standalone manifest {norm_project_dir}/flick.toml"
+                )
+            standalone_project_dirs.add(norm_project_dir)
+
+        registered_project_dirs.add(norm_project_dir)
+        registered_fl_files.add(norm_expected_path)
+
+    seen_control_names: set[str] = set()
+    seen_control_paths: set[str] = set()
+
+    for control in controls:
+        if control.name in seen_control_names:
+            errors.append(f"Duplicate positive control name: {control.name}")
+        seen_control_names.add(control.name)
+
+        norm_source_path = _normalize_rel_path(control.source_path)
+        if norm_source_path in seen_control_paths:
+            errors.append(
+                f"Duplicate positive control source_path for {control.name}: {norm_source_path}"
+            )
+        seen_control_paths.add(norm_source_path)
+
+        if norm_source_path in seen_case_paths:
+            errors.append(
+                f"Positive control {control.name} collides with negative fixture path: {norm_source_path}"
+            )
+
+        if not (repo_root / norm_source_path).is_file():
+            errors.append(
+                f"{control.name}: missing positive control source file {norm_source_path}"
+            )
+        overlay_manifest = repo_root / _normalize_rel_path(control.overlay_project_dir) / "flick.toml"
+        if not overlay_manifest.is_file():
+            errors.append(
+                f"{control.name}: missing positive control overlay manifest {control.overlay_project_dir}/flick.toml"
+            )
+
+        registered_fl_files.add(norm_source_path)
+        if norm_source_path.startswith(root_prefix):
+            tail = norm_source_path[len(root_prefix) :]
+            if "/" in tail:
+                top_dir = tail.split("/", 1)[0]
+                registered_project_dirs.add(f"{norm_root}/{top_dir}")
+
+    fixtures_dir = repo_root / norm_root
+    if not fixtures_dir.is_dir():
+        errors.append(f"Missing compile-fail fixtures root directory: {norm_root}")
+        return errors
+
+    for entry in sorted(fixtures_dir.iterdir(), key=lambda p: p.name):
+        rel = entry.relative_to(repo_root).as_posix()
+        if entry.is_dir():
+            if rel not in registered_project_dirs:
+                errors.append(f"Unregistered compile-fail fixture directory: {rel}")
+        elif entry.is_file():
+            if entry.suffix != ".fl" and entry.name != "flick.toml" and entry.name not in ALLOWED_ROOT_FILES:
+                errors.append(f"Unregistered file under {norm_root}: {rel}")
+
+    for fl_file in sorted(fixtures_dir.rglob("*.fl")):
+        rel = fl_file.relative_to(repo_root).as_posix()
+        if rel not in registered_fl_files:
+            errors.append(f"Unregistered compile-fail source file: {rel}")
+
+    for manifest in sorted(fixtures_dir.rglob("flick.toml")):
+        parent_rel = manifest.parent.relative_to(repo_root).as_posix()
+        if parent_rel not in standalone_project_dirs:
+            rel = manifest.relative_to(repo_root).as_posix()
+            errors.append(f"Unregistered compile-fail manifest: {rel}")
+
+    return errors
 
 
 def parse_diagnostics(output: str) -> list[dict[str, object]]:
@@ -543,19 +834,16 @@ def _matches_expected_path(
     return diag_path.replace("\\", "/") == expected_path
 
 
-def _matches_expected_span(
+def _extract_range_bounds(
     diag: dict[str, object],
-    expected_span_text: str | None,
     source_bytes: bytes | None,
-) -> bool:
-    """Match Flick's half-open UTF-8 byte range `[start, end)` against `expected_span_text`."""
-    if expected_span_text is None:
-        return True
+) -> tuple[int, int] | None:
+    """Validate and return Flick's half-open UTF-8 byte range `[start, end)`."""
     if source_bytes is None:
-        return False
+        return None
     raw_range = diag.get("range")
     if not isinstance(raw_range, dict):
-        return False
+        return None
     start = raw_range.get("start")
     end = raw_range.get("end")
     if (
@@ -564,10 +852,52 @@ def _matches_expected_span(
         or not isinstance(start, int)
         or not isinstance(end, int)
     ):
-        return False
+        return None
     if start < 0 or end < start or end > len(source_bytes):
+        return None
+    return start, end
+
+
+def _matches_expected_span(
+    diag: dict[str, object],
+    expected_span_text: str | None,
+    source_bytes: bytes | None,
+) -> bool:
+    """Match Flick's half-open UTF-8 byte range `[start, end)` against `expected_span_text`."""
+    if expected_span_text is None:
+        return True
+    bounds = _extract_range_bounds(diag, source_bytes)
+    if bounds is None or source_bytes is None:
         return False
+    start, end = bounds
     return source_bytes[start:end].decode("utf-8", errors="replace") == expected_span_text
+
+
+def _matches_expected_line(
+    diag: dict[str, object],
+    expected_line_substring: str | None,
+    source_bytes: bytes | None,
+) -> bool:
+    """Match the source line(s) covering `[start, end)` against `expected_line_substring`."""
+    if expected_line_substring is None:
+        return True
+    bounds = _extract_range_bounds(diag, source_bytes)
+    if bounds is None or source_bytes is None:
+        return False
+    start, end = bounds
+    line_start = source_bytes.rfind(b"\n", 0, start) + 1
+    line_end_search = (
+        end - 1 if end > start and source_bytes[end - 1 : end] == b"\n" else end
+    )
+    line_end = source_bytes.find(b"\n", line_end_search)
+    if line_end == -1:
+        line_end = len(source_bytes)
+    line_text = (
+        source_bytes[line_start:line_end]
+        .decode("utf-8", errors="replace")
+        .replace("\r", "")
+    )
+    return expected_line_substring in line_text
 
 
 def _matches_diagnostic_details(
@@ -584,6 +914,9 @@ def _matches_diagnostic_details(
         return False
 
     if not _matches_expected_span(diag, case.expected_span_text, source_bytes):
+        return False
+
+    if not _matches_expected_line(diag, case.expected_line_substring, source_bytes):
         return False
 
     if not case.expected_related_substrings:
@@ -655,7 +988,8 @@ def evaluate_diagnostics(
             f"path={case.expected_path}, message~={case.expected_message_substring!r}, "
             f"extra={case.extra_message_substrings!r}, "
             f"related={case.expected_related_substrings!r}, "
-            f"span={case.expected_span_text!r}; "
+            f"span={case.expected_span_text!r}, "
+            f"line~={case.expected_line_substring!r}; "
             f"actual={diagnostics}"
         )
 
@@ -907,7 +1241,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int:
     args = parse_args(argv)
     selected = select_cases(CASES, args.filter)
     if not selected:
@@ -921,7 +1255,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{case.name} ({case.expected_code}) -> {case.expected_path}")
         return 0
 
-    repo_root = Path(__file__).resolve().parent.parent
+    resolved_root = Path(__file__).resolve().parent.parent if repo_root is None else repo_root
+    registry_errors = validate_fixture_registry(resolved_root, CASES, POSITIVE_CONTROLS)
+    if registry_errors:
+        print("FAIL registry completeness")
+        for err in registry_errors:
+            print(f"  - {err}")
+        return 1
+
     selected_controls = select_positive_controls(POSITIVE_CONTROLS, selected, args.filter)
     all_errors: list[str] = []
 
@@ -938,12 +1279,12 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="void-compile-fail-") as tmp_root:
         overlay_stages = {
-            overlay_dir: stage_overlay_project(repo_root, overlay_dir, Path(tmp_root))
+            overlay_dir: stage_overlay_project(resolved_root, overlay_dir, Path(tmp_root))
             for overlay_dir in overlay_dirs
         }
 
         for control in selected_controls:
-            control_errors = check_positive_control(repo_root, control, overlay_stages)
+            control_errors = check_positive_control(resolved_root, control, overlay_stages)
             if control_errors:
                 all_errors.extend(control_errors)
                 print(f"FAIL {control.name} (positive control)")
@@ -956,7 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         for case in selected:
-            case_errors = check_case(repo_root, case, overlay_stages=overlay_stages)
+            case_errors = check_case(resolved_root, case, overlay_stages=overlay_stages)
             if case_errors:
                 all_errors.extend(case_errors)
                 print(f"FAIL {case.name}")
