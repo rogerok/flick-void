@@ -24,7 +24,14 @@ import Conduit.App.View as View
 import Conduit.Problem exposing (Conflict(..), Problems, Unauthorized(..), Unprocessable(..))
 import HttpApi
 import Ui exposing (plugin component, plugin ui)
-import Void.Submit.Identity exposing (FormInstanceId, initial_form_instance, next_form_instance)
+import Void.Submit.Identity exposing (
+  CommandGeneration,
+  FormInstanceId,
+  initial_command_generation,
+  initial_form_instance,
+  next_command_generation,
+  next_form_instance,
+)
 
 /// Per-instance mount identity distinguishing repeated visits to the exact same
 /// `(Session.epoch, username)` across unmount/remount cycles (`VOID-06`, `VOID-10`).
@@ -40,7 +47,7 @@ type SubmitStart = SubmitAccepted | SubmitBlocked
   deriving Eq, Show
 
 /// Explicit settlement decision for a confirmed `PUT /api/user` response (`VOID-06`, `VOID-10`).
-type SaveSettlement = SettleActive | SettleBackgroundSameEpoch | DiscardStaleEpoch
+type SaveSettlement = SettleActive | SettleBackgroundSameEpoch | DiscardStale
   deriving Eq, Show
 
 /// Inputs checked before settling an async `PUT /api/user` response (`VOID-10`).
@@ -50,6 +57,9 @@ type alias SettingsSettlementCheck = {
   started_epoch : Int
   active_epoch : Int
   active_page : Page
+  started_attempt : CommandGeneration
+  latest_attempt : CommandGeneration
+  settled_attempt : Option CommandGeneration
 }
 
 /// Per-instance writable atoms isolating one mounted settings form's fields,
@@ -70,14 +80,31 @@ type alias SettingsFields = {
 active_form_instance : Atom.Writable FormInstanceId
 let active_form_instance = Atom.make initial_form_instance
 
+/// Monotonic save generation counter ensuring an older out-of-order `PUT /api/user`
+/// reply can never supersede a newer save within the same `Session.epoch` (`VOID-10`).
+latest_save_attempt : Atom.Writable CommandGeneration
+let latest_save_attempt = Atom.make initial_command_generation
+
+/// Highest confirmed `PUT /api/user` generation already applied to `Session.auth_state`.
+latest_settled_save : Atom.Writable (Option CommandGeneration)
+let latest_settled_save = Atom.make None
+
 /// Builds a non-secret Ui instance key isolating settings form state by
 /// session epoch and public username (`VOID-04`).
 instance_key : Int -> String -> String
 let instance_key epoch username = "settings:\{Int.to_string epoch}:\{username}"
 
+is_latest_unsettled_save :
+  CommandGeneration -> CommandGeneration -> Option CommandGeneration -> Bool
+let is_latest_unsettled_save started latest settled =
+  started == latest
+    && match settled with
+    | None -> true
+    | Some prev -> started > prev
+
 /// Returns `true` only when a `PUT /api/user` settlement still belongs to the
-/// exact mounted settings instance (`FormInstanceId`), session epoch, and
-/// `Settings` route that initiated it (`VOID-10`).
+/// exact mounted settings instance (`FormInstanceId`), latest save generation,
+/// session epoch, and `Settings` route that initiated it (`VOID-10`).
 matches_active_settlement : SettingsSettlementCheck -> Bool
 let matches_active_settlement check =
   match check.started_mount with
@@ -85,17 +112,22 @@ let matches_active_settlement check =
     started_id == check.active_mount
       && check.started_epoch == check.active_epoch
       && check.active_page == Settings
+      && is_latest_unsettled_save check.started_attempt check.latest_attempt check.settled_attempt
   | SettingsMounting -> false
 
 /// Classifies how a confirmed `PUT /api/user` response should settle (`VOID-06`, `VOID-10`).
+/// Any reply superseded by a newer save attempt or already-settled generation is
+/// discarded so out-of-order background replies cannot overwrite newer user state.
 classify_save_settlement : SettingsSettlementCheck -> SaveSettlement
 let classify_save_settlement check =
-  if matches_active_settlement check then
+  if not (is_latest_unsettled_save check.started_attempt check.latest_attempt check.settled_attempt) then
+    DiscardStale
+  else if matches_active_settlement check then
     SettleActive
   else if check.started_epoch == check.active_epoch then
     SettleBackgroundSameEpoch
   else
-    DiscardStaleEpoch
+    DiscardStale
 
 /// Atomically claims the per-instance save slot when idle (`VOID-10`).
 begin_submit : SubmitPhase -> (SubmitStart, SubmitPhase)
@@ -133,11 +165,12 @@ let fresh_fields user = {
 cleared : String -> Option (Option String)
 let cleared text = if String.trim text == "" then Some None else Some (Some text)
 
-apply_saved_user : SettingsFields -> User ->{Async, Atom.Write} Unit
-let apply_saved_user fields user =
+apply_saved_user : SettingsFields -> CommandGeneration -> User ->{Async, Atom.Write} Unit
+let apply_saved_user fields attempt user =
   Atom.set fields.password ""
   match Session.accept_user user with
   | Ok viewer ->
+    Atom.set latest_settled_save (Some attempt)
     Atom.set fields.problems []
     ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
     Atom.set Route.current (Profile viewer.username None)
@@ -162,21 +195,23 @@ let send_update fields =
   | Unprocessable found -> Err found
   | HttpApi.ClientError e -> Err (Session.unreachable (HttpApi.ClientError e))
 
-apply_background_saved_user : SettingsFields -> User ->{Async, Atom.Write} Unit
-let apply_background_saved_user fields user =
+apply_background_saved_user : SettingsFields -> CommandGeneration -> User ->{Async, Atom.Write} Unit
+let apply_background_saved_user fields attempt user =
   Atom.set fields.password ""
   match (Atom.current Session.auth_state, Session.parse_stored_token (Some user.token)) with
   | (Session.AuthAuthenticated _, Some _) ->
     // Refresh the signed-in projection in place without bumping `Session.epoch` so active
     // routes such as `/editor` keep their drafts while future `/settings` mounts see the
     // confirmed user instead of stale fields (`VOID-10`).
+    Atom.set latest_settled_save (Some attempt)
     Atom.set Session.auth_state (Session.AuthAuthenticated (Session.session_user_of user))
     ignore (Atom.mutation ["user", "profiles", "articles"] (fun () -> ()) ())
   | _ -> ()
 
 /// Settles `PUT /api/user` strictly for the active settings instance (`VOID-10`).
-/// If the user navigated away within the same session epoch, refreshes the signed-in
-/// projection and caches without bumping `Session.epoch` or hijacking `Route.current`.
+/// If the user navigated away within the same session epoch and no newer save attempt
+/// has superseded this generation, refreshes the signed-in projection and caches
+/// without bumping `Session.epoch` or hijacking `Route.current`.
 save : SettingsFields ->{Async, Atom.Write} Unit
 let save fields =
   match Atom.modify fields.submit_phase begin_submit with
@@ -184,6 +219,11 @@ let save fields =
   | SubmitAccepted ->
     let started_mount = ensure_mounted fields.mount
     let started_epoch = Atom.current Session.epoch
+    let started_attempt =
+      Atom.modify latest_save_attempt (fun current ->
+        let next = next_command_generation current
+        (next, next)
+      )
     Atom.set fields.problems []
     let outcome = send_update fields
     let check : SettingsSettlementCheck = {
@@ -192,19 +232,22 @@ let save fields =
       started_epoch
       active_epoch = Atom.current Session.epoch
       active_page = Atom.current Route.current
+      started_attempt
+      latest_attempt = Atom.current latest_save_attempt
+      settled_attempt = Atom.current latest_settled_save
     }
     let decision = classify_save_settlement check
     Atom.set fields.submit_phase SubmitIdle
     match outcome with
     | Ok user ->
       match decision with
-      | SettleActive -> apply_saved_user fields user
-      | SettleBackgroundSameEpoch -> apply_background_saved_user fields user
-      | DiscardStaleEpoch -> Atom.set fields.password ""
+      | SettleActive -> apply_saved_user fields started_attempt user
+      | SettleBackgroundSameEpoch -> apply_background_saved_user fields started_attempt user
+      | DiscardStale -> Atom.set fields.password ""
     | Err found ->
       match decision with
       | SettleActive -> Atom.set fields.problems found
-      | SettleBackgroundSameEpoch | DiscardStaleEpoch -> Atom.set fields.password ""
+      | SettleBackgroundSameEpoch | DiscardStale -> Atom.set fields.password ""
 
 save_action : Action.Action (SettingsFields, Unit)
 let save_action = Action.concurrent 16 (fun (fields, _) -> task { save fields })

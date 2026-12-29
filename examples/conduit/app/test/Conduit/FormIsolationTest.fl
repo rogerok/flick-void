@@ -15,7 +15,12 @@ import String
 import Test exposing (expect, to)
 import Ui
 import Ui.Server
-import Void.Submit.Identity exposing (initial_form_instance, next_form_instance)
+import Void.Submit.Identity exposing (
+  initial_command_generation,
+  initial_form_instance,
+  next_command_generation,
+  next_form_instance,
+)
 
 suite "Conduit.App.Auth: instance keys, submit lock, and settlement guards (#289)" {
   test "instance_key isolates login and register across session epochs using only non-secret data (VOID-04)" {
@@ -186,9 +191,11 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
     expect phase2 |> to.equal Settings.Submitting
   }
 
-  test "matches_active_settlement requires matching mount, epoch, and Settings route (VOID-10)" {
+  test "matches_active_settlement requires matching mount, epoch, save generation, and Settings route (VOID-10)" {
     let inst1 = next_form_instance initial_form_instance
     let inst2 = next_form_instance inst1
+    let gen1 = next_command_generation initial_command_generation
+    let gen2 = next_command_generation gen1
 
     expect
       (Settings.matches_active_settlement {
@@ -197,6 +204,9 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.be_true
 
@@ -208,6 +218,9 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Editor None
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal false
     expect
@@ -217,6 +230,9 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Route.home
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal false
     expect
@@ -226,6 +242,9 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Profile "alice" None
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal false
 
@@ -237,6 +256,9 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal false
 
@@ -248,6 +270,35 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
+      })
+      |> to.equal false
+
+    // Superseded or already-settled save generation cannot settle.
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen2
+        settled_attempt = None
+      })
+      |> to.equal false
+    expect
+      (Settings.matches_active_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst1
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = Some gen1
       })
       |> to.equal false
 
@@ -259,14 +310,20 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 4
         active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal false
   }
 
-  test "classify_save_settlement distinguishes active, same-epoch background, and stale-epoch settlements (VOID-06, VOID-10)" {
+  test "classify_save_settlement rejects out-of-order older saves and stale epochs while allowing latest same-epoch background refresh (VOID-06, VOID-10)" {
     let inst1 = next_form_instance initial_form_instance
     let inst2 = next_form_instance inst1
+    let gen1 = next_command_generation initial_command_generation
+    let gen2 = next_command_generation gen1
 
+    // Active mount with latest unsettled attempt settles actively.
     expect
       (Settings.classify_save_settlement {
         started_mount = SettingsMounted inst1
@@ -274,9 +331,13 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal SettleActive
 
+    // Navigated to /editor while save gen1 is still the latest unsettled save -> background refresh.
     expect
       (Settings.classify_save_settlement {
         started_mount = SettingsMounted inst1
@@ -284,9 +345,27 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Editor None
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
       |> to.equal SettleBackgroundSameEpoch
 
+    // Out-of-order save A (gen1) arriving AFTER save B (gen2) already settled -> discarded!
+    expect
+      (Settings.classify_save_settlement {
+        started_mount = SettingsMounted inst1
+        active_mount = inst2
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Editor None
+        started_attempt = gen1
+        latest_attempt = gen2
+        settled_attempt = Some gen2
+      })
+      |> to.equal DiscardStale
+
+    // Older save A (gen1) arriving while newer save B (gen2) is already in flight -> discarded!
     expect
       (Settings.classify_save_settlement {
         started_mount = SettingsMounted inst1
@@ -294,9 +373,27 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 3
         active_page = Settings
+        started_attempt = gen1
+        latest_attempt = gen2
+        settled_attempt = None
+      })
+      |> to.equal DiscardStale
+
+    // Newer save B (gen2) arriving after earlier gen1 settled -> still settles cleanly.
+    expect
+      (Settings.classify_save_settlement {
+        started_mount = SettingsMounted inst2
+        active_mount = inst2
+        started_epoch = 3
+        active_epoch = 3
+        active_page = Editor None
+        started_attempt = gen2
+        latest_attempt = gen2
+        settled_attempt = Some gen1
       })
       |> to.equal SettleBackgroundSameEpoch
 
+    // Stale epoch after logout/switch -> discarded.
     expect
       (Settings.classify_save_settlement {
         started_mount = SettingsMounted inst1
@@ -304,8 +401,11 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
         started_epoch = 3
         active_epoch = 4
         active_page = Route.home
+        started_attempt = gen1
+        latest_attempt = gen1
+        settled_attempt = None
       })
-      |> to.equal DiscardStaleEpoch
+      |> to.equal DiscardStale
   }
 
   test "Settings.page renders user profile fields with empty password and zero errors" {

@@ -257,6 +257,7 @@ test.describe("Issue #289: Isolate Auth, Settings, and Editor form state and in-
 
     await expect(page.locator('input[name="email"]')).toHaveValue("");
     await expect(page.locator('input[name="password"]')).toHaveValue("");
+    await flushFrames(page);
 
     const firstResponsePromise = page.waitForResponse(
       (resp) => resp.url().includes("/api/users/login") && resp.request().method() === "POST",
