@@ -446,7 +446,10 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
 
     await expect.poll(() => login500Count).toBe(1);
     await expect(page.locator(".error-messages")).toBeVisible();
-    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server (status 500)");
+    await expect(page.locator(".error-messages")).toContainText("Server error (500).");
+    await expect(page.locator(".error-messages")).not.toContainText("Unable to connect");
+    await expect(page.locator(".error-messages")).not.toContainText("Internal server error");
+    await expect(page.locator(".error-messages")).not.toContainText("{");
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.locator('button[type="submit"]')).toBeEnabled();
 
@@ -473,7 +476,9 @@ test.describe("Issue #326: Core non-comment 500 and network failure resilience",
 
     await expect.poll(() => loginAbortCount).toBe(1);
     await expect(page.locator(".error-messages")).toBeVisible();
-    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server (status 0)");
+    await expect(page.locator(".error-messages")).toContainText("Unable to connect to the server.");
+    await expect(page.locator(".error-messages")).not.toContainText("status 0");
+    await expect(page.locator(".error-messages")).not.toContainText("Failed to fetch");
     await expect(page).toHaveURL(/\/login$/);
 
     // 3. After removing the mock, the same form submits cleanly and signs in.
