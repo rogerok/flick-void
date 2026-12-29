@@ -5,21 +5,12 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Single-sourced PostgreSQL image for all Conduit Docker recipes and CI (17.12-alpine3.25 multi-arch OCI index digest).
 POSTGRES_IMAGE := env("POSTGRES_IMAGE", "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325")
 
-# Fetch pinned Flick packages and backends into the local store from the committed flick.lock files.
-# Members with their own package.json (examples/conduit/api, examples/conduit/app) are skipped:
-# `flick install` would run pnpm there, while JS dependencies come from the root pnpm workspace
-# (`pnpm install --frozen-lockfile`). Their Flick packages are a subset of the other members' pins.
+# Fetch pinned Flick packages and backends into the local store and verify all workspace flick.lock files.
+# Members with their own package.json (examples/conduit/api, examples/conduit/app) are staged
+# without package.json so `flick install --locked` verifies their Flick pins without invoking pnpm
+# (JS dependencies come from the root pnpm workspace via `pnpm install --frozen-lockfile`).
 install-locked:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for manifest in packages/*/flick.toml examples/conduit/*/flick.toml; do
-      dir="$(dirname "$manifest")"
-      if [ -f "$dir/package.json" ]; then
-        echo "skip $dir (JS dependencies come from the root pnpm workspace)"
-        continue
-      fi
-      flick install --locked --quiet --project "$dir"
-    done
+    python3 scripts/check-flick-locks.py
 
 # Run workspace formatting, typecheck, VM/Go/JS unit tests, doc-example checks, compile-fail checks, and SQL hygiene checks.
 verify:
