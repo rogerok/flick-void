@@ -1,0 +1,93 @@
+/// Unit tests for `Conduit.App.Editor` instance key isolation and stale-settlement
+/// guards (`#290`, `VOID-04`, `VOID-10`).
+@when "js"
+module Conduit.EditorIsolationTest
+
+import Atom
+import Conduit.App.Editor as Editor
+import Conduit.App.Route as Route exposing (Page(..))
+import String
+import Test exposing (expect, to)
+import Ui
+import Ui.Server
+
+suite "Conduit.App.Editor: instance key and target isolation (#290)" {
+  test "canonical_slug collapses missing and blank slugs to None while preserving non-empty slugs" {
+    expect (Editor.canonical_slug None) |> to.equal None
+    expect (Editor.canonical_slug (Some "")) |> to.equal None
+    expect (Editor.canonical_slug (Some "   \t\n  ")) |> to.equal None
+    expect (Editor.canonical_slug (Some "article-a")) |> to.equal (Some "article-a")
+    expect (Editor.canonical_slug (Some "create")) |> to.equal (Some "create")
+    expect (Editor.canonical_slug (Some "new")) |> to.equal (Some "new")
+  }
+
+  test "instance_key distinguishes create mode from distinct slugs and reserved slug names" {
+    let create_none = Editor.instance_key 0 None
+    let create_empty = Editor.instance_key 0 (Some "")
+    let create_blank = Editor.instance_key 0 (Some "   ")
+    let edit_a = Editor.instance_key 0 (Some "article-a")
+    let edit_b = Editor.instance_key 0 (Some "article-b")
+    let edit_create = Editor.instance_key 0 (Some "create")
+    let edit_new = Editor.instance_key 0 (Some "new")
+
+    expect create_none |> to.equal "editor:0:create"
+    expect create_empty |> to.equal create_none
+    expect create_blank |> to.equal create_none
+    expect edit_a |> to.equal "editor:0:edit:article-a"
+    expect edit_b |> to.equal "editor:0:edit:article-b"
+    expect (edit_a != create_none) |> to.be_true
+    expect (edit_a != edit_b) |> to.be_true
+    expect (edit_create != create_none) |> to.be_true
+    expect (edit_new != create_none) |> to.be_true
+  }
+
+  test "instance_key partitions across session epochs without embedding credentials (VOID-04)" {
+    let epoch0_create = Editor.instance_key 0 None
+    let epoch1_create = Editor.instance_key 1 None
+    let epoch0_slug = Editor.instance_key 0 (Some "article-a")
+    let epoch1_slug = Editor.instance_key 1 (Some "article-a")
+
+    expect (epoch0_create != epoch1_create) |> to.be_true
+    expect (epoch0_slug != epoch1_slug) |> to.be_true
+    expect epoch1_create |> to.equal "editor:1:create"
+    expect epoch1_slug |> to.equal "editor:1:edit:article-a"
+    expect (String.contains "jwt" epoch1_slug) |> to.equal false
+    expect (String.contains "Token" epoch1_slug) |> to.equal false
+  }
+
+  test "matches_active_target rejects stale route, slug, and session epoch transitions (VOID-10)" {
+    let key_a = Editor.instance_key 1 (Some "article-a")
+    let key_create = Editor.instance_key 1 None
+
+    expect (Editor.matches_active_target key_a 1 (Editor (Some "article-a"))) |> to.be_true
+    expect (Editor.matches_active_target key_create 1 (Editor None)) |> to.be_true
+    expect (Editor.matches_active_target key_create 1 (Editor (Some ""))) |> to.be_true
+
+    expect (Editor.matches_active_target key_a 1 (Editor None)) |> to.equal false
+    expect (Editor.matches_active_target key_a 1 (Editor (Some "article-b"))) |> to.equal false
+    expect (Editor.matches_active_target key_a 2 (Editor (Some "article-a"))) |> to.equal false
+    expect (Editor.matches_active_target key_a 1 Route.home) |> to.equal false
+    expect (Editor.matches_active_target key_a 1 (Article "article-a")) |> to.equal false
+    expect (Editor.matches_active_target key_create 2 (Editor None)) |> to.equal false
+  }
+
+  test "Editor.page renders fresh empty fields per mounted instance" {
+    let html_create =
+      provide Atom.layer {
+        Ui.Server.to_html (Ui.keyed (Editor.instance_key 0 None) (Ui.render Editor.page None))
+      }
+    let html_edit =
+      provide Atom.layer {
+        Ui.Server.to_html
+          (Ui.keyed
+            (Editor.instance_key 0 (Some "article-a"))
+            (Ui.render Editor.page (Some "article-a")))
+      }
+
+    expect (String.contains "name=\"title\"" html_create) |> to.be_true
+    expect (String.contains "name=\"description\"" html_create) |> to.be_true
+    expect (String.contains "name=\"body\"" html_create) |> to.be_true
+    expect (String.contains "name=\"tags\"" html_create) |> to.be_true
+    expect (String.contains "Publish Article" html_edit) |> to.be_true
+  }
+}
