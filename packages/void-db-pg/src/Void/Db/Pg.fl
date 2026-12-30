@@ -1,0 +1,76 @@
+/// Go / PostgreSQL transaction boundary for operations that return domain `Result`s.
+/// Use the same provided `Database` for every write, including the outbox append.
+@when "go"
+module Void.Db.Pg exposing (TransactionError(..), database_error, transaction, migrate)
+
+import Database exposing (Database)
+import Database.Migrate exposing (Migration, MigrationError(..))
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..), Pg)
+
+/// A domain refusal, a database/codec failure without private driver details,
+/// or a lost commit response. Never replay `CommitUnknown` automatically.
+type TransactionError reason =
+  | Aborted reason
+  | DatabaseFailure String
+  | EncodingFailure
+  | DecodingFailure
+  | CommitUnknown
+  deriving Eq, Show
+
+type error Rollback reason = Rollback reason
+
+/// Preserve SQLSTATE, not driver messages, parameters or constraint names.
+/// An empty code denotes a driver failure; the runtime marks a lost commit separately.
+database_error : DbError -> TransactionError reason
+let database_error (DbError err) =
+  if err.code == "commit_unknown" then CommitUnknown else DatabaseFailure err.code
+
+/// Both an `Err` value and a raised SQL failure unwind the transaction before
+/// the caller observes the result. Nested calls use native savepoints, so an
+/// inner `Ok` is provisional until the outermost transaction commits.
+transaction :
+  (Unit ->{Async, Database | r; DbError, EncodeError, DecodeError} Result reason a) ->{Async, Database | r}
+  Result (TransactionError reason) a
+let transaction body =
+  try
+    Ok
+      (Database.transaction
+        (task {
+          match body () with
+          | Ok value -> value
+          | Err reason -> Fail.fail (Rollback reason)
+        }))
+  with
+  | Rollback reason -> Err (Aborted reason)
+  | DbError err -> Err (database_error (DbError err))
+  | EncodeError _ -> Err EncodingFailure
+  | DecodeError _ -> Err DecodingFailure
+
+sql table Applied "flick_migrations" {
+  version : integer primary key as Int
+  name : text not null as String
+}
+
+history : Sql.Template Pg {} { version : Int; name : String }
+let history = sql {
+  from m in Applied
+  order_by m.version
+  select { version = m.version; name = m.name }
+}
+
+/// Supply the application's complete append-only sequence of steps, assigning
+/// each adapter a stable positive version. The native runner only compares the
+/// latest version: also reject reused or skipped slots before releasing its lock.
+migrate :
+  List Migration ->{Async, Database; MigrationError, DbError, EncodeError, DecodeError} List Int
+let migrate steps =
+  Database.transaction
+    (task {
+      let applied = Database.Migrate.run steps
+      let recorded = Database.query (Sql.bind history {})
+      let expected = List.map (fun step -> { version = step.version; name = step.name }) steps
+      if recorded == expected then
+        applied
+      else
+        Fail.fail (MigrationError "migration history does not match the application plan")
+    })
