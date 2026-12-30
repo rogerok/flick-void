@@ -1,0 +1,127 @@
+module Void.Mail.HeaderTest
+
+import Test exposing (expect, to)
+import Void.Mail.Header as Header exposing (
+  HeaderNameError(..),
+  HeaderValueError(..),
+  SubjectError(..),
+)
+
+repeat_str : Int -> String -> String
+let rec repeat_str count piece = if count <= 0 then "" else piece ++ repeat_str (count - 1) piece
+
+suite "Void.Mail.Header Subject" {
+  test "parses trimmed subject and enforces 998-byte RFC 5322 bound" {
+    match Header.parse_subject "  Monthly Invoice #42  " with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok subj -> expect (Header.subject_text subj) |> to.equal "Monthly Invoice #42"
+
+    let exact_998 = repeat_str 998 "a"
+    let over_998 = repeat_str 999 "a"
+    expect (Result.is_ok (Header.parse_subject exact_998)) |> to.be_true
+    expect (Header.parse_subject over_998) |> to.equal (Err SubjectTooLong)
+  }
+
+  test "rejects empty subject and CRLF/NUL/control injection even at edges" {
+    expect (Header.parse_subject "") |> to.equal (Err EmptySubject)
+    expect (Header.parse_subject "   ") |> to.equal (Err EmptySubject)
+    let bad_subjects =
+      [
+        "Hello\r\nBcc: attacker@evil.example",
+        "Hello\r\n",
+        "\nHello",
+        "Hello\rWorld",
+        "Hello\u{0000}World",
+        "Hello\tWorld",
+        "Hello\u{007f}World",
+      ]
+    List.each
+      (fun raw ->
+        expect (Header.parse_subject raw) |> to.equal (Err DisallowedSubjectControlChar)
+      )
+      bad_subjects
+  }
+}
+
+suite "Void.Mail.Header HeaderName & HeaderValue" {
+  test "parses custom header name, preserves case, compares case-insensitively" {
+    match (
+      Header.parse_header_name "X-Correlation-Id",
+      Header.parse_header_name "x-correlation-id",
+    ) with
+    | (Ok a, Ok b) ->
+      expect (Header.header_name_text a) |> to.equal "X-Correlation-Id"
+      expect (Header.header_name_canonical a) |> to.equal "x-correlation-id"
+      expect (a == b) |> to.be_true
+    | _ -> expect false |> to.be_true
+
+    expect (Result.is_ok (Header.parse_header_name (repeat_str 128 "X"))) |> to.be_true
+    expect (Header.parse_header_name (repeat_str 129 "X")) |> to.equal (Err HeaderNameTooLong)
+  }
+
+  test "rejects reserved envelope and MIME header names case-insensitively" {
+    let reserved =
+      [
+        "from",
+        "FROM",
+        "To",
+        "cc",
+        "BCC",
+        "Reply-To",
+        "Subject",
+        "Content-Type",
+        "MIME-Version",
+        "Date",
+        "Message-ID",
+        "Content-Transfer-Encoding",
+      ]
+    List.each
+      (fun raw -> expect (Header.parse_header_name raw) |> to.equal (Err ReservedHeaderName))
+      reserved
+  }
+
+  test "rejects empty, colon, whitespace, CRLF, control, and non-ASCII header names" {
+    expect (Header.parse_header_name "") |> to.equal (Err EmptyHeaderName)
+    let invalid =
+      [
+        "   ",
+        "X-Foo:bar",
+        "X Foo",
+        " X-Foo",
+        "X-Foo ",
+        "X-Foo\r\n",
+        "X-Foo\n",
+        "X-Foo\u{0000}",
+        "X-Foo\u{007f}",
+        "X-Föo",
+      ]
+    List.each
+      (fun raw -> expect (Header.parse_header_name raw) |> to.equal (Err InvalidHeaderName))
+      invalid
+  }
+
+  test "parses header value and rejects empty, >998 bytes, and CRLF/control chars" {
+    match Header.parse_header_value "  req-12345  " with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok val_ -> expect (Header.header_value_text val_) |> to.equal "req-12345"
+
+    expect (Header.parse_header_value "") |> to.equal (Err EmptyHeaderValue)
+    expect (Header.parse_header_value "   ") |> to.equal (Err EmptyHeaderValue)
+    expect (Result.is_ok (Header.parse_header_value (repeat_str 998 "v"))) |> to.be_true
+    expect (Header.parse_header_value (repeat_str 999 "v")) |> to.equal (Err HeaderValueTooLong)
+    expect (Header.parse_header_value "ok\r\nBcc: evil@evil.com")
+    |> to.equal (Err DisallowedHeaderValueControlChar)
+    expect (Header.parse_header_value "ok\n") |> to.equal (Err DisallowedHeaderValueControlChar)
+    expect (Header.parse_header_value "ok\u{0000}")
+    |> to.equal (Err DisallowedHeaderValueControlChar)
+  }
+
+  test "constructs and reads EmailHeader" {
+    match (Header.parse_header_name "X-Tenant", Header.parse_header_value "acme") with
+    | (Ok name, Ok val_) ->
+      let hdr = Header.email_header name val_
+      expect (Header.header_name hdr) |> to.equal name
+      expect (Header.header_value hdr) |> to.equal val_
+    | _ -> expect false |> to.be_true
+  }
+}

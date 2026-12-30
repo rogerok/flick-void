@@ -1,0 +1,153 @@
+module Void.Mail.AddressTest
+
+import Test exposing (expect, to)
+import Void.Mail.Address as Address exposing (AddressError(..), DisplayNameError(..))
+
+repeat_str : Int -> String -> String
+let rec repeat_str count piece = if count <= 0 then "" else piece ++ repeat_str (count - 1) piece
+
+suite "Void.Mail.Address EmailAddress" {
+  test "parses valid address preserving local-part case and lowercasing domain" {
+    match Address.parse_email_address "Alice.Tag+1@Sub.Example.COM" with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok addr ->
+      expect (Address.address_text addr) |> to.equal "Alice.Tag+1@sub.example.com"
+      expect (Address.address_local_part addr) |> to.equal "Alice.Tag+1"
+      expect (Address.address_domain addr) |> to.equal "sub.example.com"
+  }
+
+  test "canonical equality treats domain case-insensitively and local-part case-sensitively" {
+    match (
+      Address.parse_email_address "Alice@Example.COM",
+      Address.parse_email_address "Alice@example.com",
+      Address.parse_email_address "alice@example.com",
+    ) with
+    | (Ok a, Ok b, Ok c) ->
+      expect (a == b) |> to.be_true
+      expect (a == c) |> to.equal false
+    | _ -> expect false |> to.be_true
+  }
+
+  test "enforces local-part 64-byte boundary (64 ok, 65 rejected)" {
+    let ok_local = repeat_str 64 "a" ++ "@example.com"
+    let too_long_local = repeat_str 65 "a" ++ "@example.com"
+    expect (Result.is_ok (Address.parse_email_address ok_local)) |> to.be_true
+    expect (Address.parse_email_address too_long_local) |> to.equal (Err AddressLocalPartTooLong)
+  }
+
+  test "enforces domain 253-byte and label 63-byte boundaries" {
+    let label63 = repeat_str 63 "a"
+    let label64 = repeat_str 64 "a"
+    // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 bytes
+    let domain253 = label63 ++ "." ++ label63 ++ "." ++ label63 ++ "." ++ repeat_str 61 "b"
+    // 63 + 1 + 63 + 1 + 63 + 1 + 62 = 254 bytes
+    let domain254 = label63 ++ "." ++ label63 ++ "." ++ label63 ++ "." ++ repeat_str 62 "b"
+    expect (String.length domain253) |> to.equal 253
+    expect (String.length domain254) |> to.equal 254
+    expect (Result.is_ok (Address.parse_email_address ("u@" ++ domain253))) |> to.be_true
+    expect (Address.parse_email_address ("u@" ++ domain254)) |> to.equal (Err AddressDomainTooLong)
+    expect (Result.is_ok (Address.parse_email_address ("u@" ++ label63 ++ ".com"))) |> to.be_true
+    expect (Address.parse_email_address ("u@" ++ label64 ++ ".com"))
+    |> to.equal (Err InvalidAddressDomain)
+  }
+
+  test "rejects empty, missing/multiple @, bad dots, whitespace, CRLF, NUL, control & special chars" {
+    expect (Address.parse_email_address "") |> to.equal (Err EmptyAddress)
+    let bad_inputs =
+      [
+        "not-an-email",
+        "@example.com",
+        "a@b@example.com",
+        ".alice@example.com",
+        "alice.@example.com",
+        "ali..ce@example.com",
+        " alice@example.com",
+        "alice@example.com ",
+        "ali ce@example.com",
+        "alice\t@example.com",
+        "alice@example.com\r\nBcc: evil@evil.com",
+        "alice\n@example.com",
+        "alice\r@example.com",
+        "alice\u{0000}@example.com",
+        "alice\u{0007}@example.com",
+        "alice\u{007f}@example.com",
+        "<alice@example.com>",
+        "alice@example.com,bob@example.com",
+        "alice@example.com;bob@example.com",
+        "\"alice\"@example.com",
+        "ali\\ce@example.com",
+      ]
+    List.each
+      (fun raw -> expect (Address.parse_email_address raw) |> to.equal (Err InvalidAddress))
+      bad_inputs
+  }
+
+  test "rejects bare single-label domains and invalid domain labels" {
+    let bad_domains =
+      [
+        "alice@",
+        "alice@localhost",
+        "alice@example",
+        "alice@.example.com",
+        "alice@example.com.",
+        "alice@a..b.com",
+        "alice@-example.com",
+        "alice@example-.com",
+        "alice@sub.-example.com",
+        "alice@exam_ple.com",
+      ]
+    List.each
+      (fun raw -> expect (Address.parse_email_address raw) |> to.equal (Err InvalidAddressDomain))
+      bad_domains
+  }
+}
+
+suite "Void.Mail.Address DisplayName & Mailbox" {
+  test "parses trimmed display name including UTF-8 and enforces 256-byte cap" {
+    match Address.parse_display_name "  Alice O'Connor  " with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok name -> expect (Address.display_name_text name) |> to.equal "Alice O'Connor"
+
+    let exact_256 = repeat_str 256 "x"
+    let over_256 = repeat_str 257 "x"
+    // 2-byte UTF-8 character 'é' repeated 128 times = 256 bytes, 129 times = 258 bytes.
+    let utf8_256 = repeat_str 128 "é"
+    let utf8_258 = repeat_str 129 "é"
+    expect (Result.is_ok (Address.parse_display_name exact_256)) |> to.be_true
+    expect (Address.parse_display_name over_256) |> to.equal (Err DisplayNameTooLong)
+    expect (Result.is_ok (Address.parse_display_name utf8_256)) |> to.be_true
+    expect (Address.parse_display_name utf8_258) |> to.equal (Err DisplayNameTooLong)
+  }
+
+  test "rejects empty display name and CRLF/NUL/control chars even at boundaries" {
+    expect (Address.parse_display_name "") |> to.equal (Err EmptyDisplayName)
+    expect (Address.parse_display_name "   ") |> to.equal (Err EmptyDisplayName)
+    let bad_ctrl =
+      [
+        "Alice\r\nBcc: evil@evil.com",
+        "Alice\r\n",
+        "\nAlice",
+        "Alice\tSmith",
+        "Alice\u{0000}",
+        "Alice\u{007f}",
+      ]
+    List.each
+      (fun raw ->
+        expect (Address.parse_display_name raw) |> to.equal (Err DisallowedDisplayNameControlChar)
+      )
+      bad_ctrl
+  }
+
+  test "builds Mailbox with and without DisplayName" {
+    match (Address.parse_email_address "bot@Example.COM", Address.parse_display_name "Void Bot")
+    with
+    | (Ok addr, Ok name) ->
+      let plain = Address.mailbox addr
+      let named = Address.mailbox_with_name name addr
+      expect (Address.mailbox_address plain) |> to.equal addr
+      expect (Address.mailbox_display_name plain) |> to.equal None
+      expect (Address.mailbox_address named) |> to.equal addr
+      expect (Address.mailbox_display_name named) |> to.equal (Some name)
+    | _ -> expect false |> to.be_true
+  }
+}
