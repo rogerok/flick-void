@@ -1,0 +1,430 @@
+/// Portable `Void.Ws.Server` tests across Go and JS `effect` (and JS `rt` with
+/// `@flick-lang/effect-ts`):
+/// - `guarded_upgrade` & `ws_route` never invoke `attach` on rejected upgrades;
+/// - `incoming_transport` enforces `MaxMessageBytes` on UTF-8 `Text` and `Binary`
+///   frames, terminates cleanly on `None`, and surfaces `WebSocketError`;
+/// - `send_stream_transport` checks `is_active` before every frame and closes
+///   immediately on revocation/expiry without delivering the frame;
+/// - `run_duplex_transport` enforces per-action `recheck`, handles outbound
+///   subscription expiry, `DisconnectSlowClient` backpressure, orderly close,
+///   and fiber interruption (`ServerShutdown`), guaranteeing deterministic LIFO
+///   cleanup order (`close` -> Hub unsubscribe/empty-topic prune -> `on_disconnect`).
+@when "go || (js && (effect || effect-adapter))"
+module Void.Ws.ServerTest
+
+import Deferred
+import Effect
+import Fail
+import Fiber
+import FiberSet
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Http.WebSocket exposing (Message(..), WebSocketError(..))
+import Queue
+import Ref
+import Stream
+import SynchronizedRef
+import Test exposing (expect, to)
+import Void.Ws.Core as Core exposing (
+  AccessCheck(..),
+  DisconnectReason(..),
+  OverflowPolicy(..),
+  UpgradeOutcome(..),
+  WsError(..),
+  WsErrorReason(..),
+)
+import Void.Ws.Hub as Hub
+import Void.Ws.Server as Server exposing (WsTransport)
+
+type ReceiveItem = RecvMsg Message | RecvClose | RecvErr String
+
+must_capacity : Int ->{; Test.AssertionFailed} Core.ChannelCapacity
+let rec must_capacity n =
+  match Core.parse_channel_capacity n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid ChannelCapacity \{show n}, got \{show err}" false)
+    must_capacity 1
+
+must_max_bytes : Int ->{; Test.AssertionFailed} Core.MaxMessageBytes
+let rec must_max_bytes n =
+  match Core.parse_max_message_bytes n with
+  | Ok lim -> lim
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxMessageBytes \{show n}, got \{show err}" false)
+    must_max_bytes 1
+
+must_grant : session ->{; Test.AssertionFailed} Core.UpgradeGrant session
+let rec must_grant session =
+  match Core.evaluate_upgrade Ok session with
+  | UpgradeGranted grant -> grant
+  | UpgradeRejected () ->
+    Test.check (Test.is_true "unexpected UpgradeRejected" false)
+    must_grant session
+
+authorize_by_header : ServerRequest -> Result ServerResponse String
+let authorize_by_header req =
+  match Http.Headers.get "x-ok" (Http.ServerRequest.headers req) with
+  | Some "yes" -> Ok "alice"
+  | _ ->
+    Err
+      (Http.ServerResponse.text "Forbidden" {
+        ...Http.ServerResponse.defaults
+        status = Some 403
+      })
+
+make_mock_transport :
+  Queue.Queue none ReceiveItem -> Ref (List Message) -> Ref (List String) -> WsTransport {State}
+let make_mock_transport recv_q sent_ref events_ref = {
+  receive = fun () ->
+    match Queue.take recv_q with
+    | None -> None
+    | Some RecvClose -> None
+    | Some (RecvMsg msg) -> Some msg
+    | Some (RecvErr detail) -> Fail.fail (WebSocketError detail)
+  send_text = fun text ->
+    Ref.update sent_ref (++ [Text text])
+    Ref.update events_ref (++ ["send:" ++ text])
+  send_bytes = fun bytes ->
+    Ref.update sent_ref (++ [Binary bytes])
+    Ref.update events_ref (++ ["send_bytes:" ++ show (List.length bytes)])
+  close = fun () -> Ref.update events_ref (++ ["close"])
+}
+
+make_shared_mock_transport :
+  Queue.Queue none ReceiveItem ->
+  SynchronizedRef.SynchronizedRef (List Message) ->
+  SynchronizedRef.SynchronizedRef (List String) ->
+  WsTransport none
+let make_shared_mock_transport recv_q sent_ref events_ref = {
+  receive = fun () ->
+    match Queue.take recv_q with
+    | None -> None
+    | Some RecvClose -> None
+    | Some (RecvMsg msg) -> Some msg
+    | Some (RecvErr detail) -> Fail.fail (WebSocketError detail)
+  send_text = fun text ->
+    SynchronizedRef.update (++ [Text text]) sent_ref
+    SynchronizedRef.update (++ ["send:" ++ text]) events_ref
+  send_bytes = fun bytes ->
+    SynchronizedRef.update (++ [Binary bytes]) sent_ref
+    SynchronizedRef.update (++ ["send_bytes:" ++ show (List.length bytes)]) events_ref
+  close = fun () -> SynchronizedRef.update (++ ["close"]) events_ref
+}
+
+make_req : String -> List (String, String) -> ServerRequest
+let make_req path headers =
+  Http.ClientRequest.make Http.Method.GET ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+suite "Void.Ws.Server pre-upgrade guard" {
+  test "guarded_upgrade and ws_route return rejection response and never call attach" {
+    let attach_calls = Ref.make 0
+    let attach _grant _ws = Ref.update attach_calls (+ 1)
+
+    let route = Server.ws_route "/live" authorize_by_header attach
+    let app = Http.Router.router Http.Router.config [route]
+
+    let denied = app (make_req "/live" [])
+    expect (Http.ServerResponse.status denied) |> to.equal 403
+    expect (Http.Body.to_text (Http.ServerResponse.body denied)) |> to.equal (Some "Forbidden")
+    expect (Ref.get attach_calls) |> to.equal 0
+  }
+}
+
+suite "Void.Ws.Server incoming and send_stream" {
+  test "incoming enforces MaxMessageBytes on UTF-8 Text and Binary frames and maps transport errors" {
+    let limit4 = must_max_bytes 4
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = Ref.make []
+    let events = Ref.make []
+    let transport = make_mock_transport recv_q sent events
+
+    let _ = Queue.offer (RecvMsg (Text "ok")) recv_q
+    let _ = Queue.offer (RecvMsg (Binary [1, 2, 3, 4])) recv_q
+    let _ = Queue.offer RecvClose recv_q
+    let msgs = Server.incoming_transport limit4 transport |> Stream.run_collect
+    expect msgs |> to.equal [Text "ok", Binary [1, 2, 3, 4]]
+
+    // Oversized UTF-8 Text ("ééa" is 5 bytes > 4) fails with WsMessageTooLarge.
+    let _ = Queue.offer (RecvMsg (Text "ééa")) recv_q
+    let text_too_large =
+      try
+        let _ = Server.incoming_transport limit4 transport |> Stream.run_collect
+        Ok ()
+      with
+      | WsError reason -> Err reason
+    expect text_too_large |> to.equal (Err WsMessageTooLarge)
+
+    // Oversized Binary (5 bytes > 4) fails with WsMessageTooLarge.
+    let _ = Queue.offer (RecvMsg (Binary [1, 2, 3, 4, 5])) recv_q
+    let bin_too_large =
+      try
+        let _ = Server.incoming_transport limit4 transport |> Stream.run_collect
+        Ok ()
+      with
+      | WsError reason -> Err reason
+    expect bin_too_large |> to.equal (Err WsMessageTooLarge)
+
+    // Transport WebSocketError maps to WsTransportError.
+    let _ = Queue.offer (RecvErr "connection reset") recv_q
+    let transport_err =
+      try
+        let _ = Server.incoming_transport limit4 transport |> Stream.run_collect
+        Ok ()
+      with
+      | WsError reason -> Err reason
+    expect transport_err |> to.equal (Err (WsTransportError "connection reset"))
+  }
+
+  test "send_stream checks is_active before every frame and stops immediately without delivering expired frame" {
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = Ref.make []
+    let events = Ref.make []
+    let active_ref = Ref.make AccessAllowed
+    let base_transport = make_mock_transport recv_q sent events
+    // Expire the subscription immediately after the first frame is sent.
+    let transport = {
+      ...base_transport
+      send_text = fun text ->
+        base_transport.send_text text
+        Ref.set active_ref SubscriptionExpired
+    }
+
+    let outbound = Stream.from_list [Text "first", Text "blocked-second"]
+    let outcome =
+      try
+        Server.send_stream_transport transport (fun () -> Ref.get active_ref) outbound
+        Ok ()
+      with
+      | WsError reason -> Err reason
+
+    expect outcome |> to.equal (Err (WsSessionInvalidated SubscriptionExpired))
+    expect (Ref.get sent) |> to.equal [Text "first"]
+    expect (Ref.get events) |> to.equal ["send:first", "close"]
+  }
+}
+
+suite "Void.Ws.Server run_duplex per-action recheck, backpressure and LIFO cleanup" {
+  test "recheck revokes action before on_message and runs close -> hub unsubscribe -> on_disconnect" {
+    let hub : Hub.Hub String Message = Hub.make Hub.default_config
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = Ref.make []
+    let events = Ref.make []
+    let handled = Ref.make []
+    let allowed_ref = Ref.make AccessAllowed
+    let transport = make_mock_transport recv_q sent events
+    let grant = must_grant "alice"
+
+    let _ = Queue.offer (RecvMsg (Text "allowed-action")) recv_q
+    let _ = Queue.offer (RecvMsg (Text "revoked-action")) recv_q
+
+    let reason =
+      Server.run_duplex_transport
+        grant
+        transport
+        (fun () -> Hub.subscribe_stream hub "order:1")
+        {
+          max_message_bytes = Core.default_max_message_bytes
+          recheck = fun _session msg ->
+            match msg with
+            | Text "revoked-action" -> PermissionRevoked
+            | _ -> Ref.get allowed_ref
+          is_active = fun () -> Ref.get allowed_ref
+          on_message = fun _session msg -> Ref.update handled (++ [msg])
+          on_disconnect = fun disconnect_reason ->
+            let remaining_topics = Hub.topic_count hub
+            let remaining_subs = Hub.total_subscribers hub
+            let entry =
+              "disconnect:"
+                ++ show disconnect_reason
+                ++ ":topics="
+                ++ show remaining_topics
+                ++ ":subs="
+                ++ show remaining_subs
+            Ref.update events (++ [entry])
+        }
+
+    expect reason |> to.equal (SessionInvalidated PermissionRevoked)
+    expect (Ref.get handled) |> to.equal [Text "allowed-action"]
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+    expect (Ref.get events)
+      |> to.equal [
+        "close",
+        "disconnect:SessionInvalidated PermissionRevoked:topics=0:subs=0",
+      ]
+  }
+
+  test "DisconnectSlowClient triggers BackpressureExceeded, closes socket, and cleans Hub" {
+    let cap1 = must_capacity 1
+    let hub : Hub.Hub String Message =
+      Hub.make { capacity = cap1; overflow = DisconnectSlowClient }
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = Ref.make []
+    let events = Ref.make []
+    let transport = make_mock_transport recv_q sent events
+    let grant = must_grant "slow-client"
+
+    let reason =
+      Server.run_duplex_transport
+        grant
+        transport
+        (fun () ->
+          let feed = Hub.subscribe_stream hub "order:9"
+          let _ = Hub.publish hub "order:9" (Text "m1")
+          let _ = Hub.publish hub "order:9" (Text "m2")
+          feed
+        )
+        {
+          max_message_bytes = Core.default_max_message_bytes
+          recheck = fun _ _ -> AccessAllowed
+          is_active = fun () -> AccessAllowed
+          on_message = fun _ _ -> ()
+          on_disconnect = fun disconnect_reason ->
+            let remaining_subs = Hub.total_subscribers hub
+            let entry =
+              "disconnect:" ++ show disconnect_reason ++ ":subs=" ++ show remaining_subs
+            Ref.update events (++ [entry])
+        }
+
+    expect reason |> to.equal BackpressureExceeded
+    expect (Ref.get sent) |> to.equal []
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+    expect (Ref.get events) |> to.equal ["close", "disconnect:BackpressureExceeded:subs=0"]
+  }
+
+  test "orderly client close terminates duplex cleanly with ClientClosed and prunes Hub" {
+    let hub : Hub.Hub String Message = Hub.make Hub.default_config
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = Ref.make []
+    let events = Ref.make []
+    let transport = make_mock_transport recv_q sent events
+    let grant = must_grant "bob"
+
+    let _ = Queue.offer RecvClose recv_q
+
+    let reason =
+      Server.run_duplex_transport
+        grant
+        transport
+        (fun () -> Hub.subscribe_stream hub "order:7")
+        {
+          max_message_bytes = Core.default_max_message_bytes
+          recheck = fun _ _ -> AccessAllowed
+          is_active = fun () -> AccessAllowed
+          on_message = fun _ _ -> ()
+          on_disconnect = fun disconnect_reason ->
+            Ref.update events (++ ["disconnect:" ++ show disconnect_reason])
+        }
+
+    expect reason |> to.equal ClientClosed
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+    expect (Ref.get events) |> to.equal ["close", "disconnect:ClientClosed"]
+  }
+
+  test "expired subscription on outbound closes duplex without delivering subsequent event" {
+    let hub : Hub.Hub String Message = Hub.make Hub.default_config
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = Ref.make []
+    let events = Ref.make []
+    let active_ref = Ref.make AccessAllowed
+    let base_transport = make_mock_transport recv_q sent events
+    let transport = {
+      ...base_transport
+      send_text = fun text ->
+        base_transport.send_text text
+        Ref.set active_ref SubscriptionExpired
+    }
+    let grant = must_grant "sub-exp"
+
+    let reason =
+      Server.run_duplex_transport
+        grant
+        transport
+        (fun () ->
+          let feed = Hub.subscribe_stream hub "order:11"
+          let _ = Hub.publish hub "order:11" (Text "before-expiry")
+          let _ = Hub.publish hub "order:11" (Text "after-expiry-blocked")
+          feed
+        )
+        {
+          max_message_bytes = Core.default_max_message_bytes
+          recheck = fun _ _ -> AccessAllowed
+          is_active = fun () -> Ref.get active_ref
+          on_message = fun _ _ -> ()
+          on_disconnect = fun disconnect_reason ->
+            let subs = Hub.total_subscribers hub
+            Ref.update
+              events
+              (++ ["disconnect:" ++ show disconnect_reason ++ ":subs=" ++ show subs])
+        }
+
+    expect reason |> to.equal (SessionInvalidated SubscriptionExpired)
+    expect (Ref.get sent) |> to.equal [Text "before-expiry"]
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+    expect (Ref.get events)
+      |> to.equal [
+        "send:before-expiry",
+        "close",
+        "disconnect:SessionInvalidated SubscriptionExpired:subs=0",
+      ]
+  }
+
+  test "interruption (ServerShutdown) runs LIFO close -> hub unsubscribe -> on_disconnect" {
+    let hub : Hub.Hub String Message = Hub.make Hub.default_config
+    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
+    let sent = SynchronizedRef.make []
+    let events = SynchronizedRef.make []
+    let subscribed = Deferred.make ()
+    let grant = must_grant "shutdown-client"
+
+    scope s {
+      let fibers : FiberSet.FiberSet s none DisconnectReason = FiberSet.make ()
+      let fiber =
+        FiberSet.run
+          { propagateInterruption = false; startImmediately = true }
+          (task {
+            let transport = make_shared_mock_transport recv_q sent events
+            Server.run_duplex_transport
+              grant
+              transport
+              (fun () ->
+                let feed = Hub.subscribe_stream hub "order:99"
+                let _ = Deferred.succeed () subscribed
+                feed
+              )
+              {
+                max_message_bytes = Core.default_max_message_bytes
+                recheck = fun _ _ -> AccessAllowed
+                is_active = fun () -> AccessAllowed
+                on_message = fun _ _ -> ()
+                on_disconnect = fun disconnect_reason ->
+                  let subs = Hub.total_subscribers hub
+                  SynchronizedRef.update
+                    (++ ["disconnect:" ++ show disconnect_reason ++ ":subs=" ++ show subs])
+                    events
+              }
+          })
+          fibers
+      Deferred.await_ subscribed
+      expect (Hub.subscriber_count hub "order:99") |> to.equal 1
+      Effect.yield_now ()
+      Fiber.interrupt fiber
+      FiberSet.await_empty fibers
+    }
+
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+    expect (SynchronizedRef.get events) |> to.equal ["close", "disconnect:ServerShutdown:subs=0"]
+  }
+}

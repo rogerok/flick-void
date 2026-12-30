@@ -1,0 +1,290 @@
+/// Stream-first per-topic WebSocket hub with per-subscriber bounded queue
+/// isolation (`OverflowPolicy`), automatic `Scope` unsubscription, and
+/// empty-topic pruning (`O(active connections)` memory).
+///
+/// Backed by `SynchronizedRef` so a single `Hub` can be shared safely across
+/// concurrent WebSocket and HTTP request fibers (`@capability Share` / `Send`).
+///
+/// Unlike a shared `PubSub` ring buffer where one stalled consumer can stall
+/// or drop messages for healthy peers, each subscriber owns its own bounded
+/// `Queue` (`Queue.sliding` for `DropOldest`, `Queue.dropping` for `DropNewest`
+/// and `DisconnectSlowClient`). Under `DisconnectSlowClient`, a full queue
+/// fails and removes only the stalled subscriber with
+/// `WsError WsBackpressureExceeded` while publishing stays non-blocking for
+/// healthy subscribers on the same topic.
+module Void.Ws.Hub exposing (
+  HubConfig,
+  PublishReport,
+  Hub,
+  default_config,
+  make,
+  subscribe_stream,
+  subscribe_stream_with,
+  publish,
+  subscriber_count,
+  topic_count,
+  total_subscribers,
+)
+
+import Queue
+import Resource
+import Stream
+import Stream.Core exposing (Stream)
+import SynchronizedRef
+import Void.Ws.Core as Core exposing (
+  ChannelCapacity,
+  OverflowPolicy(..),
+  WsError(..),
+  WsErrorReason(..),
+)
+
+/// Configuration for per-subscriber bounded queues created by a `Hub`.
+type alias HubConfig = {
+  capacity : ChannelCapacity
+  overflow : OverflowPolicy
+}
+
+/// Deterministic fan-out outcome returned by `publish`.
+type alias PublishReport = {
+  delivered : Int
+  dropped : Int
+  disconnected_slow : Int
+}
+
+type alias Subscriber msg = {
+  id : Int
+  overflow : OverflowPolicy
+  queue : Queue.Queue {WsError} msg
+}
+
+type alias TopicEntry k msg = {
+  topic : k
+  subscribers : List (Subscriber msg)
+}
+
+type alias HubState k msg = {
+  next_id : Int
+  topics : List (TopicEntry k msg)
+}
+
+/// Opaque per-topic in-memory pub/sub hub isolating each subscriber behind its
+/// own bounded `Queue` and safe to share across concurrent fibers.
+opaque type Hub k msg =
+  | Hub { config : HubConfig; state : SynchronizedRef.SynchronizedRef (HubState k msg) }
+
+/// Default hub configuration: `ChannelCapacity = 64` and `DisconnectSlowClient`.
+default_config : HubConfig
+let default_config = {
+  capacity = Core.default_channel_capacity
+  overflow = DisconnectSlowClient
+}
+
+/// Allocates an empty `Hub` with `config` as its default per-subscriber queue
+/// policy.
+///
+/// ```flick
+/// import Stream
+/// import Void.Ws.Core as WsCore
+/// import Void.Ws.Hub as Hub
+///
+/// hub_roundtrip : Unit ->{Alloc, State, Async; WsCore.WsError} List String
+/// let hub_roundtrip () =
+///   let hub : Hub.Hub String String = Hub.make Hub.default_config
+///   scope {
+///     let feed = Hub.subscribe_stream hub "order:1"
+///     let _ = Hub.publish hub "order:1" "paid"
+///     feed |> Stream.take 1 |> Stream.run_collect
+///   }
+/// ```
+make : HubConfig ->{Alloc} Hub k msg
+let make config =
+  let state = SynchronizedRef.make { next_id = 1; topics = [] }
+  Hub { config; state }
+
+make_subscriber_queue : HubConfig ->{Alloc} Queue.Queue {WsError} msg
+let make_subscriber_queue cfg =
+  let cap = Core.channel_capacity_int cfg.capacity
+  match cfg.overflow with
+  | DropOldest -> Queue.sliding cap
+  | DropNewest -> Queue.dropping cap
+  | DisconnectSlowClient -> Queue.dropping cap
+
+add_subscriber_to_topics :
+  Eq k => k -> Subscriber msg -> List (TopicEntry k msg) -> List (TopicEntry k msg)
+let rec add_subscriber_to_topics topic sub topics =
+  match topics with
+  | [] -> [{ topic; subscribers = [sub] }]
+  | [entry, ...rest] ->
+    if entry.topic == topic then
+      [{ ...entry; subscribers = entry.subscribers ++ [sub] }] ++ rest
+    else
+      [entry] ++ add_subscriber_to_topics topic sub rest
+
+remove_subscriber_from_topics :
+  Eq k => k -> Int -> List (TopicEntry k msg) -> List (TopicEntry k msg)
+let rec remove_subscriber_from_topics topic sub_id topics =
+  match topics with
+  | [] -> []
+  | [entry, ...rest] ->
+    if entry.topic == topic then
+      let remaining = List.filter (_.id != sub_id) entry.subscribers
+      if List.is_empty remaining then rest else [{ ...entry; subscribers = remaining }] ++ rest
+    else
+      [entry] ++ remove_subscriber_from_topics topic sub_id rest
+
+find_topic_subscribers : Eq k => k -> List (TopicEntry k msg) -> List (Subscriber msg)
+let rec find_topic_subscribers topic topics =
+  match topics with
+  | [] -> []
+  | [entry, ...rest] ->
+    if entry.topic == topic then entry.subscribers else find_topic_subscribers topic rest
+
+register_subscriber :
+  Eq k => Hub k msg -> HubConfig -> k ->{Alloc, Async} (Int, Queue.Queue {WsError} msg)
+let register_subscriber (Hub inner) cfg topic =
+  let queue = make_subscriber_queue cfg
+  let sub_id =
+    SynchronizedRef.modify
+      (fun st ->
+        let id = st.next_id
+        let sub = { id; overflow = cfg.overflow; queue }
+        let topics = add_subscriber_to_topics topic sub st.topics
+        (id, { next_id = id + 1; topics })
+      )
+      inner.state
+  (sub_id, queue)
+
+unregister_subscriber : Eq k => Hub k msg -> k -> Int ->{Async} Unit
+let unregister_subscriber (Hub inner) topic sub_id =
+  SynchronizedRef.update
+    (fun st -> { ...st; topics = remove_subscriber_from_topics topic sub_id st.topics })
+    inner.state
+
+/// Subscribes to `topic` using `hub`'s default `HubConfig` and returns a
+/// region-scoped native Flick `Stream`.
+///
+/// Leaving `scope s` (on normal completion, error, or interruption)
+/// automatically unsubscribes, ends the subscriber's queue, and removes `topic`
+/// when its last subscriber disconnects.
+subscribe_stream :
+  Eq k => Hub k msg -> k ->{Alloc, State, Async, Scope s} (Stream none {WsError} msg)^{s}
+let subscribe_stream (Hub inner) topic = subscribe_stream_with inner.config (Hub inner) topic
+
+/// Subscribes to `topic` with an explicit per-subscriber `HubConfig`, returning
+/// a region-scoped native Flick `Stream`.
+subscribe_stream_with :
+  Eq k =>
+  HubConfig -> Hub k msg -> k ->{Alloc, State, Async, Scope s} (Stream none {WsError} msg)^{s}
+let subscribe_stream_with cfg hub topic =
+  let acquired =
+    Resource.acquire_release
+      (task {
+        let (sub_id, queue) = register_subscriber hub cfg topic
+        (sub_id, queue, Stream.from_queue queue)
+      })
+      (fun (sub_id, queue, _) ->
+        unregister_subscriber hub topic sub_id
+        let _ = Queue.end queue
+        ()
+      )
+  let (_, _, stream) = acquired
+  stream
+
+fail_slow_subscriber : Eq k => Hub k msg -> k -> Subscriber msg ->{State, Async} Unit
+let fail_slow_subscriber hub topic sub =
+  unregister_subscriber hub topic sub.id
+  let _ =
+    try
+      let _ = Queue.clear sub.queue
+      ()
+    with
+    | WsError _ -> ()
+  let _ = Queue.fail (WsError WsBackpressureExceeded) sub.queue
+  ()
+
+deliver_to_subscriber :
+  (Eq k, Send msg) => Hub k msg -> k -> msg -> Subscriber msg ->{State, Async} PublishReport
+let deliver_to_subscriber hub topic msg sub =
+  match sub.overflow with
+  | DropOldest ->
+    let was_full = Queue.is_full sub.queue
+    let accepted = Queue.offer msg sub.queue
+    if accepted then {
+      delivered = 1
+      dropped = if was_full then 1 else 0
+      disconnected_slow = 0
+    } else {
+      delivered = 0
+      dropped = 0
+      disconnected_slow = 0
+    }
+  | DropNewest ->
+    let accepted = Queue.offer msg sub.queue
+    if accepted then {
+      delivered = 1
+      dropped = 0
+      disconnected_slow = 0
+    } else {
+      delivered = 0
+      dropped = 1
+      disconnected_slow = 0
+    }
+  | DisconnectSlowClient ->
+    let accepted = Queue.offer msg sub.queue
+    if accepted then {
+      delivered = 1
+      dropped = 0
+      disconnected_slow = 0
+    } else
+      fail_slow_subscriber hub topic sub
+      { delivered = 0; dropped = 0; disconnected_slow = 1 }
+
+add_reports : PublishReport -> PublishReport -> PublishReport
+let add_reports left right = {
+  delivered = left.delivered + right.delivered
+  dropped = left.dropped + right.dropped
+  disconnected_slow = left.disconnected_slow + right.disconnected_slow
+}
+
+publish_to_list :
+  (Subscriber msg ->{State, Async} PublishReport) ->
+  List (Subscriber msg) ->
+  PublishReport ->{State, Async}
+  PublishReport
+let rec publish_to_list deliver subs acc =
+  match subs with
+  | [] -> acc
+  | [sub, ...rest] ->
+    let step = deliver sub
+    publish_to_list deliver rest (add_reports acc step)
+
+/// Publishes `msg` non-blockingly to every active subscriber on `topic` and
+/// returns an explicit `PublishReport`.
+publish : (Eq k, Send msg) => Hub k msg -> k -> msg ->{State, Async} PublishReport
+let publish (Hub inner) topic msg =
+  let hub = Hub inner
+  let subs = find_topic_subscribers topic (SynchronizedRef.get inner.state).topics
+  publish_to_list (deliver_to_subscriber hub topic msg) subs {
+    delivered = 0
+    dropped = 0
+    disconnected_slow = 0
+  }
+
+/// Returns the number of active subscribers currently registered on `topic`.
+subscriber_count : Eq k => Hub k msg -> k ->{Async} Int
+let subscriber_count (Hub inner) topic =
+  List.length (find_topic_subscribers topic (SynchronizedRef.get inner.state).topics)
+
+/// Returns the number of active non-empty topics currently tracked by `hub`.
+topic_count : Hub k msg ->{Async} Int
+let topic_count (Hub inner) = List.length (SynchronizedRef.get inner.state).topics
+
+count_all_subscribers : List (TopicEntry k msg) -> Int -> Int
+let rec count_all_subscribers topics acc =
+  match topics with
+  | [] -> acc
+  | [entry, ...rest] -> count_all_subscribers rest (acc + List.length entry.subscribers)
+
+/// Returns the total number of active subscribers across all topics in `hub`.
+total_subscribers : Hub k msg ->{Async} Int
+let total_subscribers (Hub inner) = count_all_subscribers (SynchronizedRef.get inner.state).topics 0

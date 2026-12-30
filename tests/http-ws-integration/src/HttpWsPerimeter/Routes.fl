@@ -1,0 +1,455 @@
+/// Single-listener `[api] ++ ui ++ [live] ++ client` routes and middleware
+/// stack for the live Go HTTP+SSR+WS perimeter verification server (#384).
+module HttpWsPerimeter.Routes exposing (BoomError(..), AppConfig, parse_app_config, build_app)
+
+import Crypto
+import Fail
+import FileSystem
+import Host
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.Platform
+import Http.Router
+import Http.ServerError exposing (HttpServerError)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Http.StaticServer
+import Http.WebSocket exposing (Message(..))
+import Int
+import Platform
+import PlatformError
+import Redacted
+import Stream
+import Void.Auth as Auth exposing (Attempt, Viewer(..))
+import Void.Auth.Http as AuthHttp
+import Void.Auth.Http.Cookie as Cookie exposing (
+  CookieLifetime(..),
+  CookiePolicy,
+  LocalSameSite(..),
+)
+import Void.Auth.Http.CookieServer as CookieServer
+import Void.Auth.Session exposing (SessionError(..))
+import Void.Http.Problem as Problem
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId)
+import Void.Http.RequestIdHandler as RequestIdHandler
+import Void.Http.RequestIdMiddleware as RequestIdMiddleware
+import Void.Http.Ssr as Ssr exposing (SsrLoadOutcome(..), SsrRendered(..))
+import Void.Http.SsrModel as SsrModel exposing (SsrCachePolicy(..))
+import Void.Policy as Policy exposing (Access(..))
+import Void.Security exposing (SecurityDecision(..))
+import Void.Security.Csrf as Csrf
+import Void.Security.Headers as Headers
+import Void.Security.HeadersMiddleware as HeadersMiddleware
+import Void.Security.Middleware as SecurityMiddleware exposing (ProtectionScope(..))
+import Void.Security.Origin as Origin
+import Void.Ws.Core as WsCore exposing (AccessCheck(..))
+import Void.Ws.Hub as Hub
+import Void.Ws.Server as WsServer
+import HttpWsPerimeter.State as State exposing (
+  AuthMethod(..),
+  PerimeterEnv,
+  Principal(..),
+)
+
+/// Synthetic API error used to verify `500` correlation and security headers.
+type error BoomError = BoomError String
+  deriving Eq, Show
+
+/// Validated startup configuration for the perimeter routes.
+type alias AppConfig = {
+  static_dir : String
+  cookie_policy : CookiePolicy
+  public_cache : SsrModel.CacheDirective
+}
+
+type alias WsSession = {
+  principal : Principal
+  method : AuthMethod
+  slow_mode : Bool
+  tag : String
+}
+
+type alias OrdersView = {
+  heading : String
+  viewer_label : String
+}
+
+type alias RouteServices =
+  {PerimeterEnv, CurrentRequestId, Host.Console, Http.Platform.HttpPlatform, FileSystem.FileSystem, Alloc, State, Async, IO}
+
+type alias RouteErrors = {HttpServerError, BoomError}
+
+type alias AppRoute = Http.Router.Route RouteServices RouteErrors
+
+/// Parses the local HTTP dev cookie policy and public SSR cache directive once
+/// at startup (no panics or `let assert`).
+parse_app_config : String -> Result String AppConfig
+let parse_app_config static_dir =
+  match
+    (Cookie.parse_cookie_name "void_sid", SsrModel.parse_cache_directive "public, max-age=60")
+  with
+  | (Ok name, Ok public_cache) ->
+    match Cookie.insecure_local_dev name LocalLax BrowserSession with
+    | Ok cookie_policy -> Ok { static_dir; cookie_policy; public_cache }
+    | Err err -> Err ("cookie policy error: " ++ show err)
+  | (Err err, _) -> Err ("cookie name error: " ++ show err)
+  | (_, Err err) -> Err ("cache directive error: " ++ show err)
+
+matches_token : String -> Redacted String -> Bool
+let matches_token expected candidate = Redacted.equivalent (==) (Redacted.make expected) candidate
+
+verify_header_token : Redacted String -> Result SessionError Principal
+let verify_header_token token =
+  if matches_token "hdr-alice" token then
+    Ok Alice
+  else if matches_token "hdr-bob" token then
+    Ok Bob
+  else
+    Err Tampered
+
+verify_cookie_token : Redacted String -> Result SessionError Principal
+let verify_cookie_token token =
+  if matches_token "sess-alice" token then
+    Ok Alice
+  else if matches_token "sess-bob" token then
+    Ok Bob
+  else
+    Err Tampered
+
+header_auth_method : ServerRequest -> Attempt AuthMethod Principal SessionError
+let header_auth_method =
+  AuthHttp.with_session_header
+    {
+      schemes = AuthHttp.bearer_only
+      tag = HeaderAuth
+      header = fun req -> Http.Headers.get "authorization" (Http.ServerRequest.headers req)
+    }
+    verify_header_token
+
+build_auth_methods :
+  CookiePolicy -> List (ServerRequest -> Attempt AuthMethod Principal SessionError)
+let build_auth_methods cookie_policy =
+  let cookie_method =
+    CookieServer.with_request_session_cookie
+      { policy = cookie_policy; tag = CookieAuth }
+      verify_cookie_token
+  [header_auth_method, cookie_method]
+
+resolve_viewer : CookiePolicy -> ServerRequest -> Viewer AuthMethod Principal
+let resolve_viewer cookie_policy req =
+  match Auth.resolve_optional (build_auth_methods cookie_policy) req with
+  | Ok viewer -> viewer
+  | Err _ -> Guest
+
+json_ok : String -> ServerResponse
+let json_ok body =
+  Http.ServerResponse.text body {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+    contentType = Some "application/json; charset=utf-8"
+  }
+
+problem_with_rid : Problem.Problem ->{CurrentRequestId} ServerResponse
+let problem_with_rid prob =
+  Problem.with_request_id (RequestId.current ()) prob |> ProblemResponse.to_response
+
+health_handler :
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors} ServerResponse
+let health_handler _req =
+  let rid = RequestId.to_string (RequestId.current ())
+  State.record_api_rid (State.current_state ()) rid
+  json_ok ("{\"ok\":true,\"request_id\":\"" ++ rid ++ "\"}")
+
+metrics_handler :
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors} ServerResponse
+let metrics_handler _req = json_ok (State.metrics_json (State.current_state ()))
+
+boom_handler :
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors} ServerResponse
+let boom_handler _req =
+  let _ = RequestId.current ()
+  Fail.fail (BoomError "synthetic api boom")
+
+get_order_1_handler :
+  CookiePolicy ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  ServerResponse
+let get_order_1_handler cookie_policy req =
+  let rid = RequestId.to_string (RequestId.current ())
+  State.record_api_rid (State.current_state ()) rid
+  match Auth.resolve_required (build_auth_methods cookie_policy) req with
+  | Err _ -> problem_with_rid (Problem.unauthorized "Authentication required")
+  | Ok identity ->
+    match Policy.authorize State.read_policy (Auth.subject identity) (Some State.order_1) with
+    | Denied _ -> problem_with_rid (Problem.forbidden "Forbidden")
+    | Missing _ -> problem_with_rid (Problem.not_found "Not Found")
+    | Granted permit ->
+      let order = Policy.permitted permit
+      json_ok
+        ("{\"id\":" ++ Int.to_string order.id ++ ",\"secret\":\"" ++ order.secret_body ++ "\"}")
+
+mutate_order_1_handler :
+  CookiePolicy ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  ServerResponse
+let mutate_order_1_handler cookie_policy req =
+  let st = State.current_state ()
+  let rid = RequestId.to_string (RequestId.current ())
+  State.record_api_rid st rid
+  match Auth.resolve_required (build_auth_methods cookie_policy) req with
+  | Err _ -> problem_with_rid (Problem.unauthorized "Authentication required")
+  | Ok identity ->
+    let write_ok = State.is_write_allowed st
+    match
+      Policy.authorize (State.write_policy write_ok) (Auth.subject identity) (Some State.order_1)
+    with
+    | Denied _ -> problem_with_rid (Problem.forbidden "Forbidden")
+    | Missing _ -> problem_with_rid (Problem.not_found "Not Found")
+    | Granted permit ->
+      let rev = State.mutate_order_1 st permit
+      json_ok ("{\"ok\":true,\"revision\":" ++ Int.to_string rev ++ "}")
+
+control_handler :
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors} ServerResponse
+let control_handler req =
+  let action = Http.ServerRequest.text req
+  let reply = State.apply_control (State.current_state ()) (String.trim action)
+  json_ok reply
+
+orders_index_handler :
+  AppConfig ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  ServerResponse
+let orders_index_handler cfg req =
+  let page = {
+    viewer = resolve_viewer cfg.cookie_policy
+    load = fun ctx _r ->
+      let rid = RequestId.to_string ctx.request_id
+      State.record_ui_rid (State.current_state ()) rid
+      let label =
+        match Auth.viewer_subject ctx.viewer with
+        | Some Alice -> "alice"
+        | Some Bob -> "bob"
+        | None -> "guest"
+      RenderPublic (SsrModel.public_model { heading = "Orders"; viewer_label = label })
+    render = fun pub ->
+      let view = SsrModel.unwrap_public_model pub
+      RenderedHtml {
+        status = 200
+        html = "<!doctype html><h1>" ++ view.heading ++ ":" ++ view.viewer_label ++ "</h1>"
+        headers = []
+      }
+    cache_policy = fun viewer ->
+      match viewer with
+      | Guest -> PublicRevalidate cfg.public_cache
+      | Authenticated _ -> PrivateNoStore
+  }
+  Ssr.handle page req
+
+orders_forbidden_handler :
+  AppConfig ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  ServerResponse
+let orders_forbidden_handler cfg req =
+  let page = {
+    viewer = resolve_viewer cfg.cookie_policy
+    load = fun _ctx _r -> FailProblem (Problem.forbidden "Orders UI forbidden")
+    render = fun (_pub : SsrModel.PublicModel OrdersView) ->
+      RenderProblem (Problem.internal_error "unreachable")
+    cache_policy = SsrModel.default_cache_policy
+  }
+  Ssr.handle page req
+
+orders_boom_handler :
+  AppConfig ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  ServerResponse
+let orders_boom_handler cfg req =
+  let page = {
+    viewer = resolve_viewer cfg.cookie_policy
+    load = fun _ctx _r ->
+      RenderPublic (SsrModel.public_model { heading = "Boom"; viewer_label = "none" })
+    render = fun _pub -> RenderProblem (Problem.internal_error "Orders SSR render error")
+    cache_policy = SsrModel.default_cache_policy
+  }
+  Ssr.handle page req
+
+orders_stream_handler :
+  AppConfig ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  ServerResponse
+let orders_stream_handler cfg req =
+  let st = State.current_state ()
+  let page = {
+    viewer = resolve_viewer cfg.cookie_policy
+    load = fun ctx _r ->
+      State.record_ui_rid st (RequestId.to_string ctx.request_id)
+      RenderPublic (SsrModel.public_model { heading = "Stream"; viewer_label = "ok" })
+    render = fun _pub ->
+      let stream_chunks =
+        Stream.succeed "<!doctype html><div id='stream-start'>ok</div>\n"
+        |> Stream.concat Stream.never
+        |> Stream.ensuring (task { State.inc_stream_cleanup st })
+      RenderedStreamIo {
+        status = 200
+        chunks = stream_chunks
+        headers = [("x-stream-ssr", "1")]
+      }
+    cache_policy = SsrModel.default_cache_policy
+  }
+  Ssr.handle page req
+
+ws_session_tag : AuthMethod -> Bool -> String
+let ws_session_tag method slow_mode =
+  match method with
+  | CookieAuth -> if slow_mode then "cookie-slow" else "cookie"
+  | HeaderAuth -> if slow_mode then "header-slow" else "header"
+
+authorize_ws :
+  CookiePolicy ->
+  ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  Result ServerResponse WsSession
+let authorize_ws cookie_policy req =
+  match SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy req with
+  | Rejected _ -> Err (problem_with_rid (Problem.forbidden "Cross-origin WebSocket rejected"))
+  | Allowed ->
+    match Auth.resolve_required (build_auth_methods cookie_policy) req with
+    | Err _ -> Err (problem_with_rid (Problem.unauthorized "WebSocket authentication required"))
+    | Ok identity ->
+      let st = State.current_state ()
+      let ws_ok = State.is_ws_allowed st
+      match
+        Policy.authorize (State.ws_policy ws_ok) (Auth.subject identity) (Some State.order_1)
+      with
+      | Denied _ -> Err (problem_with_rid (Problem.forbidden "WebSocket access denied"))
+      | Missing _ -> Err (problem_with_rid (Problem.not_found "Not Found"))
+      | Granted _ ->
+        let rid = RequestId.to_string (RequestId.current ())
+        State.record_ws_rid st rid
+        let slow_mode = String.contains "slow=1" (Http.ServerRequest.original_url req)
+        let method = Auth.method identity
+        Ok {
+          principal = Auth.subject identity
+          method
+          slow_mode
+          tag = ws_session_tag method slow_mode
+        }
+
+handle_ws_message :
+  State.AppState -> Http.WebSocket.WebSocket -> WsSession -> Message ->{State, Async} Unit
+let handle_ws_message st ws session msg =
+  match msg with
+  | Binary _ -> ()
+  | Text body ->
+    if body == "mutate" then
+      let write_ok = State.is_write_allowed st
+      match
+        Policy.authorize (State.write_policy write_ok) session.principal (Some State.order_1)
+      with
+      | Granted permit ->
+        let rev = State.mutate_order_1 st permit
+        try Http.WebSocket.send_text ws ("ack:mutate:" ++ Int.to_string rev) with
+        | Http.WebSocket.WebSocketError _ -> ()
+      | Denied _ -> ()
+      | Missing _ -> ()
+    else
+      try Http.WebSocket.send_text ws ("echo:" ++ body) with
+      | Http.WebSocket.WebSocketError _ -> ()
+
+attach_ws :
+  WsCore.UpgradeGrant WsSession ->
+  Http.WebSocket.WebSocket ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
+  Unit
+let attach_ws grant ws =
+  let st = State.current_state ()
+  let session = WsCore.grant_session grant
+  State.inc_attach st
+  let _ =
+    WsServer.run_duplex
+      grant
+      ws
+      (fun () ->
+        let raw_feed = Hub.subscribe_stream st.hub "order:1"
+        raw_feed
+        |> Stream.map_effect (fun frame ->
+          if session.slow_mode then State.wait_slow_gate st
+          frame
+        )
+      )
+      {
+        max_message_bytes = WsCore.default_max_message_bytes
+        recheck = fun s _msg ->
+          if State.is_write_allowed st then
+            match Policy.authorize (State.write_policy true) s.principal (Some State.order_1) with
+            | Granted _ -> AccessAllowed
+            | Denied _ -> PermissionRevoked
+            | Missing _ -> PermissionRevoked
+          else
+            PermissionRevoked
+        is_active = fun () -> if State.is_feed_active st then AccessAllowed else SubscriptionExpired
+        on_message = handle_ws_message st ws
+        on_disconnect = fun reason ->
+          let topics = Hub.topic_count st.hub
+          let subs = Hub.total_subscribers st.hub
+          Platform.stdout_line
+            ("WS_DISCONNECT:"
+              ++ session.tag
+              ++ ":"
+              ++ show reason
+              ++ ":topics="
+              ++ Int.to_string topics
+              ++ ":subs="
+              ++ Int.to_string subs)
+      }
+  ()
+
+/// Builds the full `[api] ++ ui ++ [live] ++ client` HTTP/SSR/WS perimeter app
+/// behind the canonical middleware chain.
+build_app :
+  AppConfig ->{Alloc, Async; PlatformError.PlatformError}
+  Handler
+    {PerimeterEnv, Crypto.Crypto, Host.Console, Http.Platform.HttpPlatform, FileSystem.FileSystem, Alloc, State, Async, IO}
+    RouteErrors
+let build_app cfg =
+  let api : List AppRoute = [
+    Http.Router.route (Some Http.Method.GET) "/api/health" health_handler,
+    Http.Router.route (Some Http.Method.GET) "/api/metrics" metrics_handler,
+    Http.Router.route (Some Http.Method.GET) "/api/boom" boom_handler,
+    Http.Router.route
+      (Some Http.Method.GET)
+      "/api/orders/1"
+      (get_order_1_handler cfg.cookie_policy),
+    Http.Router.route
+      (Some Http.Method.POST)
+      "/api/orders/1/mutate"
+      (mutate_order_1_handler cfg.cookie_policy),
+    Http.Router.route (Some Http.Method.POST) "/_test/control" control_handler,
+  ]
+  let ui : List AppRoute =
+    Ssr.mount_ui_prefix "/orders" [
+      Ssr.ui_get "/" (orders_index_handler cfg),
+      Ssr.ui_get "/forbidden" (orders_forbidden_handler cfg),
+      Ssr.ui_get "/boom" (orders_boom_handler cfg),
+      Ssr.ui_get "/stream" (orders_stream_handler cfg),
+    ]
+  let live : List AppRoute = [
+    WsServer.ws_route "/orders/live" (authorize_ws cfg.cookie_policy) attach_ws,
+  ]
+  let static_opts = { ...Http.StaticServer.static_options cfg.static_dir; spa = true }
+  let static_handler = Http.StaticServer.make static_opts
+  let client : List AppRoute = [
+    Http.Router.route (Some Http.Method.GET) "/*" static_handler,
+  ]
+  let router = Http.Router.router Http.Router.config (api ++ ui ++ live ++ client)
+  let write_protection =
+    SecurityMiddleware.double_submit_protection
+      (CustomScope (CookieServer.request_has_auth_cookie cfg.cookie_policy _))
+      Origin.strict_policy
+      Csrf.default_config
+  router
+  |> SecurityMiddleware.protect_writes write_protection
+  |> RequestIdHandler.skip_websocket_upgrade (Http.Middleware.cors Http.Middleware.cors_options)
+  |> HeadersMiddleware.security_headers Headers.default_policy
+  |> RequestIdMiddleware.with_request_id RequestIdHandler.default_config

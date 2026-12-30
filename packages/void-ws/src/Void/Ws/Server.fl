@@ -1,0 +1,299 @@
+/// Stream-first WebSocket pre-upgrade guard, inbound/outbound `Stream`
+/// adapters, and scoped full-duplex runner (`@when "go || (js && (effect || effect-adapter))"`).
+///
+/// Works natively across Go and JS `effect` (and JS `rt` with
+/// `@flick-lang/effect-ts`). Gated from Flick VM (`FLICK-P012` on
+/// `flick:http/*`) and plain JS `rt` (`FLICK-P064` on
+/// `Http.ServerResponse.websocket` and `Http.WebSocket.*`).
+///
+/// Decoupled from `void-auth-http`, `void-security`, `void-policy`, and
+/// `Database`: applications compose those in `authorize` / `recheck` /
+/// `is_active` callbacks while `void-ws` enforces:
+/// 1. Pre-upgrade capability guard (`UpgradeGrant`): `guarded_upgrade` and
+///    `ws_route` run `authorize` before `Http.ServerResponse.websocket`; a
+///    rejected upgrade never invokes `attach`.
+/// 2. Bounded inbound `Stream` (`incoming`): enforces `MaxMessageBytes` on both
+///    UTF-8 `Text` and `Binary` frames.
+/// 3. Active-session outbound `Stream` (`send_stream`): checks `is_active`
+///    before delivering each frame and closes immediately on revocation/expiry.
+/// 4. Scoped full-duplex execution (`run_duplex`): runs inbound (with mandatory
+///    per-action `recheck`) and outbound streams concurrently inside one
+///    `scope` with deterministic LIFO cleanup:
+///    interrupt sibling stream → close socket → release subscription scope
+///    (unsubscribe `Hub` / prune empty topic) → invoke `on_disconnect reason`.
+@when "go || (js && (effect || effect-adapter))"
+module Void.Ws.Server exposing (
+  WsTransport,
+  DuplexConfig,
+  websocket_transport,
+  guarded_upgrade,
+  ws_route,
+  incoming,
+  incoming_transport,
+  send_stream,
+  send_stream_transport,
+  run_duplex,
+  run_duplex_transport,
+)
+
+import Effect
+import Fail
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Http.WebSocket exposing (Message(..), WebSocket, WebSocketError(..))
+import Ref
+import Scope
+import Stream
+import Stream.Core exposing (Stream)
+import Void.Ws.Core as Core exposing (
+  AccessCheck(..),
+  DisconnectReason(..),
+  MaxMessageBytes,
+  UpgradeGrant,
+  UpgradeOutcome(..),
+  WsError(..),
+  WsErrorReason(..),
+)
+
+/// Low-level transport operations for a WebSocket connection.
+///
+/// Production code passes `Http.WebSocket.WebSocket` directly to `incoming`,
+/// `send_stream`, and `run_duplex`; `WsTransport` is exposed so deterministic
+/// unit tests can exercise all protocol, backpressure, revocation, and cleanup
+/// paths without opening real TCP sockets.
+type alias WsTransport (r_t : ServiceRow) = {
+  receive : Unit ->{Async | r_t; WebSocketError} Option Message
+  send_text : String ->{Async | r_t; WebSocketError} Unit
+  send_bytes : List Int ->{Async | r_t; WebSocketError} Unit
+  close : Unit ->{Async | r_t} Unit
+}
+
+/// Callbacks and limits governing a full-duplex WebSocket session.
+type alias DuplexConfig (r : ServiceRow) (c : CaptureRow) session = {
+  max_message_bytes : MaxMessageBytes
+  recheck : (session -> Message ->{r} AccessCheck)^c
+  is_active : (Unit ->{r} AccessCheck)^c
+  on_message : (session -> Message ->{r} Unit)^c
+  on_disconnect : (DisconnectReason ->{r} Unit)^c
+}
+
+/// Adapts a live `Http.WebSocket.WebSocket` into a `WsTransport none`.
+websocket_transport : WebSocket -> WsTransport none
+let websocket_transport ws = {
+  receive = fun () -> Http.WebSocket.receive ws
+  send_text = Http.WebSocket.send_text ws
+  send_bytes = Http.WebSocket.send_bytes ws
+  close = fun () -> Http.WebSocket.close ws
+}
+
+/// Runs pre-upgrade authorization before upgrading to WebSocket.
+///
+/// On `Err response`, returns `response` directly without calling
+/// `Http.ServerResponse.websocket` or `attach`. On `Ok session`, mints an
+/// opaque `UpgradeGrant session` and passes it to `attach`.
+///
+/// ```flick
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Http.ServerResponse exposing (ServerResponse)
+/// import Void.Ws.Core as WsCore
+/// import Void.Ws.Server as WsServer
+///
+/// ws_handler : ServerRequest ->{Async} ServerResponse
+/// let ws_handler =
+///   WsServer.guarded_upgrade
+///     (fun _req ->
+///       Err
+///         (Http.ServerResponse.text "Unauthorized" {
+///           ...Http.ServerResponse.defaults
+///           status = Some 401
+///         })
+///     )
+///     (fun grant _ws ->
+///       let _session : String = WsCore.grant_session grant
+///       ()
+///     )
+/// ```
+guarded_upgrade :
+  (ServerRequest ->{Async | r; e} Result ServerResponse session)^c ->
+  (UpgradeGrant session -> WebSocket ->{Async | r; e} Unit)^c ->
+  ServerRequest ->{Async | r; e}
+  ServerResponse
+let guarded_upgrade authorize attach req =
+  match Core.evaluate_upgrade authorize req with
+  | UpgradeRejected resp -> resp
+  | UpgradeGranted grant -> Http.ServerResponse.websocket (attach grant _)
+
+/// Declares a `GET` `Http.Router.Route` protected by `guarded_upgrade` for
+/// direct splicing into `Http.Router.router Http.Router.config ([api] ++ ui ++ [live] ++ client)`.
+ws_route :
+  String ->
+  (ServerRequest ->{Async, Http.Router.RouteContext | r; e} Result ServerResponse session)^c ->
+  (UpgradeGrant session -> WebSocket ->{Async, Http.Router.RouteContext | r; e} Unit)^c ->
+  (Http.Router.Route {Async | r} e)^c
+let ws_route path authorize attach =
+  Http.Router.route (Some Http.Method.GET) path (guarded_upgrade authorize attach)
+
+check_message_size : MaxMessageBytes -> Message -> Result DisconnectReason Unit
+let check_message_size limit msg =
+  match msg with
+  | Text text -> Core.check_text_payload_size limit text
+  | Binary bytes -> Core.check_payload_size limit (List.length bytes)
+
+receive_step :
+  MaxMessageBytes -> WsTransport r_t -> Unit ->{Async | r_t; WsError} Option (Message, Unit)
+let receive_step limit transport _seed =
+  let received =
+    try transport.receive () with
+    | WebSocketError detail -> Fail.fail (WsError (WsTransportError detail))
+  match received with
+  | None -> None
+  | Some msg ->
+    match check_message_size limit msg with
+    | Ok () -> Some (msg, ())
+    | Err _ -> Fail.fail (WsError WsMessageTooLarge)
+
+/// Native Flick `Stream` unfolding inbound messages from a `WsTransport` while
+/// enforcing `MaxMessageBytes` on both UTF-8 `Text` and `Binary` frames.
+incoming_transport : MaxMessageBytes -> WsTransport r_t -> Stream {Async | r_t} {WsError} Message
+let incoming_transport limit transport = Stream.unfold () (receive_step limit transport)
+
+/// Native Flick `Stream` unfolding inbound messages from a live
+/// `Http.WebSocket.WebSocket` while enforcing `MaxMessageBytes`.
+incoming : MaxMessageBytes -> WebSocket -> Stream {Async} {WsError} Message
+let incoming limit ws = incoming_transport limit (websocket_transport ws)
+
+send_frame : WsTransport r_t -> Message ->{Async | r_t; WsError} Unit
+let send_frame transport msg =
+  try
+    match msg with
+    | Text text -> transport.send_text text
+    | Binary bytes -> transport.send_bytes bytes
+  with
+  | WebSocketError detail -> Fail.fail (WsError (WsTransportError detail))
+
+check_active_or_fail : (Unit ->{r} AccessCheck)^c ->{r; WsError} Unit
+let check_active_or_fail is_active =
+  match is_active () with
+  | AccessAllowed -> ()
+  | check -> Fail.fail (WsError (WsSessionInvalidated check))
+
+require_active : WsTransport r_t -> (Unit ->{r} AccessCheck)^c ->{Async | r_t + r; WsError} Unit
+let require_active transport is_active =
+  match is_active () with
+  | AccessAllowed -> ()
+  | check ->
+    transport.close ()
+    Fail.fail (WsError (WsSessionInvalidated check))
+
+/// Drains any outbound Flick `Stream` to `transport`, checking `is_active`
+/// before delivering each frame and closing immediately if access is revoked
+/// or expired.
+send_stream_transport :
+  WsTransport r_t ->
+  (Unit ->{r_chk} AccessCheck)^c ->
+  (Stream r_out e_out Message)^c ->{Async | r_t + r_chk + r_out; WsError | e_out}
+  Unit
+let send_stream_transport transport is_active outbound =
+  require_active transport is_active
+  outbound
+  |> Stream.run_for_each (fun frame ->
+    require_active transport is_active
+    send_frame transport frame
+  )
+
+/// Drains any outbound Flick `Stream` to a live `Http.WebSocket.WebSocket`,
+/// checking `is_active` before each frame.
+send_stream :
+  WebSocket ->
+  (Unit ->{r_chk} AccessCheck)^c ->
+  (Stream r_out e_out Message)^c ->{Async | r_chk + r_out; WsError | e_out}
+  Unit
+let send_stream ws is_active outbound =
+  send_stream_transport (websocket_transport ws) is_active outbound
+
+record_reason : Ref (Option DisconnectReason) -> DisconnectReason ->{State} Unit
+let record_reason reason_ref reason =
+  Ref.update reason_ref (fun existing ->
+    match existing with
+    | Some _ -> existing
+    | None -> Some reason
+  )
+
+build_inbound_stream :
+  session ->
+  WsTransport r_t ->
+  DuplexConfig r c session ->
+  Ref (Option DisconnectReason) ->
+  (Stream {Async, State | r_t + r} {WsError} Unit)^c
+let build_inbound_stream session transport cfg reason_ref =
+  incoming_transport cfg.max_message_bytes transport
+  |> Stream.map (fun msg ->
+    match cfg.recheck session msg with
+    | AccessAllowed -> cfg.on_message session msg
+    | check -> Fail.fail (WsError (WsSessionInvalidated check))
+  )
+  |> Stream.on_end (task { record_reason reason_ref ClientClosed })
+
+build_outbound_stream :
+  WsTransport r_t ->
+  (Unit ->{r} AccessCheck)^c ->
+  (Stream r_out {WsError} Message)^c ->
+  (Stream {Async | r_t + r + r_out} {WsError} Unit)^c
+let build_outbound_stream transport is_active outbound =
+  let initial_check : (Stream {Async | r_t + r} {WsError} Unit)^c =
+    Stream.succeed () |> Stream.map (fun () -> check_active_or_fail is_active)
+  let frames : (Stream {Async | r_t + r + r_out} {WsError} Unit)^c =
+    outbound
+    |> Stream.map (fun frame ->
+      check_active_or_fail is_active
+      send_frame transport frame
+    )
+  initial_check |> Stream.concat frames |> Stream.concat Stream.never
+
+/// Runs inbound (with mandatory per-action `recheck`) and outbound streams
+/// concurrently over `transport` inside a single `scope`, guaranteeing LIFO
+/// cleanup on all exit paths:
+/// 1. interrupt sibling stream;
+/// 2. close socket (`transport.close ()`);
+/// 3. release subscription `scope` (unsubscribing `Hub` / pruning empty topic);
+/// 4. invoke `cfg.on_disconnect reason`.
+run_duplex_transport :
+  Detached r_t =>
+  UpgradeGrant session ->
+  WsTransport r_t ->
+  (forall s. Unit ->{Alloc, State, Async, Scope s | r} (Stream r_out {WsError} Message)^{s | c})^c ->
+  DuplexConfig r c session ->{Alloc, State, Async | r_t + r + r_out}
+  DisconnectReason
+let run_duplex_transport grant transport open_outbound cfg =
+  let session = Core.grant_session grant
+  let reason_ref = Ref.make (None : Option DisconnectReason)
+  let resolve_reason () = Option.with_default ServerShutdown (Ref.get reason_ref)
+  Effect.ensuring
+    (task { cfg.on_disconnect (resolve_reason ()) })
+    (task {
+      scope {
+        let outbound = open_outbound ()
+        // Registered after `open_outbound` so LIFO closes the socket BEFORE
+        // `open_outbound`'s subscription scope finalizer runs.
+        Scope.add_finalizer (task { transport.close () })
+        let inbound_s = build_inbound_stream session transport cfg reason_ref
+        let outbound_s = build_outbound_stream transport cfg.is_active outbound
+        try inbound_s |> Stream.merge_with Stream.Either outbound_s |> Stream.run_drain with
+        | WsError reason ->
+          record_reason reason_ref (Core.ws_error_to_disconnect_reason (WsError reason))
+      }
+      resolve_reason ()
+    })
+
+/// Runs inbound and outbound streams concurrently over a live
+/// `Http.WebSocket.WebSocket` with guaranteed scoped LIFO cleanup.
+run_duplex :
+  UpgradeGrant session ->
+  WebSocket ->
+  (forall s. Unit ->{Alloc, State, Async, Scope s | r} (Stream r_out {WsError} Message)^{s | c})^c ->
+  DuplexConfig r c session ->{Alloc, State, Async | r + r_out}
+  DisconnectReason
+let run_duplex grant ws open_outbound cfg =
+  run_duplex_transport grant (websocket_transport ws) open_outbound cfg

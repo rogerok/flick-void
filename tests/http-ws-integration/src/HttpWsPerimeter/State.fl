@@ -1,0 +1,295 @@
+/// Shared state, domain policies, and outer scoped service layer for the live
+/// Go HTTP+SSR+WS perimeter verification fixture (#384).
+module HttpWsPerimeter.State exposing (
+  Principal(..),
+  AuthMethod(..),
+  OrderRecord,
+  PolicyReason(..),
+  HubEvent,
+  AppState,
+  PerimeterEnv,
+  make_layer,
+  current_state,
+  order_1,
+  read_policy,
+  write_policy,
+  ws_policy,
+  record_api_rid,
+  record_ui_rid,
+  record_ws_rid,
+  inc_attach,
+  inc_stream_cleanup,
+  mutate_order_1,
+  is_write_allowed,
+  is_feed_active,
+  is_ws_allowed,
+  apply_control,
+  wait_slow_gate,
+  publish_order_event,
+  metrics_json,
+)
+
+import Context
+import Deferred
+import Host
+import Http.WebSocket exposing (Message(..))
+import Int
+import Layer
+import Platform
+import Scope
+import SynchronizedRef
+import Void.Policy as Policy exposing (Decision(..), Permit, Policy)
+import Void.Ws.Core as WsCore exposing (OverflowPolicy(..))
+import Void.Ws.Hub as Hub
+
+/// Two distinct principals exercised against shared resources.
+type Principal = Alice | Bob
+  deriving Eq, Show
+
+/// Authentication method proving how the principal authenticated.
+type AuthMethod = HeaderAuth | CookieAuth
+  deriving Eq, Show
+
+/// Shared order resource owned by Alice.
+type alias OrderRecord = {
+  id : Int
+  owner : Principal
+  secret_body : String
+}
+
+/// Typed authorization denial reason for `Void.Policy`.
+type PolicyReason = NotOwner | WriteRevoked | WsRevoked
+  deriving Eq, Show
+
+/// Hub message alias (text WebSocket frame).
+type alias HubEvent = Message
+
+type alias ControlCounters = {
+  order_1_revision : Int
+  alice_write_allowed : Bool
+  alice_feed_active : Bool
+  alice_ws_allowed : Bool
+  ws_attach_count : Int
+  ssr_stream_cleanups : Int
+  last_api_rid : Option String
+  last_ui_rid : Option String
+  last_ws_rid : Option String
+}
+
+/// Shared concurrent state owned by the outer `PerimeterEnv` layer.
+type alias AppState = {
+  counters : SynchronizedRef.SynchronizedRef ControlCounters
+  hub : Hub.Hub String HubEvent
+  slow_gate : SynchronizedRef.SynchronizedRef (Deferred.Deferred none Unit)
+}
+
+/// Outer scoped service proving active WS connections release before outer
+/// `provide` layer teardown runs on `SIGTERM`.
+service PerimeterEnv =
+  state : Unit -> AppState
+
+/// Canonical shared order owned by `Alice` (never readable/mutable by `Bob`).
+order_1 : OrderRecord
+let order_1 = {
+  id = 1
+  owner = Alice
+  secret_body = "alice-secret-order-data"
+}
+
+/// Read policy: only the resource owner may read `OrderRecord`.
+read_policy : Policy Principal OrderRecord PolicyReason
+let read_policy = Policy.owner identity .owner NotOwner
+
+/// Write policy: requires ownership AND active write permission.
+write_policy : Bool -> Policy Principal OrderRecord PolicyReason
+let write_policy write_allowed =
+  Policy.policy (fun actor order ->
+    if actor != order.owner then
+      Deny NotOwner
+    else if write_allowed then
+      Allow
+    else
+      Deny WriteRevoked
+  )
+
+/// WebSocket pre-upgrade policy: requires ownership AND active WS permission.
+ws_policy : Bool -> Policy Principal OrderRecord PolicyReason
+let ws_policy ws_allowed =
+  Policy.policy (fun actor order ->
+    if actor != order.owner then Deny NotOwner else if ws_allowed then Allow else Deny WsRevoked
+  )
+
+initial_counters : ControlCounters
+let initial_counters = {
+  order_1_revision = 0
+  alice_write_allowed = true
+  alice_feed_active = true
+  alice_ws_allowed = true
+  ws_attach_count = 0
+  ssr_stream_cleanups = 0
+  last_api_rid = None
+  last_ui_rid = None
+  last_ws_rid = None
+}
+
+hub_capacity_2 : WsCore.ChannelCapacity
+let hub_capacity_2 =
+  match WsCore.parse_channel_capacity 2 with
+  | Ok cap -> cap
+  | Err _ -> WsCore.default_channel_capacity
+
+/// Builds the outer `PerimeterEnv` scoped layer and registers an explicit
+/// `OUTER_LAYER_TEARDOWN` finalizer.
+make_layer : Layer {Alloc, Host.Console} none {PerimeterEnv}
+let make_layer =
+  Layer.from_build (fun _ ->
+    let counters = SynchronizedRef.make initial_counters
+    let hub = Hub.make { capacity = hub_capacity_2; overflow = DisconnectSlowClient }
+    let gate = Deferred.make ()
+    let slow_gate = SynchronizedRef.make gate
+    let st : AppState = { counters; hub; slow_gate }
+    Scope.add_finalizer (task { Platform.stdout_line "OUTER_LAYER_TEARDOWN" })
+    Context.make PerimeterEnv { state = fun () -> st }
+  )
+
+/// Reads the current `AppState` from `PerimeterEnv`.
+current_state : Unit ->{PerimeterEnv} AppState
+let current_state () = PerimeterEnv.state ()
+
+record_api_rid : AppState -> String ->{Async} Unit
+let record_api_rid st rid =
+  SynchronizedRef.update (fun c -> { ...c; last_api_rid = Some rid }) st.counters
+
+record_ui_rid : AppState -> String ->{Async} Unit
+let record_ui_rid st rid =
+  SynchronizedRef.update (fun c -> { ...c; last_ui_rid = Some rid }) st.counters
+
+record_ws_rid : AppState -> String ->{Async} Unit
+let record_ws_rid st rid =
+  SynchronizedRef.update (fun c -> { ...c; last_ws_rid = Some rid }) st.counters
+
+inc_attach : AppState ->{Async} Unit
+let inc_attach st =
+  SynchronizedRef.update (fun c -> { ...c; ws_attach_count = c.ws_attach_count + 1 }) st.counters
+
+inc_stream_cleanup : AppState ->{Async} Unit
+let inc_stream_cleanup st =
+  SynchronizedRef.update
+    (fun c -> { ...c; ssr_stream_cleanups = c.ssr_stream_cleanups + 1 })
+    st.counters
+
+/// Executes a permitted mutation on `OrderRecord` (requires `Permit OrderRecord`
+/// at compile time) and publishes a revision event to the order's Hub topic.
+mutate_order_1 : AppState -> Permit OrderRecord ->{State, Async} Int
+let mutate_order_1 st permit =
+  let order = Policy.permitted permit
+  let next_rev =
+    SynchronizedRef.modify
+      (fun c ->
+        let rev = c.order_1_revision + 1
+        (rev, { ...c; order_1_revision = rev })
+      )
+      st.counters
+  let topic = "order:" ++ Int.to_string order.id
+  let _ = Hub.publish st.hub topic (Text ("rev:" ++ Int.to_string next_rev))
+  next_rev
+
+is_write_allowed : AppState ->{Async} Bool
+let is_write_allowed st = (SynchronizedRef.get st.counters).alice_write_allowed
+
+is_feed_active : AppState ->{Async} Bool
+let is_feed_active st = (SynchronizedRef.get st.counters).alice_feed_active
+
+is_ws_allowed : AppState ->{Async} Bool
+let is_ws_allowed st = (SynchronizedRef.get st.counters).alice_ws_allowed
+
+publish_order_event : AppState -> String ->{State, Async} Hub.PublishReport
+let publish_order_event st payload = Hub.publish st.hub "order:1" (Text payload)
+
+wait_slow_gate : AppState ->{State, Async} Unit
+let wait_slow_gate st =
+  let gate = SynchronizedRef.get st.slow_gate
+  Deferred.await_ gate
+
+release_slow_gate : AppState ->{State, Async} Unit
+let release_slow_gate st =
+  let gate = SynchronizedRef.get st.slow_gate
+  let _ = Deferred.succeed () gate
+  ()
+
+reset_slow_gate : AppState ->{Alloc, State, Async} Unit
+let reset_slow_gate st =
+  let fresh = Deferred.make ()
+  SynchronizedRef.set fresh st.slow_gate
+
+/// Applies a test-control action for deterministic verification scenarios.
+apply_control : AppState -> String ->{Alloc, State, Async} String
+let apply_control st action =
+  match action with
+  | "revoke_write" ->
+    SynchronizedRef.update (fun c -> { ...c; alice_write_allowed = false }) st.counters
+    "{\"ok\":true,\"action\":\"revoke_write\"}"
+  | "restore_write" ->
+    SynchronizedRef.update (fun c -> { ...c; alice_write_allowed = true }) st.counters
+    "{\"ok\":true,\"action\":\"restore_write\"}"
+  | "expire_feed" ->
+    SynchronizedRef.update (fun c -> { ...c; alice_feed_active = false }) st.counters
+    "{\"ok\":true,\"action\":\"expire_feed\"}"
+  | "restore_feed" ->
+    SynchronizedRef.update (fun c -> { ...c; alice_feed_active = true }) st.counters
+    "{\"ok\":true,\"action\":\"restore_feed\"}"
+  | "revoke_ws" ->
+    SynchronizedRef.update (fun c -> { ...c; alice_ws_allowed = false }) st.counters
+    "{\"ok\":true,\"action\":\"revoke_ws\"}"
+  | "restore_ws" ->
+    SynchronizedRef.update (fun c -> { ...c; alice_ws_allowed = true }) st.counters
+    "{\"ok\":true,\"action\":\"restore_ws\"}"
+  | "unpause_slow" ->
+    release_slow_gate st
+    "{\"ok\":true,\"action\":\"unpause_slow\"}"
+  | "reset_slow" ->
+    reset_slow_gate st
+    "{\"ok\":true,\"action\":\"reset_slow\"}"
+  | _ ->
+    if String.starts_with "publish:" action then
+      let payload = String.slice 8 (String.length action) action
+      let report = publish_order_event st payload
+      "{\"ok\":true,\"delivered\":"
+        ++ Int.to_string report.delivered
+        ++ ",\"dropped\":"
+        ++ Int.to_string report.dropped
+        ++ ",\"disconnected_slow\":"
+        ++ Int.to_string report.disconnected_slow
+        ++ "}"
+    else
+      "{\"ok\":false,\"action\":\"unknown\"}"
+
+json_opt_str : Option String -> String
+let json_opt_str opt =
+  match opt with
+  | None -> "null"
+  | Some value -> "\"" ++ value ++ "\""
+
+/// Renders live perimeter counters and Hub metrics as JSON.
+metrics_json : AppState ->{Async} String
+let metrics_json st =
+  let c = SynchronizedRef.get st.counters
+  let topics = Hub.topic_count st.hub
+  let subs = Hub.total_subscribers st.hub
+  "{\"attach_count\":"
+    ++ Int.to_string c.ws_attach_count
+    ++ ",\"topic_count\":"
+    ++ Int.to_string topics
+    ++ ",\"total_subscribers\":"
+    ++ Int.to_string subs
+    ++ ",\"order_1_revision\":"
+    ++ Int.to_string c.order_1_revision
+    ++ ",\"ssr_stream_cleanups\":"
+    ++ Int.to_string c.ssr_stream_cleanups
+    ++ ",\"last_api_rid\":"
+    ++ json_opt_str c.last_api_rid
+    ++ ",\"last_ui_rid\":"
+    ++ json_opt_str c.last_ui_rid
+    ++ ",\"last_ws_rid\":"
+    ++ json_opt_str c.last_ws_rid
+    ++ "}"

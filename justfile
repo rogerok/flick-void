@@ -129,5 +129,13 @@ shopping-acceptance:
     python3 -m unittest discover -s scripts/shopping -t scripts/shopping -p 'test_*.py' -v
     just shopping-acceptance-run
 
+# Build and verify the standalone Go HTTP+SSR+WS perimeter fixture (#384) end-to-end.
+http-ws-perimeter:
+    python3 -m unittest discover -s scripts/http_ws -t scripts/http_ws -p 'test_*.py' -v
+    flick fmt --check --project tests/http-ws-integration
+    flick install --locked --offline --quiet --project tests/http-ws-integration
+    flick build --offline --project tests/http-ws-integration --warnings-as-errors
+    python3 scripts/http_ws/verify_perimeter.py
+
 # Run the full local verification and acceptance matrix (building Conduit and the T06 harness once).
-ci: install-locked verify conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run shopping-acceptance-run
+ci: install-locked verify http-ws-perimeter conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run shopping-acceptance-run

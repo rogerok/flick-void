@@ -1,0 +1,69 @@
+/// Standalone Go HTTP+SSR+WS perimeter server entrypoint (#384).
+///
+/// Uses explicit `Layer.merge` / `provide` / `scope` / `Http.Server.serve`
+/// (`#53`) on ephemeral loopback port `0` with explicit graceful shutdown
+/// timeout so `scripts/http_ws/verify_perimeter.py` (reusing
+/// `scripts/lifecycle/harness.py`) can verify end-to-end perimeter guarantees
+/// and `SIGTERM` teardown ordering against a real compiled Go binary.
+module HttpWsPerimeter.Main exposing (main)
+
+import App
+import Crypto
+import Duration
+import Effect
+import FileSystem
+import Host
+import Http.Server
+import Http.ServerError
+import Int
+import Layer
+import Platform
+import PlatformError
+import String
+import HttpWsPerimeter.Routes as Routes
+import HttpWsPerimeter.State as State
+
+parse_grace_ms : Option String -> Option Duration.Duration
+let parse_grace_ms raw_opt =
+  let ms =
+    match raw_opt with
+    | Some raw ->
+      match Int.parse (String.trim raw) with
+      | Some n -> if n >= 1 && n <= 60000 then n else 5000
+      | None -> 5000
+    | None -> 5000
+  match Duration.millis (Int.to_float ms) with
+  | Ok dur -> Some dur
+  | Err _ -> None
+
+format_listen_url : Http.Server.Address -> String
+let format_listen_url address =
+  match address with
+  | Http.Server.TcpAddress _ port -> "http://127.0.0.1:\{port}"
+  | Http.Server.UnixAddress path -> "unix://\{path}"
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let static_dir =
+    Option.with_default "tests/http-ws-integration/static" (Host.Environment.env "STATIC_DIR")
+  let app_cfg =
+    match Routes.parse_app_config static_dir with
+    | Ok cfg -> cfg
+    | Err msg -> App.fail "configuration: \{msg}"
+  let grace = parse_grace_ms (Host.Environment.env "GRACEFUL_SHUTDOWN_MS")
+  let platform = Layer.merge Http.Server.layer_services FileSystem.node
+  let services = Layer.merge State.make_layer (Layer.merge Crypto.system platform)
+  provide services {
+    try
+      let app = Routes.build_app app_cfg
+      scope {
+        let server =
+          Http.Server.serve { host = "127.0.0.1"; port = 0.0; gracefulShutdownTimeout = grace } app
+        let url = format_listen_url (Http.Server.address server)
+        Platform.stdout_line "Perimeter listens on \{url}"
+        Effect.never ()
+      }
+    with
+    | Http.ServerError.ServeError e -> App.fail "cannot serve: \{show e}"
+    | PlatformError.PlatformError e -> App.fail "cannot read static files: \{show e}"
+  }
