@@ -911,13 +911,43 @@ class Q10CanaryAndGuardrailTests(unittest.TestCase):
         stop_json, _ = pub.classify_sych_failure(1, "JSONDecodeError at line 429 column 5")
         self.assertEqual(stop_json, "MALFORMED_RESPONSE")
 
-        # English summary must not mix Russian 'Причина остановки'.
+        # English summary must not mix Russian 'Причина остановки' and ignores bool reasoning_tokens.
         en_res = _make_report(findings=[], coverage="PARTIAL", rec="NEEDS_EVIDENCE")["review_result"]
         en_res["language"] = "en"
         en_res["execution_outcome"] = "LIMIT_REACHED"
-        en_summary = pub.render_summary(en_res, "a" * 40, "main", {}, set())
+        en_res["usage_summary"]["reasoning_tokens"] = True
+        en_meta = pub.RuntimeMeta(requested_profile="cheap_go", requested_model="deepseek-v4.1-flash", requested_effort="max")
+        en_summary = pub.render_summary(en_res, "a" * 40, "main", {}, set(), runtime_meta=en_meta)
         self.assertIn("Stop reason: `LIMIT_REACHED`", en_summary)
+        self.assertIn("provider does not echo effort", en_summary)
         self.assertNotIn("Причина остановки", en_summary)
+        self.assertNotIn("`True` reas", en_summary)
+
+    def test_config_guard_fails_closed_on_unrecognized_yaml_and_failed_run_skips_stale_dir(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            weird = Path(scratch) / "weird.yaml"
+            weird.write_text("schema_version: 1\nmodels: { providers: {} }\n", encoding="utf-8")
+            with self.assertRaises(pub.ReviewFailure) as ctx:
+                pub.verify_preflight(str(weird), "cheap_go", check_catalog=False)
+            self.assertEqual(ctx.exception.stop_reason, "CONFIG_GUARD_FAILED")
+
+            # Stale directory in out_dir must NOT be attached as ReviewFailure.run_dir on failure.
+            out_dir = Path(scratch) / "out"
+            stale = out_dir / "old-run-dir"
+            stale.mkdir(parents=True)
+            fake_proc = subprocess.CompletedProcess(args=["sych"], returncode=3, stdout=None, stderr=b"HTTP 429")
+            with patch.object(pub.subprocess, "run", return_value=fake_proc):
+                with self.assertRaises(pub.ReviewFailure) as fctx:
+                    pub.run_sych_review(
+                        "sych",
+                        "rogerok/flick-void",
+                        42,
+                        str(ROOT / "scripts/sych-ci.yaml"),
+                        "cheap_go",
+                        "off",
+                        out_dir,
+                    )
+            self.assertIsNone(fctx.exception.run_dir)
 
 
 if __name__ == "__main__":

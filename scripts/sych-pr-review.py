@@ -202,6 +202,9 @@ def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec
     text = config_path.read_text(encoding="utf-8")
     section: str | None = None
     sub_section: str | None = None
+    sub_indent: int | None = None
+    entry_indent: int | None = None
+    field_indent: int | None = None
     current_provider: str | None = None
     current_profile: str | None = None
 
@@ -210,6 +213,7 @@ def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec
     fallback_chains: dict[str, str] = {}
     wait_for_reset: bool | None = None
     in_chains = False
+    chains_indent: int | None = None
 
     for raw_line in text.splitlines():
         line = _strip_yaml_comment(raw_line).rstrip()
@@ -221,60 +225,82 @@ def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec
         if indent == 0:
             section = stripped[:-1] if stripped.endswith(":") else None
             sub_section = None
+            sub_indent = None
+            entry_indent = None
+            field_indent = None
             current_provider = None
             current_profile = None
             in_chains = False
+            chains_indent = None
             continue
         if section != "models":
             continue
 
-        if indent == 2 and stripped.endswith(":"):
-            sub_section = stripped[:-1]
-            current_provider = None
-            current_profile = None
-            in_chains = False
+        if sub_indent is None or indent <= sub_indent:
+            if stripped.endswith(":"):
+                sub_section = stripped[:-1]
+                sub_indent = indent
+                entry_indent = None
+                field_indent = None
+                current_provider = None
+                current_profile = None
+                in_chains = False
+                chains_indent = None
             continue
 
-        if sub_section == "providers":
-            if indent == 4 and stripped.endswith(":"):
-                current_provider = stripped[:-1]
-                providers[current_provider] = {}
-            elif indent == 6 and current_provider and ":" in stripped:
+        if sub_section in ("providers", "profiles"):
+            if entry_indent is None or indent <= entry_indent:
+                if stripped.endswith(":"):
+                    entry_indent = indent
+                    field_indent = None
+                    name = stripped[:-1]
+                    if sub_section == "providers":
+                        current_provider = name
+                        providers[name] = {}
+                    else:
+                        current_profile = name
+                        profiles[name] = {}
+                continue
+            if field_indent is None:
+                field_indent = indent
+            if indent == field_indent and ":" in stripped:
                 k, v = stripped.split(":", 1)
-                providers[current_provider][k.strip()] = _unquote_yaml_scalar(v)
-        elif sub_section == "profiles":
-            if indent == 4 and stripped.endswith(":"):
-                current_profile = stripped[:-1]
-                profiles[current_profile] = {}
-            elif indent == 6 and current_profile and ":" in stripped:
-                k, v = stripped.split(":", 1)
-                profiles[current_profile][k.strip()] = _unquote_yaml_scalar(v)
+                if sub_section == "providers" and current_provider:
+                    providers[current_provider][k.strip()] = _unquote_yaml_scalar(v)
+                elif sub_section == "profiles" and current_profile:
+                    profiles[current_profile][k.strip()] = _unquote_yaml_scalar(v)
         elif sub_section == "fallback":
-            if indent == 4 and stripped.startswith("chains:"):
-                rest = stripped[len("chains:") :].strip()
-                if rest:
-                    in_chains = False
-                    fallback_chains["__inline__"] = rest
-                else:
-                    in_chains = True
-            elif indent == 4 and ":" in stripped:
+            if entry_indent is None or indent <= entry_indent:
+                entry_indent = indent
                 in_chains = False
-                k, v = stripped.split(":", 1)
-                if k.strip() == "wait_for_usage_reset":
-                    wait_for_reset = _unquote_yaml_scalar(v).lower() == "true"
-            elif indent > 4 and in_chains:
+                chains_indent = None
+                if stripped.startswith("chains:"):
+                    rest = stripped[len("chains:") :].strip()
+                    if rest:
+                        fallback_chains["__inline__"] = rest
+                    else:
+                        in_chains = True
+                        chains_indent = indent
+                elif ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    if k.strip() == "wait_for_usage_reset":
+                        wait_for_reset = _unquote_yaml_scalar(v).lower() == "true"
+            elif in_chains and chains_indent is not None and indent > chains_indent:
                 if ":" in stripped:
                     k, v = stripped.split(":", 1)
-                    if indent == 6:
-                        fallback_chains[k.strip()] = v.strip()
+                    key = k.strip()
+                    val = v.strip()
+                    if key in ("profiles", "roles", "providers") and field_indent in (None, indent):
+                        field_indent = indent
+                        fallback_chains[key] = val
                     else:
-                        fallback_chains[f"__nested_{indent}_{k.strip()}"] = v.strip() or "nonempty"
+                        fallback_chains[f"__nested_{indent}_{key}"] = val or "nonempty"
                 else:
                     fallback_chains[f"__item_{indent}"] = stripped
 
     prof = profiles.get(profile_name) or {}
     provider_name = prof.get("provider")
-    if provider_name is None and "opencode_go" in providers:
+    if provider_name is None and profile_name == "roles" and "opencode_go" in providers:
         provider_name = "opencode_go"
     prov = providers.get(provider_name or "") or {}
     overage_raw = prov.get("overage_disabled")
@@ -282,7 +308,7 @@ def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec
         overage_raw.lower() == "true" if isinstance(overage_raw, str) else None
     )
     chains_empty = (
-        all(bool(re.fullmatch(r"\{\s*\}", v)) for v in fallback_chains.values())
+        all(bool(re.fullmatch(r"\{\s*\}|\[\s*\]", v)) for v in fallback_chains.values())
         if fallback_chains
         else None
     )
@@ -302,15 +328,16 @@ def verify_preflight(
     models: str,
     *,
     check_catalog: bool,
+    enforce_config_guards: bool = True,
 ) -> RuntimeMeta:
-    """Enforce no-overage, zero-fallback, and optional OpenCode Go catalog/alias checks."""
+    """Enforce fail-closed no-overage, zero-fallback, and optional OpenCode Go catalog checks."""
     ephemeral_state = (
         os.environ.get("GITHUB_ACTIONS") == "true"
         or "/tmp/" in os.environ.get("SYCH_DATABASE_URL", "")
         or "runner_temp" in os.environ.get("SYCH_DATABASE_URL", "").lower()
     )
     spec: ProfileConfigSpec | None = None
-    if config_path:
+    if config_path and enforce_config_guards:
         cfg_file = Path(config_path)
         if not cfg_file.is_file():
             raise ReviewFailure(
@@ -319,6 +346,12 @@ def verify_preflight(
                 exit_code=2,
             )
         spec = read_profile_spec(cfg_file, models)
+        if spec.provider is None:
+            raise ReviewFailure(
+                "CONFIG_GUARD_FAILED",
+                f"Не удалось распознать профиль `{models}` или его провайдера в `{config_path}` (fail-closed).",
+                exit_code=2,
+            )
         if spec.provider == "opencode_go":
             if spec.overage_disabled is not True:
                 raise ReviewFailure(
@@ -326,18 +359,25 @@ def verify_preflight(
                     "Провайдер `opencode_go` должен иметь `overage_disabled: true` (перерасход запрещён).",
                     exit_code=2,
                 )
-            if spec.fallback_chains_empty is False:
+            if spec.fallback_chains_empty is not True:
                 raise ReviewFailure(
                     "CONFIG_GUARD_FAILED",
-                    "Автоматические цепочки fallback запрещены политикой Q6/Q10 (`models.fallback.chains` должны быть пусты).",
+                    "Автоматические цепочки fallback запрещены политикой Q6/Q10 (`models.fallback.chains` должны быть явно пусты).",
                     exit_code=2,
                 )
-            if spec.wait_for_usage_reset is True:
+            if spec.wait_for_usage_reset is not False:
                 raise ReviewFailure(
                     "CONFIG_GUARD_FAILED",
-                    "`wait_for_usage_reset: true` запрещено (нет циклов ожидания квоты).",
+                    "`wait_for_usage_reset: false` обязательно для `opencode_go` (нет циклов ожидания квоты).",
                     exit_code=2,
                 )
+    elif config_path:
+        cfg_file = Path(config_path)
+        if cfg_file.is_file():
+            try:
+                spec = read_profile_spec(cfg_file, models)
+            except (OSError, UnicodeDecodeError):
+                spec = None
 
     canonical_id: str | None = None
     release_date: str | None = None
@@ -697,6 +737,9 @@ def run_sych_review(
             if isinstance(exc.stderr, bytes)
             else str(exc.stderr or "")
         )
+        timeout_stderr = redact_sensitive(stderr_raw)
+        if timeout_stderr.strip():
+            print(timeout_stderr.rstrip(), file=sys.stderr)
         raise ReviewFailure(
             "TIMEOUT",
             f"`sych review` превысил таймаут запуска ({timeout} с) и был остановлен.",
@@ -714,18 +757,20 @@ def run_sych_review(
 
     after_dirs = [p for p in out_dir.iterdir() if p.is_dir()]
     new_dirs = [p for p in after_dirs if p.name not in before]
-    candidates = new_dirs or after_dirs
-    run_dir = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
 
     if proc.returncode != 0:
         stop_reason, summary_ru = classify_sych_failure(proc.returncode, stderr_text)
+        failed_run_dir = max(new_dirs, key=lambda p: p.stat().st_mtime) if new_dirs else None
         raise ReviewFailure(
             stop_reason,
             summary_ru,
             detail=stderr_text,
             exit_code=proc.returncode,
-            run_dir=run_dir,
+            run_dir=failed_run_dir,
         )
+
+    candidates = new_dirs or after_dirs
+    run_dir = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
 
     if run_dir is None:
         raise ReviewFailure(
@@ -1045,15 +1090,18 @@ def render_summary(
         cat_tag = ""
         if runtime_meta.catalog_checked and runtime_meta.catalog_canonical_id:
             cat_tag = f" → `{_safe_code_token(runtime_meta.catalog_canonical_id)}`"
-        effort_note = (
-            " (провайдер не возвращает эхо effort)"
-            if runtime_meta.requested_effort
-            else ""
-        )
+        if runtime_meta.requested_effort:
+            effort_note = (
+                " (провайдер не возвращает эхо effort)"
+                if ru
+                else " (provider does not echo effort)"
+            )
+        else:
+            effort_note = ""
         lines.append(
             f"- **Маршрут:** запрошено `{req_model}` (effort: `{req_effort}`{effort_note}) | фактически: `{verified_adapters}`{cat_tag}"
             if ru
-            else f"- **Route:** requested `{req_model}` (effort: `{req_effort}`) | actual: `{verified_adapters}`{cat_tag}"
+            else f"- **Route:** requested `{req_model}` (effort: `{req_effort}`{effort_note}) | actual: `{verified_adapters}`{cat_tag}"
         )
         expected_prefix = f"{runtime_meta.requested_profile}:"
         if adapters_list and any(not a.startswith(expected_prefix) for a in adapters_list):
@@ -1206,9 +1254,9 @@ def render_summary(
         attempts = _safe_code_token(str(usage_dict.get("model_attempts", 0)))
         in_tok = _safe_code_token(str(usage_dict.get("input_tokens", 0)))
         out_tok = _safe_code_token(str(usage_dict.get("output_tokens", 0)))
-        reas_val = usage_dict.get("reasoning_tokens")
+        reas_val = _safe_int(usage_dict.get("reasoning_tokens"))
         tok_str = f"tokens: `{in_tok}` in / `{out_tok}` out"
-        if isinstance(reas_val, int) and reas_val > 0:
+        if reas_val is not None and reas_val > 0:
             tok_str += f" (`{reas_val}` reas)"
         footer_parts.extend([f"attempts: `{attempts}`", tok_str])
     else:
@@ -1405,8 +1453,9 @@ def _handle_review_failure(
     pr_number: int,
     dry_run: bool,
     runtime_meta: RuntimeMeta | None,
+    run_dir_written: bool = False,
 ) -> int:
-    if exc.run_dir is not None:
+    if exc.run_dir is not None and not run_dir_written:
         write_github_output("run_dir", str(exc.run_dir))
     head_sha, target_ref = _safe_pr_head_and_base(gh, repo, pr_number)
     body = render_failure_summary(
@@ -1491,33 +1540,19 @@ def main(argv: list[str]) -> int:
         react_to_comment(gh, repo, args.comment_id, "eyes")
 
     runtime_meta: RuntimeMeta | None = None
+    run_dir_written = False
     try:
         if args.from_json:
             review_json_path = Path(args.from_json)
             run_dir = review_json_path.parent
-            # --from-json publishes an existing report; never block publication on local --config
-            # mismatches, only enrich metadata if the file is readable and check catalog if requested.
-            cfg_for_meta = (
-                args.config
-                if args.config and Path(args.config).is_file()
-                else None
-            )
-            if args.check_catalog:
+            # --from-json publishes an existing report; never fail on local --config guards.
+            if args.check_catalog or args.config:
                 runtime_meta = verify_preflight(
-                    cfg_for_meta, args.models, check_catalog=True
+                    args.config,
+                    args.models,
+                    check_catalog=args.check_catalog,
+                    enforce_config_guards=False,
                 )
-            elif cfg_for_meta:
-                try:
-                    spec = read_profile_spec(Path(cfg_for_meta), args.models)
-                except OSError:
-                    spec = None
-                if spec is not None:
-                    runtime_meta = RuntimeMeta(
-                        requested_profile=args.models,
-                        requested_model=spec.model,
-                        requested_effort=spec.reasoning_effort,
-                        overage_disabled=spec.overage_disabled,
-                    )
         else:
             runtime_meta = verify_preflight(
                 args.config, args.models, check_catalog=args.check_catalog
@@ -1534,6 +1569,7 @@ def main(argv: list[str]) -> int:
             )
             review_json_path = run_dir / "review.json"
             write_github_output("run_dir", str(run_dir))
+            run_dir_written = True
 
         try:
             raw_report = json.loads(review_json_path.read_text(encoding="utf-8"))
@@ -1578,6 +1614,7 @@ def main(argv: list[str]) -> int:
             pr_number=pr_number,
             dry_run=args.dry_run,
             runtime_meta=runtime_meta,
+            run_dir_written=run_dir_written,
         )
 
     lang = str(result.get("language") or "ru")
