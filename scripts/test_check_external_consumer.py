@@ -27,6 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 _SAMPLE_REV = "a" * 40
 _SAMPLE_VOID_HASH = "1" * 64
 _SAMPLE_STD_HASH = "2" * 64
+_SAMPLE_HTTP_HASH = "4" * 64
+_SAMPLE_STREAM_HASH = "5" * 64
 _SAMPLE_GO_SHA256 = "3" * 64
 _SAMPLE_GIT_URL = "file:///tmp/void-external-test/void-source"
 _SAMPLE_TAG = "v0.1.0-test"
@@ -43,6 +45,14 @@ def _make_valid_store(store_dir: Path) -> None:
         '[package]\nname = "std"\nversion = "0.5.0"\n',
     )
     _write_text(
+        store_dir / _SAMPLE_HTTP_HASH / "packages/http/flick.toml",
+        '[package]\nname = "http"\nversion = "0.5.0"\n',
+    )
+    _write_text(
+        store_dir / _SAMPLE_STREAM_HASH / "packages/stream/flick.toml",
+        '[package]\nname = "stream"\nversion = "0.5.0"\n',
+    )
+    _write_text(
         store_dir / _SAMPLE_VOID_HASH / "packages/void-policy/flick.toml",
         '[package]\nname = "void-policy"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
     )
@@ -53,13 +63,15 @@ def _make_valid_store(store_dir: Path) -> None:
     _write_text(
         store_dir / _SAMPLE_VOID_HASH / "packages/void-auth-http/flick.toml",
         '[package]\nname = "void-auth-http"\nversion = "0.1.0"\n'
-        '[dependencies]\nstd = "0.5.0"\nvoid-auth = { path = "../void-auth" }\n',
+        '[dependencies]\nstd = "0.5.0"\nhttp = "0.5.0"\nvoid-auth = { path = "../void-auth" }\n',
     )
 
 
 def _sample_lock(
     *,
     std_source: str = runner.STD_SOURCE_PREFIX,
+    http_source: str = runner.HTTP_SOURCE_PREFIX,
+    stream_source: str = runner.STREAM_SOURCE_PREFIX,
     void_policy_rev: str = _SAMPLE_REV,
     void_auth_http_rev: str = _SAMPLE_REV,
     void_policy_hash: str = _SAMPLE_VOID_HASH,
@@ -71,10 +83,22 @@ def _sample_lock(
 version = 1
 
 [[package]]
+name = "http"
+version = "0.5.0"
+source = "{http_source}"
+checksum = "sha256:{_SAMPLE_HTTP_HASH}"
+
+[[package]]
 name = "std"
 version = "0.5.0"
 source = "{std_source}"
 checksum = "sha256:{_SAMPLE_STD_HASH}"
+
+[[package]]
+name = "stream"
+version = "0.5.0"
+source = "{stream_source}"
+checksum = "sha256:{_SAMPLE_STREAM_HASH}"
 
 [[package]]
 name = "void-auth-http"
@@ -197,7 +221,7 @@ class ExternalConsumerUnitTests(unittest.TestCase):
             store_dir = Path(raw_tmp) / "store"
             _make_valid_store(store_dir)
 
-            # Seed-sourced std (without #commit)
+            # Seed-sourced std/http/stream (without #commit)
             audit_seed = runner.verify_lockfile(
                 _sample_lock(std_source=runner.STD_SOURCE_PREFIX),
                 expected_git_url=_SAMPLE_GIT_URL,
@@ -207,16 +231,40 @@ class ExternalConsumerUnitTests(unittest.TestCase):
             )
             self.assertEqual(audit_seed.void_tree_hash, _SAMPLE_VOID_HASH)
             self.assertEqual(audit_seed.std_tree_hash, _SAMPLE_STD_HASH)
+            self.assertEqual(audit_seed.http_tree_hash, _SAMPLE_HTTP_HASH)
+            self.assertEqual(audit_seed.stream_tree_hash, _SAMPLE_STREAM_HASH)
 
-            # GitHub-cloned std (with 40-char #commit)
+            # GitHub-cloned std/http/stream (with 40-char #commit)
             audit_git = runner.verify_lockfile(
-                _sample_lock(std_source=f"{runner.STD_SOURCE_PREFIX}#{'b' * 40}"),
+                _sample_lock(
+                    std_source=f"{runner.STD_SOURCE_PREFIX}#{'b' * 40}",
+                    http_source=f"{runner.HTTP_SOURCE_PREFIX}#{'c' * 40}",
+                    stream_source=f"{runner.STREAM_SOURCE_PREFIX}#{'d' * 40}",
+                ),
                 expected_git_url=_SAMPLE_GIT_URL,
                 expected_tag=_SAMPLE_TAG,
                 expected_rev=_SAMPLE_REV,
                 store_dir=store_dir,
             )
             self.assertEqual(audit_git.void_revision, _SAMPLE_REV)
+
+            # Unexpected http/stream source origin must fail verification.
+            with self.assertRaises(runner.VerificationError):
+                runner.verify_lockfile(
+                    _sample_lock(http_source="git+https://example.invalid/http"),
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
+            with self.assertRaises(runner.VerificationError):
+                runner.verify_lockfile(
+                    _sample_lock(stream_source="git+https://example.invalid/stream"),
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
 
     def test_verify_lockfile_rejects_mismatched_revision_and_missing_transitive_void_auth(
         self,
