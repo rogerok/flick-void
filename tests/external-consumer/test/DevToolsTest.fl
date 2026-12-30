@@ -1,0 +1,73 @@
+module DevToolsTest
+
+import Effect
+import Test exposing (expect, to)
+import Void.Cli as Routes
+import Void.Core as Core
+import Void.Dash as Dash
+import Void.Dev as Dev
+import Void.Obs.Http.Route as Route
+import Void.OpenApi.Publish as Publish
+import Void.Rest.Operation as Op exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Path as Path
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Memory as Memory
+import Void.Scenario.Types as Types exposing (TransportKind(..))
+
+type Inventory = Inventory
+
+must : Result err value -> value
+let must result =
+  match result with
+  | Ok value -> value
+  | Err _ -> Effect.die "invalid inventory fixture"
+
+suite "installed development packages" {
+  test "inspect an unpublished handler and replay its generated URL" {
+    let path = must (Path.parse_path "/items/:id")
+    let spec = Op.operation_spec Get path Public
+    let id = must (Publish.parse_operation_id "item")
+    let catalog = must (Routes.operations [{ id; spec }])
+    let url = must (Routes.url catalog "item" [("id", "a b")] []) |> Routes.url_to_string
+    expect url |> to.equal "/items/a%20b"
+    let handler = must (Dash.parse_handler_id "lookup")
+    let named = { handler; source = Dash.Local id spec }
+    let action : Dash.Handler {} {} String String = must (Dash.public_handler named Op.ok)
+    let sid = must (Core.parse_slot_id "inventory")
+    let stage = must (Core.parse_stage_id "read")
+    let cid = must (Core.parse_contribution_id "lookup")
+    let slot : Core.Slot Inventory (Dash.Handler {} {} String String) = must (Core.slot sid [stage])
+    let entry = Core.contribute slot { id = cid; stage; constraints = []; value = action }
+    let (group, _) = must (Dash.resolve_routes Dash.info slot [entry])
+    let allow = {
+      slots = [sid]
+      stages = [stage]
+      contributions = [cid]
+      handlers = [handler]
+      operations = [id]
+      templates = [must (Route.parse_route_template "/items/:id")]
+      policies = []
+      sets = []
+    }
+    let view = must (Dash.snapshot allow [group])
+    expect (Dash.render view)
+      |> to.equal "slot inventory stages=read\nread lookup handler=lookup operation=item GET /items/:id declared=Public enforced=PublicHandler unpublished"
+    let transport = Memory.from_router (fun request ->
+      match Path.match_path path request.path with
+      | Some [(_, key)] -> { status = 200; headers = []; body = (must (Dash.run action key)).body }
+      | _ -> { status = 404; headers = []; body = "" }
+    )
+    scope {
+      let start = Dev.begin_start (Dev.make ())
+      let result = Dev.ready start transport (fun sc ->
+        let guest = Actor.guest (must (Types.parse_actor_id "visitor"))
+        let step = Scenario.step sc (must (Types.parse_step_name "read")) guest
+        let response = Scenario.step_send step (Scenario.get url)
+        Scenario.expect_status step 200 response
+        Scenario.expect_body_contains step "a b" response
+      )
+      expect result |> to.equal (Dev.Passed InMemory)
+    }
+  }
+}
