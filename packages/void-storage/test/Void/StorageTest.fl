@@ -1,0 +1,296 @@
+/// Unit tests for `Void.Storage` domain types, path/MIME hygiene, and numeric
+/// bounds (`VOID-01`, `VOID-03`, `VOID-06`, `VOID-08`, `VOID-10`).
+module Void.StorageTest
+
+import Test exposing (expect, to)
+import Void.Storage as Storage exposing (
+  ContentTypeError(..),
+  DownloadFilenameError(..),
+  MimePolicyError(..),
+  ObjectKeyError(..),
+  ObjectVersionError(..),
+  StorageLimitError(..),
+  StorageScopeError(..),
+)
+
+repeat_str : Int -> String -> String
+let rec repeat_str count piece = if count <= 0 then "" else piece ++ repeat_str (count - 1) piece
+
+make_segments : Int -> String
+let make_segments count =
+  let rec go remaining acc = if remaining <= 0 then acc else go (remaining - 1) (["s"] ++ acc)
+  String.join "/" (go count [])
+
+suite "Void.Storage StorageScope" {
+  test "accepts valid scopes and enforces 128-byte limit" {
+    match Storage.parse_storage_scope "tenant_1.eu-west-1" with
+    | Ok s -> expect (Storage.storage_scope_text s) |> to.equal "tenant_1.eu-west-1"
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+
+    expect (Result.is_ok (Storage.parse_storage_scope (repeat_str 128 "a"))) |> to.be_true
+    expect (Storage.parse_storage_scope (repeat_str 129 "a")) |> to.equal (Err StorageScopeTooLong)
+  }
+
+  test "rejects empty, control chars, traversal, whitespace, and unsafe delimiters" {
+    expect (Storage.parse_storage_scope "") |> to.equal (Err EmptyStorageScope)
+    expect (Storage.parse_storage_scope ".") |> to.equal (Err UnsafeStorageScope)
+    expect (Storage.parse_storage_scope "..") |> to.equal (Err UnsafeStorageScope)
+
+    let controls = ["\n", "\r", "a\u{0000}b", "a\nb", "a\tb", "\u{007f}a", "\nvalid"]
+    List.each
+      (fun raw ->
+        expect (Storage.parse_storage_scope raw) |> to.equal (Err DisallowedStorageScopeControlChar)
+      )
+      controls
+
+    let invalid = [" a", "a ", "a b", "a/b", "a\\b", "a%20b", "a?x=1", "a#frag", "bucket:1"]
+    List.each
+      (fun raw ->
+        expect (Storage.parse_storage_scope raw) |> to.equal (Err InvalidStorageScopeChars)
+      )
+      invalid
+  }
+}
+
+suite "Void.Storage ObjectKey & ObjectPrefix" {
+  test "parses valid keys, extracts segments, and enforces segment and byte limits" {
+    match Storage.parse_object_key "invoices/2026/q1_final.pdf" with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok key ->
+      expect (Storage.object_key_text key) |> to.equal "invoices/2026/q1_final.pdf"
+      expect (Storage.object_key_segments key) |> to.equal ["invoices", "2026", "q1_final.pdf"]
+
+    expect (Result.is_ok (Storage.parse_object_key (make_segments 16))) |> to.be_true
+    expect (Storage.parse_object_key (make_segments 17)) |> to.equal (Err TooManyObjectKeySegments)
+
+    expect (Result.is_ok (Storage.parse_object_key (repeat_str 255 "a"))) |> to.be_true
+    expect (Storage.parse_object_key (repeat_str 256 "a")) |> to.equal (Err ObjectKeySegmentTooLong)
+
+    let exact_512 = repeat_str 200 "a" ++ "/" ++ repeat_str 200 "b" ++ "/" ++ repeat_str 110 "c"
+    expect (String.length exact_512) |> to.equal 512
+    expect (Result.is_ok (Storage.parse_object_key exact_512)) |> to.be_true
+    expect (Storage.parse_object_key (exact_512 ++ "d")) |> to.equal (Err ObjectKeyTooLong)
+  }
+
+  test "rejects path traversal, control chars, percent encoding, and unsafe delimiters" {
+    expect (Storage.parse_object_key "") |> to.equal (Err EmptyObjectKey)
+
+    let unsafe_paths = ["/", "/a", "a/", "a//b", ".", "..", "a/../b", "a/./b", "a\\b"]
+    List.each
+      (fun raw -> expect (Storage.parse_object_key raw) |> to.equal (Err UnsafeObjectKeyPath))
+      unsafe_paths
+
+    let control_paths = ["a\u{0000}b", "a\nb", "a\rb", "a\tb", "a\u{007f}b"]
+    List.each
+      (fun raw ->
+        expect (Storage.parse_object_key raw) |> to.equal (Err DisallowedObjectKeyControlChar)
+      )
+      control_paths
+
+    let invalid_chars = ["a%2e%2eb", "a?x=1", "a#frag", "a b", " a", "a ", "a\"b"]
+    List.each
+      (fun raw -> expect (Storage.parse_object_key raw) |> to.equal (Err InvalidObjectKeyChars))
+      invalid_chars
+  }
+
+  test "ObjectPrefix enforces segment-boundary matching" {
+    match (
+      Storage.parse_object_prefix "docs",
+      Storage.parse_object_key "docs",
+      Storage.parse_object_key "docs/a.pdf",
+      Storage.parse_object_key "docs/sub/b.pdf",
+    ) with
+    | (Ok prefix, Ok exact, Ok child, Ok nested) ->
+      expect (Storage.object_prefix_text prefix) |> to.equal "docs"
+      expect (Storage.object_key_matches_prefix prefix exact) |> to.be_true
+      expect (Storage.object_key_matches_prefix prefix child) |> to.be_true
+      expect (Storage.object_key_matches_prefix prefix nested) |> to.be_true
+      match (Storage.parse_object_key "docs2/a.pdf", Storage.parse_object_key "other/docs") with
+      | (Ok sibling, Ok unrelated) ->
+        expect (Storage.object_key_matches_prefix prefix sibling) |> to.equal false
+        expect (Storage.object_key_matches_prefix prefix unrelated) |> to.equal false
+      | _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+
+    expect (Storage.parse_object_prefix "docs/../secret") |> to.equal (Err UnsafeObjectKeyPath)
+    expect (Storage.parse_object_prefix "") |> to.equal (Err EmptyObjectKey)
+  }
+}
+
+suite "Void.Storage DownloadFilename" {
+  test "parses safe filenames, trims outer spaces, and enforces hygiene" {
+    match Storage.parse_download_filename "  Q4 Report (Final).pdf  " with
+    | Ok fn -> expect (Storage.download_filename_text fn) |> to.equal "Q4 Report (Final).pdf"
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+
+    expect (Result.is_ok (Storage.parse_download_filename (repeat_str 255 "f"))) |> to.be_true
+    expect (Storage.parse_download_filename (repeat_str 256 "f"))
+    |> to.equal (Err DownloadFilenameTooLong)
+
+    expect (Storage.parse_download_filename "") |> to.equal (Err EmptyDownloadFilename)
+    expect (Storage.parse_download_filename "   ") |> to.equal (Err EmptyDownloadFilename)
+
+    let controls = ["\nreport.pdf", "report.pdf\r\n", "a\u{0000}b.pdf", "a\tb.pdf", "a\u{007f}.pdf"]
+    List.each
+      (fun raw ->
+        expect (Storage.parse_download_filename raw)
+        |> to.equal (Err DisallowedDownloadFilenameControlChar)
+      )
+      controls
+
+    let unsafe = [".", "..", "a..b.pdf", "dir/file.pdf", "dir\\file.pdf", "a\"b.pdf", "a;b.pdf"]
+    List.each
+      (fun raw ->
+        expect (Storage.parse_download_filename raw) |> to.equal (Err UnsafeDownloadFilename)
+      )
+      unsafe
+  }
+}
+
+suite "Void.Storage ContentType & MimePolicy" {
+  test "normalizes valid MIME types to lowercase and rejects parameter smuggling" {
+    match Storage.parse_content_type "IMAGE/PNG" with
+    | Ok ct -> expect (Storage.content_type_text ct) |> to.equal "image/png"
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+
+    match Storage.parse_content_type "Application/VND.Api+JSON" with
+    | Ok ct -> expect (Storage.content_type_text ct) |> to.equal "application/vnd.api+json"
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+
+    expect (Storage.parse_content_type "") |> to.equal (Err EmptyContentType)
+
+    let bad =
+      [
+        "text",
+        "text/",
+        "/plain",
+        "text/plain/extra",
+        "text/plain; charset=utf-8",
+        " text/plain",
+        "text/plain ",
+        "text/plain\r\n",
+        "text/pla in",
+        repeat_str 128 "a" ++ "/plain",
+        "text/" ++ repeat_str 128 "a",
+      ]
+    List.each
+      (fun raw -> expect (Storage.parse_content_type raw) |> to.equal (Err InvalidContentType))
+      bad
+  }
+
+  test "enforces fail-closed allow-list and excludes active web types from safe policy" {
+    expect (Storage.allow_list_mime_policy []) |> to.equal (Err EmptyMimeAllowList)
+
+    let safe_types =
+      [
+        "application/pdf",
+        "text/plain",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "application/json",
+        "text/csv",
+        "application/zip",
+      ]
+    List.each
+      (fun raw ->
+        match Storage.parse_content_type raw with
+        | Ok ct ->
+          expect (Storage.is_content_type_allowed Storage.safe_attachment_mime_policy ct)
+          |> to.be_true
+        | Err _ -> expect false |> to.be_true
+      )
+      safe_types
+
+    let active_web_types =
+      [
+        "text/html",
+        "image/svg+xml",
+        "application/javascript",
+        "text/javascript",
+        "application/xhtml+xml",
+      ]
+    List.each
+      (fun raw ->
+        match Storage.parse_content_type raw with
+        | Ok ct ->
+          expect (Storage.is_content_type_allowed Storage.safe_attachment_mime_policy ct)
+          |> to.equal false
+          expect (Storage.is_content_type_allowed Storage.allow_any_validated_mime ct)
+          |> to.be_true
+        | Err _ -> expect false |> to.be_true
+      )
+      active_web_types
+
+    match (Storage.parse_content_type "application/pdf", Storage.parse_content_type "image/png") with
+    | (Ok pdf, Ok png) ->
+      match Storage.allow_list_mime_policy [pdf, pdf] with
+      | Ok only_pdf ->
+        expect (Storage.is_content_type_allowed only_pdf pdf) |> to.be_true
+        expect (Storage.is_content_type_allowed only_pdf png) |> to.equal false
+      | Err _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+}
+
+suite "Void.Storage numeric bounds & versions (VOID-08, VOID-10)" {
+  test "enforces MaxObjectBytes, MaxObjects, ListLimit, StorageQuota, and ObjectVersion boundaries" {
+    expect (Storage.max_object_bytes (-1)) |> to.equal (Err NonPositiveLimit)
+    expect (Storage.max_object_bytes 0) |> to.equal (Err NonPositiveLimit)
+    expect (Storage.max_object_bytes_value Storage.default_object_limit) |> to.equal 10485760
+    match (Storage.max_object_bytes 1, Storage.max_object_bytes 52428800) with
+    | (Ok lo, Ok hi) ->
+      expect (Storage.max_object_bytes_value lo) |> to.equal 1
+      expect (Storage.max_object_bytes_value hi) |> to.equal 52428800
+    | _ -> expect false |> to.be_true
+    expect (Storage.max_object_bytes 52428801) |> to.equal (Err LimitTooLarge)
+
+    expect (Storage.storage_quota_bytes (-1n)) |> to.equal (Err NonPositiveLimit)
+    expect (Storage.storage_quota_bytes 0n) |> to.equal (Err NonPositiveLimit)
+    match Storage.storage_quota_bytes 9007199254740993n with
+    | Ok big_quota -> expect (Storage.storage_quota_value big_quota) |> to.equal 9007199254740993n
+    | Err _ -> expect false |> to.be_true
+
+    expect (Storage.max_objects 0) |> to.equal (Err NonPositiveLimit)
+    expect (Result.is_ok (Storage.max_objects 1)) |> to.be_true
+    expect (Result.is_ok (Storage.max_objects 1000000)) |> to.be_true
+    expect (Storage.max_objects 1000001) |> to.equal (Err LimitTooLarge)
+
+    expect (Storage.list_limit 0) |> to.equal (Err NonPositiveLimit)
+    expect (Result.is_ok (Storage.list_limit 1)) |> to.be_true
+    expect (Result.is_ok (Storage.list_limit 10000)) |> to.be_true
+    expect (Storage.list_limit 10001) |> to.equal (Err LimitTooLarge)
+
+    let v1 = Storage.initial_object_version
+    let v2 = Storage.next_object_version v1
+    expect (Storage.object_version_value v1) |> to.equal 1n
+    expect (Storage.object_version_value v2) |> to.equal 2n
+    expect (Storage.parse_object_version 0n) |> to.equal (Err NonPositiveObjectVersion)
+    expect (Storage.parse_object_version (-3n)) |> to.equal (Err NonPositiveObjectVersion)
+    match Storage.parse_object_version 9007199254740995n with
+    | Ok v_big -> expect (Storage.object_version_value v_big) |> to.equal 9007199254740995n
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "StoragePolicy preserves all validated fields" {
+    match (
+      Storage.max_object_bytes 4096,
+      Storage.max_objects 25,
+      Storage.storage_quota_bytes 100000n,
+    ) with
+    | (Ok max_obj, Ok max_objs, Ok quota) ->
+      let pol =
+        Storage.storage_policy {
+          mime_policy = Storage.safe_attachment_mime_policy
+          max_object_bytes = max_obj
+          max_objects = max_objs
+          quota_bytes = quota
+        }
+      expect (Storage.storage_policy_mime pol) |> to.equal Storage.safe_attachment_mime_policy
+      expect (Storage.storage_policy_max_object_bytes pol) |> to.equal max_obj
+      expect (Storage.storage_policy_max_objects pol) |> to.equal max_objs
+      expect (Storage.storage_policy_quota_bytes pol) |> to.equal quota
+    | _ -> expect false |> to.be_true
+  }
+}

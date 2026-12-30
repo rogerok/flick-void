@@ -1,0 +1,524 @@
+/// Unit tests for `Void.Storage.SignedUrl`: `Redacted` signing keys, `BaseUrl`,
+/// `UrlTtl`, `AudienceId`, `Void.Policy.Permit`-gated HMAC-SHA256 signing and
+/// constant-time verification, tamper/scope/expiry rejection, and `Show` redaction
+/// (`VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`).
+module Void.Storage.SignedUrlTest
+
+import Bytes
+import Crypto
+import Fail
+import Float
+import Redacted
+import Test exposing (expect, to)
+import Void.Policy as Policy exposing (Access(..), Permit, Policy, ScopedLookup(..))
+import Void.Storage as Storage
+import Void.Storage.SignedUrl as SignedUrl exposing (
+  AudienceIdError(..),
+  BaseUrl,
+  BaseUrlError(..),
+  SignedAction(..),
+  SignedTarget,
+  SignedUrlError(..),
+  SigningKeyError(..),
+  UrlSigningKey,
+  UrlTtl,
+  UrlTtlError(..),
+  VerifySignedUrlError(..),
+)
+
+repeat_str : Int -> String -> String
+let rec repeat_str count piece = if count <= 0 then "" else piece ++ repeat_str (count - 1) piece
+
+type alias TestActor = { id : Int; storage_scope : Storage.StorageScope }
+
+type DenyReason = NotOwner
+  deriving Eq, Show
+
+owner_policy : Policy TestActor SignedTarget DenyReason
+let owner_policy = Policy.owner .storage_scope .storage_scope NotOwner
+
+failing_crypto : Layer none none {Crypto.Crypto}
+let failing_crypto =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "simulated outage")
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "simulated digest outage")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _ -> lo
+    random_int_between = fun lo _ -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "simulated outage")
+    random_uuid_v7 = fun () -> Fail.fail (Crypto.CryptoError "simulated outage")
+    random_ulid = fun () -> Fail.fail (Crypto.CryptoError "simulated outage")
+  }
+
+grant_target :
+  SignedTarget ->
+  (Permit SignedTarget ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e}
+  Unit
+let grant_target target run =
+  let actor = { id = 1; storage_scope = target.storage_scope }
+  match Policy.authorize_scoped owner_policy actor (ScopedFound target) with
+  | Granted permit -> run permit
+  | _ -> Test.check (Test.is_true "expected Granted permit" false)
+
+extract_sig_value : String -> Option String
+let extract_sig_value raw_url =
+  match String.split "&sig=" raw_url with
+  | [_prefix, sig_val] -> Some sig_val
+  | _ -> None
+
+tamper_sig_in_url : String -> String
+let tamper_sig_in_url raw_url =
+  match String.split "&sig=" raw_url with
+  | [prefix, sig_val] ->
+    let flipped = if String.starts_with "A" sig_val then "B" ++ sig_val else "A" ++ sig_val
+    prefix ++ "&sig=" ++ flipped
+  | _ -> raw_url
+
+with_key :
+  String ->
+  (UrlSigningKey ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e}
+  Unit
+let with_key raw run =
+  match SignedUrl.signing_key_from_redacted_string (Redacted.make raw) with
+  | Ok key -> run key
+  | Err err -> Test.check (Test.is_true "bad key: \{show err}" false)
+
+with_base_url :
+  String -> (BaseUrl ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_base_url raw run =
+  match SignedUrl.parse_base_url raw with
+  | Ok u -> run u
+  | Err err -> Test.check (Test.is_true "bad base url: \{show err}" false)
+
+with_ttl :
+  Float -> (UrlTtl ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_ttl secs run =
+  match SignedUrl.url_ttl_seconds secs with
+  | Ok ttl -> run ttl
+  | Err err -> Test.check (Test.is_true "bad ttl: \{show err}" false)
+
+suite "Void.Storage.SignedUrl UrlSigningKey, BaseUrl, UrlTtl & AudienceId" {
+  test "validates UrlSigningKey, redacts Show, and compares equivalence" {
+    let drop_key = Result.map (fun _ -> ()) _
+    expect (drop_key (SignedUrl.signing_key_from_redacted_string (Redacted.make "")))
+    |> to.equal (Err EmptySigningKey)
+    expect (drop_key (SignedUrl.signing_key_from_redacted_string (Redacted.make "   ")))
+    |> to.equal (Err EmptySigningKey)
+    expect (drop_key (SignedUrl.signing_key_from_redacted_bytes (Redacted.make [])))
+    |> to.equal (Err EmptySigningKey)
+    expect (drop_key (SignedUrl.signing_key_from_redacted_bytes (Redacted.make [-1])))
+    |> to.equal (Err InvalidSigningKeyBytes)
+    expect (drop_key (SignedUrl.signing_key_from_redacted_bytes (Redacted.make [256])))
+    |> to.equal (Err InvalidSigningKeyBytes)
+
+    with_key "super-secret-signing-material-123" (fun k1 ->
+      with_key "super-secret-signing-material-123" (fun k2 ->
+        with_key "different-secret-key" (fun k3 ->
+          expect (show k1) |> to.equal "<redacted>"
+          expect (SignedUrl.signing_key_equivalent k1 k2) |> to.be_true
+          expect (SignedUrl.signing_key_equivalent k1 k3) |> to.equal false
+          with_base_url "https://files.example.com" (fun base_url ->
+            with_ttl 600.0 (fun max_ttl ->
+              let cfg = SignedUrl.signed_url_config { base_url; signing_key = k1; max_ttl }
+              expect (SignedUrl.signed_url_config_base_url cfg) |> to.equal base_url
+              expect (SignedUrl.signed_url_config_max_ttl cfg) |> to.equal max_ttl
+              let cfg_text = show cfg
+              expect (String.contains "<redacted>" cfg_text) |> to.be_true
+              expect (String.contains "super-secret-signing-material-123" cfg_text) |> to.equal false
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "validates BaseUrl HTTPS default and explicit insecure HTTP opt-in" {
+    match SignedUrl.parse_base_url "https://files.example.com:8443/storage/v1" with
+    | Ok u -> expect (SignedUrl.base_url_text u) |> to.equal "https://files.example.com:8443/storage/v1"
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+
+    expect (SignedUrl.parse_base_url "") |> to.equal (Err EmptyBaseUrl)
+    expect (SignedUrl.parse_base_url "http://localhost:8080")
+    |> to.equal (Err InvalidBaseUrlScheme)
+    expect (SignedUrl.parse_base_url "https://files.example.com/")
+    |> to.equal (Err TrailingSlashBaseUrl)
+    expect (SignedUrl.parse_base_url "https://files.example.com\n")
+    |> to.equal (Err DisallowedBaseUrlControlChar)
+
+    let unsafe_urls =
+      [
+        "https://user@files.example.com",
+        "https://files.example.com?a=1",
+        "https://files.example.com#frag",
+        "https://files.example.com/a/../b",
+        "https://files.example.com/a//b",
+        "https://files.example.com/a b",
+      ]
+    List.each
+      (fun raw -> expect (SignedUrl.parse_base_url raw) |> to.equal (Err UnsafeBaseUrl))
+      unsafe_urls
+
+    let bad_hosts =
+      [
+        "https://",
+        "https://:443",
+        "https://example.com:0",
+        "https://example.com:080",
+        "https://example.com:65536",
+        "https://example.com:4294967376",
+        "https://.example.com",
+        "https://example..com",
+      ]
+    List.each
+      (fun raw -> expect (SignedUrl.parse_base_url raw) |> to.equal (Err InvalidBaseUrlHost))
+      bad_hosts
+
+    match SignedUrl.parse_insecure_http_base_url "http://127.0.0.1:9000/dev" with
+    | Ok u -> expect (SignedUrl.base_url_text u) |> to.equal "http://127.0.0.1:9000/dev"
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    expect (SignedUrl.parse_insecure_http_base_url "https://example.com")
+    |> to.equal (Err InvalidBaseUrlScheme)
+  }
+
+  test "validates UrlTtl and AudienceId bounds" {
+    expect (SignedUrl.url_ttl_seconds Float.nan) |> to.equal (Err NonFiniteUrlTtl)
+    expect (SignedUrl.url_ttl_seconds Float.infinity) |> to.equal (Err NonFiniteUrlTtl)
+    expect (SignedUrl.url_ttl_seconds (-Float.infinity)) |> to.equal (Err NonFiniteUrlTtl)
+    expect (SignedUrl.url_ttl_seconds 0.0) |> to.equal (Err NonPositiveUrlTtl)
+    expect (SignedUrl.url_ttl_seconds (-10.0)) |> to.equal (Err NonPositiveUrlTtl)
+    expect (SignedUrl.url_ttl_seconds 86400.1) |> to.equal (Err UrlTtlTooLarge)
+    match SignedUrl.url_ttl_seconds 86400.0 with
+    | Ok ttl -> expect (SignedUrl.url_ttl_value ttl) |> to.equal 86400.0
+    | Err _ -> expect false |> to.be_true
+
+    expect (SignedUrl.parse_audience_id "") |> to.equal (Err EmptyAudienceId)
+    expect (SignedUrl.parse_audience_id "   ") |> to.equal (Err EmptyAudienceId)
+    expect (SignedUrl.parse_audience_id "\nuser-1")
+    |> to.equal (Err DisallowedAudienceIdControlChar)
+    expect (Result.is_ok (SignedUrl.parse_audience_id (repeat_str 256 "u"))) |> to.be_true
+    expect (SignedUrl.parse_audience_id (repeat_str 257 "u")) |> to.equal (Err AudienceIdTooLong)
+
+    let bad_aud = ["user 1", "user?x", "user&y", "user=1", "user#1", "user%20"]
+    List.each
+      (fun raw -> expect (SignedUrl.parse_audience_id raw) |> to.equal (Err InvalidAudienceIdChars))
+      bad_aud
+
+    match SignedUrl.parse_audience_id "  viewer:42  " with
+    | Ok aud -> expect (SignedUrl.audience_id_text aud) |> to.equal "viewer:42"
+    | Err _ -> expect false |> to.be_true
+  }
+}
+
+suite "Void.Storage.SignedUrl HMAC-SHA256 issue, verify & redaction" {
+  test "issues and verifies Download and Upload URLs via Policy.Permit and masks Show SignedUrl" {
+    provide Crypto.system {
+      match (
+        Storage.parse_storage_scope "tenant-7",
+        Storage.parse_object_key "invoices/2026/oct.pdf",
+        Storage.parse_download_filename "October Invoice.pdf",
+        Storage.parse_content_type "application/pdf",
+      ) with
+      | (Ok sc, Ok key, Ok fn, Ok pdf_ct) ->
+        match (Storage.max_object_bytes 1048576, SignedUrl.parse_audience_id "viewer:42") with
+        | (Ok max_1m, Ok aud) ->
+          with_base_url "https://cdn.example.com/blobs" (fun base_url ->
+            with_key "signing-secret-alpha" (fun key_a ->
+              with_ttl 300.0 (fun ttl ->
+                let cfg = SignedUrl.signed_url_config { base_url; signing_key = key_a; max_ttl = ttl }
+                let signer = SignedUrl.hmac_sha256_signer cfg
+                let now = 1700000000.0
+                let dl_target = {
+                  storage_scope = sc
+                  key
+                  action = Download { disposition_filename = Some fn }
+                  audience = Some aud
+                }
+                let ul_target = {
+                  storage_scope = sc
+                  key
+                  action = Upload { content_type = pdf_ct; max_bytes = max_1m }
+                  audience = Some aud
+                }
+
+                grant_target dl_target (fun permit ->
+                  match signer.issue permit ttl now with
+                  | Err err -> expect (show err) |> to.equal "expected Ok"
+                  | Ok dl_url ->
+                    expect (SignedUrl.signed_url_expires_at dl_url) |> to.equal 1700000300.0
+                    expect (SignedUrl.signed_url_target dl_url) |> to.equal dl_target
+
+                    let raw_text = SignedUrl.signed_url_text dl_url
+                    let shown = show dl_url
+                    expect (String.contains "sig=<redacted>" shown) |> to.be_true
+                    match extract_sig_value raw_text with
+                    | Some real_sig ->
+                      expect (String.length real_sig > 10) |> to.be_true
+                      expect (String.contains real_sig shown) |> to.equal false
+                    | None -> expect false |> to.be_true
+
+                    // Valid before expiry, Expired at and after expiry
+                    match signer.verify dl_target dl_url 1700000299.9 with
+                    | Ok verified ->
+                      expect (SignedUrl.verified_signed_url_target verified) |> to.equal dl_target
+                      expect (SignedUrl.verified_signed_url_expires_at verified)
+                      |> to.equal 1700000300.0
+                    | Err err -> expect (show err) |> to.equal "expected Ok"
+
+                    expect (signer.verify_raw dl_target raw_text 1700000000.0 |> Result.is_ok)
+                    |> to.be_true
+                    expect (signer.verify dl_target dl_url 1700000300.0) |> to.equal (Err Expired)
+                    expect (signer.verify dl_target dl_url 1700000300.1) |> to.equal (Err Expired)
+
+                    // Tampered fn on Download URL -> InvalidSignature
+                    let orig_fn = Bytes.to_base64url (Bytes.from_string "October Invoice.pdf")
+                    let evil_fn = Bytes.to_base64url (Bytes.from_string "Other.pdf")
+                    let tampered_fn = String.join ("fn=" ++ evil_fn) (String.split ("fn=" ++ orig_fn) raw_text)
+                    expect (signer.verify_raw dl_target tampered_fn now)
+                    |> to.equal (Err InvalidSignature)
+
+                    // Download URL rejected when verified as Upload
+                    expect (signer.verify ul_target dl_url now) |> to.equal (Err ScopeMismatch)
+                )
+
+                grant_target ul_target (fun permit ->
+                  match signer.issue permit ttl now with
+                  | Err err -> expect (show err) |> to.equal "expected Ok"
+                  | Ok ul_url ->
+                    expect (Result.is_ok (signer.verify ul_target ul_url now)) |> to.be_true
+                    expect (signer.verify dl_target ul_url now) |> to.equal (Err ScopeMismatch)
+                )
+              )
+            )
+          )
+        | _ -> expect false |> to.be_true
+      | _ -> expect false |> to.be_true
+    }
+  }
+
+  test "rejects wrong key, tampered fields/sig, scope/audience mismatch, malformed URLs, and bad timestamps" {
+    provide Crypto.system {
+      match (
+        Storage.parse_storage_scope "scope-a",
+        Storage.parse_storage_scope "scope-b",
+        Storage.parse_object_key "a/file.pdf",
+        Storage.parse_object_key "b/file.pdf",
+      ) with
+      | (Ok sa, Ok sb, Ok ka, Ok kb) ->
+        match (
+          Storage.parse_content_type "application/pdf",
+          Storage.max_object_bytes 1024,
+          SignedUrl.parse_audience_id "aud-1",
+          SignedUrl.parse_audience_id "aud-2",
+        ) with
+        | (Ok ct, Ok max1k, Ok aud1, Ok aud2) ->
+          with_base_url "https://files.example.com" (fun base_url ->
+            with_key "key-one" (fun key_a ->
+              with_key "key-two" (fun key_b ->
+                with_ttl 300.0 (fun ttl ->
+                  with_ttl 600.0 (fun ttl_too_long ->
+                    let signer_a =
+                      SignedUrl.hmac_sha256_signer
+                        (SignedUrl.signed_url_config { base_url; signing_key = key_a; max_ttl = ttl })
+                    let signer_b =
+                      SignedUrl.hmac_sha256_signer
+                        (SignedUrl.signed_url_config { base_url; signing_key = key_b; max_ttl = ttl })
+                    let target = {
+                      storage_scope = sa
+                      key = ka
+                      action = Upload { content_type = ct; max_bytes = max1k }
+                      audience = Some aud1
+                    }
+                    let now = 1700000000.0
+
+                    grant_target target (fun permit ->
+                      // Issue errors: TTL > max_ttl, non-finite/negative/unsafe timestamps
+                      expect (signer_a.issue permit ttl_too_long now)
+                      |> to.equal (Err (TtlExceedsMax { requested = 600.0; max_ttl = 300.0 }))
+                      expect (signer_a.issue permit ttl Float.nan)
+                      |> to.equal (Err InvalidIssueTimestamp)
+                      expect (signer_a.issue permit ttl Float.infinity)
+                      |> to.equal (Err InvalidIssueTimestamp)
+                      expect (signer_a.issue permit ttl (-1.0))
+                      |> to.equal (Err InvalidIssueTimestamp)
+                      expect (signer_a.issue permit ttl 9007199254740991.0)
+                      |> to.equal (Err InvalidIssueTimestamp)
+
+                      // Exact VOID-08 boundary at 2^53 - 1: exact sum 2^53 - 1 succeeds,
+                      // while 9007199254740990.0 + 1.25 (exact ceil 2^53) fails instead of rounding down.
+                      with_ttl 1.0 (fun one_sec ->
+                        match signer_a.issue permit one_sec 9007199254740990.0 with
+                        | Ok boundary_url ->
+                          expect (SignedUrl.signed_url_expires_at boundary_url)
+                          |> to.equal 9007199254740991.0
+                        | Err err -> expect (show err) |> to.equal "expected Ok"
+                      )
+                      with_ttl 1.25 (fun over_sec ->
+                        expect (signer_a.issue permit over_sec 9007199254740990.0)
+                        |> to.equal (Err InvalidIssueTimestamp)
+                      )
+                      with_ttl 1.0001 (fun tiny_over ->
+                        expect (signer_a.issue permit tiny_over 9007199254740990.0)
+                        |> to.equal (Err InvalidIssueTimestamp)
+                      )
+                      with_ttl 0.5 (fun half_sec ->
+                        match signer_a.issue permit half_sec 1700000000.75 with
+                        | Ok carried_url ->
+                          expect (SignedUrl.signed_url_expires_at carried_url)
+                          |> to.equal 1700000002.0
+                        | Err err -> expect (show err) |> to.equal "expected Ok"
+                        match signer_a.issue permit half_sec 1700000000.5 with
+                        | Ok exact_url ->
+                          expect (SignedUrl.signed_url_expires_at exact_url)
+                          |> to.equal 1700000001.0
+                        | Err err -> expect (show err) |> to.equal "expected Ok"
+                      )
+
+                      // Fractional now + sub-second TTL rounds up so token is live at now
+                      with_ttl 0.5 (fun half_sec ->
+                        match signer_a.issue permit half_sec 1700000000.25 with
+                        | Ok frac_url ->
+                          expect (SignedUrl.signed_url_expires_at frac_url) |> to.equal 1700000001.0
+                          expect (Result.is_ok (signer_a.verify target frac_url 1700000000.25))
+                          |> to.be_true
+                          expect (signer_a.verify target frac_url 1700000001.0)
+                          |> to.equal (Err Expired)
+                        | Err err -> expect (show err) |> to.equal "expected Ok"
+                      )
+
+                      match signer_a.issue permit ttl now with
+                      | Err err -> expect (show err) |> to.equal "expected Ok"
+                      | Ok signed ->
+                        let raw = SignedUrl.signed_url_text signed
+
+                        // Wrong key -> InvalidSignature (even when expired!)
+                        expect (signer_b.verify target signed now) |> to.equal (Err InvalidSignature)
+                        expect (signer_b.verify target signed 1700000999.0)
+                        |> to.equal (Err InvalidSignature)
+
+                        // Tampered sig -> InvalidSignature (even when expired!)
+                        let bad_sig = tamper_sig_in_url raw
+                        expect (signer_a.verify_raw target bad_sig now)
+                        |> to.equal (Err InvalidSignature)
+                        expect (signer_a.verify_raw target bad_sig 1700000999.0)
+                        |> to.equal (Err InvalidSignature)
+
+                        // Tampered exp, key, scope, max -> InvalidSignature
+                        let tampered_exp =
+                          String.join "exp=1700000999" (String.split "exp=1700000300" raw)
+                        expect (signer_a.verify_raw target tampered_exp now)
+                        |> to.equal (Err InvalidSignature)
+
+                        let tampered_key =
+                          String.join "/b/file.pdf?" (String.split "/a/file.pdf?" raw)
+                        expect (signer_a.verify_raw target tampered_key now)
+                        |> to.equal (Err InvalidSignature)
+
+                        let tampered_scope =
+                          String.join "/scope-b/" (String.split "/scope-a/" raw)
+                        expect (signer_a.verify_raw target tampered_scope now)
+                        |> to.equal (Err InvalidSignature)
+
+                        let tampered_max = String.join "max=2048" (String.split "max=1024" raw)
+                        expect (signer_a.verify_raw target tampered_max now)
+                        |> to.equal (Err InvalidSignature)
+
+                        let orig_ct = Bytes.to_base64url (Bytes.from_string "application/pdf")
+                        let alt_ct = Bytes.to_base64url (Bytes.from_string "text/plain")
+                        let tampered_ct = String.join ("ct=" ++ alt_ct) (String.split ("ct=" ++ orig_ct) raw)
+                        expect (signer_a.verify_raw target tampered_ct now)
+                        |> to.equal (Err InvalidSignature)
+
+                        let orig_aud = Bytes.to_base64url (Bytes.from_string "aud-1")
+                        let alt_aud = Bytes.to_base64url (Bytes.from_string "aud-2")
+                        let tampered_aud = String.join ("aud=" ++ alt_aud) (String.split ("aud=" ++ orig_aud) raw)
+                        expect (signer_a.verify_raw target tampered_aud now)
+                        |> to.equal (Err InvalidSignature)
+
+                        // Validly signed URL checked against wrong scope, key, or audience -> ScopeMismatch
+                        expect (signer_a.verify { ...target; storage_scope = sb } signed now)
+                        |> to.equal (Err ScopeMismatch)
+                        expect (signer_a.verify { ...target; key = kb } signed now)
+                        |> to.equal (Err ScopeMismatch)
+                        expect (signer_a.verify { ...target; audience = Some aud2 } signed now)
+                        |> to.equal (Err ScopeMismatch)
+                        expect (signer_a.verify { ...target; audience = None } signed now)
+                        |> to.equal (Err ScopeMismatch)
+
+                        // Different base URL host -> ScopeMismatch
+                        let other_host =
+                          String.join "https://other.example.com" (String.split "https://files.example.com" raw)
+                        expect (signer_a.verify_raw target other_host now)
+                        |> to.equal (Err ScopeMismatch)
+
+                        // Invalid timestamps on verify
+                        expect (signer_a.verify target signed Float.nan)
+                        |> to.equal (Err InvalidTimestamp)
+                        expect (signer_a.verify target signed Float.infinity)
+                        |> to.equal (Err InvalidTimestamp)
+                        expect (signer_a.verify target signed (-1.0))
+                        |> to.equal (Err InvalidTimestamp)
+
+                        // Malformed raw URLs (precision overflow exp, fragment, duplicate/extra params)
+                        let malformed =
+                          [
+                            "not-a-url",
+                            raw ++ "#frag",
+                            raw ++ "&extra=1",
+                            raw ++ "&v=1",
+                            String.join "exp=9007199254740992" (String.split "exp=1700000300" raw),
+                            String.join "exp=01700000300" (String.split "exp=1700000300" raw),
+                            String.join "max=4294967297" (String.split "max=1024" raw),
+                            String.join "max=52428801" (String.split "max=1024" raw),
+                            "https://files.example.com/scope-a/a/file.pdf?v=1&act=dl&exp=1700000300",
+                          ]
+                        List.each
+                          (fun bad_url ->
+                            expect (signer_a.verify_raw target bad_url now)
+                            |> to.equal (Err MalformedUrl)
+                          )
+                          malformed
+                    )
+                  )
+                )
+              )
+            )
+          )
+        | _ -> expect false |> to.be_true
+      | _ -> expect false |> to.be_true
+    }
+  }
+
+  test "surfaces CryptoUnavailable cleanly when crypto provider fails" {
+    provide failing_crypto {
+      match (Storage.parse_storage_scope "acme", Storage.parse_object_key "a.txt") with
+      | (Ok sc, Ok key) ->
+        with_base_url "https://files.example.com" (fun base_url ->
+          with_key "test-key" (fun signing_key ->
+            with_ttl 60.0 (fun ttl ->
+              let signer =
+                SignedUrl.hmac_sha256_signer
+                  (SignedUrl.signed_url_config { base_url; signing_key; max_ttl = ttl })
+              let target = {
+                storage_scope = sc
+                key
+                action = Download { disposition_filename = None }
+                audience = None
+              }
+              grant_target target (fun permit ->
+                expect (signer.issue permit ttl 1700000000.0)
+                |> to.equal (Err SigningCryptoUnavailable)
+              )
+              let synthetic_raw =
+                "https://files.example.com/acme/a.txt?v=1&act=dl&exp=1700000060&sig=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              expect (signer.verify_raw target synthetic_raw 1700000000.0)
+              |> to.equal (Err CryptoUnavailable)
+            )
+          )
+        )
+      | _ -> expect false |> to.be_true
+    }
+  }
+}

@@ -1,0 +1,656 @@
+/// Strictly `std`-only, reader-scoped, version-fenced cache primitives, opaque
+/// non-secret partition identifiers, collision-free `CacheKey` serialization,
+/// monotonic invalidation watermarks, and bounded TTL/capacity types portable
+/// across Flick VM, Go, JS `rt`, and JS `effect`
+/// (`VOID-01`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`, №56).
+///
+/// Every cache entry requires an explicit `CacheScope` (`Public`, `Tenant`,
+/// `PrivateReader`, or `TenantReader`) so tenant and reader isolation is
+/// enforced at the key boundary rather than through ad-hoc string prefixes.
+/// Version domains (`SchemaVersion`, `SessionGeneration`, `ReadVersion`,
+/// `RowVersion`, and `DraftRevision`) are distinct opaque `BigInt` types so
+/// draft revisions can never cross into cache freshness or invalidation checks.
+module Void.Cache exposing (
+  CacheKeyError(..),
+  CacheVersionError(..),
+  CacheConfigError(..),
+  CacheTimeError(..),
+  StaleReason(..),
+  EvictionPolicy(..),
+  CacheNamespace,
+  TenantId,
+  ViewerKey,
+  ResourceKey,
+  SchemaVersion,
+  SessionGeneration,
+  ReadVersion,
+  RowVersion,
+  DraftRevision,
+  CacheScope(..),
+  CacheKeyInput,
+  CacheKey,
+  EntryVersion(..),
+  InvalidationWatermark(..),
+  CacheTtl,
+  MaxEntries,
+  max_identifier_bytes,
+  max_cache_ttl_seconds,
+  max_cache_timestamp_seconds,
+  max_entries_limit,
+  parse_namespace,
+  namespace_text,
+  parse_tenant_id,
+  tenant_id_text,
+  parse_viewer_key,
+  viewer_key_text,
+  parse_resource_key,
+  resource_key_text,
+  initial_schema_version,
+  next_schema_version,
+  parse_schema_version,
+  schema_version_value,
+  initial_session_generation,
+  next_session_generation,
+  parse_session_generation,
+  session_generation_value,
+  initial_read_version,
+  next_read_version,
+  parse_read_version,
+  read_version_value,
+  initial_row_version,
+  next_row_version,
+  parse_row_version,
+  row_version_value,
+  initial_draft_revision,
+  next_draft_revision,
+  parse_draft_revision,
+  draft_revision_value,
+  make_cache_key,
+  cache_key_namespace,
+  cache_key_scope,
+  cache_key_resource,
+  cache_key_schema_version,
+  cache_key_text,
+  merge_watermarks,
+  check_watermark_freshness,
+  check_entry_freshness,
+  is_version_fresh,
+  cache_ttl_seconds,
+  cache_ttl_value,
+  max_entries,
+  max_entries_value,
+  compute_expires_at,
+)
+
+import BigInt
+import Bytes
+import Float
+import Int
+
+/// Maximum UTF-8 byte length accepted for `CacheNamespace`, `TenantId`,
+/// `ViewerKey`, and `ResourceKey`.
+max_identifier_bytes : Int
+let max_identifier_bytes = 256
+
+/// Maximum finite TTL accepted by `cache_ttl_seconds` (7 days in seconds).
+max_cache_ttl_seconds : Float
+let max_cache_ttl_seconds = 604800.0
+
+/// Maximum non-negative timestamp accepted by `compute_expires_at` (`2^42`
+/// seconds, ~139,368 years). Keeping `0.0 <= now <= max_cache_timestamp_seconds`
+/// guarantees `now + ttl < 2^43` across all valid `CacheTtl` values, keeping
+/// binary64 ULP `<= 2^-10` s (`< 1 ms`) and preventing multi-second rounding
+/// shifts near `2^53` (`VOID-08`).
+max_cache_timestamp_seconds : Float
+let max_cache_timestamp_seconds = 4398046511104.0
+
+/// Maximum entry capacity accepted by `max_entries`.
+max_entries_limit : Int
+let max_entries_limit = 1000000
+
+/// Failure when parsing an opaque cache identifier (`CacheNamespace`,
+/// `TenantId`, `ViewerKey`, or `ResourceKey`).
+type CacheKeyError = BlankIdentifier | InvalidIdentifierChars | IdentifierTooLong
+  deriving Eq, Show
+
+/// Failure when parsing a monotonic `BigInt` version or generation (`< 1n`).
+type CacheVersionError = NonPositiveVersion
+  deriving Eq, Show
+
+/// Failure when constructing bounded cache configuration (`CacheTtl` or `MaxEntries`).
+type CacheConfigError =
+  | NonFiniteTtl
+  | NonPositiveTtl
+  | TtlExceedsLimit
+  | NonPositiveMaxEntries
+  | MaxEntriesExceedsLimit
+  deriving Eq, Show
+
+/// Failure when computing cache entry expiry against an explicit clock (`VOID-08`).
+type CacheTimeError = NonFiniteTimestamp | TimestampOutOfRange | NonAdvancingExpiry
+  deriving Eq, Show
+
+/// Explicit reason why an incoming cache write was rejected as stale (`VOID-10`).
+type StaleReason = StaleReadVersion | StaleRowVersion | UnversionedOverVersioned
+  deriving Eq, Show
+
+/// Explicit capacity policy for disposable cached entries (`VOID-06`).
+///
+/// Invalidation watermarks are security/consistency fences (`VOID-10`) and
+/// always fail closed (`CacheFull`) at capacity rather than silently evicting
+/// an existing watermark.
+type EvictionPolicy = EvictExpiredThenLru | RejectWhenFull
+  deriving Eq, Show
+
+/// Opaque validated cache namespace (trimmed, non-empty, `<= 256` UTF-8 bytes,
+/// no ASCII whitespace or control characters).
+opaque unboxed type CacheNamespace = CacheNamespace String
+  deriving Eq, Ord, Show
+
+/// Opaque validated tenant partition identifier (trimmed, non-empty,
+/// `<= 256` UTF-8 bytes, no ASCII whitespace or control characters).
+opaque unboxed type TenantId = TenantId String
+  deriving Eq, Ord, Show
+
+/// Opaque validated non-secret viewer partition identifier (trimmed, non-empty,
+/// `<= 256` UTF-8 bytes, no ASCII whitespace or control characters).
+///
+/// **Security invariant (`VOID-04`):** `ViewerKey` represents a non-secret
+/// user or session partition ID (for example `"usr-42"`). It must **never**
+/// hold raw authentication tokens, cookies, session handles, or JWTs.
+opaque unboxed type ViewerKey = ViewerKey String
+  deriving Eq, Ord, Show
+
+/// Opaque validated resource identifier within a namespace and scope (trimmed,
+/// non-empty, `<= 256` UTF-8 bytes, no ASCII whitespace or control characters).
+opaque unboxed type ResourceKey = ResourceKey String
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` cache schema version (`>= 1n`).
+/// Bumping `SchemaVersion` partitions cached payloads cleanly across schema
+/// or serializer changes without collisions.
+opaque unboxed type SchemaVersion = SchemaVersion BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` session generation (`>= 1n`)
+/// bound to reader-scoped keys so logout, role change, or credential rotation
+/// immediately isolates prior cached views.
+opaque unboxed type SessionGeneration = SessionGeneration BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` read version (`>= 1n`) fencing
+/// delayed reads against newer confirmed mutations in the same scope (`VOID-10`).
+opaque unboxed type ReadVersion = ReadVersion BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` server-side row version (`>= 1n`)
+/// preventing older database snapshots from overwriting newer cached rows (`VOID-10`).
+opaque unboxed type RowVersion = RowVersion BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` draft revision (`>= 1n`).
+///
+/// Kept strictly separate from `ReadVersion`, `RowVersion`, `SchemaVersion`,
+/// and `SessionGeneration`: `DraftRevision` is never accepted by `EntryVersion`,
+/// `InvalidationWatermark`, `CacheKey`, or `CacheStore`.
+opaque unboxed type DraftRevision = DraftRevision BigInt
+  deriving Eq, Ord, Show
+
+/// Mandatory explicit visibility and isolation scope of a cache key (`VOID-06`, №56).
+///
+/// - `Public`: shared guest/public data with no tenant or reader personalization.
+/// - `Tenant`: shared across a single `TenantId` with no per-user personalization.
+/// - `PrivateReader`: isolated to one `(ViewerKey, SessionGeneration)`.
+/// - `TenantReader`: isolated to one `(TenantId, ViewerKey, SessionGeneration)`.
+type CacheScope =
+  | Public
+  | Tenant TenantId
+  | PrivateReader { viewer : ViewerKey; generation : SessionGeneration }
+  | TenantReader { tenant : TenantId; viewer : ViewerKey; generation : SessionGeneration }
+  deriving Eq, Show
+
+/// Structured input for constructing a collision-free opaque `CacheKey`.
+type alias CacheKeyInput = {
+  namespace : CacheNamespace
+  cache_scope : CacheScope
+  resource : ResourceKey
+  schema_version : SchemaVersion
+}
+
+/// Opaque, scope-explicit, schema-versioned cache key with collision-free
+/// canonical serialization (`cache_key_text`).
+opaque type CacheKey =
+  | CacheKey {
+    namespace : CacheNamespace
+    cache_scope : CacheScope
+    resource : ResourceKey
+    schema_version : SchemaVersion
+  }
+  deriving Eq, Show
+
+/// Explicit version metadata carried by a cached entry (`VOID-06`, `VOID-10`).
+type EntryVersion =
+  | Unversioned
+  | ByReadVersion ReadVersion
+  | ByRowVersion RowVersion
+  | ByVersions { read_version : ReadVersion; row_version : RowVersion }
+  deriving Eq, Show
+
+/// Monotonic minimum accepted version watermark for a cache key (`VOID-06`, `VOID-10`).
+type InvalidationWatermark =
+  | MinReadVersion ReadVersion
+  | MinRowVersion RowVersion
+  | MinVersions { read_version : ReadVersion; row_version : RowVersion }
+  deriving Eq, Show
+
+/// Opaque positive finite TTL duration in seconds (`0.0 < ttl <= 604800.0`).
+opaque unboxed type CacheTtl = CacheTtl Float
+  deriving Eq, Ord, Show
+
+/// Opaque bounded entry capacity (`1 <= limit <= 1_000_000`) for in-memory stores.
+opaque unboxed type MaxEntries = MaxEntries Int
+  deriving Eq, Ord, Show
+
+// ---------------------------------------------------------------------------
+// Identifier parsing
+// ---------------------------------------------------------------------------
+
+is_control_byte : Int -> Bool
+let is_control_byte byte = byte < 32 || byte == 127
+
+is_allowed_identifier_byte : Int -> Bool
+let is_allowed_identifier_byte byte = byte > 32 && byte != 127
+
+validate_identifier : String -> Result CacheKeyError String
+let validate_identifier raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err BlankIdentifier
+  else if List.any is_control_byte (Bytes.from_string raw) then
+    Err InvalidIdentifierChars
+  else
+    let bytes = Bytes.from_string trimmed
+    if List.length bytes > max_identifier_bytes then
+      Err IdentifierTooLong
+    else if List.all is_allowed_identifier_byte bytes then
+      Ok trimmed
+    else
+      Err InvalidIdentifierChars
+
+/// Validates and constructs an opaque `CacheNamespace`.
+parse_namespace : String -> Result CacheKeyError CacheNamespace
+let parse_namespace raw = Result.map CacheNamespace (validate_identifier raw)
+
+/// Extracts the validated canonical text of a `CacheNamespace`.
+namespace_text : CacheNamespace -> String
+let namespace_text (CacheNamespace text) = text
+
+/// Validates and constructs an opaque `TenantId`.
+parse_tenant_id : String -> Result CacheKeyError TenantId
+let parse_tenant_id raw = Result.map TenantId (validate_identifier raw)
+
+/// Extracts the validated canonical text of a `TenantId`.
+tenant_id_text : TenantId -> String
+let tenant_id_text (TenantId text) = text
+
+/// Validates and constructs a non-secret opaque `ViewerKey`.
+///
+/// Never pass raw auth tokens, cookies, session handles, or JWTs (`VOID-04`).
+parse_viewer_key : String -> Result CacheKeyError ViewerKey
+let parse_viewer_key raw = Result.map ViewerKey (validate_identifier raw)
+
+/// Extracts the validated non-secret canonical text of a `ViewerKey`.
+viewer_key_text : ViewerKey -> String
+let viewer_key_text (ViewerKey text) = text
+
+/// Validates and constructs an opaque `ResourceKey`.
+parse_resource_key : String -> Result CacheKeyError ResourceKey
+let parse_resource_key raw = Result.map ResourceKey (validate_identifier raw)
+
+/// Extracts the validated canonical text of a `ResourceKey`.
+resource_key_text : ResourceKey -> String
+let resource_key_text (ResourceKey text) = text
+
+// ---------------------------------------------------------------------------
+// Monotonic BigInt versions & generations (VOID-03, VOID-08, VOID-10)
+// ---------------------------------------------------------------------------
+
+/// Initial `SchemaVersion` (`1n`).
+initial_schema_version : SchemaVersion
+let initial_schema_version = SchemaVersion 1n
+
+/// Advances a `SchemaVersion` monotonically by `1n`.
+next_schema_version : SchemaVersion -> SchemaVersion
+let next_schema_version (SchemaVersion n) = SchemaVersion (n + 1n)
+
+/// Parses a strictly positive `BigInt` (`>= 1n`) into a `SchemaVersion`.
+parse_schema_version : BigInt -> Result CacheVersionError SchemaVersion
+let parse_schema_version n = if n >= 1n then Ok (SchemaVersion n) else Err NonPositiveVersion
+
+/// Extracts the exact arbitrary-precision `BigInt` value of a `SchemaVersion`.
+schema_version_value : SchemaVersion -> BigInt
+let schema_version_value (SchemaVersion n) = n
+
+/// Initial `SessionGeneration` (`1n`).
+initial_session_generation : SessionGeneration
+let initial_session_generation = SessionGeneration 1n
+
+/// Advances a `SessionGeneration` monotonically by `1n`.
+next_session_generation : SessionGeneration -> SessionGeneration
+let next_session_generation (SessionGeneration n) = SessionGeneration (n + 1n)
+
+/// Parses a strictly positive `BigInt` (`>= 1n`) into a `SessionGeneration`.
+parse_session_generation : BigInt -> Result CacheVersionError SessionGeneration
+let parse_session_generation n =
+  if n >= 1n then Ok (SessionGeneration n) else Err NonPositiveVersion
+
+/// Extracts the exact arbitrary-precision `BigInt` value of a `SessionGeneration`.
+session_generation_value : SessionGeneration -> BigInt
+let session_generation_value (SessionGeneration n) = n
+
+/// Initial `ReadVersion` (`1n`).
+initial_read_version : ReadVersion
+let initial_read_version = ReadVersion 1n
+
+/// Advances a `ReadVersion` monotonically by `1n`.
+next_read_version : ReadVersion -> ReadVersion
+let next_read_version (ReadVersion n) = ReadVersion (n + 1n)
+
+/// Parses a strictly positive `BigInt` (`>= 1n`) into a `ReadVersion`.
+parse_read_version : BigInt -> Result CacheVersionError ReadVersion
+let parse_read_version n = if n >= 1n then Ok (ReadVersion n) else Err NonPositiveVersion
+
+/// Extracts the exact arbitrary-precision `BigInt` value of a `ReadVersion`.
+read_version_value : ReadVersion -> BigInt
+let read_version_value (ReadVersion n) = n
+
+/// Initial `RowVersion` (`1n`).
+initial_row_version : RowVersion
+let initial_row_version = RowVersion 1n
+
+/// Advances a `RowVersion` monotonically by `1n`.
+next_row_version : RowVersion -> RowVersion
+let next_row_version (RowVersion n) = RowVersion (n + 1n)
+
+/// Parses a strictly positive `BigInt` (`>= 1n`) into a `RowVersion`.
+parse_row_version : BigInt -> Result CacheVersionError RowVersion
+let parse_row_version n = if n >= 1n then Ok (RowVersion n) else Err NonPositiveVersion
+
+/// Extracts the exact arbitrary-precision `BigInt` value of a `RowVersion`.
+row_version_value : RowVersion -> BigInt
+let row_version_value (RowVersion n) = n
+
+/// Initial `DraftRevision` (`1n`).
+initial_draft_revision : DraftRevision
+let initial_draft_revision = DraftRevision 1n
+
+/// Advances a `DraftRevision` monotonically by `1n`.
+next_draft_revision : DraftRevision -> DraftRevision
+let next_draft_revision (DraftRevision n) = DraftRevision (n + 1n)
+
+/// Parses a strictly positive `BigInt` (`>= 1n`) into a `DraftRevision`.
+parse_draft_revision : BigInt -> Result CacheVersionError DraftRevision
+let parse_draft_revision n = if n >= 1n then Ok (DraftRevision n) else Err NonPositiveVersion
+
+/// Extracts the exact arbitrary-precision `BigInt` value of a `DraftRevision`.
+draft_revision_value : DraftRevision -> BigInt
+let draft_revision_value (DraftRevision n) = n
+
+// ---------------------------------------------------------------------------
+// Collision-free CacheKey construction & serialization
+// ---------------------------------------------------------------------------
+
+/// Constructs an opaque `CacheKey` with an explicit `CacheScope` and `SchemaVersion`.
+///
+/// ```flick
+/// import Void.Cache as Cache exposing (CacheScope(..))
+///
+/// build_invoice_key : Result Cache.CacheKeyError String
+/// let build_invoice_key =
+///   match
+///     (
+///       Cache.parse_namespace "invoices",
+///       Cache.parse_tenant_id "acme",
+///       Cache.parse_viewer_key "user-7",
+///       Cache.parse_resource_key "inv-2026-01",
+///     )
+///   with
+///   | (Ok namespace, Ok tenant, Ok viewer, Ok resource) ->
+///     let key =
+///       Cache.make_cache_key {
+///         namespace
+///         cache_scope =
+///           TenantReader { tenant; viewer; generation = Cache.initial_session_generation }
+///         resource
+///         schema_version = Cache.initial_schema_version
+///       }
+///     Ok (Cache.cache_key_text key)
+///   | _ -> Err Cache.BlankIdentifier
+/// ```
+make_cache_key : CacheKeyInput -> CacheKey
+let make_cache_key input = CacheKey input
+
+/// Extracts the `CacheNamespace` of a `CacheKey`.
+cache_key_namespace : CacheKey -> CacheNamespace
+let cache_key_namespace (CacheKey inner) = inner.namespace
+
+/// Extracts the explicit `CacheScope` of a `CacheKey`.
+cache_key_scope : CacheKey -> CacheScope
+let cache_key_scope (CacheKey inner) = inner.cache_scope
+
+/// Extracts the `ResourceKey` of a `CacheKey`.
+cache_key_resource : CacheKey -> ResourceKey
+let cache_key_resource (CacheKey inner) = inner.resource
+
+/// Extracts the `SchemaVersion` of a `CacheKey`.
+cache_key_schema_version : CacheKey -> SchemaVersion
+let cache_key_schema_version (CacheKey inner) = inner.schema_version
+
+encode_part : String -> String
+let encode_part text =
+  let byte_len = List.length (Bytes.from_string text)
+  Int.to_string byte_len ++ ":" ++ text ++ ";"
+
+encode_scope : CacheScope -> String
+let encode_scope cache_scope =
+  match cache_scope with
+  | Public -> "pub;"
+  | Tenant tenant -> "ten|" ++ encode_part (tenant_id_text tenant)
+  | PrivateReader info ->
+    "prv|"
+      ++ encode_part (viewer_key_text info.viewer)
+      ++ encode_part (BigInt.to_string (session_generation_value info.generation))
+  | TenantReader info ->
+    "trd|"
+      ++ encode_part (tenant_id_text info.tenant)
+      ++ encode_part (viewer_key_text info.viewer)
+      ++ encode_part (BigInt.to_string (session_generation_value info.generation))
+
+/// Serializes a `CacheKey` into a deterministic, collision-free, UTF-8
+/// byte-length-prefixed canonical storage string.
+///
+/// Disjoint scope tags (`pub;`, `ten|`, `prv|`, `trd|`) and length-prefixed
+/// segments guarantee that delimiter-bearing inputs (such as `"a:b"` + `"c"`
+/// versus `"a"` + `"b:c"`) can never collide.
+cache_key_text : CacheKey -> String
+let cache_key_text (CacheKey inner) =
+  "v1|"
+    ++ encode_part (namespace_text inner.namespace)
+    ++ encode_scope inner.cache_scope
+    ++ encode_part (resource_key_text inner.resource)
+    ++ encode_part (BigInt.to_string (schema_version_value inner.schema_version))
+
+// ---------------------------------------------------------------------------
+// Watermarks & version freshness checks (VOID-10)
+// ---------------------------------------------------------------------------
+
+entry_version_parts : EntryVersion -> (Option ReadVersion, Option RowVersion)
+let entry_version_parts version =
+  match version with
+  | Unversioned -> (None, None)
+  | ByReadVersion r -> (Some r, None)
+  | ByRowVersion row -> (None, Some row)
+  | ByVersions info -> (Some info.read_version, Some info.row_version)
+
+watermark_parts : InvalidationWatermark -> (Option ReadVersion, Option RowVersion)
+let watermark_parts watermark =
+  match watermark with
+  | MinReadVersion r -> (Some r, None)
+  | MinRowVersion row -> (None, Some row)
+  | MinVersions info -> (Some info.read_version, Some info.row_version)
+
+max_read_version : Option ReadVersion -> Option ReadVersion -> Option ReadVersion
+let max_read_version left right =
+  match (left, right) with
+  | (None, other) -> other
+  | (other, None) -> other
+  | (Some a, Some b) -> Some (if a >= b then a else b)
+
+max_row_version : Option RowVersion -> Option RowVersion -> Option RowVersion
+let max_row_version left right =
+  match (left, right) with
+  | (None, other) -> other
+  | (other, None) -> other
+  | (Some a, Some b) -> Some (if a >= b then a else b)
+
+/// Monotonically merges two `InvalidationWatermark`s by taking the maximum of
+/// any present `ReadVersion` and `RowVersion` bounds so an older invalidation
+/// can never roll back a newer watermark (`VOID-10`).
+merge_watermarks : InvalidationWatermark -> InvalidationWatermark -> InvalidationWatermark
+let merge_watermarks current incoming =
+  let (cur_read, cur_row) = watermark_parts current
+  let (inc_read, inc_row) = watermark_parts incoming
+  match (max_read_version cur_read inc_read, max_row_version cur_row inc_row) with
+  | (Some read_version, Some row_version) -> MinVersions { read_version; row_version }
+  | (Some read_version, None) -> MinReadVersion read_version
+  | (None, Some row_version) -> MinRowVersion row_version
+  | (None, None) -> incoming
+
+check_read_bound : Option ReadVersion -> Option ReadVersion -> Result StaleReason Unit
+let check_read_bound required incoming =
+  match required with
+  | None -> Ok ()
+  | Some min_read ->
+    match incoming with
+    | None -> Err StaleReadVersion
+    | Some got -> if got < min_read then Err StaleReadVersion else Ok ()
+
+check_row_bound : Option RowVersion -> Option RowVersion -> Result StaleReason Unit
+let check_row_bound required incoming =
+  match required with
+  | None -> Ok ()
+  | Some min_row ->
+    match incoming with
+    | None -> Err StaleRowVersion
+    | Some got -> if got < min_row then Err StaleRowVersion else Ok ()
+
+/// Checks whether `incoming` satisfies a single `InvalidationWatermark`.
+///
+/// Rejects writes missing a required `ReadVersion`/`RowVersion` or strictly
+/// below the watermark floor (`StaleReadVersion` / `StaleRowVersion`).
+check_watermark_freshness : InvalidationWatermark -> EntryVersion -> Result StaleReason Unit
+let check_watermark_freshness watermark incoming =
+  let (min_read, min_row) = watermark_parts watermark
+  let (inc_read, inc_row) = entry_version_parts incoming
+  match check_read_bound min_read inc_read with
+  | Err reason -> Err reason
+  | Ok () -> check_row_bound min_row inc_row
+
+check_existing_freshness : EntryVersion -> EntryVersion -> Result StaleReason Unit
+let check_existing_freshness existing incoming =
+  match (existing, incoming) with
+  | (Unversioned, _) -> Ok ()
+  | (_, Unversioned) -> Err UnversionedOverVersioned
+  | _ ->
+    let (prev_read, prev_row) = entry_version_parts existing
+    let (inc_read, inc_row) = entry_version_parts incoming
+    match check_read_bound prev_read inc_read with
+    | Err reason -> Err reason
+    | Ok () -> check_row_bound prev_row inc_row
+
+/// Pure freshness gate comparing an `incoming` `EntryVersion` against an
+/// optional live (unexpired) `existing` entry version and an optional
+/// monotonic `InvalidationWatermark` (`VOID-10`).
+///
+/// - Any active watermark is enforced first: missing or older `ReadVersion`
+///   yields `Err StaleReadVersion`; missing or older `RowVersion` yields
+///   `Err StaleRowVersion`.
+/// - Against a live versioned `existing` entry, an `Unversioned` write yields
+///   `Err UnversionedOverVersioned`, and any strictly older (or dropped)
+///   `ReadVersion`/`RowVersion` yields `Err StaleReadVersion`/`Err StaleRowVersion`.
+check_entry_freshness :
+  Option EntryVersion -> Option InvalidationWatermark -> EntryVersion -> Result StaleReason Unit
+let check_entry_freshness existing watermark incoming =
+  let wm_result =
+    match watermark with
+    | None -> Ok ()
+    | Some wm -> check_watermark_freshness wm incoming
+  match wm_result with
+  | Err reason -> Err reason
+  | Ok () ->
+    match existing with
+    | None -> Ok ()
+    | Some prev -> check_existing_freshness prev incoming
+
+/// Boolean predicate equivalent to `Result.is_ok (check_entry_freshness ...)`.
+is_version_fresh : Option EntryVersion -> Option InvalidationWatermark -> EntryVersion -> Bool
+let is_version_fresh existing watermark incoming =
+  match check_entry_freshness existing watermark incoming with
+  | Ok () -> true
+  | Err _ -> false
+
+// ---------------------------------------------------------------------------
+// Bounded configuration & explicit clock expiry (VOID-08)
+// ---------------------------------------------------------------------------
+
+/// Validates a strictly positive finite `CacheTtl` in seconds
+/// (`0.0 < seconds <= 604800.0`).
+cache_ttl_seconds : Float -> Result CacheConfigError CacheTtl
+let cache_ttl_seconds seconds =
+  if not (Float.is_finite seconds) then
+    Err NonFiniteTtl
+  else if seconds <= 0.0 then
+    Err NonPositiveTtl
+  else if seconds > max_cache_ttl_seconds then
+    Err TtlExceedsLimit
+  else
+    Ok (CacheTtl seconds)
+
+/// Extracts the validated duration in seconds of a `CacheTtl`.
+cache_ttl_value : CacheTtl -> Float
+let cache_ttl_value (CacheTtl seconds) = seconds
+
+/// Validates a bounded capacity `MaxEntries` (`1 <= limit <= 1_000_000`).
+max_entries : Int -> Result CacheConfigError MaxEntries
+let max_entries limit =
+  if limit < 1 then
+    Err NonPositiveMaxEntries
+  else if limit > max_entries_limit then
+    Err MaxEntriesExceedsLimit
+  else
+    Ok (MaxEntries limit)
+
+/// Extracts the validated integer capacity of a `MaxEntries` bound.
+max_entries_value : MaxEntries -> Int
+let max_entries_value (MaxEntries limit) = limit
+
+/// Computes a finite, strictly advancing expiry timestamp `now + ttl` before
+/// storing a cache entry (`VOID-08`).
+///
+/// Rejects `NaN`/`Infinity`/`-Infinity` (`NonFiniteTimestamp`), negative
+/// timestamps or timestamps above `max_cache_timestamp_seconds` (`2^42`,
+/// checked **before** addition so binary64 ULP stays `<= 2^-10` s and integer
+/// seconds never suffer multi-second rounding shifts; `TimestampOutOfRange`),
+/// and sub-ULP TTLs where `now + ttl <= now` (`NonAdvancingExpiry`).
+compute_expires_at : Float -> CacheTtl -> Result CacheTimeError Float
+let compute_expires_at now ttl =
+  if not (Float.is_finite now) then
+    Err NonFiniteTimestamp
+  else if now < 0.0 || now > max_cache_timestamp_seconds then
+    Err TimestampOutOfRange
+  else
+    let expires_at = now + cache_ttl_value ttl
+    if not (Float.is_finite expires_at) || expires_at <= now then
+      Err NonAdvancingExpiry
+    else
+      Ok expires_at

@@ -1,0 +1,901 @@
+/// `Redacted` signing secret and `Void.Policy.Permit`-gated HMAC-SHA256 temporary
+/// signed URLs (`VOID-01`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`, №33, №36, №39).
+///
+/// Strictly `std`-only + `void-policy`, with zero `void-auth`, HTTP, DB, or UI
+/// dependencies. `UrlSigner.issue` requires a `Void.Policy.Permit SignedTarget`,
+/// preventing unauthorized targets from being signed at compile time (`FLICK-T003`).
+/// `Show SignedUrl` always masks the `sig` query parameter as `sig=<redacted>`.
+///
+/// ```flick
+/// import Crypto
+/// import Redacted
+/// import Void.Policy as Policy exposing (Access(..), Policy, ScopedLookup(..))
+/// import Void.Storage as Storage
+/// import Void.Storage.SignedUrl as SignedUrl exposing (SignedAction(..), SignedTarget)
+///
+/// type alias Account = { id : Int; storage_scope : Storage.StorageScope }
+///
+/// type DenyReason = WrongScope
+///   deriving Eq, Show
+///
+/// scope_policy : Policy Account SignedTarget DenyReason
+/// let scope_policy = Policy.owner .storage_scope .storage_scope WrongScope
+///
+/// run_signed_download : Unit ->{IO, Async} Bool
+/// let run_signed_download () =
+///   match (
+///     Storage.parse_storage_scope "tenant-7",
+///     Storage.parse_object_key "invoices/2026/oct.pdf",
+///     SignedUrl.parse_base_url "https://files.example.com",
+///     SignedUrl.signing_key_from_redacted_string (Redacted.make "synthetic-doc-url-key"),
+///   ) with
+///   | (Ok storage_scope, Ok key, Ok base_url, Ok signing_key) ->
+///     match SignedUrl.url_ttl_seconds 300.0 with
+///     | Err _ -> false
+///     | Ok ttl ->
+///       let cfg = SignedUrl.signed_url_config { base_url; signing_key; max_ttl = ttl }
+///       let signer = SignedUrl.hmac_sha256_signer cfg
+///       let target =
+///         { storage_scope; key; action = Download { disposition_filename = None }; audience = None }
+///       let actor = { id = 7; storage_scope }
+///       match Policy.authorize_scoped scope_policy actor (ScopedFound target) with
+///       | Granted permit ->
+///         provide Crypto.system {
+///           match signer.issue permit ttl 1700000000.0 with
+///           | Err _ -> false
+///           | Ok url ->
+///             let valid = Result.is_ok (signer.verify target url 1700000100.0)
+///             let expired = signer.verify target url 1700000300.0 == Err SignedUrl.Expired
+///             valid && expired
+///         }
+///       | _ -> false
+///   | _ -> false
+/// ```
+module Void.Storage.SignedUrl exposing (
+  SigningKeyError(..),
+  BaseUrlError(..),
+  UrlTtlError(..),
+  AudienceIdError(..),
+  SignedUrlError(..),
+  VerifySignedUrlError(..),
+  UrlSigningKey,
+  BaseUrl,
+  UrlTtl,
+  AudienceId,
+  SignedAction(..),
+  SignedTarget,
+  SignedUrlConfigFields,
+  SignedUrlConfig,
+  SignedUrl,
+  VerifiedSignedUrl,
+  UrlSigner,
+  max_url_ttl_seconds,
+  max_audience_id_bytes,
+  signing_key_from_redacted_string,
+  signing_key_from_redacted_bytes,
+  signing_key_equivalent,
+  parse_base_url,
+  parse_insecure_http_base_url,
+  base_url_text,
+  url_ttl_seconds,
+  url_ttl_value,
+  parse_audience_id,
+  audience_id_text,
+  signed_url_config,
+  signed_url_config_base_url,
+  signed_url_config_max_ttl,
+  signed_url_text,
+  signed_url_expires_at,
+  signed_url_target,
+  verified_signed_url_target,
+  verified_signed_url_expires_at,
+  hmac_sha256_signer,
+)
+
+import BigInt
+import Bytes
+import Crypto
+import Float
+import Int
+import Redacted
+import Void.Policy as Policy exposing (Permit)
+import Void.Storage as Storage exposing (
+  ContentType,
+  DownloadFilename,
+  MaxObjectBytes,
+  ObjectKey,
+  StorageScope,
+)
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Maximum allowed TTL for signed URLs (`86400.0` seconds = 24 hours).
+max_url_ttl_seconds : Float
+let max_url_ttl_seconds = 86400.0
+
+/// Maximum allowed UTF-8 byte length of an `AudienceId`.
+max_audience_id_bytes : Int
+let max_audience_id_bytes = 256
+
+// Binary64 exact safe integer upper bound (`2^53 - 1`, `VOID-08`).
+max_safe_epoch_seconds : BigInt
+let max_safe_epoch_seconds = 9007199254740991n
+
+// ---------------------------------------------------------------------------
+// Error ADTs
+// ---------------------------------------------------------------------------
+
+/// Failure when parsing an opaque `UrlSigningKey`.
+type SigningKeyError = EmptySigningKey | InvalidSigningKeyBytes
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `BaseUrl`.
+type BaseUrlError =
+  | EmptyBaseUrl
+  | DisallowedBaseUrlControlChar
+  | InvalidBaseUrlScheme
+  | InvalidBaseUrlHost
+  | TrailingSlashBaseUrl
+  | UnsafeBaseUrl
+  deriving Eq, Show
+
+/// Failure when parsing a bounded `UrlTtl`.
+type UrlTtlError = NonFiniteUrlTtl | NonPositiveUrlTtl | UrlTtlTooLarge
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `AudienceId`.
+type AudienceIdError =
+  | EmptyAudienceId
+  | AudienceIdTooLong
+  | DisallowedAudienceIdControlChar
+  | InvalidAudienceIdChars
+  deriving Eq, Show
+
+/// Failure when issuing a signed URL.
+type SignedUrlError =
+  | InvalidIssueTimestamp
+  | TtlExceedsMax { requested : Float; max_ttl : Float }
+  | SigningCryptoUnavailable
+  deriving Eq, Show
+
+/// Failure when verifying a `SignedUrl` or raw URL string.
+type VerifySignedUrlError =
+  | InvalidTimestamp
+  | MalformedUrl
+  | InvalidSignature
+  | ScopeMismatch
+  | Expired
+  | CryptoUnavailable
+  deriving Eq, Show
+
+// ---------------------------------------------------------------------------
+// Opaque domain types
+// ---------------------------------------------------------------------------
+
+/// Opaque HMAC signing key backed by `Redacted (List Int)` (№39).
+/// `Show UrlSigningKey` always renders `"<redacted>"` (`VOID-04`).
+opaque type UrlSigningKey = UrlSigningKey (Redacted (List Int))
+
+instance Show UrlSigningKey =
+  let show _key = "<redacted>"
+
+/// Opaque validated HTTPS (or opt-in HTTP) base URL without trailing slash,
+/// userinfo, query, fragment, or `..` segments.
+opaque unboxed type BaseUrl = BaseUrl String
+  deriving Eq, Show
+
+/// Opaque bounded positive TTL (`0.0 < seconds <= 86400.0`, finite).
+opaque unboxed type UrlTtl = UrlTtl Float
+  deriving Eq, Ord, Show
+
+/// Opaque validated non-secret viewer or tenant audience binding.
+opaque unboxed type AudienceId = AudienceId String
+  deriving Eq, Ord, Show
+
+/// Explicit action bound into a signed URL (`VOID-06`).
+type SignedAction =
+  | Download { disposition_filename : Option DownloadFilename }
+  | Upload { content_type : ContentType; max_bytes : MaxObjectBytes }
+  deriving Eq, Show
+
+/// Authorized target resource and action covered by a `Permit` and signed URL.
+type alias SignedTarget = {
+  storage_scope : StorageScope
+  key : ObjectKey
+  action : SignedAction
+  audience : Option AudienceId
+}
+
+/// Configuration fields for `signed_url_config`.
+type alias SignedUrlConfigFields = {
+  base_url : BaseUrl
+  signing_key : UrlSigningKey
+  max_ttl : UrlTtl
+}
+
+/// Opaque configuration for `hmac_sha256_signer`.
+opaque type SignedUrlConfig = SignedUrlConfig SignedUrlConfigFields
+
+instance Show SignedUrlConfig =
+  let show (SignedUrlConfig cfg) =
+    "SignedUrlConfig { base_url = \{show cfg.base_url}; signing_key = <redacted>; max_ttl = \{show cfg.max_ttl} }"
+
+/// Opaque issued temporary signed URL whose `Show` instance **always** masks
+/// the `sig` query parameter as `sig=<redacted>` (`VOID-04`).
+opaque type SignedUrl =
+  | SignedUrl {
+    target : SignedTarget
+    expires_at : Float
+    unsigned_url : String
+    signature : Redacted String
+  }
+
+instance Show SignedUrl =
+  let show (SignedUrl inner) = "SignedUrl(\{inner.unsigned_url}&sig=<redacted>)"
+
+instance Eq SignedUrl =
+  let eq (SignedUrl left) (SignedUrl right) =
+    left.target == right.target
+      && left.expires_at == right.expires_at
+      && left.unsigned_url == right.unsigned_url
+      && Redacted.equivalent
+        (fun a b -> Bytes.equal (Bytes.from_string a) (Bytes.from_string b))
+        left.signature
+        right.signature
+
+/// Opaque result proving a signed URL passed signature, target, and expiry checks.
+opaque type VerifiedSignedUrl =
+  | VerifiedSignedUrl {
+    target : SignedTarget
+    expires_at : Float
+  }
+  deriving Eq, Show
+
+/// Port for issuing (`Permit`-gated) and verifying temporary signed URLs.
+type alias UrlSigner r = {
+  issue : Permit SignedTarget -> UrlTtl -> Float ->{r} Result SignedUrlError SignedUrl
+  verify : SignedTarget -> SignedUrl -> Float ->{r} Result VerifySignedUrlError VerifiedSignedUrl
+  verify_raw : SignedTarget -> String -> Float ->{r} Result VerifySignedUrlError VerifiedSignedUrl
+}
+
+// ---------------------------------------------------------------------------
+// UrlSigningKey
+// ---------------------------------------------------------------------------
+
+/// Parses a non-blank `UrlSigningKey` from a `Redacted String` without trimming
+/// valid non-blank secrets.
+signing_key_from_redacted_string : Redacted String -> Result SigningKeyError UrlSigningKey
+let signing_key_from_redacted_string secret =
+  let raw = Redacted.reveal secret
+  if String.trim raw == "" then
+    Err EmptySigningKey
+  else
+    Ok (UrlSigningKey (Redacted.make (Bytes.from_string raw)))
+
+/// Parses a non-empty `UrlSigningKey` from `Redacted (List Int)`, validating that
+/// every integer lies within `0..255` inclusive.
+signing_key_from_redacted_bytes : Redacted (List Int) -> Result SigningKeyError UrlSigningKey
+let signing_key_from_redacted_bytes secret =
+  let raw = Redacted.reveal secret
+  if List.is_empty raw then
+    Err EmptySigningKey
+  else if List.all (fun b -> b >= 0 && b <= 255) raw then
+    Ok (UrlSigningKey (Redacted.make raw))
+  else
+    Err InvalidSigningKeyBytes
+
+/// Compares two `UrlSigningKey` values without disclosing key bytes (`Bytes.equal`).
+signing_key_equivalent : UrlSigningKey -> UrlSigningKey -> Bool
+let signing_key_equivalent (UrlSigningKey left) (UrlSigningKey right) =
+  Redacted.equivalent Bytes.equal left right
+
+// ---------------------------------------------------------------------------
+// BaseUrl
+// ---------------------------------------------------------------------------
+
+is_ascii_control_byte : Int -> Bool
+let is_ascii_control_byte byte = byte < 32 || byte == 127
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit byte = byte >= 48 && byte <= 57
+
+is_ascii_alnum : Int -> Bool
+let is_ascii_alnum byte =
+  is_ascii_digit byte || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+is_host_byte : Int -> Bool
+let is_host_byte byte = is_ascii_alnum byte || byte == 45 || byte == 46
+
+is_base_path_byte : Int -> Bool
+let is_base_path_byte byte =
+  is_ascii_alnum byte || byte == 45 || byte == 46 || byte == 95 || byte == 126
+
+is_valid_host : String -> Bool
+let is_valid_host host =
+  let bytes = Bytes.from_string host
+  let len = List.length bytes
+  len >= 1
+    && List.all is_host_byte bytes
+    && not (String.starts_with "." host)
+    && not (String.ends_with "." host)
+    && not (String.starts_with "-" host)
+    && not (String.ends_with "-" host)
+    && not (String.contains ".." host)
+
+is_valid_port : String -> Bool
+let is_valid_port raw_port =
+  let bytes = Bytes.from_string raw_port
+  let len = List.length bytes
+  if len == 0 || len > 5 || String.starts_with "0" raw_port || not (List.all is_ascii_digit bytes) then
+    false
+  else
+    match Int.parse raw_port with
+    | Some port -> port >= 1 && port <= 65535
+    | None -> false
+
+is_valid_authority : String -> Bool
+let is_valid_authority authority =
+  match String.split ":" authority with
+  | [host] -> is_valid_host host
+  | [host, port] -> is_valid_host host && is_valid_port port
+  | _ -> false
+
+is_valid_base_segment : String -> Bool
+let is_valid_base_segment seg =
+  let bytes = Bytes.from_string seg
+  not (List.is_empty bytes) && seg != "." && seg != ".." && List.all is_base_path_byte bytes
+
+has_unsafe_base_chars : String -> Bool
+let has_unsafe_base_chars raw =
+  String.contains " " raw
+    || String.contains "@" raw
+    || String.contains "?" raw
+    || String.contains "#" raw
+    || String.contains "\\" raw
+
+validate_base_after_scheme : String -> String -> Result BaseUrlError BaseUrl
+let validate_base_after_scheme raw rest =
+  if rest == "" then
+    Err InvalidBaseUrlHost
+  else
+    match String.split "/" rest with
+    | [authority] ->
+      if is_valid_authority authority then Ok (BaseUrl raw) else Err InvalidBaseUrlHost
+    | [authority, ...segments] ->
+      if not (is_valid_authority authority) then
+        Err InvalidBaseUrlHost
+      else if List.all is_valid_base_segment segments then
+        Ok (BaseUrl raw)
+      else
+        Err UnsafeBaseUrl
+    | [] -> Err InvalidBaseUrlHost
+
+parse_base_url_with_scheme : String -> String -> Result BaseUrlError BaseUrl
+let parse_base_url_with_scheme scheme_prefix raw =
+  let bytes = Bytes.from_string raw
+  if List.any is_ascii_control_byte bytes then
+    Err DisallowedBaseUrlControlChar
+  else if raw == "" then
+    Err EmptyBaseUrl
+  else if not (String.starts_with scheme_prefix raw) then
+    Err InvalidBaseUrlScheme
+  else if has_unsafe_base_chars raw then
+    Err UnsafeBaseUrl
+  else
+    let rest = String.slice (String.length scheme_prefix) (String.length raw) raw
+    if rest == "" then
+      Err InvalidBaseUrlHost
+    else if String.ends_with "/" rest then
+      Err TrailingSlashBaseUrl
+    else
+      validate_base_after_scheme raw rest
+
+/// Parses a validated `https://host[:port][/path-prefix]` `BaseUrl`.
+/// Rejects `http://`, trailing `/`, whitespace, control chars, `@`, `?`, `#`, and `..`.
+parse_base_url : String -> Result BaseUrlError BaseUrl
+let parse_base_url raw = parse_base_url_with_scheme "https://" raw
+
+/// Explicit local-development opt-in for `http://host[:port][/path-prefix]` `BaseUrl`.
+parse_insecure_http_base_url : String -> Result BaseUrlError BaseUrl
+let parse_insecure_http_base_url raw = parse_base_url_with_scheme "http://" raw
+
+/// Extracts the validated string representation of a `BaseUrl`.
+base_url_text : BaseUrl -> String
+let base_url_text (BaseUrl text) = text
+
+// ---------------------------------------------------------------------------
+// UrlTtl & AudienceId
+// ---------------------------------------------------------------------------
+
+/// Parses a bounded finite positive `UrlTtl` (`0.0 < seconds <= 86400.0`).
+url_ttl_seconds : Float -> Result UrlTtlError UrlTtl
+let url_ttl_seconds seconds =
+  if not (Float.is_finite seconds) then
+    Err NonFiniteUrlTtl
+  else if seconds <= 0.0 then
+    Err NonPositiveUrlTtl
+  else if seconds > max_url_ttl_seconds then
+    Err UrlTtlTooLarge
+  else
+    Ok (UrlTtl seconds)
+
+/// Extracts the positive duration in seconds from `UrlTtl`.
+url_ttl_value : UrlTtl -> Float
+let url_ttl_value (UrlTtl seconds) = seconds
+
+is_disallowed_audience_byte : Int -> Bool
+let is_disallowed_audience_byte byte =
+  byte == 32 || byte == 35 || byte == 37 || byte == 38 || byte == 61 || byte == 63
+
+/// Parses a trimmed, non-empty, `<= 256`-byte `AudienceId` free of ASCII control
+/// characters, whitespace, and URL query/fragment delimiters (`?`, `&`, `=`, `#`, `%`).
+parse_audience_id : String -> Result AudienceIdError AudienceId
+let parse_audience_id raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedAudienceIdControlChar
+  else
+    let trimmed = String.trim raw
+    let bytes = Bytes.from_string trimmed
+    let byte_len = List.length bytes
+    if byte_len == 0 then
+      Err EmptyAudienceId
+    else if byte_len > max_audience_id_bytes then
+      Err AudienceIdTooLong
+    else if List.any is_disallowed_audience_byte bytes then
+      Err InvalidAudienceIdChars
+    else
+      Ok (AudienceId trimmed)
+
+/// Extracts the validated text of an `AudienceId`.
+audience_id_text : AudienceId -> String
+let audience_id_text (AudienceId text) = text
+
+// ---------------------------------------------------------------------------
+// Config & SignedUrl accessors
+// ---------------------------------------------------------------------------
+
+/// Constructs a `SignedUrlConfig` from its validated components.
+signed_url_config : SignedUrlConfigFields -> SignedUrlConfig
+let signed_url_config cfg = SignedUrlConfig cfg
+
+/// Returns the `BaseUrl` configured on `config`.
+signed_url_config_base_url : SignedUrlConfig -> BaseUrl
+let signed_url_config_base_url (SignedUrlConfig cfg) = cfg.base_url
+
+/// Returns the maximum allowed `UrlTtl` configured on `config`.
+signed_url_config_max_ttl : SignedUrlConfig -> UrlTtl
+let signed_url_config_max_ttl (SignedUrlConfig cfg) = cfg.max_ttl
+
+/// Explicitly extracts the full signed URL string (including `sig=`) at an HTTP
+/// response boundary. Never log the returned string (`VOID-04`).
+signed_url_text : SignedUrl -> String
+let signed_url_text (SignedUrl inner) =
+  inner.unsigned_url ++ "&sig=" ++ Redacted.reveal inner.signature
+
+/// Returns the exact finite expiry timestamp (Unix seconds) of a `SignedUrl`.
+signed_url_expires_at : SignedUrl -> Float
+let signed_url_expires_at (SignedUrl inner) = inner.expires_at
+
+/// Returns the authorized `SignedTarget` covered by a `SignedUrl`.
+signed_url_target : SignedUrl -> SignedTarget
+let signed_url_target (SignedUrl inner) = inner.target
+
+/// Returns the verified `SignedTarget` from a `VerifiedSignedUrl`.
+verified_signed_url_target : VerifiedSignedUrl -> SignedTarget
+let verified_signed_url_target (VerifiedSignedUrl inner) = inner.target
+
+/// Returns the verified expiry timestamp (Unix seconds) from a `VerifiedSignedUrl`.
+verified_signed_url_expires_at : VerifiedSignedUrl -> Float
+let verified_signed_url_expires_at (VerifiedSignedUrl inner) = inner.expires_at
+
+// ---------------------------------------------------------------------------
+// Canonical signing input & URL encoding (VOID-08)
+// ---------------------------------------------------------------------------
+
+len_prefix : String -> String
+let len_prefix text = Int.to_string (Bytes.length (Bytes.encode_utf8 text)) ++ ":" ++ text
+
+encode_b64_text : String -> String
+let encode_b64_text text = Bytes.to_base64url (Bytes.from_string text)
+
+decode_canonical_b64_text : String -> Option String
+let decode_canonical_b64_text encoded =
+  if encoded == "" then
+    None
+  else
+    match Bytes.from_base64url encoded with
+    | None -> None
+    | Some raw_bytes ->
+      if Bytes.to_base64url raw_bytes != encoded then None else Bytes.to_string raw_bytes
+
+action_canonical_payload : SignedAction -> String
+let action_canonical_payload action =
+  match action with
+  | Download { disposition_filename = None } -> "dl|fn:0"
+  | Download { disposition_filename = Some fn } ->
+    "dl|fn:1:" ++ len_prefix (Storage.download_filename_text fn)
+  | Upload { content_type; max_bytes } ->
+    "ul|"
+      ++ len_prefix (Storage.content_type_text content_type)
+      ++ "|"
+      ++ Int.to_string (Storage.max_object_bytes_value max_bytes)
+
+audience_canonical_payload : Option AudienceId -> String
+let audience_canonical_payload audience =
+  match audience with
+  | None -> "aud:0"
+  | Some aud -> "aud:1:" ++ len_prefix (audience_id_text aud)
+
+canonical_signing_input : BaseUrl -> SignedTarget -> BigInt -> String
+let canonical_signing_input base_url target exp_seconds =
+  "void-storage-signed-url-v1|"
+    ++ len_prefix (base_url_text base_url)
+    ++ "|"
+    ++ len_prefix (Storage.storage_scope_text target.storage_scope)
+    ++ "|"
+    ++ len_prefix (Storage.object_key_text target.key)
+    ++ "|"
+    ++ len_prefix (BigInt.to_string exp_seconds)
+    ++ "|"
+    ++ action_canonical_payload target.action
+    ++ "|"
+    ++ audience_canonical_payload target.audience
+
+build_action_query : SignedAction -> String
+let build_action_query action =
+  match action with
+  | Download { disposition_filename = None } -> "act=dl"
+  | Download { disposition_filename = Some fn } ->
+    "act=dl&fn=" ++ encode_b64_text (Storage.download_filename_text fn)
+  | Upload { content_type; max_bytes } ->
+    "act=ul&ct="
+      ++ encode_b64_text (Storage.content_type_text content_type)
+      ++ "&max="
+      ++ Int.to_string (Storage.max_object_bytes_value max_bytes)
+
+build_unsigned_url : BaseUrl -> SignedTarget -> BigInt -> String
+let build_unsigned_url base_url target exp_seconds =
+  let base_path =
+    base_url_text base_url
+      ++ "/"
+      ++ Storage.storage_scope_text target.storage_scope
+      ++ "/"
+      ++ Storage.object_key_text target.key
+  let aud_part =
+    match target.audience with
+    | None -> ""
+    | Some aud -> "&aud=" ++ encode_b64_text (audience_id_text aud)
+  base_path
+    ++ "?v=1&"
+    ++ build_action_query target.action
+    ++ "&exp="
+    ++ BigInt.to_string exp_seconds
+    ++ aud_part
+
+// Exact binary64 safe integer ceiling as Float (`2^53 - 1`, `VOID-08`).
+max_safe_epoch_seconds_float : Float
+let max_safe_epoch_seconds_float = 9007199254740991.0
+
+// Exact ceiling of `a + b` for `0.0 <= a < 1.0` and `0.0 <= b < 1.0`:
+// ordering `(lo, hi)` ensures `1.0 - hi` is exact by Sterbenz's Lemma when `hi >= 0.5` (`VOID-08`).
+ceil_frac_sum : Float -> Float -> BigInt
+let ceil_frac_sum a b =
+  let (lo, hi) = if a <= b then (a, b) else (b, a)
+  if hi == 0.0 then 0n else if hi < 0.5 || lo <= 1.0 - hi then 1n else 2n
+
+compute_exact_ceil_expiry : Float -> Float -> Result SignedUrlError BigInt
+let compute_exact_ceil_expiry now req_ttl =
+  let now_whole = Float.floor now
+  let ttl_whole = Float.floor req_ttl
+  match (BigInt.from_number now_whole, BigInt.from_number ttl_whole) with
+  | (Some now_bi, Some ttl_bi) ->
+    let extra = ceil_frac_sum (now - now_whole) (req_ttl - ttl_whole)
+    let exp_bi = now_bi + ttl_bi + extra
+    if exp_bi < 1n || exp_bi > max_safe_epoch_seconds then Err InvalidIssueTimestamp else Ok exp_bi
+  | _ -> Err InvalidIssueTimestamp
+
+compute_expiry_seconds : Float -> UrlTtl -> UrlTtl -> Result SignedUrlError BigInt
+let compute_expiry_seconds now ttl max_ttl =
+  let req_ttl = url_ttl_value ttl
+  let cap_ttl = url_ttl_value max_ttl
+  if not (Float.is_finite now) || now < 0.0 || now >= max_safe_epoch_seconds_float then
+    Err InvalidIssueTimestamp
+  else if req_ttl > cap_ttl then
+    Err (TtlExceedsMax { requested = req_ttl; max_ttl = cap_ttl })
+  else
+    compute_exact_ceil_expiry now req_ttl
+
+// ---------------------------------------------------------------------------
+// Strict raw signed URL parsing (for verify_raw)
+// ---------------------------------------------------------------------------
+
+type alias RawQueryFields = {
+  version : Option String
+  act : Option String
+  exp : Option String
+  fn : Option String
+  ct : Option String
+  max : Option String
+  aud : Option String
+  sig : Option String
+}
+
+empty_query_fields : RawQueryFields
+let empty_query_fields = {
+  version = None
+  act = None
+  exp = None
+  fn = None
+  ct = None
+  max = None
+  aud = None
+  sig = None
+}
+
+set_once : Option String -> String -> Option (Option String)
+let set_once current value =
+  match current with
+  | None -> Some (Some value)
+  | Some _ -> None
+
+apply_query_pair : RawQueryFields -> String -> String -> Option RawQueryFields
+let apply_query_pair fields key value =
+  match key with
+  | "v" -> Option.map (fun next -> { ...fields; version = next }) (set_once fields.version value)
+  | "act" -> Option.map (fun next -> { ...fields; act = next }) (set_once fields.act value)
+  | "exp" -> Option.map (fun next -> { ...fields; exp = next }) (set_once fields.exp value)
+  | "fn" -> Option.map (fun next -> { ...fields; fn = next }) (set_once fields.fn value)
+  | "ct" -> Option.map (fun next -> { ...fields; ct = next }) (set_once fields.ct value)
+  | "max" -> Option.map (fun next -> { ...fields; max = next }) (set_once fields.max value)
+  | "aud" -> Option.map (fun next -> { ...fields; aud = next }) (set_once fields.aud value)
+  | "sig" -> Option.map (fun next -> { ...fields; sig = next }) (set_once fields.sig value)
+  | _ -> None
+
+parse_query_pairs : List String -> RawQueryFields -> Option RawQueryFields
+let rec parse_query_pairs pairs acc =
+  match pairs with
+  | [] -> Some acc
+  | [pair, ...rest] ->
+    match String.split "=" pair with
+    | [k, v] ->
+      match apply_query_pair acc k v with
+      | None -> None
+      | Some next -> parse_query_pairs rest next
+    | _ -> None
+
+is_strict_unsigned_digits : String -> Bool
+let is_strict_unsigned_digits raw =
+  let bytes = Bytes.from_string raw
+  not (List.is_empty bytes) && List.all is_ascii_digit bytes
+
+parse_exp_seconds : String -> Option BigInt
+let parse_exp_seconds raw =
+  if not (is_strict_unsigned_digits raw) || String.starts_with "0" raw then
+    None
+  else
+    match BigInt.parse raw with
+    | Some bi -> if bi >= 1n && bi <= max_safe_epoch_seconds then Some bi else None
+    | None -> None
+
+decode_download_filename_param : String -> Option SignedAction
+let decode_download_filename_param raw_fn =
+  match decode_canonical_b64_text raw_fn with
+  | None -> None
+  | Some decoded ->
+    match Storage.parse_download_filename decoded with
+    | Ok fn -> Some (Download { disposition_filename = Some fn })
+    | Err _ -> None
+
+parse_download_action : RawQueryFields -> Option SignedAction
+let parse_download_action fields =
+  match (fields.ct, fields.max, fields.fn) with
+  | (None, None, None) -> Some (Download { disposition_filename = None })
+  | (None, None, Some raw_fn) -> decode_download_filename_param raw_fn
+  | _ -> None
+
+parse_upload_max_bytes : String -> Option MaxObjectBytes
+let parse_upload_max_bytes raw_max =
+  let bytes = Bytes.from_string raw_max
+  let len = List.length bytes
+  if len == 0 || len > 8 || String.starts_with "0" raw_max || not (List.all is_ascii_digit bytes) then
+    None
+  else
+    Option.bind (fun n -> Result.to_option (Storage.max_object_bytes n)) (Int.parse raw_max)
+
+parse_upload_action : RawQueryFields -> Option SignedAction
+let parse_upload_action fields =
+  match (fields.fn, fields.ct, fields.max) with
+  | (None, Some raw_ct, Some raw_max) ->
+    match (decode_canonical_b64_text raw_ct, parse_upload_max_bytes raw_max) with
+    | (Some ct_text, Some max_bytes) ->
+      match Storage.parse_content_type ct_text with
+      | Ok content_type -> Some (Upload { content_type; max_bytes })
+      | Err _ -> None
+    | _ -> None
+  | _ -> None
+
+parse_action_from_query : RawQueryFields -> Option SignedAction
+let parse_action_from_query fields =
+  match fields.act with
+  | Some "dl" -> parse_download_action fields
+  | Some "ul" -> parse_upload_action fields
+  | _ -> None
+
+parse_audience_from_query : Option String -> Option (Option AudienceId)
+let parse_audience_from_query raw_opt =
+  match raw_opt with
+  | None -> Some None
+  | Some raw_aud ->
+    Option.bind
+      (fun decoded -> Result.to_option (Result.map Some (parse_audience_id decoded)))
+      (decode_canonical_b64_text raw_aud)
+
+type alias ParsedQuery = {
+  action : SignedAction
+  exp_seconds : BigInt
+  audience : Option AudienceId
+  sig_bytes : List Int
+}
+
+decode_sig_param : Option String -> Option (List Int)
+let decode_sig_param raw_opt =
+  match raw_opt with
+  | None -> None
+  | Some raw_sig -> if raw_sig == "" then None else Bytes.from_base64url raw_sig
+
+build_parsed_query : RawQueryFields -> Option ParsedQuery
+let build_parsed_query fields =
+  if fields.version != Some "1" then
+    None
+  else
+    match
+      (
+        parse_action_from_query fields,
+        Option.bind parse_exp_seconds fields.exp,
+        parse_audience_from_query fields.aud,
+        decode_sig_param fields.sig,
+      )
+    with
+    | (Some action, Some exp_seconds, Some audience, Some sig_bytes) ->
+      Some { action; exp_seconds; audience; sig_bytes }
+    | _ -> None
+
+parse_query_string : String -> Option ParsedQuery
+let parse_query_string query_part =
+  if query_part == "" then
+    None
+  else
+    Option.bind
+      build_parsed_query
+      (parse_query_pairs (String.split "&" query_part) empty_query_fields)
+
+parse_scope_and_key : BaseUrl -> String -> Result VerifySignedUrlError (StorageScope, ObjectKey)
+let parse_scope_and_key base_url path_part =
+  let prefix = base_url_text base_url ++ "/"
+  if not (String.starts_with prefix path_part) then
+    if String.starts_with "https://" path_part || String.starts_with "http://" path_part then
+      Err ScopeMismatch
+    else
+      Err MalformedUrl
+  else
+    let rest = String.slice (String.length prefix) (String.length path_part) path_part
+    match String.index_of "/" rest with
+    | None -> Err MalformedUrl
+    | Some slash_idx ->
+      let raw_scope = String.slice 0 slash_idx rest
+      let raw_key = String.slice (slash_idx + 1) (String.length rest) rest
+      match (Storage.parse_storage_scope raw_scope, Storage.parse_object_key raw_key) with
+      | (Ok storage_scope, Ok key) -> Ok (storage_scope, key)
+      | _ -> Err MalformedUrl
+
+has_disallowed_raw_url_chars : String -> Bool
+let has_disallowed_raw_url_chars raw =
+  List.any is_ascii_control_byte (Bytes.from_string raw)
+    || String.contains " " raw
+    || String.contains "#" raw
+
+// ---------------------------------------------------------------------------
+// HMAC-SHA256 UrlSigner implementation
+// ---------------------------------------------------------------------------
+
+sign_canonical : UrlSigningKey -> String ->{Async, Crypto.Crypto | r} Result SignedUrlError String
+let sign_canonical (UrlSigningKey secret) signing_input =
+  try
+    let mac = Crypto.hmac Crypto.Sha256 (Redacted.reveal secret) (Bytes.from_string signing_input)
+    Ok (Bytes.to_base64url mac)
+  with
+  | Crypto.CryptoError _ -> Err SigningCryptoUnavailable
+
+verify_mac :
+  UrlSigningKey -> String -> List Int ->{Async, Crypto.Crypto | r} Result VerifySignedUrlError Unit
+let verify_mac (UrlSigningKey secret) signing_input given_sig =
+  try
+    let expected =
+      Crypto.hmac Crypto.Sha256 (Redacted.reveal secret) (Bytes.from_string signing_input)
+    if Bytes.equal given_sig expected then Ok () else Err InvalidSignature
+  with
+  | Crypto.CryptoError _ -> Err CryptoUnavailable
+
+issue_signed_url :
+  SignedUrlConfigFields ->
+  Permit SignedTarget ->
+  UrlTtl ->
+  Float ->{Async, Crypto.Crypto | r}
+  Result SignedUrlError SignedUrl
+let issue_signed_url cfg permit ttl now =
+  match compute_expiry_seconds now ttl cfg.max_ttl with
+  | Err err -> Err err
+  | Ok exp_seconds ->
+    let target = Policy.permitted permit
+    let signing_input = canonical_signing_input cfg.base_url target exp_seconds
+    match sign_canonical cfg.signing_key signing_input with
+    | Err err -> Err err
+    | Ok sig_b64 ->
+      let unsigned_url = build_unsigned_url cfg.base_url target exp_seconds
+      Ok
+        (SignedUrl {
+          target
+          expires_at = BigInt.to_number exp_seconds
+          unsigned_url
+          signature = Redacted.make sig_b64
+        })
+
+type alias VerifyContext = {
+  expected_target : SignedTarget
+  now : Float
+}
+
+verify_parsed_url :
+  SignedUrlConfigFields ->
+  VerifyContext ->
+  (StorageScope, ObjectKey) ->
+  ParsedQuery ->{Async, Crypto.Crypto | r}
+  Result VerifySignedUrlError VerifiedSignedUrl
+let verify_parsed_url cfg ctx (storage_scope, key) parsed =
+  let url_target = { storage_scope; key; action = parsed.action; audience = parsed.audience }
+  let signing_input = canonical_signing_input cfg.base_url url_target parsed.exp_seconds
+  // Verify HMAC-SHA256 in constant time BEFORE trusting target claims or expiry.
+  match verify_mac cfg.signing_key signing_input parsed.sig_bytes with
+  | Err err -> Err err
+  | Ok () ->
+    if url_target != ctx.expected_target then
+      Err ScopeMismatch
+    else
+      let exp_float = BigInt.to_number parsed.exp_seconds
+      if ctx.now >= exp_float then
+        Err Expired
+      else
+        Ok (VerifiedSignedUrl { target = url_target; expires_at = exp_float })
+
+verify_raw_signed_url :
+  SignedUrlConfigFields ->
+  SignedTarget ->
+  String ->
+  Float ->{Async, Crypto.Crypto | r}
+  Result VerifySignedUrlError VerifiedSignedUrl
+let verify_raw_signed_url cfg expected_target raw_url now =
+  if not (Float.is_finite now) || now < 0.0 then
+    Err InvalidTimestamp
+  else if has_disallowed_raw_url_chars raw_url then
+    Err MalformedUrl
+  else
+    match String.split "?" raw_url with
+    | [path_part, query_part] ->
+      match parse_query_string query_part with
+      | None -> Err MalformedUrl
+      | Some parsed ->
+        match parse_scope_and_key cfg.base_url path_part with
+        | Err err -> Err err
+        | Ok pair -> verify_parsed_url cfg { expected_target; now } pair parsed
+    | _ -> Err MalformedUrl
+
+/// Builds an HMAC-SHA256 `UrlSigner` over `SignedUrlConfig` without consulting
+/// ambient `Host.Clock`.
+hmac_sha256_signer : SignedUrlConfig -> UrlSigner {Async, Crypto.Crypto | r}
+let hmac_sha256_signer (SignedUrlConfig cfg) =
+  let issue = issue_signed_url cfg
+  let verify_raw = verify_raw_signed_url cfg
+  let verify expected signed_url now = verify_raw expected (signed_url_text signed_url) now
+  { issue; verify; verify_raw }

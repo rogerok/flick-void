@@ -1,0 +1,576 @@
+/// Pluggable `CacheStore` persistence port, bounded `Ref`-backed in-memory
+/// cache store with expiry-first LRU or fail-closed capacity enforcement,
+/// monotonic bounded invalidation watermarks, and pure-clock `get_or_load`
+/// read-through helper (`VOID-01`, `VOID-06`, `VOID-08`, `VOID-10`, №56).
+module Void.Cache.Store exposing (
+  CachedEntrySnapshot,
+  CachedEntry,
+  CacheLookup(..),
+  PutOutcome(..),
+  CacheError(..),
+  PutEntryRequest,
+  CacheStore,
+  InMemoryCacheStore,
+  LoadOutcome(..),
+  LoadError(..),
+  LoadRequest,
+  make_cached_entry,
+  parse_cached_entry,
+  entry_key,
+  entry_value,
+  entry_version,
+  entry_stored_at,
+  entry_expires_at,
+  entry_snapshot,
+  is_entry_expired,
+  new_in_memory_cache_store,
+  in_memory_cache_store,
+  get_or_load,
+)
+
+import EqHash
+import Float
+import HashMap
+import Ref
+import Void.Cache as Cache exposing (
+  CacheKey,
+  CacheTtl,
+  EntryVersion,
+  EvictionPolicy(..),
+  InvalidationWatermark,
+  MaxEntries,
+  StaleReason,
+)
+
+/// Read-only serialization projection of a `CachedEntry` for external store
+/// adapters. External adapters reconstructing a `CachedEntry` from storage must
+/// validate persisted snapshots through `parse_cached_entry` (`VOID-06`).
+type alias CachedEntrySnapshot value = {
+  key : CacheKey
+  value : value
+  version : EntryVersion
+  stored_at : Float
+  expires_at : Float
+}
+
+/// Opaque immutable cached entry pairing its `CacheKey`, typed `value`,
+/// `EntryVersion`, finite `stored_at`, and strictly advancing `expires_at`.
+opaque type CachedEntry value =
+  | CachedEntry {
+    key : CacheKey
+    value : value
+    version : EntryVersion
+    stored_at : Float
+    expires_at : Float
+  }
+  deriving Eq, Show
+
+/// Result of a point lookup in a `CacheStore`.
+type CacheLookup value = CacheHit (CachedEntry value) | CacheMiss
+  deriving Eq, Show
+
+/// Explicit outcome of storing a cache entry under version freshness rules (`VOID-10`).
+type PutOutcome value = Stored (CachedEntry value) | RejectedStale StaleReason
+  deriving Eq, Show
+
+/// Closed failure ADT for `CacheStore` operations.
+type CacheError = InvalidTimestamp | NonAdvancingExpiry | CacheFull | StoreBackendError String
+  deriving Eq, Show
+
+/// Request payload for `CacheStore.put`.
+type alias PutEntryRequest value = {
+  key : CacheKey
+  value : value
+  version : EntryVersion
+  ttl : CacheTtl
+}
+
+/// Pluggable persistence port for scoped, version-fenced caching (in-memory,
+/// Redis, or database-backed adapters).
+type alias CacheStore value r = {
+  get : CacheKey -> Float ->{r} Result CacheError (CacheLookup value)
+  put : PutEntryRequest value -> Float ->{r} Result CacheError (PutOutcome value)
+  delete : CacheKey ->{r} Result CacheError Unit
+  invalidate_below : CacheKey -> InvalidationWatermark -> Float ->{r} Result CacheError Unit
+  purge_expired : Float ->{r} Result CacheError Int
+}
+
+/// Bounded `Ref`-backed in-memory cache store handle exposing the `CacheStore`
+/// port alongside live entry and watermark table cardinalities.
+type alias InMemoryCacheStore value = {
+  store : CacheStore value {State}
+  entry_count : Unit ->{State} Int
+  watermark_count : Unit ->{State} Int
+}
+
+/// Explicit outcome of `get_or_load` distinguishing cache hits, fresh cached
+/// loads, stale loads withheld from cache (`VOID-10`), and fresh loads served
+/// when a `RejectWhenFull` store is at capacity.
+type LoadOutcome value =
+  | FromCache (CachedEntry value)
+  | LoadedAndCached (CachedEntry value)
+  | LoadedStaleNotCached { value : value; reason : StaleReason }
+  | LoadedNotCachedFull value
+  deriving Eq, Show
+
+/// Explicit failure channel of `get_or_load`, keeping store faults separate
+/// from application loader errors.
+type LoadError err = CacheStoreError CacheError | LoaderError err
+  deriving Eq, Show
+
+/// Parameters for one pure-clock `get_or_load` call.
+type alias LoadRequest = {
+  key : CacheKey
+  version : EntryVersion
+  ttl : CacheTtl
+  now : Float
+}
+
+// ---------------------------------------------------------------------------
+// CachedEntry helpers
+// ---------------------------------------------------------------------------
+
+/// Constructs a validated `CachedEntry` after checking `now` finiteness,
+/// safe timestamp range (`0.0 <= now <= max_cache_timestamp_seconds`), and
+/// strictly advancing expiry (`now + ttl > now`, `VOID-08`).
+make_cached_entry : PutEntryRequest value -> Float -> Result CacheError (CachedEntry value)
+let make_cached_entry req now =
+  match Cache.compute_expires_at now req.ttl with
+  | Err Cache.NonFiniteTimestamp -> Err InvalidTimestamp
+  | Err Cache.TimestampOutOfRange -> Err InvalidTimestamp
+  | Err Cache.NonAdvancingExpiry -> Err NonAdvancingExpiry
+  | Ok expires_at ->
+    Ok
+      (CachedEntry {
+        key = req.key
+        value = req.value
+        version = req.version
+        stored_at = now
+        expires_at
+      })
+
+max_snapshot_expires_at : Float
+let max_snapshot_expires_at = Cache.max_cache_timestamp_seconds + Cache.max_cache_ttl_seconds
+
+is_valid_clock : Float -> Bool
+let is_valid_clock now = Float.is_finite now && now >= 0.0
+
+/// Validates and reconstructs an opaque `CachedEntry` from a persisted
+/// `CachedEntrySnapshot`, rejecting non-finite or out-of-range timestamps
+/// (`InvalidTimestamp`) and non-advancing expiry (`expires_at <= stored_at`,
+/// `NonAdvancingExpiry`) so external persistence adapters cannot bypass
+/// `CachedEntry` invariants (`VOID-06`, `VOID-08`).
+parse_cached_entry : CachedEntrySnapshot value -> Result CacheError (CachedEntry value)
+let parse_cached_entry snap =
+  let stored_ok =
+    is_valid_clock snap.stored_at && snap.stored_at <= Cache.max_cache_timestamp_seconds
+  let expires_ok = is_valid_clock snap.expires_at && snap.expires_at <= max_snapshot_expires_at
+  if not stored_ok || not expires_ok then
+    Err InvalidTimestamp
+  else if snap.expires_at <= snap.stored_at then
+    Err NonAdvancingExpiry
+  else
+    Ok (CachedEntry snap)
+
+/// Extracts the `CacheKey` of a `CachedEntry`.
+entry_key : CachedEntry value -> CacheKey
+let entry_key (CachedEntry inner) = inner.key
+
+/// Extracts the cached value of a `CachedEntry`.
+entry_value : CachedEntry value -> value
+let entry_value (CachedEntry inner) = inner.value
+
+/// Extracts the `EntryVersion` of a `CachedEntry`.
+entry_version : CachedEntry value -> EntryVersion
+let entry_version (CachedEntry inner) = inner.version
+
+/// Extracts the finite `stored_at` timestamp of a `CachedEntry`.
+entry_stored_at : CachedEntry value -> Float
+let entry_stored_at (CachedEntry inner) = inner.stored_at
+
+/// Extracts the finite `expires_at` timestamp of a `CachedEntry`.
+entry_expires_at : CachedEntry value -> Float
+let entry_expires_at (CachedEntry inner) = inner.expires_at
+
+/// Projects an opaque `CachedEntry` into a `CachedEntrySnapshot`.
+entry_snapshot : CachedEntry value -> CachedEntrySnapshot value
+let entry_snapshot (CachedEntry inner) = inner
+
+/// Returns `true` when `now >= entry_expires_at entry` (boundary-inclusive expiry).
+is_entry_expired : Float -> CachedEntry value -> Bool
+let is_entry_expired now entry = now >= entry_expires_at entry
+
+// ---------------------------------------------------------------------------
+// Bounded in-memory CacheStore (VOID-08, VOID-10)
+// ---------------------------------------------------------------------------
+
+type alias StoredEntry value = {
+  entry : CachedEntry value
+  last_accessed_at : Float
+  access_seq : BigInt
+}
+
+type alias EntryEvictCandidate = {
+  key : String
+  last_accessed_at : Float
+  access_seq : BigInt
+}
+
+type alias CacheTable value = {
+  entries : HashMap.HashMap EqHash.Canonical String (StoredEntry value)
+  watermarks : HashMap.HashMap EqHash.Canonical String InvalidationWatermark
+  access_seq : BigInt
+}
+
+type alias MemoryStoreState value = {
+  limit : Int
+  policy : EvictionPolicy
+  table : Ref (CacheTable value)
+}
+
+is_older_entry : StoredEntry value -> String -> EntryEvictCandidate -> Bool
+let is_older_entry stored key best =
+  if stored.last_accessed_at < best.last_accessed_at then
+    true
+  else if stored.last_accessed_at > best.last_accessed_at then
+    false
+  else if stored.access_seq < best.access_seq then
+    true
+  else if stored.access_seq > best.access_seq then
+    false
+  else
+    key < best.key
+
+oldest_entry_key : HashMap.HashMap EqHash.Canonical String (StoredEntry value) -> Option String
+let oldest_entry_key entries =
+  let picked =
+    HashMap.reduce
+      (None : Option EntryEvictCandidate)
+      (fun best stored key ->
+        match best with
+        | None ->
+          Some {
+            key
+            last_accessed_at = stored.last_accessed_at
+            access_seq = stored.access_seq
+          }
+        | Some current ->
+          if is_older_entry stored key current then
+            Some {
+              key
+              last_accessed_at = stored.last_accessed_at
+              access_seq = stored.access_seq
+            }
+          else
+            best
+      )
+      entries
+  Option.map .key picked
+
+filter_live_entries :
+  Float ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value) ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value)
+let filter_live_entries now entries =
+  HashMap.filter (fun stored _ -> not (is_entry_expired now stored.entry)) entries
+
+prepare_entry_capacity :
+  Int ->
+  EvictionPolicy ->
+  Float ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value) ->
+  Result CacheError (HashMap.HashMap EqHash.Canonical String (StoredEntry value))
+let prepare_entry_capacity limit policy now current =
+  if HashMap.size current < limit then
+    Ok current
+  else
+    let pruned = filter_live_entries now current
+    if HashMap.size pruned < limit then
+      Ok pruned
+    else
+      match policy with
+      | RejectWhenFull -> Err CacheFull
+      | EvictExpiredThenLru ->
+        match oldest_entry_key pruned with
+        | Some victim -> Ok (HashMap.remove victim pruned)
+        | None -> Ok pruned
+
+get_from_table :
+  String -> Float -> CacheTable value -> (Result CacheError (CacheLookup value), CacheTable value)
+let get_from_table key_str now tbl =
+  match HashMap.get key_str tbl.entries with
+  | None -> (Ok CacheMiss, tbl)
+  | Some stored ->
+    if is_entry_expired now stored.entry then
+      (Ok CacheMiss, { ...tbl; entries = HashMap.remove key_str tbl.entries })
+    else
+      let seq = tbl.access_seq + 1n
+      let touched = {
+        ...stored
+        last_accessed_at = Float.max stored.last_accessed_at now
+        access_seq = seq
+      }
+      let next_tbl = {
+        ...tbl
+        entries = HashMap.insert key_str touched tbl.entries
+        access_seq = seq
+      }
+      (Ok (CacheHit stored.entry), next_tbl)
+
+get_in_memory :
+  MemoryStoreState value -> CacheKey -> Float ->{State} Result CacheError (CacheLookup value)
+let get_in_memory state key now =
+  if is_valid_clock now then
+    Ref.modify state.table (get_from_table (Cache.cache_key_text key) now)
+  else
+    Err InvalidTimestamp
+
+live_existing_version : Option (StoredEntry value) -> Float -> Option EntryVersion
+let live_existing_version maybe_stored now =
+  match maybe_stored with
+  | None -> None
+  | Some stored ->
+    if is_entry_expired now stored.entry then None else Some (entry_version stored.entry)
+
+type alias InsertContext value = {
+  key_str : String
+  new_entry : CachedEntry value
+  now : Float
+}
+
+type alias InvalidateContext = {
+  key_str : String
+  watermark : InvalidationWatermark
+}
+
+insert_fresh_into_table :
+  MemoryStoreState value ->
+  InsertContext value ->
+  CacheTable value ->
+  (Result CacheError (PutOutcome value), CacheTable value)
+let insert_fresh_into_table state ctx tbl =
+  let base_result =
+    if HashMap.has ctx.key_str tbl.entries then
+      Ok tbl.entries
+    else
+      prepare_entry_capacity state.limit state.policy ctx.now tbl.entries
+  match base_result with
+  | Err err -> (Err err, tbl)
+  | Ok base ->
+    let seq = tbl.access_seq + 1n
+    let stored = { entry = ctx.new_entry; last_accessed_at = ctx.now; access_seq = seq }
+    let next_tbl = { ...tbl; entries = HashMap.insert ctx.key_str stored base; access_seq = seq }
+    (Ok (Stored ctx.new_entry), next_tbl)
+
+put_into_table :
+  MemoryStoreState value ->
+  InsertContext value ->
+  EntryVersion ->
+  CacheTable value ->
+  (Result CacheError (PutOutcome value), CacheTable value)
+let put_into_table state ctx version tbl =
+  let existing = live_existing_version (HashMap.get ctx.key_str tbl.entries) ctx.now
+  let watermark = HashMap.get ctx.key_str tbl.watermarks
+  match Cache.check_entry_freshness existing watermark version with
+  | Err reason -> (Ok (RejectedStale reason), tbl)
+  | Ok () -> insert_fresh_into_table state ctx tbl
+
+put_in_memory :
+  MemoryStoreState value ->
+  PutEntryRequest value ->
+  Float ->{State}
+  Result CacheError (PutOutcome value)
+let put_in_memory state req now =
+  match make_cached_entry req now with
+  | Err err -> Err err
+  | Ok new_entry ->
+    let ctx = { key_str = Cache.cache_key_text req.key; new_entry; now }
+    Ref.modify state.table (put_into_table state ctx req.version)
+
+drop_entry_below_watermark :
+  String ->
+  InvalidationWatermark ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value) ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value)
+let drop_entry_below_watermark key_str watermark entries =
+  match HashMap.get key_str entries with
+  | None -> entries
+  | Some stored ->
+    match Cache.check_watermark_freshness watermark (entry_version stored.entry) with
+    | Ok () -> entries
+    | Err _ -> HashMap.remove key_str entries
+
+invalidate_in_table :
+  MemoryStoreState value ->
+  InvalidateContext ->
+  CacheTable value ->
+  (Result CacheError Unit, CacheTable value)
+let invalidate_in_table state ctx tbl =
+  match HashMap.get ctx.key_str tbl.watermarks with
+  | Some prev ->
+    let merged = Cache.merge_watermarks prev ctx.watermark
+    let next_tbl = {
+      ...tbl
+      entries = drop_entry_below_watermark ctx.key_str merged tbl.entries
+      watermarks = HashMap.insert ctx.key_str merged tbl.watermarks
+    }
+    (Ok (), next_tbl)
+  | None ->
+    if HashMap.size tbl.watermarks >= state.limit then
+      (Err CacheFull, tbl)
+    else
+      let next_tbl = {
+        ...tbl
+        entries = drop_entry_below_watermark ctx.key_str ctx.watermark tbl.entries
+        watermarks = HashMap.insert ctx.key_str ctx.watermark tbl.watermarks
+      }
+      (Ok (), next_tbl)
+
+invalidate_below_in_memory :
+  MemoryStoreState value ->
+  CacheKey ->
+  InvalidationWatermark ->
+  Float ->{State}
+  Result CacheError Unit
+let invalidate_below_in_memory state key watermark now =
+  if is_valid_clock now then
+    let ctx = { key_str = Cache.cache_key_text key; watermark }
+    Ref.modify state.table (invalidate_in_table state ctx)
+  else
+    Err InvalidTimestamp
+
+purge_expired_in_memory : MemoryStoreState value -> Float ->{State} Result CacheError Int
+let purge_expired_in_memory state now =
+  if is_valid_clock now then
+    Ref.modify state.table (fun tbl ->
+      let after = filter_live_entries now tbl.entries
+      let removed = HashMap.size tbl.entries - HashMap.size after
+      (Ok removed, { ...tbl; entries = after })
+    )
+  else
+    Err InvalidTimestamp
+
+/// Creates a bounded `Ref`-backed in-memory `CacheStore` enforcing `MaxEntries`
+/// across both live entries and invalidation watermarks.
+///
+/// - `get` treats `now >= expires_at` as `CacheMiss` and updates LRU recency on
+///   live hits.
+/// - `put` enforces version freshness against both live entries and monotonic
+///   watermarks, purges expired entries before capacity eviction/rejection
+///   under `policy`, and updates existing keys in place without triggering
+///   `CacheFull`.
+/// - `invalidate_below` merges existing watermarks monotonically (`max`) in
+///   place and immediately drops any cached entry below the merged watermark.
+///   New keys fail closed with `CacheFull` once `MaxEntries` distinct
+///   watermarks are stored (never silently evicting an active freshness fence,
+///   `VOID-10`).
+new_in_memory_cache_store : MaxEntries -> EvictionPolicy ->{Alloc} InMemoryCacheStore value
+let new_in_memory_cache_store capacity policy =
+  let empty_table : CacheTable value = {
+    entries = HashMap.empty
+    watermarks = HashMap.empty
+    access_seq = 0n
+  }
+  let state : MemoryStoreState value = {
+    limit = Cache.max_entries_value capacity
+    policy
+    table = Ref.make empty_table
+  }
+  let get = get_in_memory state
+  let put = put_in_memory state
+  let delete key =
+    let key_str = Cache.cache_key_text key
+    Ref.update state.table (fun tbl -> { ...tbl; entries = HashMap.remove key_str tbl.entries })
+    Ok ()
+  let invalidate_below = invalidate_below_in_memory state
+  let purge_expired = purge_expired_in_memory state
+  let entry_count () = HashMap.size (Ref.get state.table).entries
+  let watermark_count () = HashMap.size (Ref.get state.table).watermarks
+  { store = { get; put; delete; invalidate_below; purge_expired }; entry_count; watermark_count }
+
+/// Convenience wrapper returning only the `CacheStore value {State}` port of
+/// `new_in_memory_cache_store` using `EvictExpiredThenLru`.
+in_memory_cache_store : MaxEntries ->{Alloc} CacheStore value {State}
+let in_memory_cache_store capacity = (new_in_memory_cache_store capacity EvictExpiredThenLru).store
+
+// ---------------------------------------------------------------------------
+// Pure-clock read-through helper (VOID-10)
+// ---------------------------------------------------------------------------
+
+store_loaded_value :
+  CacheStore value r -> LoadRequest -> value ->{r} Result (LoadError err) (LoadOutcome value)
+let store_loaded_value store req value =
+  let put_req : PutEntryRequest value = {
+    key = req.key
+    value
+    version = req.version
+    ttl = req.ttl
+  }
+  match store.put put_req req.now with
+  | Ok (Stored entry) -> Ok (LoadedAndCached entry)
+  | Ok (RejectedStale reason) -> Ok (LoadedStaleNotCached { value; reason })
+  | Err CacheFull -> Ok (LoadedNotCachedFull value)
+  | Err other -> Err (CacheStoreError other)
+
+/// Pure-clock read-through cache helper.
+///
+/// 1. Rejects non-finite `req.now` (`CacheStoreError InvalidTimestamp`) without
+///    calling `store.get` or `load`.
+/// 2. Returns `FromCache entry` immediately on `CacheHit` without calling `load`.
+/// 3. On `CacheMiss`, invokes `load ()`:
+///    - Loader errors return `Err (LoaderError e)` and are **never cached**.
+///    - Successful loads attempt `store.put`: stale loads return
+///      `LoadedStaleNotCached` without poisoning the cache (`VOID-10`), and
+///      `CacheFull` degrades gracefully to `LoadedNotCachedFull`.
+///
+/// ```flick
+/// import Void.Cache as Cache exposing (CacheScope(..), EntryVersion(..))
+/// import Void.Cache.Store as Store
+///
+/// type CatalogItem = CatalogItem { sku : String; cents : Int }
+///   deriving Eq, Show
+///
+/// load_catalog_item :
+///   Unit ->{Alloc, State} Result (Store.LoadError String) (Store.LoadOutcome CatalogItem)
+/// let load_catalog_item () =
+///   match
+///     (
+///       Cache.max_entries 64,
+///       Cache.cache_ttl_seconds 60.0,
+///       Cache.parse_namespace "catalog",
+///       Cache.parse_resource_key "sku-42",
+///     )
+///   with
+///   | (Ok cap, Ok ttl, Ok namespace, Ok resource) ->
+///     let store = Store.in_memory_cache_store cap
+///     let key =
+///       Cache.make_cache_key {
+///         namespace
+///         cache_scope = Public
+///         resource
+///         schema_version = Cache.initial_schema_version
+///       }
+///     Store.get_or_load
+///       store
+///       { key; version = ByReadVersion Cache.initial_read_version; ttl; now = 1000.0 }
+///       (fun () -> Ok (CatalogItem { sku = "sku-42"; cents = 1999 }))
+///   | _ -> Err (Store.LoaderError "invalid setup")
+/// ```
+get_or_load :
+  CacheStore value r ->
+  LoadRequest ->
+  (Unit ->{r} Result err value) ->{r}
+  Result (LoadError err) (LoadOutcome value)
+let get_or_load store req load =
+  match Cache.compute_expires_at req.now req.ttl with
+  | Err Cache.NonFiniteTimestamp -> Err (CacheStoreError InvalidTimestamp)
+  | Err Cache.TimestampOutOfRange -> Err (CacheStoreError InvalidTimestamp)
+  | Err Cache.NonAdvancingExpiry -> Err (CacheStoreError NonAdvancingExpiry)
+  | Ok _ ->
+    match store.get req.key req.now with
+    | Err store_err -> Err (CacheStoreError store_err)
+    | Ok (CacheHit entry) -> Ok (FromCache entry)
+    | Ok CacheMiss ->
+      match load () with
+      | Err loader_err -> Err (LoaderError loader_err)
+      | Ok value -> store_loaded_value store req value

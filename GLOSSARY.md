@@ -535,3 +535,55 @@ _Avoid_: Raw byte serializer, reflection marshaler, untyped wire map
 **Decoded Message**:
 An opaque parsing result pairing a decoded message payload with any preserved unknown wire fields in wire order so unparsed records cannot bypass binary wire decoding.
 _Avoid_: Raw result record, unparsed struct, extra-fields map
+
+## Cache
+
+**Cache Scope**:
+The mandatory visibility partition on every cache key — explicitly public, tenant-wide, private to a reader and session generation, or tenant-and-reader private — so personalized data never leaks across users or sessions.
+_Avoid_: Global cache key, optional user prefix, boolean public flag
+
+**Session Generation**:
+A monotonically increasing per-viewer marker bound to reader-scoped cache keys so logout, role change, or session rotation immediately isolates prior cached views.
+_Avoid_: Auth token, session handle, draft revision
+
+**Schema Version**:
+A monotonically increasing cache key partition separating incompatible payload formats across deployments without manual flushes or key collisions.
+_Avoid_: Row version, read version, draft revision
+
+**Invalidation Watermark**:
+A monotonic minimum read or row version floor recorded for a cache key so delayed reads from before a mutation cannot repopulate the cache with stale data.
+_Avoid_: Delete flag, TTL override, cache clear
+
+**Cache Store**:
+A pluggable, explicit-clock persistence port for scoped, version-fenced cache entries that rejects stale writes and enforces bounded capacity without caching loader failures.
+_Avoid_: Ambient memoizer, raw map, unbounded in-memory cache
+
+## Object Storage
+
+**Storage Scope**:
+A validated bucket or tenant namespace partitioning stored objects so separate tenants or attachment domains cannot collide or cross boundaries.
+_Avoid_: Directory prefix, raw bucket string, global path
+
+**Object Key**:
+A validated, path-traversal-safe relative POSIX-style key addressing one stored object inside a storage scope, rejecting dot segments, backslashes, control characters, and query or escape delimiters.
+_Avoid_: File path, raw URL path, unchecked filename
+
+**MIME Policy**:
+An explicit content-type admission rule — defaulting to a non-empty allow-list that excludes active web content — evaluated before an attachment enters storage.
+_Avoid_: File extension check, raw Content-Type string, mime blocklist
+
+**Storage Quota**:
+An exact positive aggregate byte ceiling enforced across a storage store before admitting new objects or overwrites so storage usage stays strictly bounded.
+_Avoid_: Per-file size limit, floating-point quota, soft warning
+
+**Object Version**:
+A monotonically increasing optimistic concurrency marker assigned on every object write so conditional updates reject stale overwrites without data loss.
+_Avoid_: Read version, draft revision, ETag string
+
+**Object Store**:
+A transport-independent persistence port for storing, fetching, inspecting metadata of, deleting, and prefix-listing objects under MIME, size, quota, and optimistic concurrency guards.
+_Avoid_: Disk directory, S3 client, raw byte map
+
+**Signed URL**:
+An opaque, short-lived, cryptographically authenticated link scoped to a single authorized object and action, issued only with a Permit and masked in diagnostics so bearer signatures never leak into logs.
+_Avoid_: Public link, raw query string, unauthenticated attachment URL
