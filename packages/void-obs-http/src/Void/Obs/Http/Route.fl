@@ -217,7 +217,8 @@ let method_label_text method =
   | OtherMethod -> "OTHER"
 
 /// Classifies an HTTP status code into one of the five bounded `StatusClass`
-/// buckets (`1xx`–`5xx`).
+/// buckets (`1xx`–`5xx`). Out-of-range status codes (`< 100` or `>= 600`) fold
+/// into `ServerError5xx` so the dimension remains closed at five buckets.
 status_class_from_code : Int -> StatusClass
 let status_class_from_code status =
   if status >= 100 && status <= 199 then
@@ -334,15 +335,28 @@ let strip_before_char delim text =
   | Some idx -> String.slice 0 idx text
   | None -> text
 
+is_scheme_tail_byte : Int -> Bool
+let is_scheme_tail_byte b = is_ascii_alpha b || is_ascii_digit b || b == 43 || b == 45 || b == 46
+
+is_rfc3986_scheme : String -> Bool
+let is_rfc3986_scheme candidate =
+  match Bytes.from_string candidate with
+  | [first, ...rest] -> is_ascii_alpha first && List.all is_scheme_tail_byte rest
+  | [] -> false
+
 strip_scheme_authority : String -> String
 let strip_scheme_authority raw =
   match String.index_of "://" raw with
   | None -> raw
   | Some scheme_idx ->
-    let after_scheme = String.slice (scheme_idx + 3) (String.length raw) raw
-    match String.index_of "/" after_scheme with
-    | Some slash_idx -> String.slice slash_idx (String.length after_scheme) after_scheme
-    | None -> "/"
+    let scheme = String.slice 0 scheme_idx raw
+    if not (is_rfc3986_scheme scheme) then
+      raw
+    else
+      let after_scheme = String.slice (scheme_idx + 3) (String.length raw) raw
+      match String.index_of "/" after_scheme with
+      | Some slash_idx -> String.slice slash_idx (String.length after_scheme) after_scheme
+      | None -> "/"
 
 /// Strips `#fragment`, `?query`, and any leading `scheme://authority` from a
 /// raw request URL, returning the normalized origin-form path.
@@ -472,7 +486,7 @@ let bind_outcome outcome = Labels.bind outcome_dimension outcome
 /// for HTTP request counters, latency histograms, and clock-skew counters.
 request_labels : RouteMatcher -> HttpMethodLabel -> RouteTemplate -> HttpOutcome -> LabelSet
 let request_labels matcher method tpl outcome =
-  static_label_set [bind_method method, bind_route matcher tpl, bind_outcome outcome]
+  static_label_set [bind_method method, bind_outcome outcome, bind_route matcher tpl]
 
 /// Builds the canonical low-cardinality `LabelSet` `(method, route)` for
 /// the HTTP in-flight requests gauge.

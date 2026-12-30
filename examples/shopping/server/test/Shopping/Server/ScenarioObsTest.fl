@@ -131,19 +131,23 @@ let scripted_db_layer query_ref exec_ref =
           )
           query_ref
       match next with
-      | None -> []
+      | None -> Effect.die "scripted shopping DB query queue exhausted unexpectedly"
       | Some QueryEmpty -> []
       | Some (QueryUser row) -> [test_db_row row]
       | Some (QueryInserted row) -> [test_db_row row]
       | Some (QueryDeleteTarget row) -> [test_db_row row]
     run_execute = fun _q ->
-      AtomicRef.modify_retry
-        (fun counts ->
-          match counts with
-          | [] -> (0, [])
-          | [head, ...rest] -> (head, rest)
-        )
-        exec_ref
+      let next =
+        AtomicRef.modify_retry
+          (fun counts ->
+            match counts with
+            | [] -> (None, [])
+            | [head, ...rest] -> (Some head, rest)
+          )
+          exec_ref
+      match next with
+      | None -> Effect.die "scripted shopping DB execute queue exhausted unexpectedly"
+      | Some count -> count
   }
 
 issue_bearer_token : SigningKey -> User ->{IO, Async} Redacted String
@@ -167,7 +171,7 @@ run_guest_and_create_steps :
   Scenario.Scenario ->
   Actor.Actor ->
   Actor.Actor ->
-  Redacted String ->{IO, Async, State, Scenario.Transport; ScenarioFailed}
+  Redacted String ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
   String
 let run_guest_and_create_steps sc guest alice alice_token =
   let s1 = Scenario.step sc (must_step_name "guest-list-items") guest
@@ -177,6 +181,7 @@ let run_guest_and_create_steps sc guest alice alice_token =
       (Scenario.get "/api/items" |> Scenario.with_header "x-request-id" "shop-req-1")
   Scenario.expect_status s1 200 r1
   let list_body = Scenario.expect_json Contract.item_list_response_codec s1 r1
+  expect (List.is_empty list_body.items) |> to.be_true
   expect_security_and_rid s1 "shop-req-1" r1
 
   let s2 = Scenario.step sc (must_step_name "guest-create-401") guest
@@ -212,12 +217,9 @@ let run_guest_and_create_steps sc guest alice alice_token =
   Scenario.expect_no_secret_in_body s4 alice_token r4
   expect_security_and_rid s4 "shop-req-create" r4
   let created = Scenario.expect_json Contract.item_response_codec s4 r4
-  if List.is_empty list_body.items
-    && created.item.author == "alice"
-    && created.item.name == "Oat Milk" then
-    created.item.id
-  else
-    ""
+  expect created.item.author |> to.equal "alice"
+  expect created.item.name |> to.equal "Oat Milk"
+  created.item.id
 
 run_delete_and_scanner_steps :
   Scenario.Scenario ->
@@ -253,7 +255,7 @@ let run_delete_and_scanner_steps sc (guest, alice, bob) (alice_token, bob_token)
 shopping_multi_actor_scenario :
   Redacted String ->
   Redacted String ->
-  Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed}
+  Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
   String
 let shopping_multi_actor_scenario alice_token bob_token sc =
   let guest = Actor.guest (must_actor_id "guest")
@@ -289,6 +291,24 @@ let has_forbidden_shopping_label entry =
       )
       (ObsLabels.label_set_pairs ls)
 
+assert_shopping_gauges_zero : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_shopping_gauges_zero snap =
+  let get_g = ObsRoute.in_flight_labels shopping_route_matcher Get items_route
+  let post_g = ObsRoute.in_flight_labels shopping_route_matcher Post items_route
+  let del_g = ObsRoute.in_flight_labels shopping_route_matcher Delete item_by_id_route
+  let unmatched_g = ObsRoute.in_flight_labels shopping_route_matcher Get ObsRoute.unmatched
+  expect (List.length snap.gauges) |> to.equal 4
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries get_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries post_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries del_g) snap)
+  |> to.equal (Some 0n)
+  expect
+    (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries unmatched_g) snap)
+  |> to.equal (Some 0n)
+  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+
 assert_shopping_metrics : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
 let assert_shopping_metrics snap =
   let get_2xx =
@@ -323,7 +343,7 @@ let assert_shopping_metrics snap =
   |> to.equal (Some 2n)
   expect (ObsMetrics.total_counter_volume ObsRoute.requests_total_metric snap) |> to.equal 8n
   expect snap.overflow_events |> to.equal 0n
-  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+  assert_shopping_gauges_zero snap
   expect (List.any has_forbidden_shopping_label snap.counters) |> to.equal false
 
 assert_shopping_transcript :
@@ -394,6 +414,8 @@ let run_shopping_mode live_http =
           (Scenario.run transport (shopping_multi_actor_scenario alice_token bob_token))
       assert_shopping_transcript InProcessHandled (alice_token, bob_token) report
   }
+  expect (List.is_empty (AtomicRef.get query_ref)) |> to.be_true
+  expect (List.is_empty (AtomicRef.get exec_ref)) |> to.be_true
   assert_shopping_metrics (ObsMetrics.collector_snapshot collector)
 
 suite "Shopping.Server Void.Scenario + Void.Obs.Http integration (#407)" {

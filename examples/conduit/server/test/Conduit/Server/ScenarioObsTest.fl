@@ -152,12 +152,12 @@ let scripted_db_layer queue_ref =
           )
           queue_ref
       match next with
-      | None -> []
+      | None -> Effect.die "scripted conduit DB query queue exhausted unexpectedly"
       | Some RowEmpty -> []
       | Some (RowAccount row) -> [test_db_row row]
       | Some (RowId row) -> [test_db_row row]
       | Some (RowComment row) -> [test_db_row row]
-    run_execute = fun _q -> 0
+    run_execute = fun _q -> Effect.die "unexpected DB execute in conduit scenario test"
   }
 
 issue_alice_token : SigningKey ->{IO, Async, State} Redacted String
@@ -244,12 +244,15 @@ let run_comment_and_scanner_steps sc guest alice alice_token =
   | Ok decoded -> decoded.comment.id
   | Err _ -> 0
 
+forged_conduit_secret : String
+let forged_conduit_secret = "forged-conduit-token-999"
+
 conduit_perimeter_scenario :
   Redacted String -> Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed} Int
 let conduit_perimeter_scenario alice_token sc =
   let guest = Actor.guest (must_actor_id "guest")
   let alice = Actor.with_token (must_actor_id "alice") alice_token
-  let bad_secret = Redacted.make "forged-conduit-token-999"
+  let bad_secret = Redacted.make forged_conduit_secret
   let bad_actor = Actor.with_token (must_actor_id "bad-actor") bad_secret
   run_guest_and_auth_steps sc guest bad_actor bad_secret
   run_comment_and_scanner_steps sc guest alice alice_token
@@ -288,6 +291,24 @@ assert_no_high_cardinality_labels : ObsMetrics.MetricsSnapshot ->{Async; Test.As
 let assert_no_high_cardinality_labels snap =
   expect (List.any has_forbidden_conduit_label snap.counters) |> to.equal false
 
+assert_conduit_gauges_zero : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_conduit_gauges_zero snap =
+  let tags_g = ObsRoute.in_flight_labels conduit_route_matcher Get tags_route
+  let user_g = ObsRoute.in_flight_labels conduit_route_matcher Get user_route
+  let comments_g = ObsRoute.in_flight_labels conduit_route_matcher Post comments_route
+  let unmatched_g = ObsRoute.in_flight_labels conduit_route_matcher Get ObsRoute.unmatched
+  expect (List.length snap.gauges) |> to.equal 4
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries tags_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries user_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries comments_g) snap)
+  |> to.equal (Some 0n)
+  expect
+    (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries unmatched_g) snap)
+  |> to.equal (Some 0n)
+  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+
 assert_conduit_metrics : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
 let assert_conduit_metrics snap =
   let tags_ls = ObsRoute.request_labels conduit_route_matcher Get tags_route (Completed Success2xx)
@@ -313,7 +334,7 @@ let assert_conduit_metrics snap =
   |> to.equal (Some 2n)
   expect (ObsMetrics.total_counter_volume ObsRoute.requests_total_metric snap) |> to.equal 7n
   expect snap.overflow_events |> to.equal 0n
-  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+  assert_conduit_gauges_zero snap
   assert_no_high_cardinality_labels snap
 
 assert_transcript_redacted :
@@ -327,7 +348,7 @@ let assert_transcript_redacted expected_transport alice_token report =
   expect (List.length report.transcript.entries) |> to.equal 7
   let rendered = ScenarioTypes.format_transcript report.transcript
   expect (String.contains (Redacted.reveal alice_token) rendered) |> to.equal false
-  expect (String.contains "forged-conduit-token-999" rendered) |> to.equal false
+  expect (String.contains forged_conduit_secret rendered) |> to.equal false
 
 scripted_comment_rows : List ScriptedRow
 let scripted_comment_rows = [
@@ -383,6 +404,7 @@ let run_conduit_mode live_http =
           Scenario.assert_ok (Scenario.run transport (conduit_perimeter_scenario alice_token))
         assert_transcript_redacted InProcessHandled alice_token report
   }
+  expect (List.is_empty (AtomicRef.get db_queue)) |> to.be_true
   assert_conduit_metrics (ObsMetrics.collector_snapshot collector)
 
 suite "Conduit.Server Void.Scenario + Void.Obs.Http integration (#407)" {
