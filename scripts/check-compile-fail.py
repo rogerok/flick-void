@@ -1981,6 +1981,27 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_span_text="Compat.ContractSnapshot",
         expected_line_substring="let forge_snapshot () = Compat.ContractSnapshot { set = Publish.public_set; operations = [] }",
     ),
+    CompileFailCase(
+        name="openapi-raw-json-number",
+        project_dir="tests/compile-fail/openapi-raw-json-number",
+        expected_path="tests/compile-fail/openapi-raw-json-number/src/OpenApiRawJsonNumber.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `JsonNumber`, found `String`",
+        expected_related_substrings=(
+            "`JNumber` takes `JsonNumber` as its 1st argument",
+        ),
+        expected_span_text='"not-a-number"',
+        expected_line_substring='let reject_raw_json_number () = JNumber "not-a-number"',
+    ),
+    CompileFailCase(
+        name="openapi-private-json-number-ctor",
+        project_dir="tests/compile-fail/openapi-private-json-number-ctor",
+        expected_path="tests/compile-fail/openapi-private-json-number-ctor/src/OpenApiPrivateJsonNumberCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`JsonDoc.JsonNumber` is a type, not a constructor or a service",
+        expected_span_text="JsonDoc.JsonNumber",
+        expected_line_substring='let forge_json_number () = JsonDoc.JsonNumber "not-a-number"',
+    ),
 )
 
 POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (

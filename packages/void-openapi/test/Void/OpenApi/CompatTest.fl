@@ -344,4 +344,109 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
             reason = "missing response schema exporter"
           }))
   }
+
+  test "detects PublicationSetChanged, SecuritySchemeChanged, deprecation lifecycle, and response body presence" {
+    let op_id = must_op_id "items.read"
+    let base_spec =
+      Operation.operation_spec Get (must_path "/items") RequireAuth
+      |> Operation.with_success_kind NoContentSuccess
+
+    let pub_public = make_pub "items.read" base_spec (RequiredSecurity [api_key_req])
+    let pub_admin =
+      must_publish base_spec {
+        id = op_id
+        sets = [Publish.admin_set]
+        access = RequiredSecurity [api_key_req]
+        summary = None
+        description = None
+        tags = []
+        deprecated = false
+        extra_rules = []
+      }
+    let pub_deprecated =
+      must_publish base_spec {
+        id = op_id
+        sets = [Publish.public_set]
+        access = RequiredSecurity [api_key_req]
+        summary = None
+        description = None
+        tags = []
+        deprecated = true
+        extra_rules = []
+      }
+
+    // 1. Different PublicationSets with identical operations -> Breaking PublicationSetChanged
+    let s_pub = must_snapshot [pub_public]
+    let s_adm =
+      match Compat.snapshot compat_config Publish.admin_set [pub_admin] with
+      | Ok snap -> snap
+      | Err err ->
+        Test.check (Test.is_true "expected valid admin snapshot, got \{show err}" false)
+        must_snapshot []
+    expect (Compat.snapshot_set s_pub) |> to.equal Publish.public_set
+    expect (Compat.snapshot_set s_adm) |> to.equal Publish.admin_set
+    let set_report = Compat.diff s_pub s_adm
+    expect set_report.level |> to.equal Breaking
+    expect set_report.changes
+      |> to.contain (PublicationSetChanged { before = Publish.public_set; after = Publish.admin_set })
+
+    // 2. Referenced SecurityScheme definition change -> Breaking SecuritySchemeChanged
+    let changed_scheme = ApiKeyHeader { name = "apiKey"; header_name = "X-New-Api-Key" }
+    let cfg_changed = {
+      ...compat_config
+      security_schemes = [
+        HttpBearer { name = "bearerAuth"; bearer_format = Some "JWT" },
+        changed_scheme,
+      ]
+    }
+    let s_scheme_changed =
+      match Compat.snapshot cfg_changed Publish.public_set [pub_public] with
+      | Ok snap -> snap
+      | Err err ->
+        Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
+        must_snapshot []
+    let scheme_report = Compat.diff s_pub s_scheme_changed
+    expect scheme_report.level |> to.equal Breaking
+    expect scheme_report.changes
+      |> to.contain
+        (SecuritySchemeChanged {
+          scheme_name = "apiKey"
+          before = ApiKeyHeader { name = "apiKey"; header_name = "X-Api-Key" }
+          after = changed_scheme
+        })
+
+    // Unreferenced SecurityScheme change stays Compatible
+    let cfg_unreferenced = {
+      ...compat_config
+      security_schemes = [
+        HttpBearer { name = "bearerAuth"; bearer_format = Some "Opaque" },
+        ApiKeyHeader { name = "apiKey"; header_name = "X-Api-Key" },
+      ]
+    }
+    let s_unref =
+      match Compat.snapshot cfg_unreferenced Publish.public_set [pub_public] with
+      | Ok snap -> snap
+      | Err err ->
+        Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
+        must_snapshot []
+    expect (Compat.diff s_pub s_unref) |> to.equal { level = Compatible; changes = [] }
+
+    // 3. Deprecation / undeprecation classify as Additive (non-breaking)
+    let s_dep = must_snapshot [pub_deprecated]
+    let dep_report = Compat.diff s_pub s_dep
+    expect dep_report.level |> to.equal Additive
+    expect dep_report.changes |> to.equal [OperationDeprecated op_id]
+    let undep_report = Compat.diff s_dep s_pub
+    expect undep_report.level |> to.equal Additive
+    expect undep_report.changes |> to.equal [OperationUndeprecated op_id]
+
+    // 4. Response body added (NoResponseBody -> JsonResponseBody) triggers ResponseSchemaChanged
+    let spec_with_body =
+      Operation.operation_spec Get (must_path "/items") RequireAuth
+      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
+    let s_body = must_snapshot [make_pub "items.read" spec_with_body (RequiredSecurity [api_key_req])]
+    let body_report = Compat.diff s_pub s_body
+    expect body_report.level |> to.equal Breaking
+    expect body_report.changes |> to.contain (ResponseSchemaChanged op_id)
+  }
 }

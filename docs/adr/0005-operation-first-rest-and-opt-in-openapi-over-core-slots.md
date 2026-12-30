@@ -15,6 +15,6 @@ Void separates package extensibility (`void-core`), transport-independent REST o
 
 ## Consequences
 
-- `packages/void-core` stays strictly `std`-only (`VOID-01`) with zero HTTP, auth, policy, or DB imports; `packages/void-rest` and `packages/void-openapi` keep their domain cores `std`-only across all four targets and isolate `http = "0.5.0"` bindings under `@when "go || js"`.
+- `packages/void-core` stays strictly `std`-only with no `void-auth` or `void-policy` dependency and, per `VOID-01`, imports no Conduit, UI, HTTP, JWT, or DB packages; `packages/void-rest` and `packages/void-openapi` keep their domain cores `std`-only across all four targets and isolate `http = "0.5.0"` bindings under `@when "go || js"`.
 - Mounted REST operations remain unpublished by default; passing an unpublished operation into `void-openapi` export fails compilation with `FLICK-T003`, and attempting to publish a protected operation under a weaker access level fails explicitly (`AccessWideningNotAllowed`).
 - Applications continue to call Flick's `Layer.merge`, `provide`, `scope`, `Http.Router.router`, `Http.Server.serve`, and native `HttpApi` directly at the composition root without wrapper layers.

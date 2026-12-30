@@ -5,7 +5,11 @@
 /// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero `Http.*`
 /// or `foreign` dependencies.
 module Void.OpenApi.JsonDoc exposing (
+  JsonNumber,
   JValue(..),
+  parse_number,
+  int_number,
+  number_to_string,
   parse,
   stringify,
   canonicalize,
@@ -18,12 +22,17 @@ import Codec
 import Int
 import Json
 
+/// Opaque validated RFC 8259 JSON number preserving exact token spelling
+/// (`VOID-06`, `VOID-08`) so raw strings cannot bypass parsing into `JNumber`.
+opaque unboxed type JsonNumber = JsonNumber String
+  deriving Eq, Show
+
 /// Pure JSON value representation preserving exact numeric token spelling
 /// (`VOID-08`) and explicit object field ordering.
 type JValue =
   | JNull
   | JBool Bool
-  | JNumber String
+  | JNumber JsonNumber
   | JString String
   | JArray (List JValue)
   | JObject (List (String, JValue))
@@ -84,13 +93,34 @@ let rec scan_number_end cursor pos =
   | Some c -> if is_number_char c then scan_number_end cursor (pos + 1) else pos
   | None -> pos
 
+/// Parses a raw JSON numeric token into a validated `JsonNumber` (`VOID-06`).
+parse_number : String -> Result String JsonNumber
+let parse_number raw =
+  let len = String.length raw
+  let cursor = { src = raw; len }
+  match String.char_code_at 0 raw with
+  | Some first ->
+    if (first == 45 || is_digit first) && scan_number_end cursor 0 == len then
+      match Json.parse raw with
+      | Ok _ -> Ok (JsonNumber raw)
+      | Err _ -> Err ("invalid JSON number: " ++ raw)
+    else
+      Err ("invalid JSON number: " ++ raw)
+  | None -> Err "invalid JSON number: empty"
+
+/// Constructs a validated `JsonNumber` from an exact `Int`.
+int_number : Int -> JsonNumber
+let int_number value = JsonNumber (Int.to_string value)
+
+/// Returns the canonical JSON numeric text of a validated `JsonNumber`.
+number_to_string : JsonNumber -> String
+let number_to_string (JsonNumber raw) = raw
+
 parse_number_token : ParseCursor -> Int -> Result String (JValue, Int)
 let parse_number_token cursor start =
   let end_pos = scan_number_end cursor start
   let raw = String.slice start end_pos cursor.src
-  match Json.parse raw with
-  | Ok _ -> Ok (JNumber raw, end_pos)
-  | Err _ -> Err ("invalid JSON number: " ++ raw)
+  Result.map (fun num -> (JNumber num, end_pos)) (parse_number raw)
 
 parse_literal : ParseCursor -> Int -> String -> JValue -> Result String (JValue, Int)
 let parse_literal cursor start expected value =
@@ -195,7 +225,7 @@ let rec stringify value =
   | JNull -> "null"
   | JBool true -> "true"
   | JBool false -> "false"
-  | JNumber raw -> raw
+  | JNumber num -> number_to_string num
   | JString s -> quote_string s
   | JArray items -> "[" ++ String.join "," (List.map stringify items) ++ "]"
   | JObject fields ->
