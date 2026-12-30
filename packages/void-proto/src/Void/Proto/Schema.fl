@@ -1,0 +1,296 @@
+/// Protocol Buffers wire types, field descriptors, and validated opaque
+/// `MessageSchema` definitions (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Proto.Schema exposing (
+  WireType(..),
+  FieldType(..),
+  FieldCardinality(..),
+  FieldSpec,
+  MessageSchemaSpec,
+  SchemaError(..),
+  MessageSchema,
+  wire_type_code,
+  wire_type_from_code,
+  field_wire_type,
+  is_packable,
+  build_schema,
+  schema_name,
+  schema_fields,
+  schema_reserved_ranges,
+  schema_reserved_names,
+  find_field_by_number,
+  find_field_by_name,
+  is_number_reserved,
+  is_name_reserved,
+)
+
+import HashSet
+import Void.Proto.Field as Field exposing (FieldName, FieldNumber, ReservedRange)
+
+/// Supported Protocol Buffers wire types (deprecated SGROUP/EGROUP 3 and 4 are
+/// intentionally excluded).
+type WireType = Varint | Fixed64 | LengthDelimited | Fixed32
+  deriving Eq, Ord, Show
+
+/// Supported Protocol Buffers scalar and embedded message field types.
+type FieldType =
+  | ProtoInt32
+  | ProtoInt64
+  | ProtoUInt32
+  | ProtoUInt64
+  | ProtoSInt32
+  | ProtoSInt64
+  | ProtoBool
+  | ProtoEnum
+  | ProtoFixed32
+  | ProtoSFixed32
+  | ProtoFloat32
+  | ProtoFixed64
+  | ProtoSFixed64
+  | ProtoFloat64
+  | ProtoString
+  | ProtoBytes
+  | ProtoMessage String
+  deriving Eq, Show
+
+/// Field cardinality in a protobuf message schema.
+type FieldCardinality = Singular | Repeated | PackedRepeated
+  deriving Eq, Show
+
+/// Specification of a single message field in a `MessageSchema`.
+type alias FieldSpec = {
+  number : FieldNumber
+  name : FieldName
+  field_type : FieldType
+  cardinality : FieldCardinality
+}
+
+/// Input specification for constructing an opaque `MessageSchema`.
+type alias MessageSchemaSpec = {
+  name : FieldName
+  fields : List FieldSpec
+  reserved_ranges : List ReservedRange
+  reserved_names : List FieldName
+}
+
+/// Failure when validating and constructing an opaque `MessageSchema`.
+type SchemaError =
+  | EmptySchemaName
+  | InvalidSchemaName
+  | DuplicateFieldNumber FieldNumber
+  | DuplicateFieldName FieldName
+  | FieldNumberReserved FieldNumber
+  | FieldNameReserved FieldName
+  | NonPackableFieldType FieldNumber FieldType
+  | DuplicateReservedName FieldName
+  deriving Eq, Show
+
+/// Opaque validated Protocol Buffers message schema guaranteeing unique field
+/// numbers and names, no collisions with reserved ranges or names, valid
+/// packable cardinalities, and unique reserved names.
+opaque type MessageSchema =
+  | MessageSchema {
+    name : FieldName
+    fields : List FieldSpec
+    reserved_ranges : List ReservedRange
+    reserved_names : List FieldName
+  }
+  deriving Eq, Show
+
+/// Returns the 3-bit protobuf wire type code (`0`, `1`, `2`, or `5`).
+wire_type_code : WireType -> Int
+let wire_type_code wt =
+  match wt with
+  | Varint -> 0
+  | Fixed64 -> 1
+  | LengthDelimited -> 2
+  | Fixed32 -> 5
+
+/// Converts a 3-bit wire type code into a `WireType`, returning `None` for
+/// unsupported or deprecated wire types (`3`, `4`, `6`, `7`, or out of range).
+wire_type_from_code : Int -> Option WireType
+let wire_type_from_code code =
+  match code with
+  | 0 -> Some Varint
+  | 1 -> Some Fixed64
+  | 2 -> Some LengthDelimited
+  | 5 -> Some Fixed32
+  | _ -> None
+
+/// Returns the canonical wire type for a protobuf `FieldType`.
+field_wire_type : FieldType -> WireType
+let field_wire_type ft =
+  match ft with
+  | ProtoInt32 -> Varint
+  | ProtoInt64 -> Varint
+  | ProtoUInt32 -> Varint
+  | ProtoUInt64 -> Varint
+  | ProtoSInt32 -> Varint
+  | ProtoSInt64 -> Varint
+  | ProtoBool -> Varint
+  | ProtoEnum -> Varint
+  | ProtoFixed32 -> Fixed32
+  | ProtoSFixed32 -> Fixed32
+  | ProtoFloat32 -> Fixed32
+  | ProtoFixed64 -> Fixed64
+  | ProtoSFixed64 -> Fixed64
+  | ProtoFloat64 -> Fixed64
+  | ProtoString -> LengthDelimited
+  | ProtoBytes -> LengthDelimited
+  | ProtoMessage _ -> LengthDelimited
+
+/// Returns `true` when `ft` is a primitive scalar type eligible for packed
+/// repeated encoding (`ProtoString`, `ProtoBytes`, and `ProtoMessage` are not
+/// packable per the Protocol Buffers specification).
+is_packable : FieldType -> Bool
+let is_packable ft =
+  match ft with
+  | ProtoInt32 -> true
+  | ProtoInt64 -> true
+  | ProtoUInt32 -> true
+  | ProtoUInt64 -> true
+  | ProtoSInt32 -> true
+  | ProtoSInt64 -> true
+  | ProtoBool -> true
+  | ProtoEnum -> true
+  | ProtoFixed32 -> true
+  | ProtoSFixed32 -> true
+  | ProtoFloat32 -> true
+  | ProtoFixed64 -> true
+  | ProtoSFixed64 -> true
+  | ProtoFloat64 -> true
+  | ProtoString -> false
+  | ProtoBytes -> false
+  | ProtoMessage _ -> false
+
+is_valid_message_segment : String -> Bool
+let is_valid_message_segment seg =
+  match Field.parse_field_name seg with
+  | Ok _ -> true
+  | Err _ -> false
+
+validate_qualified_message_name : String -> Result SchemaError Unit
+let validate_qualified_message_name raw =
+  if raw == "" then
+    Err EmptySchemaName
+  else if List.all is_valid_message_segment (String.split "." raw) then
+    Ok ()
+  else
+    Err InvalidSchemaName
+
+check_unique_reserved_names :
+  HashSet.HashSet w FieldName -> List FieldName -> Result SchemaError Unit
+let rec check_unique_reserved_names seen remaining =
+  match remaining with
+  | [] -> Ok ()
+  | [name, ...rest] ->
+    if HashSet.member name seen then
+      Err (DuplicateReservedName name)
+    else
+      check_unique_reserved_names (HashSet.insert name seen) rest
+
+validate_single_field : List ReservedRange -> List FieldName -> FieldSpec -> Result SchemaError Unit
+let validate_single_field reserved_ranges reserved_names spec =
+  if List.any (Field.range_contains spec.number) reserved_ranges then
+    Err (FieldNumberReserved spec.number)
+  else if List.any (== spec.name) reserved_names then
+    Err (FieldNameReserved spec.name)
+  else if spec.cardinality == PackedRepeated && not (is_packable spec.field_type) then
+    Err (NonPackableFieldType spec.number spec.field_type)
+  else
+    match spec.field_type with
+    | ProtoMessage msg_name -> validate_qualified_message_name msg_name
+    | ProtoInt32 -> Ok ()
+    | ProtoInt64 -> Ok ()
+    | ProtoUInt32 -> Ok ()
+    | ProtoUInt64 -> Ok ()
+    | ProtoSInt32 -> Ok ()
+    | ProtoSInt64 -> Ok ()
+    | ProtoBool -> Ok ()
+    | ProtoEnum -> Ok ()
+    | ProtoFixed32 -> Ok ()
+    | ProtoSFixed32 -> Ok ()
+    | ProtoFloat32 -> Ok ()
+    | ProtoFixed64 -> Ok ()
+    | ProtoSFixed64 -> Ok ()
+    | ProtoFloat64 -> Ok ()
+    | ProtoString -> Ok ()
+    | ProtoBytes -> Ok ()
+
+validate_fields :
+  MessageSchemaSpec ->
+  HashSet.HashSet w FieldNumber ->
+  HashSet.HashSet w FieldName ->
+  List FieldSpec ->
+  Result SchemaError Unit
+let rec validate_fields spec seen_nums seen_names remaining =
+  match remaining with
+  | [] -> Ok ()
+  | [f, ...rest] ->
+    if HashSet.member f.number seen_nums then
+      Err (DuplicateFieldNumber f.number)
+    else if HashSet.member f.name seen_names then
+      Err (DuplicateFieldName f.name)
+    else
+      match validate_single_field spec.reserved_ranges spec.reserved_names f with
+      | Err err -> Err err
+      | Ok () ->
+        validate_fields
+          spec
+          (HashSet.insert f.number seen_nums)
+          (HashSet.insert f.name seen_names)
+          rest
+
+/// Validates a `MessageSchemaSpec` and constructs an opaque `MessageSchema`.
+///
+/// Rejects duplicate reserved names, duplicate field numbers or names, active
+/// fields colliding with reserved ranges or names, `PackedRepeated` on
+/// non-packable field types, and invalid embedded `ProtoMessage` names.
+build_schema : MessageSchemaSpec -> Result SchemaError MessageSchema
+let build_schema spec =
+  match check_unique_reserved_names HashSet.empty spec.reserved_names with
+  | Err err -> Err err
+  | Ok () ->
+    match validate_fields spec HashSet.empty HashSet.empty spec.fields with
+    | Err err -> Err err
+    | Ok () ->
+      Ok
+        (MessageSchema {
+          name = spec.name
+          fields = spec.fields
+          reserved_ranges = spec.reserved_ranges
+          reserved_names = spec.reserved_names
+        })
+
+/// Returns the validated message name of a `MessageSchema`.
+schema_name : MessageSchema -> FieldName
+let schema_name (MessageSchema s) = s.name
+
+/// Returns the declared fields of a `MessageSchema` in definition order.
+schema_fields : MessageSchema -> List FieldSpec
+let schema_fields (MessageSchema s) = s.fields
+
+/// Returns the reserved field-number ranges of a `MessageSchema`.
+schema_reserved_ranges : MessageSchema -> List ReservedRange
+let schema_reserved_ranges (MessageSchema s) = s.reserved_ranges
+
+/// Returns the reserved field names of a `MessageSchema`.
+schema_reserved_names : MessageSchema -> List FieldName
+let schema_reserved_names (MessageSchema s) = s.reserved_names
+
+/// Looks up a declared field by its `FieldNumber`.
+find_field_by_number : FieldNumber -> MessageSchema -> Option FieldSpec
+let find_field_by_number num (MessageSchema s) = List.find (_.number == num) s.fields
+
+/// Looks up a declared field by its `FieldName`.
+find_field_by_name : FieldName -> MessageSchema -> Option FieldSpec
+let find_field_by_name name (MessageSchema s) = List.find (_.name == name) s.fields
+
+/// Returns `true` when `num` falls inside any reserved range of the schema.
+is_number_reserved : FieldNumber -> MessageSchema -> Bool
+let is_number_reserved num (MessageSchema s) = List.any (Field.range_contains num) s.reserved_ranges
+
+/// Returns `true` when `name` is reserved in the schema.
+is_name_reserved : FieldName -> MessageSchema -> Bool
+let is_name_reserved name (MessageSchema s) = List.any (== name) s.reserved_names

@@ -1,0 +1,159 @@
+/// Opaque validated Protocol Buffers field numbers, reserved ranges, and
+/// field identifiers (`VOID-01`, `VOID-03`, `VOID-06`, `VOID-08`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Proto.Field exposing (
+  FieldNumberError(..),
+  ReservedRangeError(..),
+  FieldNameError(..),
+  FieldNumber,
+  ReservedRange,
+  FieldName,
+  min_field_number,
+  max_field_number,
+  reserved_impl_min,
+  reserved_impl_max,
+  max_field_name_bytes,
+  parse_field_number,
+  field_number_value,
+  reserved_range,
+  single_reserved,
+  range_start,
+  range_end,
+  range_contains,
+  parse_field_name,
+  field_name_text,
+)
+
+import Bytes
+
+/// Failure when parsing an opaque `FieldNumber`.
+type FieldNumberError = NonPositiveFieldNumber | ReservedImplementationRange | FieldNumberTooLarge
+  deriving Eq, Show
+
+/// Failure when constructing an opaque `ReservedRange`.
+type ReservedRangeError = ReservedRangeInvalidOrder | SpansImplementationRange
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `FieldName`.
+type FieldNameError = EmptyFieldName | FieldNameTooLong | InvalidFieldNameChars
+  deriving Eq, Show
+
+/// Opaque validated Protocol Buffers field number (`1..536870911`, excluding
+/// the protobuf implementation-reserved range `19000..19999`).
+opaque unboxed type FieldNumber = FieldNumber Int
+  deriving Eq, Ord, Hash, Show
+
+/// Opaque validated inclusive reserved field-number range (`start <= end`,
+/// never spanning the implementation-reserved range `19000..19999`).
+opaque type ReservedRange =
+  | ReservedRange {
+    start : FieldNumber
+    end : FieldNumber
+  }
+  deriving Eq, Ord, Show
+
+/// Opaque validated Protocol Buffers identifier (`[A-Za-z][A-Za-z0-9_]*`,
+/// at most `128` ASCII bytes).
+opaque unboxed type FieldName = FieldName String
+  deriving Eq, Ord, Hash, Show
+
+/// Minimum legal protobuf field number (`1`).
+min_field_number : Int
+let min_field_number = 1
+
+/// Maximum legal protobuf field number (`2^29 - 1 = 536870911`).
+max_field_number : Int
+let max_field_number = 536870911
+
+/// First field number reserved for the Protocol Buffers implementation (`19000`).
+reserved_impl_min : Int
+let reserved_impl_min = 19000
+
+/// Last field number reserved for the Protocol Buffers implementation (`19999`).
+reserved_impl_max : Int
+let reserved_impl_max = 19999
+
+/// Maximum allowed UTF-8/ASCII byte length of a `FieldName` (`128`).
+max_field_name_bytes : Int
+let max_field_name_bytes = 128
+
+/// Parses an `Int` into an opaque `FieldNumber`, rejecting non-positive values,
+/// values in the protobuf implementation-reserved range `19000..19999`, and
+/// values greater than `536870911`.
+parse_field_number : Int -> Result FieldNumberError FieldNumber
+let parse_field_number n =
+  if n < min_field_number then
+    Err NonPositiveFieldNumber
+  else if n > max_field_number then
+    Err FieldNumberTooLarge
+  else if n >= reserved_impl_min && n <= reserved_impl_max then
+    Err ReservedImplementationRange
+  else
+    Ok (FieldNumber n)
+
+/// Extracts the validated `Int` field number from a `FieldNumber`.
+field_number_value : FieldNumber -> Int
+let field_number_value (FieldNumber n) = n
+
+/// Constructs an inclusive `ReservedRange` from `start` to `end`.
+///
+/// Rejects inverted bounds (`start > end`) with `ReservedRangeInvalidOrder` and
+/// ranges that cross the protobuf implementation-reserved gap `19000..19999`
+/// with `SpansImplementationRange`.
+reserved_range : FieldNumber -> FieldNumber -> Result ReservedRangeError ReservedRange
+let reserved_range start end =
+  let s = field_number_value start
+  let e = field_number_value end
+  if s > e then
+    Err ReservedRangeInvalidOrder
+  else if s < reserved_impl_min && e > reserved_impl_max then
+    Err SpansImplementationRange
+  else
+    Ok (ReservedRange { start; end })
+
+/// Constructs a single-number `ReservedRange` covering only `num`.
+single_reserved : FieldNumber -> ReservedRange
+let single_reserved num = ReservedRange { start = num; end = num }
+
+/// Returns the inclusive lower bound of a `ReservedRange`.
+range_start : ReservedRange -> FieldNumber
+let range_start (ReservedRange r) = r.start
+
+/// Returns the inclusive upper bound of a `ReservedRange`.
+range_end : ReservedRange -> FieldNumber
+let range_end (ReservedRange r) = r.end
+
+/// Returns `true` when `num` lies within the inclusive `ReservedRange`.
+range_contains : FieldNumber -> ReservedRange -> Bool
+let range_contains num (ReservedRange r) =
+  let v = field_number_value num
+  v >= field_number_value r.start && v <= field_number_value r.end
+
+is_ascii_alpha : Int -> Bool
+let is_ascii_alpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+is_ascii_ident_continue : Int -> Bool
+let is_ascii_ident_continue b = is_ascii_alpha b || (b >= 48 && b <= 57) || b == 95
+
+/// Parses a validated protobuf identifier (`[A-Za-z][A-Za-z0-9_]*`, `1..128` bytes).
+parse_field_name : String -> Result FieldNameError FieldName
+let parse_field_name raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyFieldName
+  else if len > max_field_name_bytes then
+    Err FieldNameTooLong
+  else
+    match bytes with
+    | [first, ...rest] ->
+      if is_ascii_alpha first && List.all is_ascii_ident_continue rest then
+        Ok (FieldName raw)
+      else
+        Err InvalidFieldNameChars
+    | [] -> Err EmptyFieldName
+
+/// Returns the validated identifier text of a `FieldName`.
+field_name_text : FieldName -> String
+let field_name_text (FieldName s) = s

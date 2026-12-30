@@ -1,0 +1,274 @@
+/// Pure protobuf schema evolution and backward/forward compatibility checker
+/// (`VOID-01`, `VOID-06`, `VOID-08`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Proto.Compatibility exposing (
+  BreakingChange(..),
+  SafeChange(..),
+  CompatibilityStatus(..),
+  CompatibilityReport,
+  is_compatible_field_type,
+  is_compatible_cardinality,
+  check_compatibility,
+)
+
+import NonEmpty exposing (NonEmpty)
+import Void.Proto.Field as Field exposing (FieldName, FieldNumber, ReservedRange)
+import Void.Proto.Schema as Schema exposing (
+  FieldCardinality(..),
+  FieldSpec,
+  FieldType(..),
+  MessageSchema,
+)
+
+/// Breaking schema evolution change detected between two `MessageSchema` versions.
+type BreakingChange =
+  | RemovedFieldWithoutReserve { number : FieldNumber; name : FieldName }
+  | ReusedReservedNumber { number : FieldNumber; name : FieldName }
+  | ReusedReservedName { name : FieldName; number : FieldNumber }
+  | FieldRenamed { number : FieldNumber; previous : FieldName; current : FieldName }
+  | IncompatibleFieldType { number : FieldNumber; previous : FieldType; current : FieldType }
+  | IncompatibleCardinality {
+    number : FieldNumber
+    previous : FieldCardinality
+    current : FieldCardinality
+  }
+  | RemovedReservationNumber FieldNumber
+  | RemovedReservationName FieldName
+  deriving Eq, Show
+
+/// Safe, wire-compatible schema evolution change recorded in a report.
+type SafeChange =
+  | AddedField FieldSpec
+  | AddedReservedRange ReservedRange
+  | AddedReservedName FieldName
+  | RetiredFieldSafely { number : FieldNumber; name : FieldName }
+  | CompatibleTypeChange { number : FieldNumber; previous : FieldType; current : FieldType }
+  deriving Eq, Show
+
+/// Overall compatibility outcome: either `Compatible` or `Incompatible` with
+/// at least one `BreakingChange`.
+type CompatibilityStatus = Compatible | Incompatible (NonEmpty BreakingChange)
+  deriving Eq, Show
+
+/// Structured schema-evolution check report pairing overall status with all
+/// observed safe changes.
+type alias CompatibilityReport = {
+  status : CompatibilityStatus
+  safe_changes : List SafeChange
+}
+
+/// Returns `true` when changing a field type from `previous` to `current` is
+/// wire-compatible and lossless (`VOID-08`):
+/// - identical `FieldType`;
+/// - lossless varint widening (`ProtoInt32 -> ProtoInt64`,
+///   `ProtoUInt32 -> ProtoUInt64`, `ProtoSInt32 -> ProtoSInt64`);
+/// - signed 32-bit varint equivalence (`ProtoInt32 <-> ProtoEnum`).
+///
+/// Narrowing, signed/unsigned reinterpretation, ZigZag vs two's-complement
+/// changes, wire-type changes, and `ProtoString <-> ProtoBytes` are rejected.
+is_compatible_field_type : FieldType -> FieldType -> Bool
+let is_compatible_field_type previous current =
+  if previous == current then
+    true
+  else
+    match (previous, current) with
+    | (ProtoInt32, ProtoInt64) -> true
+    | (ProtoUInt32, ProtoUInt64) -> true
+    | (ProtoSInt32, ProtoSInt64) -> true
+    | (ProtoInt32, ProtoEnum) -> true
+    | (ProtoEnum, ProtoInt32) -> true
+    | _ -> false
+
+/// Returns `true` when changing cardinality from `previous` to `current` is
+/// wire-compatible: identical cardinality, or `Repeated <-> PackedRepeated`
+/// when both field types are packable scalars (proto3 decoders accept both
+/// packed and unpacked encodings for packable repeated fields).
+is_compatible_cardinality : FieldType -> FieldType -> FieldCardinality -> FieldCardinality -> Bool
+let is_compatible_cardinality prev_type cur_type prev_card cur_card =
+  if prev_card == cur_card then
+    true
+  else
+    match (prev_card, cur_card) with
+    | (Repeated, PackedRepeated) -> Schema.is_packable prev_type && Schema.is_packable cur_type
+    | (PackedRepeated, Repeated) -> Schema.is_packable prev_type && Schema.is_packable cur_type
+    | _ -> false
+
+check_persisted_field : FieldSpec -> FieldSpec -> (List BreakingChange, List SafeChange)
+let check_persisted_field prev_f cur_f =
+  let rename_err =
+    if prev_f.name == cur_f.name then
+      []
+    else
+      [FieldRenamed { number = prev_f.number; previous = prev_f.name; current = cur_f.name }]
+  let (type_err, type_safe) =
+    if prev_f.field_type == cur_f.field_type then
+      ([], [])
+    else if is_compatible_field_type prev_f.field_type cur_f.field_type then
+      (
+        [],
+        [
+          CompatibleTypeChange {
+            number = prev_f.number
+            previous = prev_f.field_type
+            current = cur_f.field_type
+          },
+        ],
+      )
+    else
+      (
+        [
+          IncompatibleFieldType {
+            number = prev_f.number
+            previous = prev_f.field_type
+            current = cur_f.field_type
+          },
+        ],
+        [],
+      )
+  let card_err =
+    if is_compatible_cardinality
+      prev_f.field_type
+      cur_f.field_type
+      prev_f.cardinality
+      cur_f.cardinality then
+      []
+    else
+      [
+        IncompatibleCardinality {
+          number = prev_f.number
+          previous = prev_f.cardinality
+          current = cur_f.cardinality
+        },
+      ]
+  (List.append (List.append rename_err type_err) card_err, type_safe)
+
+check_previous_field : MessageSchema -> FieldSpec -> (List BreakingChange, List SafeChange)
+let check_previous_field current prev_f =
+  match Schema.find_field_by_number prev_f.number current with
+  | Some cur_f -> check_persisted_field prev_f cur_f
+  | None ->
+    let num_reserved = Schema.is_number_reserved prev_f.number current
+    let name_reserved = Schema.is_name_reserved prev_f.name current
+    if num_reserved && name_reserved then
+      ([], [RetiredFieldSafely { number = prev_f.number; name = prev_f.name }])
+    else
+      ([RemovedFieldWithoutReserve { number = prev_f.number; name = prev_f.name }], [])
+
+check_added_field : MessageSchema -> FieldSpec -> (List BreakingChange, List SafeChange)
+let check_added_field previous cur_f =
+  match Schema.find_field_by_number cur_f.number previous with
+  | Some _ -> ([], [])
+  | None ->
+    let num_reused =
+      if Schema.is_number_reserved cur_f.number previous then
+        [ReusedReservedNumber { number = cur_f.number; name = cur_f.name }]
+      else
+        []
+    let name_reused =
+      if Schema.is_name_reserved cur_f.name previous then
+        [ReusedReservedName { name = cur_f.name; number = cur_f.number }]
+      else
+        []
+    let breaking = List.append num_reused name_reused
+    if List.is_empty breaking then ([], [AddedField cur_f]) else (breaking, [])
+
+compare_ranges : ReservedRange -> ReservedRange -> Ordering
+let compare_ranges a b =
+  compare
+    (Field.field_number_value (Field.range_start a))
+    (Field.field_number_value (Field.range_start b))
+
+sort_ranges : List ReservedRange -> List ReservedRange
+let sort_ranges = List.sort_by compare_ranges
+
+// Finds the smallest uncovered field number inside `prev_range` given a
+// start-sorted list of `covering` ranges. Operates on intervals in O(R) time
+// without iterating individual field numbers (`VOID-08`: `end <= 536870911` so
+// `end + 1 <= 536870912` never overflows signed 32-bit `Int`).
+first_uncovered_in_range : Int -> Int -> List ReservedRange -> Option Int
+let rec first_uncovered_in_range cursor target_end sorted_covering =
+  if cursor > target_end then
+    None
+  else
+    match sorted_covering with
+    | [] -> Some cursor
+    | [r, ...rest] ->
+      let r_start = Field.field_number_value (Field.range_start r)
+      let r_end = Field.field_number_value (Field.range_end r)
+      if r_end < cursor then
+        first_uncovered_in_range cursor target_end rest
+      else if r_start > cursor then
+        Some cursor
+      else if r_end >= target_end then
+        None
+      else
+        first_uncovered_in_range (r_end + 1) target_end rest
+
+check_dropped_range : List ReservedRange -> ReservedRange -> List BreakingChange
+let check_dropped_range sorted_current prev_range =
+  let s = Field.field_number_value (Field.range_start prev_range)
+  let e = Field.field_number_value (Field.range_end prev_range)
+  match first_uncovered_in_range s e sorted_current with
+  | None -> []
+  | Some missing_int ->
+    match Field.parse_field_number missing_int with
+    | Ok num -> [RemovedReservationNumber num]
+    | Err _ -> []
+
+is_range_covered : List ReservedRange -> ReservedRange -> Bool
+let is_range_covered sorted_ranges range =
+  let s = Field.field_number_value (Field.range_start range)
+  let e = Field.field_number_value (Field.range_end range)
+  match first_uncovered_in_range s e sorted_ranges with
+  | None -> true
+  | Some _ -> false
+
+collect_pair_results :
+  List (List BreakingChange, List SafeChange) -> (List BreakingChange, List SafeChange)
+let collect_pair_results pairs =
+  let breaking = List.flat_map (fun (b, _) -> b) pairs
+  let safe = List.flat_map (fun (_, s) -> s) pairs
+  (breaking, safe)
+
+/// Compares `previous` and `current` `MessageSchema` versions and reports all
+/// breaking and safe evolution changes.
+///
+/// Enforces protobuf evolution invariants:
+/// - removed fields must reserve BOTH their field number and field name in `current`;
+/// - new fields must not reuse numbers or names reserved in `previous`;
+/// - existing reservations (ranges and names) cannot be silently dropped;
+/// - field renames, incompatible type changes, and incompatible cardinality
+///   changes are flagged as breaking.
+check_compatibility : MessageSchema -> MessageSchema -> CompatibilityReport
+let check_compatibility previous current =
+  let (prev_b, prev_s) =
+    collect_pair_results (List.map (check_previous_field current) (Schema.schema_fields previous))
+  let (add_b, add_s) =
+    collect_pair_results (List.map (check_added_field previous) (Schema.schema_fields current))
+  let sorted_cur_ranges = sort_ranges (Schema.schema_reserved_ranges current)
+  let sorted_prev_ranges = sort_ranges (Schema.schema_reserved_ranges previous)
+  let dropped_range_b =
+    List.flat_map (check_dropped_range sorted_cur_ranges) (Schema.schema_reserved_ranges previous)
+  let dropped_name_b =
+    List.filter
+      (fun n -> not (Schema.is_name_reserved n current))
+      (Schema.schema_reserved_names previous)
+    |> List.map RemovedReservationName
+  let added_range_s =
+    List.filter
+      (fun r -> not (is_range_covered sorted_prev_ranges r))
+      (Schema.schema_reserved_ranges current)
+    |> List.map AddedReservedRange
+  let added_name_s =
+    List.filter
+      (fun n -> not (Schema.is_name_reserved n previous))
+      (Schema.schema_reserved_names current)
+    |> List.map AddedReservedName
+  let all_breaking = List.flat_map identity [prev_b, add_b, dropped_range_b, dropped_name_b]
+  let all_safe = List.flat_map identity [prev_s, add_s, added_range_s, added_name_s]
+  let status =
+    match NonEmpty.from_list all_breaking with
+    | None -> Compatible
+    | Some errs -> Incompatible errs
+  { status; safe_changes = all_safe }

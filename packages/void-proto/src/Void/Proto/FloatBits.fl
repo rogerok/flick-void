@@ -1,0 +1,212 @@
+/// Pure-Flick IEEE 754 binary32 (`Float32 <-> UInt32`) and binary64
+/// (`Float <-> UInt64`) bit-pattern conversions with zero `foreign` bindings
+/// (`VOID-01`, `VOID-08`).
+///
+/// Handles `+0.0`, `-0.0`, `+Infinity`, `-Infinity`, quiet `NaN`, all normal
+/// values, and all subnormal values bit-accurately across Flick VM, Go, JS
+/// `rt`, and JS `effect` using exact power-of-two scaling and binary search
+/// over the IEEE 754 exponent range (no `Math.pow` / `Math.log` rounding drift).
+module Void.Proto.FloatBits exposing (
+  float32_to_bits,
+  bits_to_float32,
+  float64_to_bits,
+  bits_to_float64,
+)
+
+import Float32
+import Int32
+import UInt32
+import UInt64
+
+// Exact integer masks and canonical IEEE 754 bit patterns.
+f64_sign_bit : UInt64
+let f64_sign_bit = UInt64.shift_left (UInt64.wrapping_from_int 1) 63
+
+f64_exp_mask : UInt64
+let f64_exp_mask = UInt64.wrapping_from_int 2047
+
+f64_inf_bits : UInt64
+let f64_inf_bits = UInt64.shift_left f64_exp_mask 52
+
+f64_qnan_bits : UInt64
+let f64_qnan_bits = UInt64.bit_or f64_inf_bits (UInt64.shift_left (UInt64.wrapping_from_int 1) 51)
+
+f64_mant_mask : UInt64
+let f64_mant_mask = UInt64.shift_left (UInt64.wrapping_from_int 1) 52 - UInt64.wrapping_from_int 1
+
+f64_implicit_bit : UInt64
+let f64_implicit_bit = UInt64.shift_left (UInt64.wrapping_from_int 1) 52
+
+f32_sign_bit : UInt32
+let f32_sign_bit = UInt32.shift_left (UInt32.wrapping_from_int 1) 31
+
+f32_exp_mask : UInt32
+let f32_exp_mask = UInt32.wrapping_from_int 255
+
+f32_inf_bits : UInt32
+let f32_inf_bits = UInt32.shift_left f32_exp_mask 23
+
+f32_qnan_bits : UInt32
+let f32_qnan_bits = UInt32.bit_or f32_inf_bits (UInt32.shift_left (UInt32.wrapping_from_int 1) 22)
+
+f32_mant_mask : UInt32
+let f32_mant_mask = UInt32.wrapping_from_int 8388607
+
+f32_implicit_bit : UInt32
+let f32_implicit_bit = UInt32.wrapping_from_int 8388608
+
+// Exact binary exponentiation of `base ^ exp` for `0 <= exp <= 512` where
+// `base` is `2.0` or `0.5`. Every intermediate is an exact power of two in
+// normal binary64 range (`2^-512..2^512`).
+pow_exact_loop : Float -> Float -> Int -> Float
+let rec pow_exact_loop acc base exp =
+  if exp <= 0 then
+    acc
+  else
+    let next_acc = if Int.bit_and exp 1 == 1 then acc * base else acc
+    let next_exp = Int.shift_right_unsigned exp 1
+    if next_exp == 0 then next_acc else pow_exact_loop next_acc (base * base) next_exp
+
+pow2_512 : Float
+let pow2_512 = pow_exact_loop 1.0 2.0 512
+
+pow2_neg512 : Float
+let pow2_neg512 = pow_exact_loop 1.0 0.5 512
+
+// Scales `x` by `2^e` in chunks of at most `±512` so no intermediate power of
+// two ever overflows `1.797e308` or underflows prematurely.
+scale_pow2 : Float -> Int -> Float
+let rec scale_pow2 x e =
+  if e == 0 then
+    x
+  else if e > 512 then
+    scale_pow2 (x * pow2_512) (e - 512)
+  else if e > 0 then
+    x * pow_exact_loop 1.0 2.0 e
+  else if e < -512 then
+    scale_pow2 (x * pow2_neg512) (e + 512)
+  else
+    x * pow_exact_loop 1.0 0.5 (-e)
+
+pow2_f64 : Int -> Float
+let pow2_f64 = scale_pow2 1.0
+
+min_normal_f64 : Float
+let min_normal_f64 = pow2_f64 (-1022)
+
+// Binary search for the unique integer exponent `e` in `[lo, hi]` satisfying
+// `2^e <= ax < 2^(e + 1)`. Converges in at most 11 steps with zero rounding.
+find_exp64 : Float -> Int -> Int -> Int
+let rec find_exp64 ax lo hi =
+  if lo == hi then
+    lo
+  else
+    let mid = lo + ((hi - lo + 1) / 2)
+    if ax >= pow2_f64 mid then find_exp64 ax mid hi else find_exp64 ax lo (mid - 1)
+
+encode_positive_finite_f64 : Float -> UInt64
+let encode_positive_finite_f64 ax =
+  if ax < min_normal_f64 then
+    // Subnormal: `ax = mant * 2^-1074`, so `ax * 2^1074` is an exact integer in `1..2^52-1`.
+    UInt64.truncate (scale_pow2 ax 1074)
+  else
+    let e = find_exp64 ax (-1022) 1023
+    let biased = UInt64.wrapping_from_int (e + 1023)
+    let sig_u64 = UInt64.truncate (scale_pow2 ax (52 - e))
+    let mant = UInt64.bit_and sig_u64 f64_mant_mask
+    UInt64.bit_or (UInt64.shift_left biased 52) mant
+
+/// Encodes an IEEE 754 binary64 `Float` into its exact 64-bit `UInt64` bit
+/// representation. Preserves `-0.0`, `±Infinity`, subnormals, and normal values;
+/// maps any `NaN` to canonical quiet NaN `0x7FF8000000000000`.
+float64_to_bits : Float -> UInt64
+let float64_to_bits x =
+  if Float.is_nan x then
+    f64_qnan_bits
+  else
+    let is_neg = x < 0.0 || Float.same_value x (-0.0)
+    let sign_bits = if is_neg then f64_sign_bit else UInt64.min_value
+    let ax = Float.abs x
+    if ax == 0.0 then
+      sign_bits
+    else if Float.is_finite ax then
+      UInt64.bit_or sign_bits (encode_positive_finite_f64 ax)
+    else
+      UInt64.bit_or sign_bits f64_inf_bits
+
+apply_sign_f64 : Bool -> Float -> Float
+let apply_sign_f64 is_neg mag = if is_neg then -mag else mag
+
+/// Decodes an IEEE 754 binary64 `UInt64` bit pattern into the exact `Float`
+/// value, preserving `-0.0`, `±Infinity`, `NaN`, subnormals, and normal values.
+bits_to_float64 : UInt64 -> Float
+let bits_to_float64 bits =
+  let is_neg = UInt64.shift_right bits 63 != UInt64.min_value
+  let exp = Int32.wrapping_from_uint64 (UInt64.bit_and (UInt64.shift_right bits 52) f64_exp_mask)
+  let mant = UInt64.bit_and bits f64_mant_mask
+  if exp == 2047 then
+    if mant == UInt64.min_value then apply_sign_f64 is_neg Float.infinity else Float.nan
+  else if exp == 0 then
+    if mant == UInt64.min_value then
+      if is_neg then -0.0 else 0.0
+    else
+      apply_sign_f64 is_neg (scale_pow2 (UInt64.to_float mant) (-1074))
+  else
+    let sig = UInt64.bit_or f64_implicit_bit mant
+    apply_sign_f64 is_neg (scale_pow2 (UInt64.to_float sig) (exp - 1075))
+
+encode_positive_finite_f32 : Float -> UInt32
+let encode_positive_finite_f32 ax =
+  // Every positive finite binary32 value widens losslessly to a normal binary64.
+  let bits64 = encode_positive_finite_f64 ax
+  let exp64 = Int32.wrapping_from_uint64 (UInt64.shift_right bits64 52) - 1023
+  let mant64 = UInt64.bit_and bits64 f64_mant_mask
+  let top23 = UInt32.wrapping_from_uint64 (UInt64.shift_right mant64 29)
+  let sig24 = UInt32.bit_or f32_implicit_bit top23
+  if exp64 >= -126 then
+    let biased32 = UInt32.wrapping_from_int (exp64 + 127)
+    let mant23 = UInt32.bit_and sig24 f32_mant_mask
+    UInt32.bit_or (UInt32.shift_left biased32 23) mant23
+  else
+    // Subnormal binary32 (`-149 <= exp64 <= -127`).
+    UInt32.shift_right sig24 (-126 - exp64)
+
+/// Encodes an IEEE 754 binary32 `Float32` into its exact 32-bit `UInt32` bit
+/// representation. Preserves `-0.0f32`, `±Infinity`, subnormals, and normal
+/// values; maps any `NaN` to canonical quiet NaN `0x7FC00000`.
+float32_to_bits : Float32 -> UInt32
+let float32_to_bits x =
+  if Float32.is_nan x then
+    f32_qnan_bits
+  else
+    let widened = Float32.to_float x
+    let is_neg = widened < 0.0 || Float32.same_value x (-0.0f32)
+    let sign_bits = if is_neg then f32_sign_bit else UInt32.min_value
+    let ax = Float.abs widened
+    if ax == 0.0 then
+      sign_bits
+    else if Float.is_finite ax then
+      UInt32.bit_or sign_bits (encode_positive_finite_f32 ax)
+    else
+      UInt32.bit_or sign_bits f32_inf_bits
+
+/// Decodes an IEEE 754 binary32 `UInt32` bit pattern into the exact `Float32`
+/// value, preserving `-0.0f32`, `±Infinity`, `NaN`, subnormals, and normal values.
+bits_to_float32 : UInt32 -> Float32
+let bits_to_float32 bits =
+  let is_neg = UInt32.shift_right bits 31 != UInt32.min_value
+  let exp = Int32.wrapping_from_uint32 (UInt32.bit_and (UInt32.shift_right bits 23) f32_exp_mask)
+  let mant = UInt32.bit_and bits f32_mant_mask
+  if exp == 255 then
+    if mant == UInt32.min_value then
+      if is_neg then Float32.neg_infinity else Float32.infinity
+    else
+      Float32.nan
+  else if exp == 0 then
+    if mant == UInt32.min_value then
+      if is_neg then -0.0f32 else 0.0f32
+    else
+      Float32.from_float (apply_sign_f64 is_neg (scale_pow2 (UInt32.to_float mant) (-149)))
+  else
+    let sig = UInt32.bit_or f32_implicit_bit mant
+    Float32.from_float (apply_sign_f64 is_neg (scale_pow2 (UInt32.to_float sig) (exp - 150)))

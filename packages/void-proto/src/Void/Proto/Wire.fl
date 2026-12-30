@@ -1,0 +1,731 @@
+/// Pure-Flick Protocol Buffers binary wire-format primitives, bounded
+/// `DecodeLimits`, varint/ZigZag/fixed encoders and decoders, and packed
+/// repeated helpers (`VOID-01`, `VOID-03`, `VOID-06`, `VOID-08`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Proto.Wire exposing (
+  LimitsError(..),
+  LimitsSpec,
+  DecodeLimits,
+  WireError(..),
+  WireValue(..),
+  WireField,
+  UnknownField,
+  UnknownFieldPolicy(..),
+  max_message_bytes_cap,
+  max_depth_cap,
+  max_fields_cap,
+  default_max_message_bytes,
+  default_max_depth,
+  default_max_fields,
+  default_limits,
+  make_limits,
+  limits_max_message_bytes,
+  limits_max_depth,
+  limits_max_fields,
+  wire_value_type,
+  encode_varint,
+  decode_varint_at,
+  encode_zigzag32,
+  decode_zigzag32,
+  encode_zigzag64,
+  decode_zigzag64,
+  encode_int32_varint,
+  decode_int32_varint,
+  decode_uint32_varint,
+  decode_bool_varint,
+  encode_fixed32_le,
+  decode_fixed32_le_at,
+  decode_fixed32_le,
+  encode_fixed64_le,
+  decode_fixed64_le_at,
+  decode_fixed64_le,
+  encode_tag,
+  decode_tag_at,
+  decode_length_delimited_at,
+  encode_fields,
+  decode_fields,
+  decode_nested_fields,
+  encode_packed_varints,
+  decode_packed_varints,
+  encode_packed_fixed32,
+  decode_packed_fixed32,
+  encode_packed_fixed64,
+  decode_packed_fixed64,
+  encode_packed_int32,
+  decode_packed_int32,
+  encode_packed_int64,
+  decode_packed_int64,
+  encode_packed_uint32,
+  decode_packed_uint32,
+  encode_packed_sint32,
+  decode_packed_sint32,
+  encode_packed_sint64,
+  decode_packed_sint64,
+  encode_packed_bool,
+  decode_packed_bool,
+  encode_packed_sfixed32,
+  decode_packed_sfixed32,
+  encode_packed_sfixed64,
+  decode_packed_sfixed64,
+  encode_packed_float32,
+  decode_packed_float32,
+  encode_packed_float64,
+  decode_packed_float64,
+)
+
+import Bytes exposing (Bytes)
+import Int32
+import Int64
+import UInt32
+import UInt64
+import Void.Proto.Field as Field exposing (FieldNumber, FieldNumberError)
+import Void.Proto.FloatBits as FloatBits
+import Void.Proto.Schema as Schema exposing (WireType(..))
+
+/// Failure when validating an opaque `DecodeLimits` configuration (`VOID-08`).
+type LimitsError = InvalidMaxMessageBytes | InvalidMaxDepth | InvalidMaxFields
+  deriving Eq, Show
+
+/// Input specification for constructing an opaque `DecodeLimits`.
+type alias LimitsSpec = {
+  max_message_bytes : Int
+  max_depth : Int
+  max_fields : Int
+}
+
+/// Opaque validated decoder resource bounds protecting wire decoding from
+/// oversized payloads, deeply nested submessages, and field-count exhaustion.
+///
+/// Nesting depth counts submessage levels: top-level messages decode at
+/// `depth = 0`, direct child submessages at `depth = 1`, and any decode with
+/// `depth > max_depth` fails with `MaxDepthExceeded`.
+opaque type DecodeLimits = DecodeLimits LimitsSpec
+  deriving Eq, Show
+
+/// Typed binary wire decoding error taxonomy.
+type WireError =
+  | MessageTooLarge
+  | UnexpectedEof
+  | VarintOverflow
+  | InvalidTag
+  | InvalidFieldNumber FieldNumberError
+  | UnsupportedWireType Int
+  | LengthExceedsRemaining
+  | InvalidUtf8
+  | Int32OutOfRange
+  | UInt32OutOfRange
+  | MaxDepthExceeded
+  | MaxFieldsExceeded
+  | UnexpectedWireType { field : FieldNumber; expected : WireType; actual : WireType }
+  | UnknownFieldRejected FieldNumber
+  | TrailingBytesInPackedField
+  deriving Eq, Show
+
+/// Decoded raw Protocol Buffers wire value tagged by its wire representation.
+type WireValue = WireVarint UInt64 | WireFixed64 UInt64 | WireBytes Bytes | WireFixed32 UInt32
+  deriving Eq
+
+instance Show WireValue =
+  let show val =
+    match val with
+    | WireVarint v -> "WireVarint(" ++ UInt64.to_string v ++ ")"
+    | WireFixed64 v -> "WireFixed64(" ++ UInt64.to_string v ++ ")"
+    | WireBytes b -> "WireBytes(" ++ Int.to_string (Bytes.length b) ++ " bytes)"
+    | WireFixed32 v -> "WireFixed32(" ++ UInt32.to_string v ++ ")"
+
+/// A single decoded or ready-to-encode wire field pairing an opaque
+/// `FieldNumber` with its `WireValue`.
+type alias WireField = {
+  number : FieldNumber
+  value : WireValue
+}
+
+/// An unrecognized wire field preserved during message decoding.
+type alias UnknownField = WireField
+
+/// Explicit policy controlling how unknown wire fields are handled during
+/// typed message decoding.
+type UnknownFieldPolicy = PreserveUnknown | IgnoreUnknown | RejectUnknown
+  deriving Eq, Show
+
+type RevAcc a = RevNil | RevCons a (RevAcc a)
+
+rev_acc_to_list : RevAcc a -> List a
+let rev_acc_to_list acc =
+  List.reverse
+    (Seq.to_list
+      (Seq.unfold
+        (fun current ->
+          match current with
+          | RevNil -> None
+          | RevCons head tail -> Some (head, tail)
+        )
+        acc))
+
+/// Hard upper bound on `max_message_bytes` (`64 MiB = 67108864`).
+max_message_bytes_cap : Int
+let max_message_bytes_cap = 67108864
+
+/// Hard upper bound on `max_depth` (`256`).
+max_depth_cap : Int
+let max_depth_cap = 256
+
+/// Hard upper bound on `max_fields` (`1000000`).
+max_fields_cap : Int
+let max_fields_cap = 1000000
+
+/// Default maximum message payload size (`4 MiB = 4194304`).
+default_max_message_bytes : Int
+let default_max_message_bytes = 4194304
+
+/// Default maximum submessage nesting depth (`64`).
+default_max_depth : Int
+let default_max_depth = 64
+
+/// Default maximum number of wire fields per message (`10000`).
+default_max_fields : Int
+let default_max_fields = 10000
+
+/// Default `DecodeLimits` (`4 MiB`, depth `64`, `10000` fields).
+default_limits : DecodeLimits
+let default_limits =
+  DecodeLimits {
+    max_message_bytes = default_max_message_bytes
+    max_depth = default_max_depth
+    max_fields = default_max_fields
+  }
+
+/// Validates and constructs an opaque `DecodeLimits`, rejecting non-positive
+/// bounds or bounds exceeding hard caps (`VOID-08`).
+make_limits : LimitsSpec -> Result LimitsError DecodeLimits
+let make_limits spec =
+  if spec.max_message_bytes < 1 || spec.max_message_bytes > max_message_bytes_cap then
+    Err InvalidMaxMessageBytes
+  else if spec.max_depth < 1 || spec.max_depth > max_depth_cap then
+    Err InvalidMaxDepth
+  else if spec.max_fields < 1 || spec.max_fields > max_fields_cap then
+    Err InvalidMaxFields
+  else
+    Ok (DecodeLimits spec)
+
+/// Returns the maximum permitted message payload length in bytes.
+limits_max_message_bytes : DecodeLimits -> Int
+let limits_max_message_bytes (DecodeLimits s) = s.max_message_bytes
+
+/// Returns the maximum permitted submessage nesting depth.
+limits_max_depth : DecodeLimits -> Int
+let limits_max_depth (DecodeLimits s) = s.max_depth
+
+/// Returns the maximum permitted number of wire fields per message.
+limits_max_fields : DecodeLimits -> Int
+let limits_max_fields (DecodeLimits s) = s.max_fields
+
+/// Returns the `WireType` corresponding to a `WireValue`.
+wire_value_type : WireValue -> WireType
+let wire_value_type val =
+  match val with
+  | WireVarint _ -> Varint
+  | WireFixed64 _ -> Fixed64
+  | WireBytes _ -> LengthDelimited
+  | WireFixed32 _ -> Fixed32
+
+bytes_from_masked : RevAcc Int -> Bytes
+let bytes_from_masked acc =
+  match Bytes.from_list (rev_acc_to_list acc) with
+  | Ok b -> b
+  | Err _ -> Bytes.empty
+
+push_bytes_rev : RevAcc Int -> List Int -> RevAcc Int
+let push_bytes_rev acc items = List.fold_left (fun cur item -> RevCons item cur) acc items
+
+encode_varint_rev : UInt64 -> RevAcc Int -> RevAcc Int
+let rec encode_varint_rev v acc =
+  let low7 = Int32.wrapping_from_uint64 (UInt64.bit_and v (UInt64.wrapping_from_int 127))
+  let rest = UInt64.shift_right v 7
+  if rest == UInt64.min_value then
+    RevCons low7 acc
+  else
+    encode_varint_rev rest (RevCons (Int.bit_or low7 128) acc)
+
+/// Encodes an unsigned 64-bit integer as a canonical base-128 protobuf varint
+/// (`1..10` bytes).
+encode_varint : UInt64 -> Bytes
+let encode_varint v = bytes_from_masked (encode_varint_rev v RevNil)
+
+decode_varint_loop : Bytes -> Int -> Int -> UInt64 -> Result WireError (UInt64, Int)
+let rec decode_varint_loop data idx shift acc =
+  match Bytes.get idx data with
+  | None -> Err UnexpectedEof
+  | Some byte ->
+    if shift == 63 then
+      // 10th byte must have continuation bit clear and bits 1..6 zero (`0x00` or `0x01`).
+      if byte == 0 || byte == 1 then
+        let top = UInt64.shift_left (UInt64.wrapping_from_int byte) 63
+        Ok (UInt64.bit_or acc top, idx + 1)
+      else
+        Err VarintOverflow
+    else
+      let low = UInt64.wrapping_from_int (Int.bit_and byte 127)
+      let next_acc = UInt64.bit_or acc (UInt64.shift_left low shift)
+      if byte < 128 then
+        Ok (next_acc, idx + 1)
+      else
+        decode_varint_loop data (idx + 1) (shift + 7) next_acc
+
+/// Decodes a base-128 protobuf varint starting at `offset`, returning the
+/// `UInt64` value and the next byte offset.
+///
+/// Rejects truncated streams (`UnexpectedEof`), 10th bytes outside `0x00..0x01`,
+/// and varints longer than 10 bytes (`VarintOverflow`).
+decode_varint_at : Bytes -> Int -> Result WireError (UInt64, Int)
+let decode_varint_at data offset =
+  if offset < 0 then Err UnexpectedEof else decode_varint_loop data offset 0 UInt64.min_value
+
+/// ZigZag-encodes a signed 32-bit `Int` into `UInt32` losslessly across the
+/// full `Int.min_value..Int.max_value` range.
+encode_zigzag32 : Int -> UInt32
+let encode_zigzag32 n =
+  let shifted = UInt32.shift_left (UInt32.wrapping_from_int n) 1
+  let sign_mask = UInt32.wrapping_from_int (Int.shift_right n 31)
+  UInt32.bit_xor shifted sign_mask
+
+/// ZigZag-decodes a `UInt32` back into a signed 32-bit `Int` losslessly.
+decode_zigzag32 : UInt32 -> Int
+let decode_zigzag32 z =
+  let half = UInt32.shift_right z 1
+  let odd = UInt32.bit_and z (UInt32.wrapping_from_int 1)
+  let mask = if odd == UInt32.min_value then UInt32.min_value else UInt32.max_value
+  Int32.wrapping_from_uint32 (UInt32.bit_xor half mask)
+
+/// ZigZag-encodes a signed 64-bit `Int64` into `UInt64` losslessly across the
+/// full `Int64.min_value..Int64.max_value` range.
+encode_zigzag64 : Int64 -> UInt64
+let encode_zigzag64 n =
+  let shifted = UInt64.shift_left (UInt64.wrapping_from_int64 n) 1
+  let sign_mask = UInt64.wrapping_from_int64 (Int64.shift_right n 63)
+  UInt64.bit_xor shifted sign_mask
+
+/// ZigZag-decodes a `UInt64` back into a signed 64-bit `Int64` losslessly.
+decode_zigzag64 : UInt64 -> Int64
+let decode_zigzag64 z =
+  let half = UInt64.shift_right z 1
+  let odd = UInt64.bit_and z (UInt64.wrapping_from_int 1)
+  let mask = if odd == UInt64.min_value then UInt64.min_value else UInt64.max_value
+  Int64.wrapping_from_uint64 (UInt64.bit_xor half mask)
+
+/// Encodes a protobuf `int32` varint, sign-extending negative values to 64-bit
+/// two's-complement (10-byte varint) per the Protocol Buffers specification.
+encode_int32_varint : Int -> Bytes
+let encode_int32_varint n = encode_varint (UInt64.wrapping_from_int64 (Int64.from_int n))
+
+/// Decodes a protobuf `int32` varint value, accepting `0..2^31 - 1` and
+/// 64-bit sign-extended negatives `0xFFFFFFFF80000000..0xFFFFFFFFFFFFFFFF`,
+/// and rejecting out-of-range values with `Int32OutOfRange` (`VOID-08`).
+decode_int32_varint : UInt64 -> Result WireError Int
+let decode_int32_varint v =
+  match Int32.from_int64 (Int64.wrapping_from_uint64 v) with
+  | Some n -> Ok n
+  | None -> Err Int32OutOfRange
+
+/// Decodes a protobuf `uint32` varint value, accepting `0..4294967295` and
+/// rejecting values `>= 2^32` with `UInt32OutOfRange` (`VOID-08`).
+decode_uint32_varint : UInt64 -> Result WireError UInt32
+let decode_uint32_varint v =
+  match UInt32.from_uint64 v with
+  | Some u -> Ok u
+  | None -> Err UInt32OutOfRange
+
+/// Decodes a protobuf `bool` varint value (`v != 0` for proto3 interop).
+decode_bool_varint : UInt64 -> Bool
+let decode_bool_varint v = v != UInt64.min_value
+
+fixed32_bytes_rev : UInt32 -> RevAcc Int -> RevAcc Int
+let fixed32_bytes_rev v acc =
+  let mask = UInt32.wrapping_from_int 255
+  let b0 = Int32.wrapping_from_uint32 (UInt32.bit_and v mask)
+  let b1 = Int32.wrapping_from_uint32 (UInt32.bit_and (UInt32.shift_right v 8) mask)
+  let b2 = Int32.wrapping_from_uint32 (UInt32.bit_and (UInt32.shift_right v 16) mask)
+  let b3 = Int32.wrapping_from_uint32 (UInt32.bit_and (UInt32.shift_right v 24) mask)
+  RevCons b3 (RevCons b2 (RevCons b1 (RevCons b0 acc)))
+
+/// Encodes a `UInt32` in little-endian 4-byte fixed32 format.
+encode_fixed32_le : UInt32 -> Bytes
+let encode_fixed32_le v = bytes_from_masked (fixed32_bytes_rev v RevNil)
+
+/// Decodes a little-endian 4-byte fixed32 value starting at `offset`.
+decode_fixed32_le_at : Bytes -> Int -> Result WireError (UInt32, Int)
+let decode_fixed32_le_at data offset =
+  if offset < 0 || Bytes.length data - offset < 4 then
+    Err UnexpectedEof
+  else
+    match
+      (
+        Bytes.get offset data,
+        Bytes.get (offset + 1) data,
+        Bytes.get (offset + 2) data,
+        Bytes.get (offset + 3) data,
+      )
+    with
+    | (Some b0, Some b1, Some b2, Some b3) ->
+      let u0 = UInt32.wrapping_from_int b0
+      let u1 = UInt32.shift_left (UInt32.wrapping_from_int b1) 8
+      let u2 = UInt32.shift_left (UInt32.wrapping_from_int b2) 16
+      let u3 = UInt32.shift_left (UInt32.wrapping_from_int b3) 24
+      Ok (UInt32.bit_or (UInt32.bit_or u0 u1) (UInt32.bit_or u2 u3), offset + 4)
+    | _ -> Err UnexpectedEof
+
+/// Decodes an exact 4-byte little-endian `Bytes` buffer into `UInt32`.
+decode_fixed32_le : Bytes -> Result WireError UInt32
+let decode_fixed32_le data =
+  let len = Bytes.length data
+  if len < 4 then
+    Err UnexpectedEof
+  else if len > 4 then
+    Err TrailingBytesInPackedField
+  else
+    match decode_fixed32_le_at data 0 with
+    | Ok (v, _) -> Ok v
+    | Err err -> Err err
+
+fixed64_bytes_rev : UInt64 -> RevAcc Int -> RevAcc Int
+let fixed64_bytes_rev v acc =
+  let lo = UInt32.wrapping_from_uint64 v
+  let hi = UInt32.wrapping_from_uint64 (UInt64.shift_right v 32)
+  fixed32_bytes_rev hi (fixed32_bytes_rev lo acc)
+
+/// Encodes a `UInt64` in little-endian 8-byte fixed64 format.
+encode_fixed64_le : UInt64 -> Bytes
+let encode_fixed64_le v = bytes_from_masked (fixed64_bytes_rev v RevNil)
+
+/// Decodes a little-endian 8-byte fixed64 value starting at `offset`.
+decode_fixed64_le_at : Bytes -> Int -> Result WireError (UInt64, Int)
+let decode_fixed64_le_at data offset =
+  if offset < 0 || Bytes.length data - offset < 8 then
+    Err UnexpectedEof
+  else
+    match decode_fixed32_le_at data offset with
+    | Err err -> Err err
+    | Ok (lo, mid) ->
+      match decode_fixed32_le_at data mid with
+      | Err err -> Err err
+      | Ok (hi, next_off) ->
+        let lo64 = UInt64.from_uint32 lo
+        let hi64 = UInt64.shift_left (UInt64.from_uint32 hi) 32
+        Ok (UInt64.bit_or lo64 hi64, next_off)
+
+/// Decodes an exact 8-byte little-endian `Bytes` buffer into `UInt64`.
+decode_fixed64_le : Bytes -> Result WireError UInt64
+let decode_fixed64_le data =
+  let len = Bytes.length data
+  if len < 8 then
+    Err UnexpectedEof
+  else if len > 8 then
+    Err TrailingBytesInPackedField
+  else
+    match decode_fixed64_le_at data 0 with
+    | Ok (v, _) -> Ok v
+    | Err err -> Err err
+
+tag_u64 : FieldNumber -> WireType -> UInt64
+let tag_u64 num wt =
+  let fnum = UInt64.wrapping_from_int (Field.field_number_value num)
+  let code = UInt64.wrapping_from_int (Schema.wire_type_code wt)
+  UInt64.bit_or (UInt64.shift_left fnum 3) code
+
+/// Encodes a protobuf field tag `(field_number << 3) | wire_type` as a varint.
+encode_tag : FieldNumber -> WireType -> Bytes
+let encode_tag num wt = encode_varint (tag_u64 num wt)
+
+decode_tag_u32 : UInt32 -> Int -> Result WireError (FieldNumber, WireType, Int)
+let decode_tag_u32 tag32 next_off =
+  let wire_code = Int32.wrapping_from_uint32 (UInt32.bit_and tag32 (UInt32.wrapping_from_int 7))
+  let raw_num = Int32.wrapping_from_uint32 (UInt32.shift_right tag32 3)
+  match Schema.wire_type_from_code wire_code with
+  | None -> Err (UnsupportedWireType wire_code)
+  | Some wt ->
+    match Field.parse_field_number raw_num with
+    | Err fn_err -> Err (InvalidFieldNumber fn_err)
+    | Ok field_num -> Ok (field_num, wt, next_off)
+
+/// Decodes a protobuf field tag starting at `offset`.
+///
+/// Rejects tags larger than 32 bits (`InvalidTag`), unsupported/deprecated
+/// wire types `3`, `4`, `6`, `7` (`UnsupportedWireType`), and illegal field
+/// numbers (`0`, `19000..19999`, `> 536870911` via `InvalidFieldNumber`).
+decode_tag_at : Bytes -> Int -> Result WireError (FieldNumber, WireType, Int)
+let decode_tag_at data offset =
+  match decode_varint_at data offset with
+  | Err err -> Err err
+  | Ok (raw_tag, next_off) ->
+    match UInt32.from_uint64 raw_tag with
+    | None -> Err InvalidTag
+    | Some tag32 -> decode_tag_u32 tag32 next_off
+
+/// Decodes a length-delimited payload starting at `offset`.
+///
+/// Compares the decoded `UInt64` byte length against remaining bytes BEFORE
+/// narrowing to `Int` or computing `payload_start + len` so oversized lengths
+/// such as `0x7FFFFFFF` or `0xFFFFFFFFFFFFFFFF` never wrap (`VOID-08`).
+decode_length_delimited_at : Bytes -> Int -> Result WireError (Bytes, Int)
+let decode_length_delimited_at data offset =
+  match decode_varint_at data offset with
+  | Err err -> Err err
+  | Ok (raw_len, payload_start) ->
+    let remaining = Bytes.length data - payload_start
+    if raw_len > UInt64.wrapping_from_int remaining then
+      Err LengthExceedsRemaining
+    else
+      let len = Int32.wrapping_from_uint64 raw_len
+      let end_off = payload_start + len
+      match Bytes.slice payload_start end_off data with
+      | Some slice -> Ok (slice, end_off)
+      | None -> Err LengthExceedsRemaining
+
+encode_field_rev : RevAcc Int -> WireField -> RevAcc Int
+let encode_field_rev acc field =
+  let wt = wire_value_type field.value
+  let with_tag = encode_varint_rev (tag_u64 field.number wt) acc
+  match field.value with
+  | WireVarint v -> encode_varint_rev v with_tag
+  | WireFixed64 v -> fixed64_bytes_rev v with_tag
+  | WireFixed32 v -> fixed32_bytes_rev v with_tag
+  | WireBytes payload ->
+    let len_u64 = UInt64.wrapping_from_int (Bytes.length payload)
+    let with_len = encode_varint_rev len_u64 with_tag
+    push_bytes_rev with_len (Bytes.to_list payload)
+
+/// Encodes a list of `WireField`s in order into packed protobuf wire `Bytes`.
+encode_fields : List WireField -> Bytes
+let encode_fields fields = bytes_from_masked (List.fold_left encode_field_rev RevNil fields)
+
+decode_wire_value_at : Bytes -> WireType -> Int -> Result WireError (WireValue, Int)
+let decode_wire_value_at data wt offset =
+  match wt with
+  | Varint ->
+    match decode_varint_at data offset with
+    | Err err -> Err err
+    | Ok (v, next_off) -> Ok (WireVarint v, next_off)
+  | Fixed64 ->
+    match decode_fixed64_le_at data offset with
+    | Err err -> Err err
+    | Ok (v, next_off) -> Ok (WireFixed64 v, next_off)
+  | Fixed32 ->
+    match decode_fixed32_le_at data offset with
+    | Err err -> Err err
+    | Ok (v, next_off) -> Ok (WireFixed32 v, next_off)
+  | LengthDelimited ->
+    match decode_length_delimited_at data offset with
+    | Err err -> Err err
+    | Ok (b, next_off) -> Ok (WireBytes b, next_off)
+
+type alias DecodeLoopInput = {
+  max_fields : Int
+  data : Bytes
+}
+
+decode_fields_loop :
+  DecodeLoopInput -> Int -> Int -> RevAcc WireField -> Result WireError (List WireField)
+let rec decode_fields_loop input offset count acc =
+  if offset >= Bytes.length input.data then
+    Ok (rev_acc_to_list acc)
+  else if count >= input.max_fields then
+    Err MaxFieldsExceeded
+  else
+    match decode_tag_at input.data offset with
+    | Err err -> Err err
+    | Ok (number, wt, val_off) ->
+      match decode_wire_value_at input.data wt val_off with
+      | Err err -> Err err
+      | Ok (value, next_off) ->
+        decode_fields_loop input next_off (count + 1) (RevCons { number; value } acc)
+
+/// Decodes raw wire fields from `data` at nesting `depth`, enforcing
+/// `max_depth`, `max_message_bytes`, and `max_fields` from `limits`.
+///
+/// Top-level messages use `depth = 0`; direct submessages use `depth = 1`.
+/// Returns `MaxDepthExceeded` when `depth < 0 || depth > max_depth`.
+decode_nested_fields : DecodeLimits -> Int -> Bytes -> Result WireError (List WireField)
+let decode_nested_fields limits depth data =
+  if depth < 0 || depth > limits_max_depth limits then
+    Err MaxDepthExceeded
+  else if Bytes.length data > limits_max_message_bytes limits then
+    Err MessageTooLarge
+  else
+    decode_fields_loop { max_fields = limits_max_fields limits; data } 0 0 RevNil
+
+/// Decodes top-level raw wire fields (`depth = 0`) from `data` under `limits`.
+decode_fields : DecodeLimits -> Bytes -> Result WireError (List WireField)
+let decode_fields limits data = decode_nested_fields limits 0 data
+
+/// Encodes a list of `UInt64` varints into a packed repeated payload.
+encode_packed_varints : List UInt64 -> Bytes
+let encode_packed_varints values =
+  bytes_from_masked (List.fold_left (fun acc v -> encode_varint_rev v acc) RevNil values)
+
+decode_packed_varints_loop : Bytes -> Int -> RevAcc UInt64 -> Result WireError (List UInt64)
+let rec decode_packed_varints_loop data offset acc =
+  if offset >= Bytes.length data then
+    Ok (rev_acc_to_list acc)
+  else
+    match decode_varint_at data offset with
+    | Err err -> Err err
+    | Ok (v, next_off) -> decode_packed_varints_loop data next_off (RevCons v acc)
+
+/// Decodes a packed repeated varint payload into a list of `UInt64`s.
+decode_packed_varints : Bytes -> Result WireError (List UInt64)
+let decode_packed_varints data = decode_packed_varints_loop data 0 RevNil
+
+/// Encodes a list of `UInt32` values into a packed repeated fixed32 payload.
+encode_packed_fixed32 : List UInt32 -> Bytes
+let encode_packed_fixed32 values =
+  bytes_from_masked (List.fold_left (fun acc v -> fixed32_bytes_rev v acc) RevNil values)
+
+decode_packed_fixed32_loop : Bytes -> Int -> RevAcc UInt32 -> Result WireError (List UInt32)
+let rec decode_packed_fixed32_loop data offset acc =
+  if offset >= Bytes.length data then
+    Ok (rev_acc_to_list acc)
+  else
+    match decode_fixed32_le_at data offset with
+    | Err err -> Err err
+    | Ok (v, next_off) -> decode_packed_fixed32_loop data next_off (RevCons v acc)
+
+/// Decodes a packed repeated fixed32 payload, rejecting payloads whose byte
+/// length is not a multiple of 4 with `TrailingBytesInPackedField`.
+decode_packed_fixed32 : Bytes -> Result WireError (List UInt32)
+let decode_packed_fixed32 data =
+  if Bytes.length data % 4 != 0 then
+    Err TrailingBytesInPackedField
+  else
+    decode_packed_fixed32_loop data 0 RevNil
+
+/// Encodes a list of `UInt64` values into a packed repeated fixed64 payload.
+encode_packed_fixed64 : List UInt64 -> Bytes
+let encode_packed_fixed64 values =
+  bytes_from_masked (List.fold_left (fun acc v -> fixed64_bytes_rev v acc) RevNil values)
+
+decode_packed_fixed64_loop : Bytes -> Int -> RevAcc UInt64 -> Result WireError (List UInt64)
+let rec decode_packed_fixed64_loop data offset acc =
+  if offset >= Bytes.length data then
+    Ok (rev_acc_to_list acc)
+  else
+    match decode_fixed64_le_at data offset with
+    | Err err -> Err err
+    | Ok (v, next_off) -> decode_packed_fixed64_loop data next_off (RevCons v acc)
+
+/// Decodes a packed repeated fixed64 payload, rejecting payloads whose byte
+/// length is not a multiple of 8 with `TrailingBytesInPackedField`.
+decode_packed_fixed64 : Bytes -> Result WireError (List UInt64)
+let decode_packed_fixed64 data =
+  if Bytes.length data % 8 != 0 then
+    Err TrailingBytesInPackedField
+  else
+    decode_packed_fixed64_loop data 0 RevNil
+
+traverse_result : (a -> Result WireError b) -> List a -> RevAcc b -> Result WireError (List b)
+let rec traverse_result f items acc =
+  match items with
+  | [] -> Ok (rev_acc_to_list acc)
+  | [x, ...rest] ->
+    match f x with
+    | Err err -> Err err
+    | Ok y -> traverse_result f rest (RevCons y acc)
+
+/// Encodes a packed repeated `int32` payload (sign-extending negatives to 64-bit).
+encode_packed_int32 : List Int -> Bytes
+let encode_packed_int32 xs =
+  encode_packed_varints (List.map (fun n -> UInt64.wrapping_from_int64 (Int64.from_int n)) xs)
+
+/// Decodes a packed repeated `int32` payload, enforcing `Int32OutOfRange`.
+decode_packed_int32 : Bytes -> Result WireError (List Int)
+let decode_packed_int32 data =
+  match decode_packed_varints data with
+  | Err err -> Err err
+  | Ok vs -> traverse_result decode_int32_varint vs RevNil
+
+/// Encodes a packed repeated `int64` payload.
+encode_packed_int64 : List Int64 -> Bytes
+let encode_packed_int64 xs = encode_packed_varints (List.map UInt64.wrapping_from_int64 xs)
+
+/// Decodes a packed repeated `int64` payload.
+decode_packed_int64 : Bytes -> Result WireError (List Int64)
+let decode_packed_int64 data =
+  Result.map (List.map Int64.wrapping_from_uint64) (decode_packed_varints data)
+
+/// Encodes a packed repeated `uint32` payload.
+encode_packed_uint32 : List UInt32 -> Bytes
+let encode_packed_uint32 xs = encode_packed_varints (List.map UInt64.from_uint32 xs)
+
+/// Decodes a packed repeated `uint32` payload, enforcing `UInt32OutOfRange`.
+decode_packed_uint32 : Bytes -> Result WireError (List UInt32)
+let decode_packed_uint32 data =
+  match decode_packed_varints data with
+  | Err err -> Err err
+  | Ok vs -> traverse_result decode_uint32_varint vs RevNil
+
+/// Encodes a packed repeated ZigZag `sint32` payload.
+encode_packed_sint32 : List Int -> Bytes
+let encode_packed_sint32 xs =
+  encode_packed_varints (List.map (fun n -> UInt64.from_uint32 (encode_zigzag32 n)) xs)
+
+/// Decodes a packed repeated ZigZag `sint32` payload, enforcing `UInt32OutOfRange`.
+decode_packed_sint32 : Bytes -> Result WireError (List Int)
+let decode_packed_sint32 data =
+  match decode_packed_varints data with
+  | Err err -> Err err
+  | Ok vs ->
+    traverse_result (fun v -> Result.map decode_zigzag32 (decode_uint32_varint v)) vs RevNil
+
+/// Encodes a packed repeated ZigZag `sint64` payload.
+encode_packed_sint64 : List Int64 -> Bytes
+let encode_packed_sint64 xs = encode_packed_varints (List.map encode_zigzag64 xs)
+
+/// Decodes a packed repeated ZigZag `sint64` payload.
+decode_packed_sint64 : Bytes -> Result WireError (List Int64)
+let decode_packed_sint64 data = Result.map (List.map decode_zigzag64) (decode_packed_varints data)
+
+/// Encodes a packed repeated `bool` payload (`0` or `1`).
+encode_packed_bool : List Bool -> Bytes
+let encode_packed_bool xs =
+  encode_packed_varints
+    (List.map (fun b -> if b then UInt64.wrapping_from_int 1 else UInt64.min_value) xs)
+
+/// Decodes a packed repeated `bool` payload (`v != 0`).
+decode_packed_bool : Bytes -> Result WireError (List Bool)
+let decode_packed_bool data = Result.map (List.map decode_bool_varint) (decode_packed_varints data)
+
+/// Encodes a packed repeated `sfixed32` payload.
+encode_packed_sfixed32 : List Int -> Bytes
+let encode_packed_sfixed32 xs = encode_packed_fixed32 (List.map UInt32.wrapping_from_int xs)
+
+/// Decodes a packed repeated `sfixed32` payload.
+decode_packed_sfixed32 : Bytes -> Result WireError (List Int)
+let decode_packed_sfixed32 data =
+  Result.map (List.map Int32.wrapping_from_uint32) (decode_packed_fixed32 data)
+
+/// Encodes a packed repeated `sfixed64` payload.
+encode_packed_sfixed64 : List Int64 -> Bytes
+let encode_packed_sfixed64 xs = encode_packed_fixed64 (List.map UInt64.wrapping_from_int64 xs)
+
+/// Decodes a packed repeated `sfixed64` payload.
+decode_packed_sfixed64 : Bytes -> Result WireError (List Int64)
+let decode_packed_sfixed64 data =
+  Result.map (List.map Int64.wrapping_from_uint64) (decode_packed_fixed64 data)
+
+/// Encodes a packed repeated `float` (binary32) payload.
+encode_packed_float32 : List Float32 -> Bytes
+let encode_packed_float32 xs = encode_packed_fixed32 (List.map FloatBits.float32_to_bits xs)
+
+/// Decodes a packed repeated `float` (binary32) payload.
+decode_packed_float32 : Bytes -> Result WireError (List Float32)
+let decode_packed_float32 data =
+  Result.map (List.map FloatBits.bits_to_float32) (decode_packed_fixed32 data)
+
+/// Encodes a packed repeated `double` (binary64) payload.
+encode_packed_float64 : List Float -> Bytes
+let encode_packed_float64 xs = encode_packed_fixed64 (List.map FloatBits.float64_to_bits xs)
+
+/// Decodes a packed repeated `double` (binary64) payload.
+decode_packed_float64 : Bytes -> Result WireError (List Float)
+let decode_packed_float64 data =
+  Result.map (List.map FloatBits.bits_to_float64) (decode_packed_fixed64 data)

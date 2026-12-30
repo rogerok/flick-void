@@ -1,0 +1,514 @@
+module Void.Proto.CodecTest
+
+import Bytes exposing (Bytes)
+import Float32
+import Int64
+import Test exposing (expect, to)
+import UInt32
+import UInt64
+import Void.Proto.Codec as Codec exposing (MessageCodec)
+import Void.Proto.Field as Field exposing (FieldNumber)
+import Void.Proto.Schema exposing (WireType(..))
+import Void.Proto.Wire as Wire exposing (
+  UnknownFieldPolicy(..),
+  WireError(..),
+  WireValue(..),
+)
+
+must_num : Int -> FieldNumber
+let rec must_num n =
+  match Field.parse_field_number n with
+  | Ok num -> num
+  | Err _ ->
+    match Field.parse_field_number 1 with
+    | Ok fallback -> fallback
+    | Err _ -> must_num 1
+
+mk_bytes : List Int -> Bytes
+let mk_bytes xs =
+  match Bytes.from_list xs with
+  | Ok b -> b
+  | Err _ -> Bytes.empty
+
+u32 : String -> UInt32
+let u32 s = Option.with_default UInt32.min_value (UInt32.parse s)
+
+u64 : String -> UInt64
+let u64 s = Option.with_default UInt64.min_value (UInt64.parse s)
+
+i64 : String -> Int64
+let i64 s = Option.with_default (Int64.from_int 0) (Int64.parse s)
+
+type alias Test1 = { a : Int }
+
+test1_codec : MessageCodec Test1
+let test1_codec =
+  Codec.message_codec { a = 0 } [Codec.int32_field (must_num 1) .a (fun v _ -> { a = v })]
+
+type alias Test2 = { b : String }
+
+test2_codec : MessageCodec Test2
+let test2_codec =
+  Codec.message_codec { b = "" } [Codec.string_field (must_num 2) .b (fun v _ -> { b = v })]
+
+type alias Test3 = { c : Option Test1 }
+
+test3_codec : MessageCodec Test3
+let test3_codec =
+  Codec.message_codec { c = None } [
+    Codec.message_field (must_num 3) test1_codec .c (fun v _ -> { c = v }),
+  ]
+
+type DepthNode =
+  | DepthNode {
+    label : String
+    child : Option DepthNode
+  }
+  deriving Eq, Show
+
+depth_node_codec : Int -> MessageCodec DepthNode
+let rec depth_node_codec remaining =
+  if remaining <= 0 then
+    Codec.message_codec (DepthNode { label = ""; child = None }) [
+      Codec.string_field (must_num 1) (fun (DepthNode m) -> m.label) (fun v (DepthNode m) ->
+        DepthNode { label = v; child = m.child }
+      ),
+    ]
+  else
+    Codec.message_codec (DepthNode { label = ""; child = None }) [
+      Codec.string_field (must_num 1) (fun (DepthNode m) -> m.label) (fun v (DepthNode m) ->
+        DepthNode { label = v; child = m.child }
+      ),
+      Codec.message_field
+        (must_num 2)
+        (depth_node_codec (remaining - 1))
+        (fun (DepthNode m) -> m.child)
+        (fun v (DepthNode m) -> DepthNode { label = m.label; child = v }),
+    ]
+
+type alias PresenceRecord = {
+  opt_int : Option Int
+  opt_str : Option String
+  neg_zero_f32 : Float32
+  neg_zero_f64 : Float
+}
+
+presence_codec : MessageCodec PresenceRecord
+let presence_codec =
+  Codec.message_codec
+    { opt_int = None; opt_str = None; neg_zero_f32 = 0.0f32; neg_zero_f64 = 0.0 }
+    [
+      Codec.optional_field (must_num 1) Codec.int32_scalar .opt_int (fun v m -> {
+        opt_int = v
+        opt_str = m.opt_str
+        neg_zero_f32 = m.neg_zero_f32
+        neg_zero_f64 = m.neg_zero_f64
+      }),
+      Codec.optional_field (must_num 2) Codec.string_scalar .opt_str (fun v m -> {
+        opt_int = m.opt_int
+        opt_str = v
+        neg_zero_f32 = m.neg_zero_f32
+        neg_zero_f64 = m.neg_zero_f64
+      }),
+      Codec.float32_field (must_num 3) .neg_zero_f32 (fun v m -> {
+        opt_int = m.opt_int
+        opt_str = m.opt_str
+        neg_zero_f32 = v
+        neg_zero_f64 = m.neg_zero_f64
+      }),
+      Codec.float64_field (must_num 4) .neg_zero_f64 (fun v m -> {
+        opt_int = m.opt_int
+        opt_str = m.opt_str
+        neg_zero_f32 = m.neg_zero_f32
+        neg_zero_f64 = v
+      }),
+    ]
+
+type alias RepeatedMsg = { values : List Int }
+
+unpacked_repeated_codec : MessageCodec RepeatedMsg
+let unpacked_repeated_codec =
+  Codec.message_codec { values = [] } [
+    Codec.repeated_field (must_num 4) Codec.sint32_scalar .values (fun v _ -> { values = v }),
+  ]
+
+packed_repeated_codec : MessageCodec RepeatedMsg
+let packed_repeated_codec =
+  Codec.message_codec { values = [] } [
+    Codec.packed_repeated_field (must_num 4) Codec.sint32_scalar .values (fun v _ -> { values = v }),
+  ]
+
+type alias ScalarBag = {
+  i64_v : Int64
+  u32_v : UInt32
+  u64_v : UInt64
+  si64_v : Int64
+  b_v : Bool
+  fx32_v : UInt32
+  sfx32_v : Int
+  fx64_v : UInt64
+  sfx64_v : Int64
+  raw_v : Bytes
+}
+
+default_bag : ScalarBag
+let default_bag = {
+  i64_v = Int64.from_int 0
+  u32_v = UInt32.min_value
+  u64_v = UInt64.min_value
+  si64_v = Int64.from_int 0
+  b_v = false
+  fx32_v = UInt32.min_value
+  sfx32_v = 0
+  fx64_v = UInt64.min_value
+  sfx64_v = Int64.from_int 0
+  raw_v = Bytes.empty
+}
+
+bag_codec : MessageCodec ScalarBag
+let bag_codec =
+  Codec.message_codec default_bag [
+    Codec.int64_field (must_num 1) .i64_v (fun v m -> {
+      i64_v = v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.uint32_field (must_num 2) .u32_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.uint64_field (must_num 3) .u64_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.sint64_field (must_num 4) .si64_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.bool_field (must_num 5) .b_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.fixed32_field (must_num 6) .fx32_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.sfixed32_field (must_num 7) .sfx32_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.fixed64_field (must_num 8) .fx64_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = v
+      sfx64_v = m.sfx64_v
+      raw_v = m.raw_v
+    }),
+    Codec.sfixed64_field (must_num 9) .sfx64_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = v
+      raw_v = m.raw_v
+    }),
+    Codec.bytes_field (must_num 10) .raw_v (fun v m -> {
+      i64_v = m.i64_v
+      u32_v = m.u32_v
+      u64_v = m.u64_v
+      si64_v = m.si64_v
+      b_v = m.b_v
+      fx32_v = m.fx32_v
+      sfx32_v = m.sfx32_v
+      fx64_v = m.fx64_v
+      sfx64_v = m.sfx64_v
+      raw_v = v
+    }),
+  ]
+
+type alias PairMsg = {
+  x : Int
+  y : String
+}
+
+pair_codec : MessageCodec PairMsg
+let pair_codec =
+  Codec.message_codec { x = 0; y = "" } [
+    Codec.int32_field (must_num 1) .x (fun v m -> { x = v; y = m.y }),
+    Codec.string_field (must_num 2) .y (fun v m -> { x = m.x; y = v }),
+  ]
+
+type alias ContainerMsg = {
+  single : Option PairMsg
+  items : List PairMsg
+}
+
+container_codec : MessageCodec ContainerMsg
+let container_codec =
+  Codec.message_codec { single = None; items = [] } [
+    Codec.message_field (must_num 1) pair_codec .single (fun v m -> {
+      single = v
+      items = m.items
+    }),
+    Codec.repeated_message_field (must_num 2) pair_codec .items (fun v m -> {
+      single = m.single
+      items = v
+    }),
+  ]
+
+suite "Void.Proto.Codec" {
+  test "official Protocol Buffers golden wire vectors (Test1, Test2, Test3)" {
+    // Test1 { a = 150 } -> 08 96 01
+    let b1 = Codec.encode_message test1_codec { a = 150 }
+    expect (Bytes.to_list b1) |> to.equal [8, 150, 1]
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown test1_codec b1)
+      |> to.equal (Ok { value = { a = 150 }; unknown_fields = [] })
+    // Test2 { b = "testing" } -> 12 07 74 65 73 74 69 6e 67
+    let b2 = Codec.encode_message test2_codec { b = "testing" }
+    expect (Bytes.to_list b2) |> to.equal [18, 7, 116, 101, 115, 116, 105, 110, 103]
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown test2_codec b2)
+      |> to.equal (Ok { value = { b = "testing" }; unknown_fields = [] })
+    // Test3 { c = Some { a = 150 } } -> 1a 03 08 96 01
+    let b3 = Codec.encode_message test3_codec { c = Some { a = 150 } }
+    expect (Bytes.to_list b3) |> to.equal [26, 3, 8, 150, 1]
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown test3_codec b3)
+      |> to.equal (Ok { value = { c = Some { a = 150 } }; unknown_fields = [] })
+  }
+
+  test "proto3 default omission vs explicit optional presence and -0.0 preservation" {
+    expect (Bytes.length (Codec.encode_message test1_codec { a = 0 })) |> to.equal 0
+    let explicit_zero = {
+      opt_int = Some 0
+      opt_str = Some ""
+      neg_zero_f32 = -0.0f32
+      neg_zero_f64 = -0.0
+    }
+    let encoded = Codec.encode_message presence_codec explicit_zero
+    expect (Bytes.length encoded > 0) |> to.be_true
+    match Codec.decode_message Wire.default_limits PreserveUnknown presence_codec encoded with
+    | Err err -> expect (show err) |> to.equal "expected Ok decoded"
+    | Ok decoded ->
+      expect decoded.value.opt_int |> to.equal (Some 0)
+      expect decoded.value.opt_str |> to.equal (Some "")
+      expect (Float32.same_value decoded.value.neg_zero_f32 (-0.0f32)) |> to.be_true
+      expect (Float.same_value decoded.value.neg_zero_f64 (-0.0)) |> to.be_true
+    // Absent optionals + positive zeros encode to 0 bytes
+    let absent = {
+      opt_int = None
+      opt_str = None
+      neg_zero_f32 = 0.0f32
+      neg_zero_f64 = 0.0
+    }
+    expect (Bytes.length (Codec.encode_message presence_codec absent)) |> to.equal 0
+  }
+
+  test "packed and unpacked repeated fields interoperate in both directions" {
+    let sample = { values = [0, -1, 1, -42, 1000] }
+    let packed_wire = Codec.encode_message packed_repeated_codec sample
+    let unpacked_wire = Codec.encode_message unpacked_repeated_codec sample
+    // Packed wire uses a single field-4 length-delimited tag (0x22 = 34)
+    expect (Bytes.get 0 packed_wire) |> to.equal (Some 34)
+    // Unpacked wire uses field-4 varint tag (0x20 = 32)
+    expect (Bytes.get 0 unpacked_wire) |> to.equal (Some 32)
+    expect (
+      Codec.decode_message Wire.default_limits PreserveUnknown unpacked_repeated_codec packed_wire
+    )
+      |> to.equal (Ok { value = sample; unknown_fields = [] })
+    expect (
+      Codec.decode_message Wire.default_limits PreserveUnknown packed_repeated_codec unpacked_wire
+    )
+      |> to.equal (Ok { value = sample; unknown_fields = [] })
+  }
+
+  test "UnknownFieldPolicy independently tests PreserveUnknown, IgnoreUnknown, and RejectUnknown" {
+    let wire_with_unknowns =
+      Wire.encode_fields [
+        { number = must_num 9; value = WireVarint (u64 "77") },
+        { number = must_num 1; value = WireVarint (u64 "150") },
+        { number = must_num 12; value = WireBytes (Bytes.encode_utf8 "extra") },
+      ]
+    let expected_unknowns = [
+      { number = must_num 9; value = WireVarint (u64 "77") },
+      { number = must_num 12; value = WireBytes (Bytes.encode_utf8 "extra") },
+    ]
+    expect (
+      Codec.decode_message Wire.default_limits PreserveUnknown test1_codec wire_with_unknowns
+    )
+      |> to.equal (Ok { value = { a = 150 }; unknown_fields = expected_unknowns })
+    expect (Codec.decode_message Wire.default_limits IgnoreUnknown test1_codec wire_with_unknowns)
+      |> to.equal (Ok { value = { a = 150 }; unknown_fields = [] })
+    expect (Codec.decode_message Wire.default_limits RejectUnknown test1_codec wire_with_unknowns)
+      |> to.equal (Err (UnknownFieldRejected (must_num 9)))
+    // Nested message under RejectUnknown also rejects unknown fields inside child
+    let nested_wire =
+      Wire.encode_fields [{ number = must_num 3; value = WireBytes wire_with_unknowns }]
+    expect (Codec.decode_message Wire.default_limits RejectUnknown test3_codec nested_wire)
+      |> to.equal (Err (UnknownFieldRejected (must_num 9)))
+  }
+
+  test "nested message enforces exact max_depth boundary" {
+    let codec = depth_node_codec 3
+    let depth2 =
+      DepthNode {
+        label = "root"
+        child =
+          Some
+            (DepthNode {
+              label = "lvl1"
+              child = Some (DepthNode { label = "lvl2"; child = None })
+            })
+      }
+    let depth3 =
+      DepthNode {
+        label = "root"
+        child =
+          Some
+            (DepthNode {
+              label = "lvl1"
+              child =
+                Some
+                  (DepthNode {
+                    label = "lvl2"
+                    child = Some (DepthNode { label = "lvl3"; child = None })
+                  })
+            })
+      }
+    let wire2 = Codec.encode_message codec depth2
+    let wire3 = Codec.encode_message codec depth3
+    match Wire.make_limits { max_message_bytes = 1024; max_depth = 2; max_fields = 100 } with
+    | Err _ -> expect false |> to.be_true
+    | Ok lim2 ->
+      expect (Codec.decode_message lim2 PreserveUnknown codec wire2)
+        |> to.equal (Ok { value = depth2; unknown_fields = [] })
+      expect (Codec.decode_message lim2 PreserveUnknown codec wire3)
+        |> to.equal (Err MaxDepthExceeded)
+  }
+
+  test "scalar bag round-trip and invalid UTF-8 / wire-type mismatch rejection" {
+    let full_bag = {
+      i64_v = Int64.min_value
+      u32_v = UInt32.max_value
+      u64_v = UInt64.max_value
+      si64_v = i64 "-9876543210123"
+      b_v = true
+      fx32_v = u32 "305419896"
+      sfx32_v = Int.min_value
+      fx64_v = u64 "72623859790382856"
+      sfx64_v = i64 "-123456789012345"
+      raw_v = mk_bytes [0, 255, 128, 1]
+    }
+    let encoded = Codec.encode_message bag_codec full_bag
+    match Codec.decode_message Wire.default_limits PreserveUnknown bag_codec encoded with
+    | Err err -> expect (show err) |> to.equal "expected Ok decoded bag"
+    | Ok decoded ->
+      expect decoded.value.i64_v |> to.equal full_bag.i64_v
+      expect decoded.value.u32_v |> to.equal full_bag.u32_v
+      expect decoded.value.u64_v |> to.equal full_bag.u64_v
+      expect decoded.value.si64_v |> to.equal full_bag.si64_v
+      expect decoded.value.b_v |> to.equal full_bag.b_v
+      expect decoded.value.fx32_v |> to.equal full_bag.fx32_v
+      expect decoded.value.sfx32_v |> to.equal full_bag.sfx32_v
+      expect decoded.value.fx64_v |> to.equal full_bag.fx64_v
+      expect decoded.value.sfx64_v |> to.equal full_bag.sfx64_v
+      expect (Bytes.to_list decoded.value.raw_v) |> to.equal [0, 255, 128, 1]
+      expect decoded.unknown_fields |> to.equal []
+    // Invalid UTF-8 bytes in string field 2 -> InvalidUtf8
+    let bad_utf8_wire =
+      Wire.encode_fields [{ number = must_num 2; value = WireBytes (mk_bytes [255, 254]) }]
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown test2_codec bad_utf8_wire)
+      |> to.equal (Err InvalidUtf8)
+    // Wire-type mismatch: field 1 expects Varint, gets Fixed32
+    let wrong_wt =
+      Wire.encode_fields [{ number = must_num 1; value = WireFixed32 (u32 "1") }]
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown test1_codec wrong_wt)
+      |> to.equal
+        (Err (UnexpectedWireType { field = must_num 1; expected = Varint; actual = Fixed32 }))
+  }
+
+  test "singular message_field merges repeated occurrences and repeated_message_field preserves order" {
+    let part1 = Codec.encode_message pair_codec { x = 42; y = "" }
+    let part2 = Codec.encode_message pair_codec { x = 0; y = "hello" }
+    let merged_wire =
+      Wire.encode_fields [
+        { number = must_num 1; value = WireBytes part1 },
+        { number = must_num 1; value = WireBytes part2 },
+      ]
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown container_codec merged_wire)
+      |> to.equal
+        (Ok {
+          value = { single = Some { x = 42; y = "hello" }; items = [] }
+          unknown_fields = []
+        })
+    let sample = {
+      single = Some { x = 1; y = "one" }
+      items = [{ x = 2; y = "two" }, { x = 3; y = "three" }]
+    }
+    let encoded = Codec.encode_message container_codec sample
+    expect (Codec.decode_message Wire.default_limits PreserveUnknown container_codec encoded)
+      |> to.equal (Ok { value = sample; unknown_fields = [] })
+  }
+}

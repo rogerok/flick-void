@@ -1,0 +1,257 @@
+module Void.Proto.SchemaAndCompatTest
+
+import NonEmpty
+import Test exposing (expect, to)
+import Void.Proto.Compatibility as Compat exposing (
+  BreakingChange(..),
+  CompatibilityStatus(..),
+  SafeChange(..),
+)
+import Void.Proto.Field as Field exposing (FieldName, FieldNumber, ReservedRange)
+import Void.Proto.Schema as Schema exposing (
+  FieldCardinality(..),
+  FieldSpec,
+  FieldType(..),
+  MessageSchema,
+  SchemaError(..),
+  WireType(..),
+)
+
+must_num : Int -> FieldNumber
+let rec must_num n =
+  match Field.parse_field_number n with
+  | Ok num -> num
+  | Err _ ->
+    match Field.parse_field_number 1 with
+    | Ok fallback -> fallback
+    | Err _ -> must_num 1
+
+must_name : String -> FieldName
+let rec must_name s =
+  match Field.parse_field_name s with
+  | Ok name -> name
+  | Err _ ->
+    match Field.parse_field_name "fallback" with
+    | Ok fallback -> fallback
+    | Err _ -> must_name "fallback"
+
+must_range : Int -> Int -> ReservedRange
+let must_range a b =
+  match Field.reserved_range (must_num a) (must_num b) with
+  | Ok r -> r
+  | Err _ -> Field.single_reserved (must_num a)
+
+field_spec : Int -> String -> FieldType -> FieldCardinality -> FieldSpec
+let field_spec num name ft card = {
+  number = must_num num
+  name = must_name name
+  field_type = ft
+  cardinality = card
+}
+
+build_ok :
+  List FieldSpec -> List ReservedRange -> List FieldName -> Result SchemaError MessageSchema
+let build_ok fields reserved_ranges reserved_names =
+  Schema.build_schema {
+    name = must_name "Event"
+    fields
+    reserved_ranges
+    reserved_names
+  }
+
+suite "Void.Proto.Schema" {
+  test "wire_type_code and field_wire_type match Protocol Buffers specification" {
+    expect (Schema.wire_type_code Varint) |> to.equal 0
+    expect (Schema.wire_type_code Fixed64) |> to.equal 1
+    expect (Schema.wire_type_code LengthDelimited) |> to.equal 2
+    expect (Schema.wire_type_code Fixed32) |> to.equal 5
+    expect (Schema.wire_type_from_code 0) |> to.equal (Some Varint)
+    expect (Schema.wire_type_from_code 3) |> to.equal None
+    expect (Schema.wire_type_from_code 4) |> to.equal None
+    expect (Schema.wire_type_from_code 6) |> to.equal None
+    expect (Schema.wire_type_from_code 7) |> to.equal None
+    expect (Schema.field_wire_type ProtoInt32) |> to.equal Varint
+    expect (Schema.field_wire_type ProtoSInt64) |> to.equal Varint
+    expect (Schema.field_wire_type ProtoFloat32) |> to.equal Fixed32
+    expect (Schema.field_wire_type ProtoFloat64) |> to.equal Fixed64
+    expect (Schema.field_wire_type ProtoString) |> to.equal LengthDelimited
+    expect (Schema.field_wire_type (ProtoMessage "pkg.Inner")) |> to.equal LengthDelimited
+    expect (Schema.is_packable ProtoInt32) |> to.be_true
+    expect (Schema.is_packable ProtoFloat64) |> to.be_true
+    expect (Schema.is_packable ProtoString) |> to.equal false
+    expect (Schema.is_packable ProtoBytes) |> to.equal false
+    expect (Schema.is_packable (ProtoMessage "Inner")) |> to.equal false
+  }
+
+  test "build_schema rejects duplicates, reserved collisions, non-packables, and invalid message names" {
+    let f1 = field_spec 1 "id" ProtoInt32 Singular
+    let f1_dup_num = field_spec 1 "other" ProtoString Singular
+    let f2_dup_name = field_spec 2 "id" ProtoString Singular
+    expect (build_ok [f1, f1_dup_num] [] []) |> to.equal (Err (DuplicateFieldNumber (must_num 1)))
+    expect (build_ok [f1, f2_dup_name] [] []) |> to.equal (Err (DuplicateFieldName (must_name "id")))
+    expect (build_ok [f1] [must_range 1 5] []) |> to.equal (Err (FieldNumberReserved (must_num 1)))
+    expect (build_ok [f1] [] [must_name "id"]) |> to.equal (Err (FieldNameReserved (must_name "id")))
+    expect (build_ok [field_spec 3 "tags" ProtoString PackedRepeated] [] [])
+      |> to.equal (Err (NonPackableFieldType (must_num 3) ProtoString))
+    expect (build_ok [field_spec 4 "raw" ProtoBytes PackedRepeated] [] [])
+      |> to.equal (Err (NonPackableFieldType (must_num 4) ProtoBytes))
+    expect (build_ok [field_spec 5 "kids" (ProtoMessage "Kid") PackedRepeated] [] [])
+      |> to.equal (Err (NonPackableFieldType (must_num 5) (ProtoMessage "Kid")))
+    expect (build_ok [] [] [must_name "old", must_name "old"])
+      |> to.equal (Err (DuplicateReservedName (must_name "old")))
+    expect (build_ok [field_spec 6 "sub" (ProtoMessage "") Singular] [] [])
+      |> to.equal (Err EmptySchemaName)
+    expect (build_ok [field_spec 7 "sub" (ProtoMessage "1bad") Singular] [] [])
+      |> to.equal (Err InvalidSchemaName)
+    match build_ok [field_spec 8 "sub" (ProtoMessage "acme.v1.Order") Singular] [] [] with
+    | Ok s ->
+      expect (Schema.find_field_by_number (must_num 8) s)
+        |> to.equal (Some (field_spec 8 "sub" (ProtoMessage "acme.v1.Order") Singular))
+      expect (Schema.find_field_by_name (must_name "sub") s)
+        |> to.equal (Some (field_spec 8 "sub" (ProtoMessage "acme.v1.Order") Singular))
+    | Err err -> expect (show err) |> to.equal "expected Ok schema"
+  }
+}
+
+suite "Void.Proto.Compatibility" {
+  test "safe additive evolution, widening, packed toggle, and full retirement pass" {
+    let f1 = field_spec 1 "id" ProtoInt32 Singular
+    let f2 = field_spec 2 "legacy" ProtoString Singular
+    let f3 = field_spec 3 "scores" ProtoSInt32 Repeated
+    let f1_v2 = field_spec 1 "id" ProtoInt64 Singular
+    let f3_v2 = field_spec 3 "scores" ProtoSInt64 PackedRepeated
+    let f4_v2 = field_spec 4 "email" ProtoString Singular
+    match (
+      build_ok [f1, f2, f3] [must_range 10 20] [must_name "ancient"],
+      build_ok
+        [f1_v2, f3_v2, f4_v2]
+        [must_range 2 2, must_range 10 15, must_range 16 20]
+        [must_name "ancient", must_name "legacy"],
+    ) with
+    | (Ok v1, Ok v2) ->
+      let report = Compat.check_compatibility v1 v2
+      expect report.status |> to.equal Compatible
+      expect report.safe_changes |> to.contain (AddedField f4_v2)
+      expect report.safe_changes
+        |> to.contain (RetiredFieldSafely { number = must_num 2; name = must_name "legacy" })
+      expect report.safe_changes
+        |> to.contain
+          (CompatibleTypeChange { number = must_num 1; previous = ProtoInt32; current = ProtoInt64 })
+      expect report.safe_changes
+        |> to.contain
+          (CompatibleTypeChange {
+            number = must_num 3
+            previous = ProtoSInt32
+            current = ProtoSInt64
+          })
+    | _ -> expect false |> to.be_true
+  }
+
+  test "rejects field removal missing number or name reservation" {
+    let f1 = field_spec 1 "id" ProtoInt32 Singular
+    let f2 = field_spec 2 "legacy" ProtoString Singular
+    match (
+      build_ok [f1, f2] [] [],
+      build_ok [f1] [must_range 2 2] [],
+      build_ok [f1] [] [must_name "legacy"],
+    ) with
+    | (Ok v1, Ok only_num_reserved, Ok only_name_reserved) ->
+      let expected =
+        Incompatible
+          (NonEmpty.singleton
+            (RemovedFieldWithoutReserve { number = must_num 2; name = must_name "legacy" }))
+      expect (Compat.check_compatibility v1 only_num_reserved).status |> to.equal expected
+      expect (Compat.check_compatibility v1 only_name_reserved).status |> to.equal expected
+    | _ -> expect false |> to.be_true
+  }
+
+  test "rejects reused reserved number/name and silently dropped reservations" {
+    let f1 = field_spec 1 "id" ProtoInt32 Singular
+    let f5_reused_num = field_spec 5 "fresh" ProtoString Singular
+    let f6_reused_name = field_spec 6 "old_name" ProtoString Singular
+    match (
+      build_ok [f1] [must_range 5 5, must_range 20000 536870911] [must_name "old_name"],
+      build_ok [f1, f5_reused_num, f6_reused_name] [must_range 20000 20200] [],
+    ) with
+    | (Ok v1, Ok v2) ->
+      let report = Compat.check_compatibility v1 v2
+      match report.status with
+      | Compatible -> expect false |> to.be_true
+      | Incompatible errs ->
+        let items = NonEmpty.to_list errs
+        expect items
+          |> to.contain (ReusedReservedNumber { number = must_num 5; name = must_name "fresh" })
+        expect items
+          |> to.contain (ReusedReservedName { name = must_name "old_name"; number = must_num 6 })
+        expect items |> to.contain (RemovedReservationNumber (must_num 5))
+        expect items |> to.contain (RemovedReservationNumber (must_num 20201))
+        expect items |> to.contain (RemovedReservationName (must_name "old_name"))
+    | _ -> expect false |> to.be_true
+  }
+
+  test "rejects field rename, incompatible type changes, and singular-repeated flips" {
+    let v1_fields = [
+      field_spec 1 "count" ProtoInt32 Singular,
+      field_spec 2 "code" ProtoInt32 Singular,
+      field_spec 3 "label" ProtoString Singular,
+      field_spec 4 "big" ProtoInt64 Singular,
+      field_spec 5 "item" ProtoInt32 Singular,
+    ]
+    let v2_fields = [
+      field_spec 1 "total_count" ProtoSInt32 Singular,
+      field_spec 2 "code" ProtoFixed32 Singular,
+      field_spec 3 "label" ProtoBytes Singular,
+      field_spec 4 "big" ProtoInt32 Singular,
+      field_spec 5 "item" ProtoInt32 Repeated,
+    ]
+    match (build_ok v1_fields [] [], build_ok v2_fields [] []) with
+    | (Ok v1, Ok v2) ->
+      match (Compat.check_compatibility v1 v2).status with
+      | Compatible -> expect false |> to.be_true
+      | Incompatible errs ->
+        let items = NonEmpty.to_list errs
+        expect items
+          |> to.contain
+            (FieldRenamed {
+              number = must_num 1
+              previous = must_name "count"
+              current = must_name "total_count"
+            })
+        expect items
+          |> to.contain
+            (IncompatibleFieldType {
+              number = must_num 1
+              previous = ProtoInt32
+              current = ProtoSInt32
+            })
+        expect items
+          |> to.contain
+            (IncompatibleFieldType {
+              number = must_num 2
+              previous = ProtoInt32
+              current = ProtoFixed32
+            })
+        expect items
+          |> to.contain
+            (IncompatibleFieldType {
+              number = must_num 3
+              previous = ProtoString
+              current = ProtoBytes
+            })
+        expect items
+          |> to.contain
+            (IncompatibleFieldType {
+              number = must_num 4
+              previous = ProtoInt64
+              current = ProtoInt32
+            })
+        expect items
+          |> to.contain
+            (IncompatibleCardinality {
+              number = must_num 5
+              previous = Singular
+              current = Repeated
+            })
+    | _ -> expect false |> to.be_true
+  }
+}
