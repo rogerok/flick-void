@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import socket
 import struct
+import threading
 import unittest
 
 import verify_perimeter as vp
@@ -115,6 +117,43 @@ class Rfc6455CodecTests(unittest.TestCase):
             vp.verify_sigterm_cleanup_ordering(
                 missing_final_disconnect_stdout, expected_ws_disconnects=2
             )
+
+    def test_recv_text_and_expect_closed_raise_lifecycle_error_on_silent_timeout(self) -> None:
+        client_sock, peer_sock = socket.socketpair()
+        try:
+            client = vp.Rfc6455Client(client_sock)
+            with self.assertRaisesRegex(vp.harness.LifecycleError, "timed out"):
+                client.recv_text(timeout_s=0.05)
+            with self.assertRaisesRegex(vp.harness.LifecycleError, "timed out"):
+                client.expect_closed(timeout_s=0.05)
+        finally:
+            client_sock.close()
+            peer_sock.close()
+
+    def test_connect_raises_lifecycle_error_on_silent_handshake_timeout(self) -> None:
+        accepted: list[socket.socket] = []
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = int(listener.getsockname()[1])
+
+            def _accept_and_stall() -> None:
+                try:
+                    conn, _ = listener.accept()
+                    accepted.append(conn)
+                except OSError:
+                    pass
+
+            thread = threading.Thread(target=_accept_and_stall, daemon=True)
+            thread.start()
+            with self.assertRaisesRegex(vp.harness.LifecycleError, "WS handshake timed out"):
+                vp.Rfc6455Client.connect("127.0.0.1", port, "/orders/live", timeout_s=0.05)
+            thread.join(timeout=1.0)
+        finally:
+            for conn in accepted:
+                conn.close()
+            listener.close()
 
 
 if __name__ == "__main__":

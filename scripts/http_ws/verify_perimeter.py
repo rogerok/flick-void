@@ -57,6 +57,7 @@ _LISTEN_PREFIX = "Perimeter listens on "
 _DEFAULT_BIN = Path("tests/http-ws-integration/dist/flick-main")
 _DEFAULT_STATIC_DIR = Path("tests/http-ws-integration/static")
 _DEFAULT_TIMEOUT = 10.0
+_DEFAULT_GRACEFUL_SHUTDOWN_MS = 5000
 
 OPCODE_CONTINUATION = 0x0
 OPCODE_TEXT = 0x1
@@ -150,8 +151,6 @@ def parse_http_response_head(raw: bytes) -> tuple[int, dict[str, str], bytes] | 
     head_bytes = raw[:sep]
     remainder = raw[sep + 4 :]
     lines = head_bytes.decode("iso-8859-1").split("\r\n")
-    if not lines:
-        raise harness.LifecycleError("empty HTTP response head")
     parts = lines[0].split(" ", 2)
     if len(parts) < 2 or not parts[0].startswith("HTTP/"):
         raise harness.LifecycleError(f"malformed HTTP status line: {lines[0]!r}")
@@ -204,60 +203,84 @@ class Rfc6455Client:
         header_lines = "".join(f"{k}: {v}\r\n" for k, v in req_headers.items())
         raw_req = f"GET {path} HTTP/1.1\r\n{header_lines}\r\n".encode("iso-8859-1")
 
-        sock = socket.create_connection((harness.connect_host(host), port), timeout=timeout_s)
-        sock.settimeout(timeout_s)
-        sock.sendall(raw_req)
+        try:
+            sock = socket.create_connection((harness.connect_host(host), port), timeout=timeout_s)
+        except TimeoutError:
+            raise harness.LifecycleError(f"WS handshake timed out on {path}") from None
+        except OSError as exc:
+            raise harness.LifecycleError(f"WS handshake failed on {path}: {exc}") from exc
 
-        raw = bytearray()
-        deadline = time.monotonic() + timeout_s
-        parsed: tuple[int, dict[str, str], bytes] | None = None
-        while parsed is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                sock.close()
-                raise harness.LifecycleError(f"WS handshake timed out on {path}")
-            sock.settimeout(remaining)
-            chunk = sock.recv(4096)
-            if not chunk:
-                sock.close()
-                raise harness.LifecycleError(f"WS handshake closed before headers on {path}")
-            raw.extend(chunk)
-            parsed = parse_http_response_head(bytes(raw))
+        hand_off = False
+        try:
+            sock.settimeout(timeout_s)
+            try:
+                sock.sendall(raw_req)
+            except TimeoutError:
+                raise harness.LifecycleError(f"WS handshake timed out on {path}") from None
+            except OSError as exc:
+                raise harness.LifecycleError(f"WS handshake failed on {path}: {exc}") from exc
 
-        status, resp_headers, remainder = parsed
-        if status != 101:
-            body_buf = bytearray(remainder)
-            content_len = int(resp_headers.get("content-length", "0") or "0")
-            while len(body_buf) < content_len:
+            raw = bytearray()
+            deadline = time.monotonic() + timeout_s
+            parsed: tuple[int, dict[str, str], bytes] | None = None
+            while parsed is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    break
+                    raise harness.LifecycleError(f"WS handshake timed out on {path}")
                 sock.settimeout(remaining)
-                more = sock.recv(4096)
-                if not more:
-                    break
-                body_buf.extend(more)
-            sock.close()
-            return HandshakeResult(
-                status=status,
-                headers=resp_headers,
-                body=bytes(body_buf),
-                client=None,
-            )
+                try:
+                    chunk = sock.recv(4096)
+                except TimeoutError:
+                    raise harness.LifecycleError(f"WS handshake timed out on {path}") from None
+                except OSError as exc:
+                    raise harness.LifecycleError(f"WS handshake failed on {path}: {exc}") from exc
+                if not chunk:
+                    raise harness.LifecycleError(f"WS handshake closed before headers on {path}")
+                raw.extend(chunk)
+                parsed = parse_http_response_head(bytes(raw))
 
-        expected_accept = compute_websocket_accept(ws_key)
-        actual_accept = resp_headers.get("sec-websocket-accept", "")
-        if actual_accept != expected_accept:
-            sock.close()
-            raise harness.LifecycleError(
-                f"invalid Sec-WebSocket-Accept: expected {expected_accept!r}, got {actual_accept!r}"
+            status, resp_headers, remainder = parsed
+            if status != 101:
+                body_buf = bytearray(remainder)
+                content_len = int(resp_headers.get("content-length", "0") or "0")
+                while len(body_buf) < content_len:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    sock.settimeout(remaining)
+                    try:
+                        more = sock.recv(4096)
+                    except (TimeoutError, OSError):
+                        break
+                    if not more:
+                        break
+                    body_buf.extend(more)
+                return HandshakeResult(
+                    status=status,
+                    headers=resp_headers,
+                    body=bytes(body_buf),
+                    client=None,
+                )
+
+            expected_accept = compute_websocket_accept(ws_key)
+            actual_accept = resp_headers.get("sec-websocket-accept", "")
+            if actual_accept != expected_accept:
+                raise harness.LifecycleError(
+                    f"invalid Sec-WebSocket-Accept: expected {expected_accept!r}, got {actual_accept!r}"
+                )
+            hand_off = True
+            return HandshakeResult(
+                status=101,
+                headers=resp_headers,
+                body=b"",
+                client=cls(sock, remainder),
             )
-        return HandshakeResult(
-            status=101,
-            headers=resp_headers,
-            body=b"",
-            client=cls(sock, remainder),
-        )
+        finally:
+            if not hand_off:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def send_text(self, text: str) -> None:
         self._sock.sendall(encode_client_frame(OPCODE_TEXT, text.encode("utf-8")))
@@ -292,6 +315,10 @@ class Rfc6455Client:
             self._sock.settimeout(remaining)
             try:
                 chunk = self._sock.recv(4096)
+            except TimeoutError:
+                raise harness.LifecycleError(
+                    f"WS recv_text timed out after {timeout_s:.2f}s"
+                ) from None
             except (ConnectionResetError, BrokenPipeError, OSError):
                 return None
             if not chunk:
@@ -712,6 +739,11 @@ def verify_ws_pre_upgrade_guard(server: harness.ManagedServer) -> None:
         )
 
 
+def _metrics_equal(server: harness.ManagedServer, **expected: Any) -> bool:
+    snapshot = _metrics(server)
+    return all(snapshot.get(k) == v for k, v in expected.items())
+
+
 def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
     """Verify cookie & header WS, revocation, expiry, DisconnectSlowClient, and abrupt TCP drop."""
     origin = f"http://{server.host}:{server.port}"
@@ -732,8 +764,11 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
     ws_cookie = hs_cookie.client
     try:
         harness.poll_until(
-            lambda: _metrics(server)["total_subscribers"] == 1
-            and _metrics(server)["last_ws_rid"] == "req-perimeter-ws",
+            lambda: _metrics_equal(
+                server,
+                total_subscribers=1,
+                last_ws_rid="req-perimeter-ws",
+            ),
             timeout_s=5.0,
             interval_s=0.05,
             description="cookie WS subscription & RequestId visibility",
@@ -756,8 +791,7 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
             if _metrics(server)["order_1_revision"] != rev_now:
                 raise harness.LifecycleError("revoked WS write Permit still mutated order_1")
             harness.poll_until(
-                lambda: _metrics(server)["total_subscribers"] == 0
-                and _metrics(server)["topic_count"] == 0,
+                lambda: _metrics_equal(server, total_subscribers=0, topic_count=0),
                 timeout_s=5.0,
                 interval_s=0.05,
                 description="Hub cleanup after revoked WS write Permit",
@@ -779,7 +813,7 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
     ws_hdr = hs_hdr.client
     try:
         harness.poll_until(
-            lambda: _metrics(server)["total_subscribers"] == 1,
+            lambda: _metrics_equal(server, total_subscribers=1),
             timeout_s=5.0,
             interval_s=0.05,
             description="header WS subscription",
@@ -793,8 +827,7 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
             _control(server, "publish:after-expire-blocked")
             ws_hdr.expect_closed(timeout_s=5.0)
             harness.poll_until(
-                lambda: _metrics(server)["total_subscribers"] == 0
-                and _metrics(server)["topic_count"] == 0,
+                lambda: _metrics_equal(server, total_subscribers=0, topic_count=0),
                 timeout_s=5.0,
                 interval_s=0.05,
                 description="Hub cleanup after expired subscription",
@@ -828,8 +861,7 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
     ws_healthy = hs_healthy.client
     try:
         harness.poll_until(
-            lambda: _metrics(server)["total_subscribers"] == 2
-            and _metrics(server)["topic_count"] == 1,
+            lambda: _metrics_equal(server, total_subscribers=2, topic_count=1),
             timeout_s=5.0,
             interval_s=0.05,
             description="both slow and healthy WS subscribers registered",
@@ -873,8 +905,7 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
         # Abrupt TCP drop on healthy subscriber cleans Hub topic & subscriber counts to 0.
         ws_healthy.abort_tcp()
         harness.poll_until(
-            lambda: _metrics(server)["total_subscribers"] == 0
-            and _metrics(server)["topic_count"] == 0,
+            lambda: _metrics_equal(server, total_subscribers=0, topic_count=0),
             timeout_s=5.0,
             interval_s=0.05,
             description="Hub cleanup after abrupt TCP drop",
@@ -925,7 +956,7 @@ def verify_sigterm_cleanup_ordering(
 def verify_sigterm_graceful_drain(
     server: harness.ManagedServer,
     *,
-    graceful_shutdown_ms: int = 5000,
+    graceful_shutdown_ms: int = _DEFAULT_GRACEFUL_SHUTDOWN_MS,
 ) -> None:
     """Open live WS, send SIGTERM, assert rc==143, closed port, and WS cleanup before outer layer."""
     origin = f"http://{server.host}:{server.port}"
@@ -1006,7 +1037,7 @@ def run_perimeter_suite(
     *,
     binary: Path,
     static_dir: Path,
-    graceful_shutdown_ms: int = 5000,
+    graceful_shutdown_ms: int = _DEFAULT_GRACEFUL_SHUTDOWN_MS,
 ) -> None:
     if not binary.is_file():
         raise harness.LifecycleError(f"missing compiled Go perimeter binary: {binary}")
@@ -1079,7 +1110,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--graceful-shutdown-ms",
         type=int,
-        default=5000,
+        default=_DEFAULT_GRACEFUL_SHUTDOWN_MS,
         help="Graceful shutdown timeout passed to server in milliseconds.",
     )
     return parser.parse_args(argv)
