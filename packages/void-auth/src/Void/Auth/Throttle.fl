@@ -600,11 +600,11 @@ let default_policy =
         })
   }
 
-is_valid_blocked_until : Option Float -> Float -> Bool
-let is_valid_blocked_until blocked_until expires_at =
+is_valid_blocked_until : Option Float -> Float -> Float -> Bool
+let is_valid_blocked_until blocked_until last_failed_at expires_at =
   match blocked_until with
   | None -> true
-  | Some until -> Float.is_finite until && until <= expires_at
+  | Some until -> Float.is_finite until && until >= last_failed_at && until <= expires_at
 
 /// Validates and reconstructs an opaque `BucketState` from persisted fields.
 parse_bucket_state : BucketStateSnapshot -> Result BucketStateError BucketState
@@ -613,7 +613,7 @@ let parse_bucket_state snap =
     || not (Float.is_finite snap.last_failed_at)
     || not (Float.is_finite snap.expires_at)
     || snap.expires_at < snap.last_failed_at
-    || not (is_valid_blocked_until snap.blocked_until snap.expires_at) then
+    || not (is_valid_blocked_until snap.blocked_until snap.last_failed_at snap.expires_at) then
     Err InvalidBucketState
   else
     Ok (BucketState snap)
@@ -826,15 +826,19 @@ let compute_next_state (BucketPolicy cfg) existing now =
         Err InvalidTime
       else
         let until = preserve_longer_block existing raw_until
-        let expires_at = Float.max until window_end
-        let st =
-          BucketState {
-            failures
-            last_failed_at = now
-            blocked_until = Some until
-            expires_at
-          }
-        Ok (st, Throttled { retry_after_seconds = until - now })
+        let retry_after = until - now
+        if not (Float.is_finite retry_after) || retry_after <= 0.0 then
+          Err InvalidTime
+        else
+          let expires_at = Float.max until window_end
+          let st =
+            BucketState {
+              failures
+              last_failed_at = now
+              blocked_until = Some until
+              expires_at
+            }
+          Ok (st, Throttled { retry_after_seconds = retry_after })
 
 check_buckets :
   ThrottleStore r ->
