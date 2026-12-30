@@ -1,0 +1,213 @@
+/// Independent feature module 1 ("articles"): owns `feed`, `get_article`,
+/// `internal_reindex` (admin_set only), and unpublished `internal_health`.
+/// Contributes into both `OpenApi.publication_slot` and `Domain.app_route_slot`.
+module Void.OpenApi.CrossPackageArticlesModule exposing (
+  feed_spec,
+  get_article_spec,
+  internal_reindex_spec,
+  internal_health_spec,
+  run_feed,
+  run_get_article,
+  run_internal_reindex,
+  run_internal_health,
+  openapi_contributions,
+  route_contributions,
+)
+
+import Void.Auth exposing (Viewer)
+import Void.Core as Core exposing (Contribution)
+import Void.Http.Problem as Problem
+import Void.OpenApi.CrossPackageDomain as Domain exposing (
+  Actor,
+  ArticleDto,
+  AuthKind,
+  FeedDto,
+  HealthDto,
+  ReindexDto,
+  RouteEntry,
+  RouteSlotTag,
+)
+import Void.OpenApi.Publish as Publish exposing (Publication, PublicationAccess(..))
+import Void.OpenApi.Slot as Slot exposing (PublicationSlotTag)
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  BodyStatus(..),
+  HttpMethod(..),
+  OperationOutcome,
+  OperationSpec,
+  SuccessKind(..),
+)
+import Void.Rest.Query exposing (QueryCardinality(..), QueryPresence(..), UnknownFieldPolicy(..))
+
+feed_spec : OperationSpec
+let feed_spec =
+  Operation.operation_spec Get (Domain.static_path "/articles/feed") OptionalAuth
+  |> Operation.with_query_params StrictUnknown [
+    {
+      name = "tag"
+      cardinality = RepeatedList
+      presence = OptionalParam
+      description = Some "Filter by tag"
+    },
+    {
+      name = "limit"
+      cardinality = Scalar
+      presence = OptionalParam
+      description = Some "Max items"
+    },
+  ]
+  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.feed_dto_codec)
+
+get_article_spec : OperationSpec
+let get_article_spec =
+  Operation.operation_spec Get (Domain.static_path "/articles/:slug") Public
+  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.article_dto_codec)
+  |> Operation.with_error_spec {
+    status = Domain.static_status 404
+    code = Domain.static_code "article.not_found"
+    description = "Article not found"
+  }
+
+internal_reindex_spec : OperationSpec
+let internal_reindex_spec =
+  Operation.operation_spec Post (Domain.static_path "/internal/reindex") RequireAuth
+  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.reindex_dto_codec)
+  |> Operation.with_error_spec {
+    status = Domain.static_status 403
+    code = Domain.static_code "admin.required"
+    description = "Administrator privilege required"
+  }
+
+/// Intentionally NEVER published to any `PublicationSet` (proves opt-in default).
+internal_health_spec : OperationSpec
+let internal_health_spec =
+  Operation.operation_spec Get (Domain.static_path "/internal/health") Public
+  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.health_dto_codec)
+
+run_feed : Viewer AuthKind Actor -> List String -> OperationOutcome FeedDto
+let run_feed viewer tags =
+  Operation.run_optional_auth
+    (fun _v filter_tags ->
+      let title =
+        if List.is_empty filter_tags then
+          "Hello Neutral World"
+        else
+          "Tagged: " ++ String.join "," filter_tags
+      Operation.ok { articles = [{ slug = "hello-world"; title }]; count = 1 }
+    )
+    viewer
+    tags
+
+run_get_article : String -> OperationOutcome ArticleDto
+let run_get_article slug =
+  Operation.run_public
+    (fun s ->
+      if s == "hello-world" then
+        Operation.ok { slug = "hello-world"; title = "Hello Neutral World" }
+      else
+        Err
+          (Problem.not_found "Article not found"
+            |> Problem.with_code (Domain.static_code "article.not_found"))
+    )
+    slug
+
+run_internal_reindex : Viewer AuthKind Actor -> OperationOutcome ReindexDto
+let run_internal_reindex viewer =
+  Operation.run_require_auth
+    (fun id _ ->
+      if (Void.Auth.subject id).is_admin then
+        Operation.ok { reindexed = 42 }
+      else
+        Err
+          (Problem.forbidden "Administrator privilege required"
+            |> Problem.with_code (Domain.static_code "admin.required"))
+    )
+    viewer
+    ()
+
+run_internal_health : Unit -> OperationOutcome HealthDto
+let run_internal_health () = Operation.run_public (fun _ -> Operation.ok { status = "healthy" }) ()
+
+openapi_contributions : List (Contribution PublicationSlotTag Publication)
+let openapi_contributions =
+  let feed_pub =
+    Domain.static_publish feed_spec {
+      id = Domain.static_op_id "articles.feed"
+      sets = [Publish.public_set]
+      access = OptionalSecurity [Domain.bearer_req]
+      summary = Some "List article feed"
+      description = Some "Returns recent articles."
+      tags = ["articles"]
+      deprecated = false
+      extra_rules = []
+    }
+  let get_pub =
+    Domain.static_publish get_article_spec {
+      id = Domain.static_op_id "articles.get"
+      sets = [Publish.public_set]
+      access = PublicAccess
+      summary = Some "Get article by slug"
+      description = None
+      tags = ["articles"]
+      deprecated = false
+      extra_rules = []
+    }
+  let reindex_pub =
+    Domain.static_publish internal_reindex_spec {
+      id = Domain.static_op_id "admin.reindex"
+      sets = [Publish.admin_set]
+      access = RequiredSecurity [Domain.admin_key_req]
+      summary = Some "Reindex search catalog"
+      description = None
+      tags = ["admin"]
+      deprecated = false
+      extra_rules = []
+    }
+  [
+    Slot.contribute_publication {
+      id = Domain.static_cid "articles.feed"
+      stage = Slot.feature_stage
+      constraints = []
+      publication = feed_pub
+    },
+    Slot.contribute_publication {
+      id = Domain.static_cid "articles.get"
+      stage = Slot.feature_stage
+      constraints = []
+      publication = get_pub
+    },
+    Slot.contribute_publication {
+      id = Domain.static_cid "admin.reindex"
+      stage = Slot.extension_stage
+      constraints = []
+      publication = reindex_pub
+    },
+  ]
+
+route_contributions : List (Contribution RouteSlotTag RouteEntry)
+let route_contributions = [
+  Core.contribute Domain.app_route_slot {
+    id = Domain.static_cid "route.articles.feed"
+    stage = Domain.route_stage_articles
+    constraints = []
+    value = { name = "feed"; spec = feed_spec }
+  },
+  Core.contribute Domain.app_route_slot {
+    id = Domain.static_cid "route.articles.get"
+    stage = Domain.route_stage_articles
+    constraints = []
+    value = { name = "get_article"; spec = get_article_spec }
+  },
+  Core.contribute Domain.app_route_slot {
+    id = Domain.static_cid "route.admin.reindex"
+    stage = Domain.route_stage_admin
+    constraints = []
+    value = { name = "internal_reindex"; spec = internal_reindex_spec }
+  },
+  Core.contribute Domain.app_route_slot {
+    id = Domain.static_cid "route.internal.health"
+    stage = Domain.route_stage_admin
+    constraints = []
+    value = { name = "internal_health"; spec = internal_health_spec }
+  },
+]

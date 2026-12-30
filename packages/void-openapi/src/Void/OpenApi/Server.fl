@@ -1,0 +1,70 @@
+/// Portable `Http.Router.Route` adapter for serving exported OpenAPI 3.1.0
+/// JSON documents (`#53`), verified across Go, JS `rt`, and JS `effect`.
+///
+/// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
+/// `flick:http/*` bindings (`FLICK-P012`). Intentionally NEVER wraps
+/// `Http.Router.router`, `HttpApi`, or `Layer`: `openapi_route` returns a
+/// plain `GET` `Http.Router.Route r e` for direct splicing into an
+/// application's `Http.Router.router Http.Router.config (...)`.
+@when "go || js"
+module Void.OpenApi.Server exposing (
+  openapi_content_type,
+  OpenApiAccessGuard(..),
+  openapi_route,
+)
+
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+
+/// Canonical media type for served OpenAPI 3.1.0 JSON documents.
+openapi_content_type : String
+let openapi_content_type = "application/json; charset=utf-8"
+
+/// Explicit access guard for serving an OpenAPI document route (`VOID-06`).
+///
+/// Under `PublicSpec`, the document is served directly with HTTP `200`.
+/// Under `GuardedSpec guard`, `guard req` runs first; `Err resp` returns
+/// immediately without leaking the OpenAPI document.
+type OpenApiAccessGuard (r : ServiceRow) (e : ErrorRow) =
+  | PublicSpec
+  | GuardedSpec (ServerRequest ->{r; e} Result ServerResponse Unit)
+
+spec_response : String -> ServerResponse
+let spec_response spec_json =
+  Http.ServerResponse.text spec_json {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+    contentType = Some openapi_content_type
+  }
+
+/// Returns a plain `GET` `Http.Router.Route r e` serving `spec_json` at `path`
+/// under `guard`, ready for direct splicing into `Http.Router.router` (`#53`).
+///
+/// ```flick
+/// import Http.Router
+/// import Http.ServerError exposing (HttpServerError)
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Http.ServerResponse exposing (ServerResponse)
+/// import Void.OpenApi.Server as OpenApiServer exposing (OpenApiAccessGuard(..))
+///
+/// mount_public_spec :
+///   String ->{Alloc}
+///   ServerRequest ->{; HttpServerError}
+///   ServerResponse
+/// let mount_public_spec spec_json =
+///   let route = OpenApiServer.openapi_route "/openapi.json" PublicSpec spec_json
+///   Http.Router.router Http.Router.config [route]
+/// ```
+openapi_route : String -> (OpenApiAccessGuard r e)^c -> String -> (Http.Router.Route r e)^c
+let openapi_route path guard spec_json =
+  match guard with
+  | PublicSpec ->
+    Http.Router.route (Some Http.Method.GET) path (fun _req -> spec_response spec_json)
+  | GuardedSpec check ->
+    Http.Router.route (Some Http.Method.GET) path (fun req ->
+      match check req with
+      | Ok () -> spec_response spec_json
+      | Err resp -> resp
+    )

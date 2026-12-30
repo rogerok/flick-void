@@ -1,0 +1,582 @@
+/// Pure unit tests for `Void.OpenApi.Export` and `Void.OpenApi` facade across
+/// Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.ExportTest
+
+import Codec
+import Int
+import Json
+import Std.Base exposing (field, optional_field)
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.OpenApi as OpenApi
+import Void.OpenApi.Export as Export exposing (
+  ExportConfig,
+  ExportFailure(..),
+  ExportWarning(..),
+  RuleDocPolicy(..),
+)
+import Void.OpenApi.JsonDoc as JsonDoc exposing (JValue(..))
+import Void.OpenApi.Publish as Publish exposing (
+  OperationId,
+  Publication,
+  PublicationAccess(..),
+  SecurityRequirement,
+  SecurityScheme(..),
+)
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  BodyStatus(..),
+  DomainRule(..),
+  HttpMethod(..),
+  SuccessKind(..),
+)
+import Void.Rest.Path as Path exposing (PathTemplate)
+import Void.Rest.Query exposing (QueryCardinality(..), QueryPresence(..), UnknownFieldPolicy(..))
+
+type alias AuthorDto = {
+  username : String
+} deriving Schema
+
+type alias CommentInputDto = {
+  body : Option String
+} deriving Schema
+
+type alias CommentReplyDto = {
+  id : Int
+  body : String
+  author : AuthorDto
+} deriving Schema
+
+author_codec : PureCodec Json AuthorDto
+let author_codec = codec AuthorDto.schema { username = field "username" String.json }
+
+comment_input_codec : PureCodec Json CommentInputDto
+let comment_input_codec = codec CommentInputDto.schema {
+  body = optional_field "body" String.json
+}
+
+comment_reply_codec : PureCodec Json CommentReplyDto
+let comment_reply_codec = codec CommentReplyDto.schema {
+  id = field "id" Int.json
+  body = field "body" String.json
+  author = field "author" author_codec
+}
+
+must_path : String ->{; Test.AssertionFailed} PathTemplate
+let rec must_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid path \{raw}, got \{show err}" false)
+    must_path "/"
+
+must_op_id : String ->{; Test.AssertionFailed} OperationId
+let rec must_op_id raw =
+  match Publish.parse_operation_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid OperationId \{raw}, got \{show err}" false)
+    must_op_id "fallback.op"
+
+must_status : Int ->{; Test.AssertionFailed} Problem.ErrorStatus
+let rec must_status code =
+  match Problem.parse_status code with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ErrorStatus, got \{show err}" false)
+    must_status 400
+
+must_code : String ->{; Test.AssertionFailed} Problem.ProblemCode
+let rec must_code raw =
+  match Problem.parse_code raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ProblemCode \{raw}, got \{show err}" false)
+    must_code "fallback.code"
+
+must_publish :
+  Operation.OperationSpec -> Publish.PublishOptions ->{; Test.AssertionFailed} Publication
+let rec must_publish spec opts =
+  match Publish.publish spec opts with
+  | Ok pub -> pub
+  | Err err ->
+    Test.check (Test.is_true "expected valid publication, got \{show err}" false)
+    must_publish (Operation.operation_spec Get (must_path "/") Public) {
+      id = must_op_id "fallback"
+      sets = [Publish.public_set]
+      access = PublicAccess
+      summary = None
+      description = None
+      tags = []
+      deprecated = false
+      extra_rules = []
+    }
+
+j_get : String -> JValue -> Option JValue
+let j_get key value =
+  match value with
+  | JObject fields ->
+    match List.find (fun (k, _) -> k == key) fields with
+    | Some (_, found) -> Some found
+    | None -> None
+  | _ -> None
+
+j_path : List String -> JValue -> Option JValue
+let rec j_path keys value =
+  match keys with
+  | [] -> Some value
+  | [k, ...rest] ->
+    match j_get k value with
+    | Some next -> j_path rest next
+    | None -> None
+
+must_parse_doc : String ->{; Test.AssertionFailed} JValue
+let must_parse_doc raw =
+  expect (Result.is_ok (Json.parse raw)) |> to.be_true
+  match JsonDoc.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "JsonDoc.parse failed: \{err}" false)
+    JNull
+
+bearer_scheme : SecurityScheme
+let bearer_scheme = HttpBearer { name = "bearerAuth"; bearer_format = Some "JWT" }
+
+bearer_req : SecurityRequirement
+let bearer_req = { scheme_name = "bearerAuth"; scopes = [] }
+
+base_config : RuleDocPolicy -> ExportConfig
+let base_config policy = {
+  info = {
+    title = "Example Blog API"
+    version = "1.2.0"
+    description = Some "Neutral contract test"
+    servers = ["https://api.example.test"]
+  }
+  security_schemes = [
+    bearer_scheme,
+    HttpBasic { name = "basicAuth" },
+    ApiKeyHeader { name = "headerKey"; header_name = "X-Api-Key" },
+    ApiKeyCookie { name = "cookieKey"; cookie_name = "session_id" },
+    ApiKeyQuery { name = "queryKey"; query_name = "api_key" },
+  ]
+  rule_policy = policy
+}
+
+shared_defs_exporter : Operation.SchemaExporter
+let shared_defs_exporter _root =
+  Ok
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"SharedItem\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}},\"$ref\":\"#/$defs/SharedItem\"}"
+
+broken_schema_exporter : Operation.SchemaExporter
+let broken_schema_exporter _ = Err (Codec.ExportError "unsupported opaque transform")
+
+suite "Void.OpenApi.Export OpenAPI 3.1.0 structure, sets, and ProblemCode enums (№116–118, №122)" {
+  test "exports valid OpenAPI 3.1.0 JSON per PublicationSet with parameters, security, headers, and ProblemCode enums" {
+    let add_comment_spec =
+      Operation.operation_spec Post (must_path "/articles/:slug/comments") RequireAuth
+      |> Operation.with_query_params
+        StrictUnknown
+        [
+          { name = "tag"; cardinality = RepeatedList; presence = OptionalParam; description = Some "Filter tags" },
+          { name = "version"; cardinality = Scalar; presence = RequiredParam; description = None },
+        ]
+      |> Operation.with_payload_codec comment_input_codec
+      |> Operation.with_success_kind (JsonSuccess Created201 comment_reply_codec)
+      |> Operation.with_response_headers ["Location", "ETag"]
+      |> Operation.with_error_spec {
+        status = must_status 422
+        code = must_code "comment.body_required"
+        description = "Comment body is required"
+      }
+      |> Operation.with_error_spec {
+        status = must_status 422
+        code = must_code "comment.body_blank"
+        description = "Comment body must not be blank"
+      }
+      |> Operation.with_domain_rule
+        (RequiredAfterWireOptional { field = "body"; description = "Required despite wire-optional decode" })
+      |> Operation.with_domain_rule
+        (CustomRule { field = "body"; description = "Must contain non-whitespace characters" })
+
+    let add_pub =
+      must_publish
+        add_comment_spec
+        {
+          id = must_op_id "comments.create"
+          sets = [Publish.public_set]
+          access = RequiredSecurity [bearer_req]
+          summary = Some "Create comment"
+          description = Some "Adds a comment to an article."
+          tags = ["comments"]
+          deprecated = false
+          extra_rules = []
+        }
+
+    let delete_spec =
+      Operation.operation_spec Delete (must_path "/articles/:slug/comments/:comment_id") OptionalAuth
+      |> Operation.with_success_kind NoContentSuccess
+
+    let delete_pub =
+      must_publish
+        delete_spec
+        {
+          id = must_op_id "comments.delete"
+          sets = [Publish.public_set]
+          access = OptionalSecurity [bearer_req]
+          summary = Some "Delete comment"
+          description = None
+          tags = ["comments"]
+          deprecated = true
+          extra_rules = []
+        }
+
+    let admin_spec =
+      Operation.operation_spec Post (must_path "/internal/reindex") RequireAuth
+      |> Operation.with_success_kind NoContentSuccess
+
+    let admin_pub =
+      must_publish
+        admin_spec
+        {
+          id = must_op_id "admin.reindex"
+          sets = [Publish.admin_set]
+          access = RequiredSecurity [{ scheme_name = "headerKey"; scopes = [] }]
+          summary = Some "Reindex search"
+          description = None
+          tags = ["admin"]
+          deprecated = false
+          extra_rules = []
+        }
+
+    match OpenApi.export_document (base_config RejectUndocumented) Publish.public_set [add_pub, delete_pub, admin_pub] with
+    | Err err -> Test.check (Test.is_true "expected Ok export, got \{show err}" false)
+    | Ok output ->
+      expect output.operation_count |> to.equal 2
+      expect output.warnings |> to.equal []
+      let doc = must_parse_doc output.json
+
+      expect (j_path ["openapi"] doc) |> to.equal (Some (JString "3.1.0"))
+      expect (j_path ["info", "title"] doc) |> to.equal (Some (JString "Example Blog API"))
+      expect (j_path ["info", "version"] doc) |> to.equal (Some (JString "1.2.0"))
+      expect (j_path ["paths", "/internal/reindex"] doc) |> to.equal None
+
+      // POST /articles/{slug}/comments structure
+      expect (j_path ["paths", "/articles/{slug}/comments", "post", "operationId"] doc)
+        |> to.equal (Some (JString "comments.create"))
+      expect (j_path ["paths", "/articles/{slug}/comments", "post", "security"] doc)
+        |> to.equal (Some (JArray [JObject [("bearerAuth", JArray [])]]))
+
+      // Documented rules appear in BOTH description and x-void-domain-rules
+      match j_path ["paths", "/articles/{slug}/comments", "post", "description"] doc with
+      | Some (JString desc) ->
+        expect (String.contains "Adds a comment to an article." desc) |> to.be_true
+        expect (String.contains "required after wire-optional decode" desc) |> to.be_true
+        expect (String.contains "Must contain non-whitespace characters" desc) |> to.be_true
+      | other -> Test.check (Test.is_true "expected description string, got \{show other}" false)
+
+      match j_path ["paths", "/articles/{slug}/comments", "post", "x-void-domain-rules"] doc with
+      | Some (JArray rules) -> expect (List.length rules) |> to.equal 2
+      | other -> Test.check (Test.is_true "expected x-void-domain-rules array, got \{show other}" false)
+
+      // Path + RepeatedList + Scalar query parameters
+      match j_path ["paths", "/articles/{slug}/comments", "post", "parameters"] doc with
+      | Some (JArray [p_slug, p_tag, p_ver]) ->
+        expect (j_path ["name"] p_slug) |> to.equal (Some (JString "slug"))
+        expect (j_path ["in"] p_slug) |> to.equal (Some (JString "path"))
+        expect (j_path ["required"] p_slug) |> to.equal (Some (JBool true))
+
+        expect (j_path ["name"] p_tag) |> to.equal (Some (JString "tag"))
+        expect (j_path ["in"] p_tag) |> to.equal (Some (JString "query"))
+        expect (j_path ["required"] p_tag) |> to.equal (Some (JBool false))
+        expect (j_path ["schema", "type"] p_tag) |> to.equal (Some (JString "array"))
+
+        expect (j_path ["name"] p_ver) |> to.equal (Some (JString "version"))
+        expect (j_path ["required"] p_ver) |> to.equal (Some (JBool true))
+        expect (j_path ["schema", "type"] p_ver) |> to.equal (Some (JString "string"))
+      | other -> Test.check (Test.is_true "expected 3 parameters, got \{show other}" false)
+
+      // 201 headers & response content, 400 problem+json, grouped 422 ProblemCode enum (№122)
+      expect (j_path ["paths", "/articles/{slug}/comments", "post", "responses", "201", "headers", "location", "schema", "type"] doc)
+        |> to.equal (Some (JString "string"))
+      expect (j_path ["paths", "/articles/{slug}/comments", "post", "responses", "201", "headers", "etag", "schema", "type"] doc)
+        |> to.equal (Some (JString "string"))
+      expect (Option.is_some (j_path ["paths", "/articles/{slug}/comments", "post", "responses", "201", "content", "application/json", "schema"] doc))
+        |> to.be_true
+      expect (Option.is_some (j_path ["paths", "/articles/{slug}/comments", "post", "responses", "400", "content", "application/problem+json", "schema"] doc))
+        |> to.be_true
+      expect
+        (j_path
+          [
+            "paths",
+            "/articles/{slug}/comments",
+            "post",
+            "responses",
+            "422",
+            "content",
+            "application/problem+json",
+            "schema",
+            "properties",
+            "code",
+            "enum",
+          ]
+          doc)
+        |> to.equal (Some (JArray [JString "comment.body_blank", JString "comment.body_required"]))
+
+      // OptionalSecurity emits [ {}, { "bearerAuth": [] } ] and 204 omits response content
+      expect (j_path ["paths", "/articles/{slug}/comments/{comment_id}", "delete", "security"] doc)
+        |> to.equal (Some (JArray [JObject [], JObject [("bearerAuth", JArray [])]]))
+      expect (j_path ["paths", "/articles/{slug}/comments/{comment_id}", "delete", "deprecated"] doc)
+        |> to.equal (Some (JBool true))
+      expect (j_path ["paths", "/articles/{slug}/comments/{comment_id}", "delete", "responses", "204", "content"] doc)
+        |> to.equal None
+
+      // All 5 securitySchemes emitted cleanly under components.securitySchemes
+      expect (j_path ["components", "securitySchemes", "bearerAuth", "bearerFormat"] doc)
+        |> to.equal (Some (JString "JWT"))
+      expect (j_path ["components", "securitySchemes", "basicAuth", "scheme"] doc)
+        |> to.equal (Some (JString "basic"))
+      expect (j_path ["components", "securitySchemes", "headerKey", "in"] doc)
+        |> to.equal (Some (JString "header"))
+      expect (j_path ["components", "securitySchemes", "cookieKey", "in"] doc)
+        |> to.equal (Some (JString "cookie"))
+      expect (j_path ["components", "securitySchemes", "queryKey", "in"] doc)
+        |> to.equal (Some (JString "query"))
+  }
+
+  test "omits components when no schemas or securitySchemes exist and hoists $defs cleanly" {
+    let minimal_cfg : ExportConfig = {
+      info = { title = "Minimal"; version = "0.1.0"; description = None; servers = [] }
+      security_schemes = []
+      rule_policy = WarnUndocumented
+    }
+    let ping_spec =
+      Operation.operation_spec Get (must_path "/ping") Public
+      |> Operation.with_success_kind NoContentSuccess
+    let ping_pub =
+      must_publish
+        ping_spec
+        {
+          id = must_op_id "ping"
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+
+    match Export.export_document minimal_cfg Publish.public_set [ping_pub] with
+    | Err err -> Test.check (Test.is_true "expected minimal export Ok, got \{show err}" false)
+    | Ok out ->
+      let doc = must_parse_doc out.json
+      expect (j_path ["components"] doc) |> to.equal None
+      expect (j_path ["servers"] doc) |> to.equal None
+      expect (j_path ["tags"] doc) |> to.equal None
+
+    // Explicit $defs hoisting & #/$defs/ -> #/components/schemas/ rewriting + $schema stripping
+    let base_spec = Operation.operation_spec Get (must_path "/items") Public
+    let spec_with_defs = { ...base_spec; response_schema = Some shared_defs_exporter }
+    let pub_with_defs =
+      must_publish
+        spec_with_defs
+        {
+          id = must_op_id "items.get"
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+
+    match Export.export_document minimal_cfg Publish.public_set [pub_with_defs] with
+    | Err err -> Test.check (Test.is_true "expected hoisted export Ok, got \{show err}" false)
+    | Ok out ->
+      let doc = must_parse_doc out.json
+      expect (String.contains "\"$schema\"" out.json) |> to.equal false
+      expect (String.contains "#/$defs/" out.json) |> to.equal false
+      expect
+        (j_path
+          ["paths", "/items", "get", "responses", "200", "content", "application/json", "schema", "$ref"]
+          doc)
+        |> to.equal (Some (JString "#/components/schemas/SharedItem"))
+      expect (j_path ["components", "schemas", "SharedItem", "type"] doc)
+        |> to.equal (Some (JString "object"))
+  }
+}
+
+no_content_get_spec : String ->{; Test.AssertionFailed} Operation.OperationSpec
+let no_content_get_spec path =
+  Operation.operation_spec Get (must_path path) Public
+  |> Operation.with_success_kind NoContentSuccess
+
+suite "Void.OpenApi.Export strict errors and schema-before-undocumented precedence (№118)" {
+  test "fails on DuplicateOperationId, DuplicateRoute, and UnknownSecurityScheme" {
+    let cfg = base_config WarnUndocumented
+
+    let p1 =
+      must_publish
+        (no_content_get_spec "/a")
+        {
+          id = must_op_id "same.id"
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    let p2 =
+      must_publish
+        (no_content_get_spec "/b")
+        {
+          id = must_op_id "same.id"
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    expect (Export.export_document cfg Publish.public_set [p1, p2])
+      |> to.equal (Err (DuplicateOperationId (must_op_id "same.id")))
+
+    // Equivalent templated route collision (/items/:slug vs /items/:id)
+    let r1 =
+      must_publish
+        (no_content_get_spec "/items/:slug")
+        {
+          id = must_op_id "items.bySlug"
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    let r2 =
+      must_publish
+        (no_content_get_spec "/items/:id")
+        {
+          id = must_op_id "items.byId"
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    expect (Export.export_document cfg Publish.public_set [r1, r2])
+      |> to.equal (Err (DuplicateRoute { method = Get; path = "/items/{id}" }))
+
+    // Unknown security scheme reference
+    let bad_sec_pub =
+      must_publish
+        (Operation.operation_spec Get (must_path "/secure") RequireAuth |> Operation.with_success_kind NoContentSuccess)
+        {
+          id = must_op_id "secure.get"
+          sets = [Publish.public_set]
+          access = RequiredSecurity [{ scheme_name = "missingScheme"; scopes = [] }]
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    expect (Export.export_document cfg Publish.public_set [bad_sec_pub])
+      |> to.equal
+        (Err (UnknownSecurityScheme { operation_id = must_op_id "secure.get"; scheme_name = "missingScheme" }))
+  }
+
+  test "strictly fails missing/broken schemas BEFORE RejectUndocumented rule check (№118)" {
+    let op_id = must_op_id "broken.schema"
+
+    // 1. has_response_body == true with response_schema == None -> SchemaExportFailed
+    let missing_resp_spec =
+      Operation.operation_spec Get (must_path "/missing-resp") Public
+      |> Operation.with_domain_rule (UndocumentedCustomRule { field = "slug" })
+    let missing_resp_pub =
+      must_publish
+        missing_resp_spec
+        {
+          id = op_id
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    expect (Export.export_document (base_config RejectUndocumented) Publish.public_set [missing_resp_pub])
+      |> to.equal
+        (Err
+          (SchemaExportFailed {
+            operation_id = op_id
+            part = "response"
+            reason = "missing response schema exporter"
+          }))
+
+    // 2. Codec.ExportError in payload_schema is never approximated and beats RejectUndocumented
+    let broken_req_base =
+      Operation.operation_spec Post (must_path "/broken-req") Public
+      |> Operation.with_success_kind NoContentSuccess
+      |> Operation.with_domain_rule (UndocumentedCustomRule { field = "body" })
+    let broken_req_spec = { ...broken_req_base; payload_schema = Some broken_schema_exporter }
+    let broken_req_pub =
+      must_publish
+        broken_req_spec
+        {
+          id = op_id
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    expect (Export.export_document (base_config RejectUndocumented) Publish.public_set [broken_req_pub])
+      |> to.equal
+        (Err
+          (SchemaExportFailed {
+            operation_id = op_id
+            part = "request"
+            reason = "unsupported opaque transform"
+          }))
+
+    // 3. Valid schema + UndocumentedCustomRule warns under WarnUndocumented, fails under RejectUndocumented
+    let valid_undoc_spec =
+      Operation.operation_spec Get (must_path "/undoc") Public
+      |> Operation.with_success_kind NoContentSuccess
+      |> Operation.with_domain_rule (UndocumentedCustomRule { field = "slug" })
+    let valid_undoc_pub =
+      must_publish
+        valid_undoc_spec
+        {
+          id = op_id
+          sets = [Publish.public_set]
+          access = PublicAccess
+          summary = None
+          description = None
+          tags = []
+          deprecated = false
+          extra_rules = []
+        }
+    let expected_warning = UndocumentedDomainRule { operation_id = op_id; field = "slug" }
+
+    match Export.export_document (base_config WarnUndocumented) Publish.public_set [valid_undoc_pub] with
+    | Ok out -> expect out.warnings |> to.equal [expected_warning]
+    | Err err -> Test.check (Test.is_true "expected WarnUndocumented Ok, got \{show err}" false)
+
+    expect (Export.export_document (base_config RejectUndocumented) Publish.public_set [valid_undoc_pub])
+      |> to.equal (Err (UndocumentedRules [expected_warning]))
+  }
+}

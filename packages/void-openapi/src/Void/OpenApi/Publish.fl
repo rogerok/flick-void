@@ -1,0 +1,346 @@
+/// Pure, `std`-only opt-in OpenAPI publication primitives, validated
+/// `PublicationSet` and `OperationId` boundaries, security schemes, and access
+/// monotonicity enforcement (№111, №116, `VOID-03`, `VOID-06`).
+///
+/// Contains zero `Http.*`, `HttpApi.*`, or `foreign` dependencies so it
+/// compiles and runs cleanly on Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.Publish exposing (
+  PublicationSetError(..),
+  PublicationSet,
+  OperationIdError(..),
+  OperationId,
+  SecurityScheme(..),
+  SecurityRequirement,
+  PublicationAccess(..),
+  PublishOptions,
+  PublishError(..),
+  Publication,
+  max_set_name_length,
+  parse_set,
+  set_to_string,
+  public_set,
+  admin_set,
+  internal_set,
+  max_operation_id_length,
+  parse_operation_id,
+  operation_id_to_string,
+  security_scheme_name,
+  publish,
+  publication_id,
+  publication_sets,
+  publication_in_set,
+  publication_spec,
+  publication_access,
+  publication_summary,
+  publication_description,
+  publication_tags,
+  publication_deprecated,
+  publication_rules,
+)
+
+import Bytes
+import Void.Rest.Operation exposing (AccessMode(..), DomainRule, OperationSpec)
+
+/// Failure when parsing a validated `PublicationSet` name.
+type PublicationSetError = EmptySetName | SetNameTooLong | InvalidSetName
+  deriving Eq, Show
+
+/// Opaque validated publication set name (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+opaque unboxed type PublicationSet = PublicationSet String
+  deriving Eq, Ord, Show
+
+/// Failure when parsing a validated OpenAPI `OperationId`.
+type OperationIdError = EmptyOperationId | OperationIdTooLong | InvalidOperationIdChar
+  deriving Eq, Show
+
+/// Opaque validated OpenAPI operation identifier (`1..128` ASCII `[A-Za-z0-9][A-Za-z0-9._-]*`).
+opaque unboxed type OperationId = OperationId String
+  deriving Eq, Ord, Show
+
+/// OpenAPI 3.1 security scheme declared in `components.securitySchemes`.
+type SecurityScheme =
+  | HttpBearer { name : String; bearer_format : Option String }
+  | HttpBasic { name : String }
+  | ApiKeyHeader { name : String; header_name : String }
+  | ApiKeyCookie { name : String; cookie_name : String }
+  | ApiKeyQuery { name : String; query_name : String }
+  deriving Eq, Show
+
+/// Reference to a declared `SecurityScheme` and its required OAuth/policy scopes.
+type alias SecurityRequirement = {
+  scheme_name : String
+  scopes : List String
+}
+
+/// Published OpenAPI access profile for an operation (`VOID-06`).
+///
+/// May narrow, but never widen, the server-side `AccessMode` of the underlying
+/// `OperationSpec` (№111).
+type PublicationAccess =
+  | PublicAccess
+  | OptionalSecurity (List SecurityRequirement)
+  | RequiredSecurity (List SecurityRequirement)
+  deriving Eq, Show
+
+/// Caller-supplied opt-in publication metadata for one `OperationSpec`.
+type alias PublishOptions = {
+  id : OperationId
+  sets : List PublicationSet
+  access : PublicationAccess
+  summary : Option String
+  description : Option String
+  tags : List String
+  deprecated : Bool
+  extra_rules : List DomainRule
+}
+
+/// Failure when constructing an opt-in `Publication`.
+type PublishError =
+  | EmptyPublicationSets
+  | EmptySecurityRequirements
+  | AccessWideningNotAllowed {
+    operation_access : AccessMode
+    publication_access : PublicationAccess
+  }
+  deriving Eq, Show
+
+/// Opaque explicitly published contract entry constructible ONLY via `publish`.
+///
+/// Unpublished `OperationSpec` values cannot be passed into `Void.OpenApi.Export`
+/// or `Void.OpenApi.Compat` (`FLICK-T003`, №111, №116).
+opaque type Publication =
+  | Publication {
+    id : OperationId
+    sets : List PublicationSet
+    spec : OperationSpec
+    access : PublicationAccess
+    summary : Option String
+    description : Option String
+    tags : List String
+    deprecated : Bool
+    extra_rules : List DomainRule
+  }
+
+/// Maximum accepted `PublicationSet` name length (`64` ASCII bytes).
+max_set_name_length : Int
+let max_set_name_length = 64
+
+/// Maximum accepted `OperationId` length (`128` ASCII bytes).
+max_operation_id_length : Int
+let max_operation_id_length = 128
+
+is_lower_or_digit : Int -> Bool
+let is_lower_or_digit b = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+
+is_alpha_or_digit : Int -> Bool
+let is_alpha_or_digit b = (b >= 65 && b <= 90) || is_lower_or_digit b
+
+is_ident_punct : Int -> Bool
+let is_ident_punct b = b == 45 || b == 46 || b == 95
+
+/// Parses a validated `PublicationSet` (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+///
+/// ```flick
+/// import Void.OpenApi.Publish as Publish
+///
+/// partner_set : Result Publish.PublicationSetError String
+/// let partner_set =
+///   match Publish.parse_set "partner.v1" with
+///   | Ok s -> Ok (Publish.set_to_string s)
+///   | Err err -> Err err
+/// ```
+parse_set : String -> Result PublicationSetError PublicationSet
+let parse_set raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptySetName
+  else if len > max_set_name_length then
+    Err SetNameTooLong
+  else
+    match bytes with
+    | [first, ...rest] ->
+      if is_lower_or_digit first && List.all (fun b -> is_lower_or_digit b || is_ident_punct b) rest then
+        Ok (PublicationSet raw)
+      else
+        Err InvalidSetName
+    | [] -> Err EmptySetName
+
+/// Extracts the validated string name of a `PublicationSet`.
+set_to_string : PublicationSet -> String
+let set_to_string (PublicationSet raw) = raw
+
+/// Pre-validated `"public"` publication set.
+public_set : PublicationSet
+let public_set = PublicationSet "public"
+
+/// Pre-validated `"admin"` publication set.
+admin_set : PublicationSet
+let admin_set = PublicationSet "admin"
+
+/// Pre-validated `"internal"` publication set.
+internal_set : PublicationSet
+let internal_set = PublicationSet "internal"
+
+/// Parses a validated `OperationId` (`1..128` ASCII `[A-Za-z0-9][A-Za-z0-9._-]*`).
+///
+/// ```flick
+/// import Void.OpenApi.Publish as Publish
+///
+/// op_id : Result Publish.OperationIdError String
+/// let op_id =
+///   match Publish.parse_operation_id "articles.createComment" with
+///   | Ok id -> Ok (Publish.operation_id_to_string id)
+///   | Err err -> Err err
+/// ```
+parse_operation_id : String -> Result OperationIdError OperationId
+let parse_operation_id raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyOperationId
+  else if len > max_operation_id_length then
+    Err OperationIdTooLong
+  else
+    match bytes with
+    | [first, ...rest] ->
+      if is_alpha_or_digit first && List.all (fun b -> is_alpha_or_digit b || is_ident_punct b) rest then
+        Ok (OperationId raw)
+      else
+        Err InvalidOperationIdChar
+    | [] -> Err EmptyOperationId
+
+/// Extracts the validated string representation of an `OperationId`.
+operation_id_to_string : OperationId -> String
+let operation_id_to_string (OperationId raw) = raw
+
+/// Extracts the OpenAPI component name of a `SecurityScheme`.
+security_scheme_name : SecurityScheme -> String
+let security_scheme_name scheme =
+  match scheme with
+  | HttpBearer info -> info.name
+  | HttpBasic info -> info.name
+  | ApiKeyHeader info -> info.name
+  | ApiKeyCookie info -> info.name
+  | ApiKeyQuery info -> info.name
+
+dedupe_preserve_order : Eq a => List a -> List a
+let dedupe_preserve_order items =
+  List.fold_left (fun acc item -> if List.any (== item) acc then acc else acc ++ [item]) [] items
+
+has_empty_security_requirements : PublicationAccess -> Bool
+let has_empty_security_requirements access =
+  match access with
+  | PublicAccess -> false
+  | OptionalSecurity reqs -> List.is_empty reqs
+  | RequiredSecurity reqs -> List.is_empty reqs
+
+is_access_monotone : AccessMode -> PublicationAccess -> Bool
+let is_access_monotone op_access pub_access =
+  match (op_access, pub_access) with
+  | (Public, _) -> true
+  | (OptionalAuth, PublicAccess) -> false
+  | (OptionalAuth, _) -> true
+  | (RequireAuth, RequiredSecurity _) -> true
+  | (RequireAuth, _) -> false
+  | (RequirePolicy, RequiredSecurity _) -> true
+  | (RequirePolicy, _) -> false
+
+/// Explicitly publishes an `OperationSpec` into one or more `PublicationSet`s
+/// with monotone access validation (№111, №116).
+///
+/// Rejects empty publication sets, empty security requirement lists, and any
+/// attempt to widen server-side `AccessMode` (e.g. publishing a `RequireAuth`
+/// or `RequirePolicy` operation as `PublicAccess` or `OptionalSecurity`).
+///
+/// ```flick
+/// import Void.OpenApi.Publish as Publish exposing (PublicationAccess(..))
+/// import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..))
+/// import Void.Rest.Path as Path
+///
+/// published_example : Result String String
+/// let published_example =
+///   match (Path.parse_path "/health", Publish.parse_operation_id "system.health") with
+///   | (Ok path, Ok id) ->
+///     let spec = Operation.operation_spec Get path Public
+///     let opts = {
+///       id
+///       sets = [Publish.public_set]
+///       access = PublicAccess
+///       summary = Some "Health check"
+///       description = None
+///       tags = ["system"]
+///       deprecated = false
+///       extra_rules = []
+///     }
+///     match Publish.publish spec opts with
+///     | Ok pub -> Ok (Publish.operation_id_to_string (Publish.publication_id pub))
+///     | Err _ -> Err "publish failed"
+///   | _ -> Err "invalid input"
+/// ```
+publish : OperationSpec -> PublishOptions -> Result PublishError Publication
+let publish spec opts =
+  if List.is_empty opts.sets then
+    Err EmptyPublicationSets
+  else if has_empty_security_requirements opts.access then
+    Err EmptySecurityRequirements
+  else if not (is_access_monotone spec.access opts.access) then
+    Err
+      (AccessWideningNotAllowed {
+        operation_access = spec.access
+        publication_access = opts.access
+      })
+  else
+    Ok
+      (Publication {
+        id = opts.id
+        sets = dedupe_preserve_order opts.sets
+        spec
+        access = opts.access
+        summary = opts.summary
+        description = opts.description
+        tags = dedupe_preserve_order opts.tags
+        deprecated = opts.deprecated
+        extra_rules = opts.extra_rules
+      })
+
+/// Returns the `OperationId` of a `Publication`.
+publication_id : Publication -> OperationId
+let publication_id (Publication inner) = inner.id
+
+/// Returns the deduplicated `PublicationSet`s to which a `Publication` belongs.
+publication_sets : Publication -> List PublicationSet
+let publication_sets (Publication inner) = inner.sets
+
+/// Reports whether a `Publication` belongs to `target_set`.
+publication_in_set : PublicationSet -> Publication -> Bool
+let publication_in_set target_set (Publication inner) = List.any (== target_set) inner.sets
+
+/// Returns the underlying `OperationSpec` of a `Publication`.
+publication_spec : Publication -> OperationSpec
+let publication_spec (Publication inner) = inner.spec
+
+/// Returns the published `PublicationAccess` of a `Publication`.
+publication_access : Publication -> PublicationAccess
+let publication_access (Publication inner) = inner.access
+
+/// Returns the optional short summary of a `Publication`.
+publication_summary : Publication -> Option String
+let publication_summary (Publication inner) = inner.summary
+
+/// Returns the optional markdown description of a `Publication`.
+publication_description : Publication -> Option String
+let publication_description (Publication inner) = inner.description
+
+/// Returns the deduplicated tags of a `Publication`.
+publication_tags : Publication -> List String
+let publication_tags (Publication inner) = inner.tags
+
+/// Reports whether a `Publication` is marked deprecated.
+publication_deprecated : Publication -> Bool
+let publication_deprecated (Publication inner) = inner.deprecated
+
+/// Returns all `DomainRule`s for a `Publication`, merging `spec.domain_rules`
+/// with publication-level `extra_rules`.
+publication_rules : Publication -> List DomainRule
+let publication_rules (Publication inner) = inner.spec.domain_rules ++ inner.extra_rules

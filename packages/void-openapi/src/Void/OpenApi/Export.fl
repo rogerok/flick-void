@@ -1,0 +1,661 @@
+/// Pure, `std`-only OpenAPI 3.1.0 JSON document exporter with strict schema
+/// export (№118), opt-in publication set filtering (№116), documented domain
+/// rules (№117–118), and RFC 9457 `application/problem+json` error schemas with
+/// stable `ProblemCode` enums (№122).
+///
+/// Contains zero `Http.*`, `HttpApi.*`, or `foreign` dependencies so it
+/// compiles and runs cleanly on Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.Export exposing (
+  ApiInfo,
+  RuleDocPolicy(..),
+  ExportConfig,
+  ExportWarning(..),
+  ExportFailure(..),
+  ExportOutput,
+  export_document,
+)
+
+import Codec
+import Int
+import Void.Http.Problem as Problem
+import Void.OpenApi.JsonDoc as JsonDoc exposing (JValue(..))
+import Void.OpenApi.Publish as Publish exposing (
+  OperationId,
+  Publication,
+  PublicationAccess(..),
+  PublicationSet,
+  SecurityRequirement,
+  SecurityScheme(..),
+)
+import Void.Rest.Operation as Operation exposing (
+  DomainRule(..),
+  ErrorSpec,
+  HttpMethod(..),
+  OperationSpec,
+)
+import Void.Rest.Path as Path exposing (PathSegment(..))
+import Void.Rest.Query exposing (QueryCardinality(..), QueryParamSpec, QueryPresence(..))
+
+/// OpenAPI `info` and server metadata for an exported contract document.
+type alias ApiInfo = {
+  title : String
+  version : String
+  description : Option String
+  servers : List String
+}
+
+/// Policy controlling how `UndocumentedCustomRule` entries are handled during
+/// OpenAPI export (№118).
+type RuleDocPolicy = WarnUndocumented | RejectUndocumented
+  deriving Eq, Show
+
+/// Configuration for exporting an OpenAPI 3.1.0 contract document.
+type alias ExportConfig = {
+  info : ApiInfo
+  security_schemes : List SecurityScheme
+  rule_policy : RuleDocPolicy
+}
+
+/// Non-fatal warning collected during OpenAPI export when `WarnUndocumented` is active.
+type ExportWarning = UndocumentedDomainRule { operation_id : OperationId; field : String }
+  deriving Eq, Show
+
+/// Strict export failure (№118). Broken transport schemas ALWAYS fail with
+/// `SchemaExportFailed` and are never approximated or downgraded to warnings.
+type ExportFailure =
+  | DuplicateOperationId OperationId
+  | DuplicateRoute { method : HttpMethod; path : String }
+  | UnknownSecurityScheme { operation_id : OperationId; scheme_name : String }
+  | SchemaExportFailed { operation_id : OperationId; part : String; reason : String }
+  | UndocumentedRules (List ExportWarning)
+  deriving Eq, Show
+
+/// Deterministic result of a successful OpenAPI 3.1.0 export.
+type alias ExportOutput = {
+  json : String
+  warnings : List ExportWarning
+  operation_count : Int
+}
+
+type alias PreparedOperation = {
+  publication : Publication
+  openapi_path : String
+  request_schema : Option JValue
+  response_schema : Option JValue
+}
+
+// ---------------------------------------------------------------------------
+// Validation: duplicates, security schemes, strict schema export, rules
+// ---------------------------------------------------------------------------
+
+normalized_route_key : OperationSpec -> (HttpMethod, String)
+let normalized_route_key spec =
+  let segs = Path.segments spec.path
+  let norm_segs =
+    List.map
+      (fun seg ->
+        match seg with
+        | StaticSegment s -> s
+        | ParamSegment _ -> "{}"
+      )
+      segs
+  let norm_path = if List.is_empty norm_segs then "/" else "/" ++ String.join "/" norm_segs
+  (spec.method, norm_path)
+
+check_duplicates_loop :
+  List Publication -> List OperationId -> List (HttpMethod, String) -> Result ExportFailure Unit
+let rec check_duplicates_loop remaining seen_ids seen_routes =
+  match remaining with
+  | [] -> Ok ()
+  | [pub, ...rest] ->
+    let op_id = Publish.publication_id pub
+    let spec = Publish.publication_spec pub
+    let route_key = normalized_route_key spec
+    if List.any (== op_id) seen_ids then
+      Err (DuplicateOperationId op_id)
+    else if List.any (== route_key) seen_routes then
+      Err (DuplicateRoute { method = spec.method; path = Path.to_openapi_path spec.path })
+    else
+      check_duplicates_loop rest ([op_id] ++ seen_ids) ([route_key] ++ seen_routes)
+
+access_requirements : PublicationAccess -> List SecurityRequirement
+let access_requirements access =
+  match access with
+  | PublicAccess -> []
+  | OptionalSecurity reqs -> reqs
+  | RequiredSecurity reqs -> reqs
+
+find_unknown_scheme :
+  List String -> OperationId -> List SecurityRequirement -> Result ExportFailure Unit
+let rec find_unknown_scheme declared op_id reqs =
+  match reqs with
+  | [] -> Ok ()
+  | [req, ...rest] ->
+    if List.any (== req.scheme_name) declared then
+      find_unknown_scheme declared op_id rest
+    else
+      Err (UnknownSecurityScheme { operation_id = op_id; scheme_name = req.scheme_name })
+
+check_security_schemes : List String -> List Publication -> Result ExportFailure Unit
+let rec check_security_schemes declared pubs =
+  match pubs with
+  | [] -> Ok ()
+  | [pub, ...rest] ->
+    let reqs = access_requirements (Publish.publication_access pub)
+    match find_unknown_scheme declared (Publish.publication_id pub) reqs with
+    | Err err -> Err err
+    | Ok () -> check_security_schemes declared rest
+
+export_one_schema :
+  OperationId -> String -> String -> Operation.SchemaExporter -> Result ExportFailure JValue
+let export_one_schema op_id part root_name exporter =
+  match exporter root_name with
+  | Err (Codec.ExportError reason) ->
+    Err (SchemaExportFailed { operation_id = op_id; part; reason })
+  | Ok raw_json ->
+    match JsonDoc.parse raw_json with
+    | Err reason -> Err (SchemaExportFailed { operation_id = op_id; part; reason })
+    | Ok parsed -> Ok parsed
+
+export_request_schema :
+  OperationId ->
+  OperationSpec ->
+  List (String, JValue) ->
+  Result ExportFailure (Option JValue, List (String, JValue))
+let export_request_schema op_id spec defs =
+  let op_str = Publish.operation_id_to_string op_id
+  match spec.payload_schema with
+  | None -> Ok (None, defs)
+  | Some exporter ->
+    match export_one_schema op_id "request" (op_str ++ "Request") exporter with
+    | Err err -> Err err
+    | Ok parsed ->
+      let (hoisted, next_defs) = JsonDoc.hoist_schema (op_str ++ "_req") parsed defs
+      Ok (Some hoisted, next_defs)
+
+export_response_schema :
+  OperationId ->
+  OperationSpec ->
+  List (String, JValue) ->
+  Result ExportFailure (Option JValue, List (String, JValue))
+let export_response_schema op_id spec defs =
+  if not spec.has_response_body then
+    Ok (None, defs)
+  else
+    let op_str = Publish.operation_id_to_string op_id
+    match spec.response_schema with
+    | None ->
+      Err
+        (SchemaExportFailed {
+          operation_id = op_id
+          part = "response"
+          reason = "missing response schema exporter"
+        })
+    | Some exporter ->
+      match export_one_schema op_id "response" (op_str ++ "Response") exporter with
+      | Err err -> Err err
+      | Ok parsed ->
+        let (hoisted, next_defs) = JsonDoc.hoist_schema (op_str ++ "_res") parsed defs
+        Ok (Some hoisted, next_defs)
+
+prepare_one :
+  Publication ->
+  List (String, JValue) ->
+  Result ExportFailure (PreparedOperation, List (String, JValue))
+let prepare_one pub defs =
+  let op_id = Publish.publication_id pub
+  let spec = Publish.publication_spec pub
+  match export_request_schema op_id spec defs with
+  | Err err -> Err err
+  | Ok (req_schema, defs_after_req) ->
+    match export_response_schema op_id spec defs_after_req with
+    | Err err -> Err err
+    | Ok (res_schema, defs_after_res) ->
+      Ok (
+        {
+          publication = pub
+          openapi_path = Path.to_openapi_path spec.path
+          request_schema = req_schema
+          response_schema = res_schema
+        },
+        defs_after_res,
+      )
+
+prepare_all_loop :
+  List Publication ->
+  List PreparedOperation ->
+  List (String, JValue) ->
+  Result ExportFailure (List PreparedOperation, List (String, JValue))
+let rec prepare_all_loop remaining acc defs =
+  match remaining with
+  | [] -> Ok (List.reverse acc, defs)
+  | [pub, ...rest] ->
+    match prepare_one pub defs with
+    | Err err -> Err err
+    | Ok (prepared, next_defs) -> prepare_all_loop rest ([prepared] ++ acc) next_defs
+
+warnings_for_publication : Publication -> List ExportWarning
+let warnings_for_publication pub =
+  let op_id = Publish.publication_id pub
+  List.filter_map
+    (fun rule ->
+      match rule with
+      | UndocumentedCustomRule info ->
+        Some (UndocumentedDomainRule { operation_id = op_id; field = info.field })
+      | _ -> None
+    )
+    (Publish.publication_rules pub)
+
+// ---------------------------------------------------------------------------
+// OpenAPI 3.1.0 JSON rendering
+// ---------------------------------------------------------------------------
+
+dedupe_strings : List String -> List String
+let dedupe_strings items =
+  List.fold_left (fun acc item -> if List.any (== item) acc then acc else acc ++ [item]) [] items
+
+method_rank : HttpMethod -> Int
+let method_rank m =
+  match m with
+  | Get -> 0
+  | Post -> 1
+  | Put -> 2
+  | Patch -> 3
+  | Delete -> 4
+
+method_key : HttpMethod -> String
+let method_key m =
+  match m with
+  | Get -> "get"
+  | Post -> "post"
+  | Put -> "put"
+  | Patch -> "patch"
+  | Delete -> "delete"
+
+status_description : Int -> String
+let status_description code =
+  match code with
+  | 200 -> "OK"
+  | 201 -> "Created"
+  | 202 -> "Accepted"
+  | 204 -> "No Content"
+  | 303 -> "See Other"
+  | _ -> "Success"
+
+render_documented_rule_note : DomainRule -> Option String
+let render_documented_rule_note rule =
+  match rule with
+  | RequiredAfterWireOptional info ->
+    Some ("- " ++ info.field ++ " (required after wire-optional decode): " ++ info.description)
+  | CustomRule info -> Some ("- " ++ info.field ++ ": " ++ info.description)
+  | UndocumentedCustomRule _ -> None
+
+render_documented_rule_json : DomainRule -> Option JValue
+let render_documented_rule_json rule =
+  match rule with
+  | RequiredAfterWireOptional info ->
+    Some
+      (JObject [
+        ("kind", JString "required_after_wire_optional"),
+        ("field", JString info.field),
+        ("description", JString info.description),
+      ])
+  | CustomRule info ->
+    Some
+      (JObject [
+        ("kind", JString "custom_rule"),
+        ("field", JString info.field),
+        ("description", JString info.description),
+      ])
+  | UndocumentedCustomRule _ -> None
+
+render_operation_description : Option String -> List String -> Option String
+let render_operation_description base_desc rule_notes =
+  match (base_desc, rule_notes) with
+  | (None, []) -> None
+  | (Some d, []) -> Some d
+  | (None, notes) -> Some ("Domain rules:\n" ++ String.join "\n" notes)
+  | (Some d, notes) -> Some (d ++ "\n\nDomain rules:\n" ++ String.join "\n" notes)
+
+render_path_parameter : Path.ParamName -> JValue
+let render_path_parameter pname =
+  JObject [
+    ("name", JString (Path.param_name_to_string pname)),
+    ("in", JString "path"),
+    ("required", JBool true),
+    ("schema", JObject [("type", JString "string")]),
+  ]
+
+render_query_schema : QueryParamSpec -> JValue
+let render_query_schema qp =
+  match qp.cardinality with
+  | Scalar -> JObject [("type", JString "string")]
+  | RepeatedList ->
+    JObject [("type", JString "array"), ("items", JObject [("type", JString "string")])]
+
+render_query_parameter : QueryParamSpec -> JValue
+let render_query_parameter qp =
+  let required = qp.presence == RequiredParam
+  let base = [
+    ("name", JString qp.name),
+    ("in", JString "query"),
+    ("required", JBool required),
+  ]
+  let with_desc =
+    match qp.description with
+    | Some d -> base ++ [("description", JString d)]
+    | None -> base
+  JObject (with_desc ++ [("schema", render_query_schema qp)])
+
+render_security_req : SecurityRequirement -> JValue
+let render_security_req req = JObject [(req.scheme_name, JArray (List.map JString req.scopes))]
+
+render_security_field : PublicationAccess -> List (String, JValue)
+let render_security_field access =
+  match access with
+  | PublicAccess -> []
+  | OptionalSecurity reqs -> [
+    ("security", JArray ([JObject []] ++ List.map render_security_req reqs)),
+  ]
+  | RequiredSecurity reqs -> [("security", JArray (List.map render_security_req reqs))]
+
+render_problem_schema : Int -> List String -> JValue
+let render_problem_schema err_status codes =
+  let code_schema =
+    if List.is_empty codes then
+      JObject [("type", JString "string")]
+    else
+      JObject [("type", JString "string"), ("enum", JArray (List.map JString codes))]
+  let issue_item =
+    JObject [
+      ("type", JString "object"),
+      (
+        "properties",
+        JObject [
+          ("field", JObject [("type", JString "string")]),
+          ("message", JObject [("type", JString "string")]),
+          ("code", JObject [("type", JString "string")]),
+        ],
+      ),
+      ("required", JArray [JString "field", JString "message"]),
+    ]
+  JObject [
+    ("type", JString "object"),
+    (
+      "properties",
+      JObject [
+        (
+          "status",
+          JObject [("type", JString "integer"), ("const", JNumber (Int.to_string err_status))],
+        ),
+        ("code", code_schema),
+        ("title", JObject [("type", JString "string")]),
+        ("detail", JObject [("type", JString "string")]),
+        ("instance", JObject [("type", JString "string")]),
+        ("request_id", JObject [("type", JString "string")]),
+        ("issues", JObject [("type", JString "array"), ("items", issue_item)]),
+      ],
+    ),
+    ("required", JArray [JString "status", JString "code", JString "title"]),
+  ]
+
+render_error_response_entry : List ErrorSpec -> Int -> (String, JValue)
+let render_error_response_entry all_errors err_status =
+  let matching = List.filter (Problem.status_code _.status == err_status) all_errors
+  let codes = matching |> List.map (Problem.code_to_string _.code) |> List.sort |> List.dedupe
+  let desc =
+    if List.is_empty matching then
+      "Bad Request"
+    else
+      String.join "; " (dedupe_strings (List.map .description matching))
+  let body =
+    JObject [
+      ("description", JString desc),
+      (
+        "content",
+        JObject [
+          (
+            "application/problem+json",
+            JObject [("schema", render_problem_schema err_status codes)],
+          ),
+        ],
+      ),
+    ]
+  (Int.to_string err_status, body)
+
+render_success_response_entry : OperationSpec -> Option JValue -> (String, JValue)
+let render_success_response_entry spec res_schema =
+  let base = [("description", JString (status_description spec.success_status))]
+  let sorted_headers = spec.response_header_names |> List.sort |> List.dedupe
+  let with_headers =
+    if List.is_empty sorted_headers then
+      base
+    else
+      let header_objs =
+        List.map (_, JObject [("schema", JObject [("type", JString "string")])]) sorted_headers
+      base ++ [("headers", JObject header_objs)]
+  let with_content =
+    match res_schema with
+    | None -> with_headers
+    | Some schema_val ->
+      with_headers
+        ++ [("content", JObject [("application/json", JObject [("schema", schema_val)])])]
+  (Int.to_string spec.success_status, JObject with_content)
+
+render_responses : OperationSpec -> Option JValue -> JValue
+let render_responses spec res_schema =
+  let success_entry = render_success_response_entry spec res_schema
+  let declared_statuses = List.map (Problem.status_code _.status) spec.declared_errors
+  let error_statuses = ([400] ++ declared_statuses) |> List.sort |> List.dedupe
+  let error_entries = List.map (render_error_response_entry spec.declared_errors) error_statuses
+  JObject ([success_entry] ++ error_entries)
+
+render_operation_meta : Publication -> List (String, JValue)
+let render_operation_meta pub =
+  let op_id_str = Publish.operation_id_to_string (Publish.publication_id pub)
+  let rules = Publish.publication_rules pub
+  let rule_notes = List.filter_map render_documented_rule_note rules
+  let base = [("operationId", JString op_id_str)]
+  let with_summary =
+    match Publish.publication_summary pub with
+    | Some s -> base ++ [("summary", JString s)]
+    | None -> base
+  let with_desc =
+    match render_operation_description (Publish.publication_description pub) rule_notes with
+    | Some d -> with_summary ++ [("description", JString d)]
+    | None -> with_summary
+  let tags = Publish.publication_tags pub
+  let with_tags =
+    if List.is_empty tags then
+      with_desc
+    else
+      with_desc ++ [("tags", JArray (List.map JString tags))]
+  if Publish.publication_deprecated pub then
+    with_tags ++ [("deprecated", JBool true)]
+  else
+    with_tags
+
+render_operation : PreparedOperation -> JValue
+let render_operation prep =
+  let pub = prep.publication
+  let spec = Publish.publication_spec pub
+  let meta = render_operation_meta pub
+  let sec = render_security_field (Publish.publication_access pub)
+  let params =
+    List.map render_path_parameter (Path.param_names spec.path)
+      ++ List.map render_query_parameter spec.query_params
+  let params_field = if List.is_empty params then [] else [("parameters", JArray params)]
+  let body_field =
+    match prep.request_schema with
+    | None -> []
+    | Some schema_val -> [
+      (
+        "requestBody",
+        JObject [
+          ("required", JBool true),
+          ("content", JObject [("application/json", JObject [("schema", schema_val)])]),
+        ],
+      ),
+    ]
+  let resp_field = [("responses", render_responses spec prep.response_schema)]
+  let doc_rules = List.filter_map render_documented_rule_json (Publish.publication_rules pub)
+  let rules_field =
+    if List.is_empty doc_rules then [] else [("x-void-domain-rules", JArray doc_rules)]
+  JObject (meta ++ sec ++ params_field ++ body_field ++ resp_field ++ rules_field)
+
+compare_prepared_by_method : PreparedOperation -> PreparedOperation -> Ordering
+let compare_prepared_by_method a b =
+  compare
+    (method_rank (Publish.publication_spec a.publication).method)
+    (method_rank (Publish.publication_spec b.publication).method)
+
+render_paths : List PreparedOperation -> JValue
+let render_paths prepared =
+  let unique_paths = prepared |> List.map .openapi_path |> List.sort |> List.dedupe
+  let path_entries =
+    List.map
+      (fun path_str ->
+        let ops =
+          prepared
+          |> List.filter (_.openapi_path == path_str)
+          |> List.sort_by compare_prepared_by_method
+        let method_entries =
+          List.map
+            (fun op -> (
+              method_key (Publish.publication_spec op.publication).method,
+              render_operation op,
+            ))
+            ops
+        (path_str, JObject method_entries)
+      )
+      unique_paths
+  JObject path_entries
+
+render_security_scheme : SecurityScheme -> (String, JValue)
+let render_security_scheme scheme =
+  match scheme with
+  | HttpBearer info ->
+    let base = [("type", JString "http"), ("scheme", JString "bearer")]
+    let fields =
+      match info.bearer_format with
+      | Some fmt -> base ++ [("bearerFormat", JString fmt)]
+      | None -> base
+    (info.name, JObject fields)
+  | HttpBasic info -> (info.name, JObject [("type", JString "http"), ("scheme", JString "basic")])
+  | ApiKeyHeader info -> (
+    info.name,
+    JObject [
+      ("type", JString "apiKey"),
+      ("in", JString "header"),
+      ("name", JString info.header_name),
+    ],
+  )
+  | ApiKeyCookie info -> (
+    info.name,
+    JObject [
+      ("type", JString "apiKey"),
+      ("in", JString "cookie"),
+      ("name", JString info.cookie_name),
+    ],
+  )
+  | ApiKeyQuery info -> (
+    info.name,
+    JObject [
+      ("type", JString "apiKey"),
+      ("in", JString "query"),
+      ("name", JString info.query_name),
+    ],
+  )
+
+dedupe_schemes : List SecurityScheme -> List SecurityScheme
+let dedupe_schemes schemes =
+  List.fold_left
+    (fun acc s ->
+      let name = Publish.security_scheme_name s
+      if List.any (fun prev -> Publish.security_scheme_name prev == name) acc then
+        acc
+      else
+        acc ++ [s]
+    )
+    []
+    schemes
+
+compare_schema_entry : (String, JValue) -> (String, JValue) -> Ordering
+let compare_schema_entry (k1, _) (k2, _) = compare k1 k2
+
+render_components : List (String, JValue) -> List SecurityScheme -> List (String, JValue)
+let render_components defs schemes =
+  let sorted_defs = List.sort_by compare_schema_entry defs
+  let schemas_field = if List.is_empty sorted_defs then [] else [("schemas", JObject sorted_defs)]
+  let unique_schemes = dedupe_schemes schemes
+  let schemes_field =
+    if List.is_empty unique_schemes then
+      []
+    else
+      [("securitySchemes", JObject (List.map render_security_scheme unique_schemes))]
+  let inner = schemas_field ++ schemes_field
+  if List.is_empty inner then [] else [("components", JObject inner)]
+
+render_info : ApiInfo -> JValue
+let render_info info =
+  let base = [("title", JString info.title), ("version", JString info.version)]
+  let fields =
+    match info.description with
+    | Some d -> base ++ [("description", JString d)]
+    | None -> base
+  JObject fields
+
+render_document : ExportConfig -> List PreparedOperation -> List (String, JValue) -> JValue
+let render_document config prepared defs =
+  let base = [("openapi", JString "3.1.0"), ("info", render_info config.info)]
+  let servers_field =
+    if List.is_empty config.info.servers then
+      []
+    else
+      [("servers", JArray (List.map (fun u -> JObject [("url", JString u)]) config.info.servers))]
+  let all_tags =
+    prepared |> List.flat_map (Publish.publication_tags _.publication) |> dedupe_strings
+  let tags_field =
+    if List.is_empty all_tags then
+      []
+    else
+      [("tags", JArray (List.map (fun t -> JObject [("name", JString t)]) all_tags))]
+  let paths_field = [("paths", render_paths prepared)]
+  let components_field = render_components defs config.security_schemes
+  JObject (base ++ servers_field ++ tags_field ++ paths_field ++ components_field)
+
+/// Exports a deterministic, valid OpenAPI `3.1.0` JSON document for all
+/// `Publication` entries belonging to `target_set`.
+///
+/// Validation guarantees:
+/// - Unpublished `OperationSpec` values cannot enter because `publications`
+///   has type `List Publication` (`FLICK-T003`);
+/// - Duplicate `OperationId`, duplicate `(method, path)`, and unknown
+///   `SecurityScheme` names fail explicitly;
+/// - Transport schemas are exported strictly via `Codec.json_schema` BEFORE
+///   evaluating `RejectUndocumented`, so broken schemas always fail with
+///   `SchemaExportFailed` (№118).
+export_document :
+  ExportConfig -> PublicationSet -> List Publication -> Result ExportFailure ExportOutput
+let export_document config target_set publications =
+  let selected = List.filter (Publish.publication_in_set target_set) publications
+  let declared_schemes = List.map Publish.security_scheme_name config.security_schemes
+  match check_duplicates_loop selected [] [] with
+  | Err err -> Err err
+  | Ok () ->
+    match check_security_schemes declared_schemes selected with
+    | Err err -> Err err
+    | Ok () ->
+      match prepare_all_loop selected [] [] with
+      | Err err -> Err err
+      | Ok (prepared, defs) ->
+        let warnings = List.flat_map warnings_for_publication selected
+        if config.rule_policy == RejectUndocumented && not (List.is_empty warnings) then
+          Err (UndocumentedRules warnings)
+        else
+          let doc = render_document config prepared defs
+          Ok {
+            json = JsonDoc.stringify doc
+            warnings
+            operation_count = List.length prepared
+          }

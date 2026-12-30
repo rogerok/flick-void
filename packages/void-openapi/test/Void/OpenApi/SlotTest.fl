@@ -1,0 +1,163 @@
+/// Pure unit tests for `Void.OpenApi.Slot` across Flick VM, Go, JS `rt`,
+/// and JS `effect`.
+module Void.OpenApi.SlotTest
+
+import Test exposing (expect, to)
+import Void.Core as Core exposing (Constraint(..), ContributionId, ResolveError(..))
+import Void.OpenApi.Publish as Publish exposing (
+  OperationId,
+  Publication,
+  PublicationAccess(..),
+  PublicationSet,
+)
+import Void.OpenApi.Slot as Slot
+import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Path as Path exposing (PathTemplate)
+
+must_path : String ->{; Test.AssertionFailed} PathTemplate
+let rec must_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid path \{raw}, got \{show err}" false)
+    must_path "/"
+
+must_op_id : String ->{; Test.AssertionFailed} OperationId
+let rec must_op_id raw =
+  match Publish.parse_operation_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid OperationId \{raw}, got \{show err}" false)
+    must_op_id "fallback.op"
+
+must_cid : String ->{; Test.AssertionFailed} ContributionId
+let rec must_cid raw =
+  match Core.parse_contribution_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ContributionId \{raw}, got \{show err}" false)
+    must_cid "fallback"
+
+must_pub : String -> String -> List PublicationSet ->{; Test.AssertionFailed} Publication
+let rec must_pub op_raw path_raw sets =
+  let spec = Operation.operation_spec Get (must_path path_raw) Public
+  let opts = {
+    id = must_op_id op_raw
+    sets
+    access = PublicAccess
+    summary = None
+    description = None
+    tags = []
+    deprecated = false
+    extra_rules = []
+  }
+  match Publish.publish spec opts with
+  | Ok pub -> pub
+  | Err err ->
+    Test.check (Test.is_true "expected valid publication, got \{show err}" false)
+    must_pub "fallback" "/" [Publish.public_set]
+
+suite "Void.OpenApi.Slot deterministic stage and constraint resolution (№88–89)" {
+  test "exposes canonical slot id and ordered stages" {
+    expect (Core.slot_id_to_string (Core.slot_id Slot.publication_slot))
+      |> to.equal "void.openapi.publications"
+    expect (List.map Core.stage_id_to_string (Core.slot_stages Slot.publication_slot))
+      |> to.equal ["core", "feature", "extension"]
+    expect (Core.stage_id_to_string Slot.core_stage) |> to.equal "core"
+    expect (Core.stage_id_to_string Slot.feature_stage) |> to.equal "feature"
+    expect (Core.stage_id_to_string Slot.extension_stage) |> to.equal "extension"
+  }
+
+  test "resolves contributions deterministically independent of input order and filters by set" {
+    let cid_core = must_cid "core.health"
+    let cid_feat_a = must_cid "articles.list"
+    let cid_feat_b = must_cid "comments.list"
+    let cid_ext = must_cid "admin.reindex"
+
+    let c_core =
+      Slot.contribute_publication {
+        id = cid_core
+        stage = Slot.core_stage
+        constraints = []
+        publication = must_pub "core.health" "/health" [Publish.public_set, Publish.admin_set]
+      }
+    let c_feat_a =
+      Slot.contribute_publication {
+        id = cid_feat_a
+        stage = Slot.feature_stage
+        constraints = [After cid_feat_b]
+        publication = must_pub "articles.list" "/articles" [Publish.public_set]
+      }
+    let c_feat_b =
+      Slot.contribute_publication {
+        id = cid_feat_b
+        stage = Slot.feature_stage
+        constraints = []
+        publication = must_pub "comments.list" "/comments" [Publish.public_set]
+      }
+    let c_ext =
+      Slot.contribute_publication {
+        id = cid_ext
+        stage = Slot.extension_stage
+        constraints = []
+        publication = must_pub "admin.reindex" "/internal/reindex" [Publish.admin_set]
+      }
+
+    let order_a = [c_ext, c_feat_a, c_core, c_feat_b]
+    let order_b = [c_feat_b, c_core, c_ext, c_feat_a]
+
+    let ids_from =
+      Result.map (List.map (fun p -> Publish.operation_id_to_string (Publish.publication_id p))) _
+
+    expect (ids_from (Slot.resolve_publications order_a))
+      |> to.equal (Ok ["core.health", "comments.list", "articles.list", "admin.reindex"])
+    expect (ids_from (Slot.resolve_publications order_b))
+      |> to.equal (Ok ["core.health", "comments.list", "articles.list", "admin.reindex"])
+
+    expect (ids_from (Slot.resolve_publication_set Publish.public_set order_a))
+      |> to.equal (Ok ["core.health", "comments.list", "articles.list"])
+    expect (ids_from (Slot.resolve_publication_set Publish.admin_set order_a))
+      |> to.equal (Ok ["core.health", "admin.reindex"])
+    expect (ids_from (Slot.resolve_publication_set Publish.internal_set order_a))
+      |> to.equal (Ok [])
+  }
+
+  test "propagates ResolveError globally even when filtering to another PublicationSet" {
+    let cid_dup = must_cid "dup.op"
+    let c1 =
+      Slot.contribute_publication {
+        id = cid_dup
+        stage = Slot.feature_stage
+        constraints = []
+        publication = must_pub "admin.one" "/admin/1" [Publish.admin_set]
+      }
+    let c2 =
+      Slot.contribute_publication {
+        id = cid_dup
+        stage = Slot.feature_stage
+        constraints = []
+        publication = must_pub "admin.two" "/admin/2" [Publish.admin_set]
+      }
+    expect (Result.map List.length (Slot.resolve_publication_set Publish.public_set [c1, c2]))
+      |> to.equal (Err (DuplicateContribution cid_dup))
+
+    let cid_x = must_cid "cycle.x"
+    let cid_y = must_cid "cycle.y"
+    let cx =
+      Slot.contribute_publication {
+        id = cid_x
+        stage = Slot.feature_stage
+        constraints = [Before cid_y]
+        publication = must_pub "cycle.x" "/x" [Publish.public_set]
+      }
+    let cy =
+      Slot.contribute_publication {
+        id = cid_y
+        stage = Slot.feature_stage
+        constraints = [Before cid_x]
+        publication = must_pub "cycle.y" "/y" [Publish.public_set]
+      }
+    expect (Result.map List.length (Slot.resolve_publications [cx, cy]))
+      |> to.equal (Err (CycleDetected { stage = Slot.feature_stage; participants = [cid_x, cid_y] }))
+  }
+}

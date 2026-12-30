@@ -1,0 +1,274 @@
+/// Portable cross-package HTTP server integration test ("articles & comments",
+/// zero Conduit imports) splicing `Rest.Server.mount_routes` +
+/// `OpenApi.Server.openapi_route` (`PublicSpec` + `GuardedSpec`) +
+/// `RequestIdHandler.with_request_id` into one `Http.Router.router` across
+/// Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.OpenApi.CrossPackageServerTest
+
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Json
+import Test exposing (expect, to)
+import Void.Auth exposing (Viewer(..))
+import Void.Http.Problem as Problem
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId exposing (IncomingPolicy(..), RequestId)
+import Void.Http.RequestIdHandler as RequestIdHandler
+import Void.OpenApi as OpenApi
+import Void.OpenApi.CrossPackageArticlesModule as Articles
+import Void.OpenApi.CrossPackageCommentsModule as Comments
+import Void.OpenApi.CrossPackageDomain as Domain
+import Void.OpenApi.Server as OpenApiServer exposing (OpenApiAccessGuard(..))
+import Void.Rest.Operation exposing (BodyStatus(..), SuccessKind(..))
+import Void.Rest.Query as Query
+import Void.Rest.Server as RestServer
+
+must_rid : String ->{; Test.AssertionFailed} RequestId
+let rec must_rid raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_rid "req-cross-fallback"
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  let base =
+    Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  let with_headers =
+    List.fold_left (fun req (k, v) -> Http.ClientRequest.set_header k v req) base headers
+  Http.ServerRequest.from_client_request with_headers
+
+make_json_req : Http.Method.Method -> String -> List (String, String) -> String -> ServerRequest
+let make_json_req method path headers raw_body =
+  let base =
+    Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+    |> Http.ClientRequest.set_body (Http.Body.text raw_body (Some "application/json"))
+  let with_headers =
+    List.fold_left (fun req (k, v) -> Http.ClientRequest.set_header k v req) base headers
+  Http.ServerRequest.from_client_request with_headers
+
+viewer_from_request : ServerRequest -> Result Problem.Problem (Viewer Domain.AuthKind Domain.Actor)
+let viewer_from_request req =
+  let auth_hdr = Http.Headers.get "authorization" (Http.ServerRequest.headers req)
+  match Domain.authenticate_token auth_hdr with
+  | Ok viewer -> Ok viewer
+  | Err _ -> Err (Problem.unauthorized "Invalid bearer token")
+
+export_set_json : OpenApi.PublicationSet ->{; Test.AssertionFailed} String
+let export_set_json target_set =
+  let all_contribs = Articles.openapi_contributions ++ Comments.openapi_contributions
+  match OpenApi.resolve_publication_set target_set all_contribs with
+  | Err err ->
+    Test.check (Test.is_true "slot resolve failed: \{show err}" false)
+    "{}"
+  | Ok pubs ->
+    match OpenApi.export_document Domain.api_export_config target_set pubs with
+    | Err err ->
+      Test.check (Test.is_true "export_document failed: \{show err}" false)
+      "{}"
+    | Ok output -> output.json
+
+admin_spec_guard : ServerRequest -> Result ServerResponse Unit
+let admin_spec_guard req =
+  match Http.Headers.get "x-admin-key" (Http.ServerRequest.headers req) with
+  | Some "admin-secret-key" -> Ok ()
+  | _ -> Err (ProblemResponse.to_response (Problem.forbidden "Admin key required"))
+
+build_article_routes : Unit -> List (RestServer.MountedRoute {Async} {})
+let build_article_routes () =
+  let get_article_route =
+    RestServer.route_no_body
+      (RestServer.route_spec Articles.get_article_spec)
+      (JsonSuccess Ok200 Domain.article_dto_codec)
+      (fun input ->
+        let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
+        Articles.run_get_article slug
+      )
+  let feed_route =
+    RestServer.route_no_body
+      (RestServer.route_spec Articles.feed_spec)
+      (JsonSuccess Ok200 Domain.feed_dto_codec)
+      (fun input ->
+        match viewer_from_request input.request with
+        | Err p -> Err p
+        | Ok viewer -> Articles.run_feed viewer (Query.values "tag" input.query)
+      )
+  let reindex_route =
+    RestServer.route_no_body
+      (RestServer.route_spec Articles.internal_reindex_spec)
+      (JsonSuccess Ok200 Domain.reindex_dto_codec)
+      (fun input ->
+        match viewer_from_request input.request with
+        | Err p -> Err p
+        | Ok viewer -> Articles.run_internal_reindex viewer
+      )
+  let health_route =
+    RestServer.route_no_body
+      (RestServer.route_spec Articles.internal_health_spec)
+      (JsonSuccess Ok200 Domain.health_dto_codec)
+      (fun _input -> Articles.run_internal_health ())
+  // Intentionally register get_article (:slug) BEFORE feed (static) to verify specificity sorting
+  [get_article_route, feed_route, reindex_route, health_route]
+
+build_comment_routes : Unit -> List (RestServer.MountedRoute {Async} {})
+let build_comment_routes () =
+  let add_comment_route =
+    RestServer.route_json_body
+      (RestServer.route_spec Comments.add_comment_spec)
+      Domain.comment_input_codec
+      (JsonSuccess Created201 Domain.comment_dto_codec)
+      (fun input ->
+        match viewer_from_request input.request with
+        | Err p -> Err p
+        | Ok viewer ->
+          let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
+          Comments.run_add_comment viewer slug input.payload
+      )
+  let delete_comment_route =
+    RestServer.route_no_body
+      (RestServer.route_spec Comments.delete_comment_spec)
+      NoContentSuccess
+      (fun input ->
+        match viewer_from_request input.request with
+        | Err p -> Err p
+        | Ok viewer ->
+          let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
+          let cid = Option.with_default "" (RestServer.path_param_by_name "comment_id" input)
+          Comments.run_delete_comment viewer slug cid
+      )
+  [add_comment_route, delete_comment_route]
+
+build_mounted_routes : Unit -> List (RestServer.MountedRoute {Async} {})
+let build_mounted_routes () = build_article_routes () ++ build_comment_routes ()
+
+suite "Cross-package HTTP router splicing: REST + OpenAPI Public/Guarded + RequestId" {
+  test "serves REST operations, public OpenAPI, guarded admin OpenAPI, and x-request-id end-to-end" {
+    let public_spec_json = export_set_json OpenApi.public_set
+    let admin_spec_json = export_set_json OpenApi.admin_set
+    let fallback_rid = must_rid "req-cross-gen-01"
+
+    let rest_routes =
+      RestServer.mount_routes "/api" RestServer.default_problem_encoder (build_mounted_routes ())
+    let openapi_routes = [
+      OpenApiServer.openapi_route "/openapi.json" PublicSpec public_spec_json,
+      OpenApiServer.openapi_route "/admin/openapi.json" (GuardedSpec admin_spec_guard) admin_spec_json,
+    ]
+    let router_handler = Http.Router.router Http.Router.config (openapi_routes ++ rest_routes)
+    let rid_config = {
+      header = RequestId.default_header
+      policy = TrustValidHeader
+      generate = fun () -> fallback_rid
+    }
+    let app = RequestIdHandler.with_request_id rid_config router_handler
+
+    // 1. Static /api/articles/feed beats /api/articles/:slug and preserves x-request-id
+    let r_feed =
+      app
+        (make_req
+          Http.Method.GET
+          "/api/articles/feed?tag=flick&tag=void"
+          [("x-request-id", "req-feed-01")])
+    expect (Http.ServerResponse.status r_feed) |> to.equal 200
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r_feed))
+      |> to.equal (Some "req-feed-01")
+    match Http.Body.to_text (Http.ServerResponse.body r_feed) with
+    | Some body -> expect (String.contains "Tagged: flick,void" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected feed body" false)
+
+    // 2. add_comment: wire-optional missing body -> 422 Problem with request_id; valid body -> 201 + Location
+    let r_blank =
+      app
+        (make_json_req
+          Http.Method.POST
+          "/api/articles/hello-world/comments"
+          [("authorization", "Bearer alice-token"), ("x-request-id", "req-c-422")]
+          "{\"body\":\"   \"}")
+    expect (Http.ServerResponse.status r_blank) |> to.equal 422
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r_blank))
+      |> to.equal (Some "req-c-422")
+    match Http.Body.to_text (Http.ServerResponse.body r_blank) with
+    | Some body -> expect (String.contains "comment.body_blank" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 422 Problem body" false)
+
+    let r_created =
+      app
+        (make_json_req
+          Http.Method.POST
+          "/api/articles/hello-world/comments"
+          [("authorization", "Bearer alice-token")]
+          "{\"body\":\"Hello!\"}")
+    expect (Http.ServerResponse.status r_created) |> to.equal 201
+    expect (Http.Headers.get "location" (Http.ServerResponse.headers r_created))
+      |> to.equal (Some "/articles/hello-world/comments/101")
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r_created))
+      |> to.equal (Some "req-cross-gen-01")
+
+    // 3. delete_comment: bob -> 403, missing article -> 404, alice -> 204
+    let r_del_403 =
+      app
+        (make_req
+          Http.Method.DELETE
+          "/api/articles/hello-world/comments/101"
+          [("authorization", "Bearer bob-token")])
+    expect (Http.ServerResponse.status r_del_403) |> to.equal 403
+
+    let r_del_404 =
+      app
+        (make_req
+          Http.Method.DELETE
+          "/api/articles/no-such/comments/101"
+          [("authorization", "Bearer bob-token")])
+    expect (Http.ServerResponse.status r_del_404) |> to.equal 404
+
+    let r_del_204 =
+      app
+        (make_req
+          Http.Method.DELETE
+          "/api/articles/hello-world/comments/101"
+          [("authorization", "Bearer alice-token")])
+    expect (Http.ServerResponse.status r_del_204) |> to.equal 204
+
+    // 4. Unpublished /api/internal/health is STILL callable at runtime even though omitted from OpenAPI (№116)
+    let r_health = app (make_req Http.Method.GET "/api/internal/health" [])
+    expect (Http.ServerResponse.status r_health) |> to.equal 200
+
+    // 5. Public OpenAPI document served at /openapi.json (no admin or internal_health paths)
+    let r_pub_spec = app (make_req Http.Method.GET "/openapi.json" [])
+    expect (Http.ServerResponse.status r_pub_spec) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body r_pub_spec))
+      |> to.equal (Some OpenApiServer.openapi_content_type)
+    match Http.Body.to_text (Http.ServerResponse.body r_pub_spec) with
+    | Some body ->
+      expect (Result.is_ok (Json.parse body)) |> to.be_true
+      expect (String.contains "comments.add" body) |> to.be_true
+      expect (String.contains "admin.reindex" body) |> to.equal false
+      expect (String.contains "/internal/health" body) |> to.equal false
+    | None -> Test.check (Test.is_true "expected public OpenAPI JSON" false)
+
+    // 6. Guarded admin OpenAPI document rejects unauthenticated caller without leaking admin paths
+    let r_admin_denied = app (make_req Http.Method.GET "/admin/openapi.json" [])
+    expect (Http.ServerResponse.status r_admin_denied) |> to.equal 403
+    match Http.Body.to_text (Http.ServerResponse.body r_admin_denied) with
+    | Some body ->
+      expect (String.contains "admin.reindex" body) |> to.equal false
+      expect (String.contains "/internal/reindex" body) |> to.equal false
+    | None -> Test.check (Test.is_true "expected 403 Problem body" false)
+
+    let r_admin_ok =
+      app (make_req Http.Method.GET "/admin/openapi.json" [("x-admin-key", "admin-secret-key")])
+    expect (Http.ServerResponse.status r_admin_ok) |> to.equal 200
+    match Http.Body.to_text (Http.ServerResponse.body r_admin_ok) with
+    | Some body ->
+      expect (Result.is_ok (Json.parse body)) |> to.be_true
+      expect (String.contains "admin.reindex" body) |> to.be_true
+      expect (String.contains "/internal/health" body) |> to.equal false
+    | None -> Test.check (Test.is_true "expected admin OpenAPI JSON" false)
+  }
+}

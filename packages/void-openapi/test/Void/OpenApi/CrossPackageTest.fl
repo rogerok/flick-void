@@ -1,0 +1,258 @@
+/// Pure cross-package integration tests ("articles & comments", zero Conduit
+/// imports) wiring `void-core` + `void-rest` + `void-openapi` + `void-http` +
+/// `void-policy` + `void-auth` across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.CrossPackageTest
+
+import Json
+import Test exposing (expect, to)
+import Void.Auth exposing (Viewer(..))
+import Void.Core as Core
+import Void.Http.Problem as Problem
+import Void.OpenApi as OpenApi exposing (
+  CompatibilityLevel(..),
+  ContractChange(..),
+  PublicationAccess(..),
+)
+import Void.OpenApi.CrossPackageArticlesModule as Articles
+import Void.OpenApi.CrossPackageCommentsModule as Comments
+import Void.OpenApi.CrossPackageDomain as Domain
+import Void.OpenApi.JsonDoc as JsonDoc exposing (JValue(..))
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  HttpMethod(..),
+  SuccessKind(..),
+)
+import Void.Rest.Path as Path
+
+j_get : String -> JValue -> Option JValue
+let j_get key value =
+  match value with
+  | JObject fields ->
+    match List.find (fun (k, _) -> k == key) fields with
+    | Some (_, found) -> Some found
+    | None -> None
+  | _ -> None
+
+j_path : List String -> JValue -> Option JValue
+let rec j_path keys value =
+  match keys with
+  | [] -> Some value
+  | [k, ...rest] ->
+    match j_get k value with
+    | Some next -> j_path rest next
+    | None -> None
+
+must_parse_doc : String ->{; Test.AssertionFailed} JValue
+let must_parse_doc raw =
+  expect (Result.is_ok (Json.parse raw)) |> to.be_true
+  match JsonDoc.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "JsonDoc.parse failed: \{err}" false)
+    JNull
+
+must_viewer : Option String ->{; Test.AssertionFailed} Viewer Domain.AuthKind Domain.Actor
+let must_viewer raw_hdr =
+  match Domain.authenticate_token raw_hdr with
+  | Ok v -> v
+  | Err err ->
+    Test.check (Test.is_true "expected valid viewer, got \{err}" false)
+    Guest
+
+must_snapshot : List OpenApi.Publication ->{; Test.AssertionFailed} OpenApi.ContractSnapshot
+let rec must_snapshot pubs =
+  match OpenApi.snapshot Domain.api_export_config OpenApi.public_set pubs with
+  | Ok s -> s
+  | Err err ->
+    Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
+    must_snapshot []
+
+suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
+  test "resolves multi-module OpenAPI & app route slots, reserved path segments, and domain operations" {
+    let all_openapi_contribs = Articles.openapi_contributions ++ Comments.openapi_contributions
+    let all_route_contribs = Comments.route_contributions ++ Articles.route_contributions
+
+    // 1. Custom app-owned Void.Core.Slot resolves routes from both modules in stage order
+    let resolved_routes =
+      match Core.resolve Domain.app_route_slot all_route_contribs with
+      | Ok r -> Core.resolved_items r
+      | Err err ->
+        Test.check (Test.is_true "route slot resolve failed: \{show err}" false)
+        []
+    expect (List.map .name resolved_routes)
+      |> to.equal [
+        "feed",
+        "get_article",
+        "add_comment",
+        "delete_comment",
+        "internal_reindex",
+        "internal_health",
+      ]
+
+    // 2. Path.reserved_segments derives "feed" for :slug automatically (№114)
+    let all_templates = List.map .spec.path resolved_routes
+    match Path.parse_param_name "slug" with
+    | Err err -> Test.check (Test.is_true "slug param failed: \{show err}" false)
+    | Ok slug_param ->
+      expect (Path.is_reserved_segment all_templates slug_param "feed") |> to.be_true
+      expect (Path.is_reserved_segment all_templates slug_param "hello-world") |> to.equal false
+
+    // 3. Domain operations enforce Auth, 422 wire-optional validation, ScopedLookup & Permit
+    let alice = must_viewer (Some "Bearer alice-token")
+    let bob = must_viewer (Some "Bearer bob-token")
+
+    // add_comment: Guest -> 401, None -> 422 comment.body_required, blank -> 422 comment.body_blank, valid -> 201
+    match Comments.run_add_comment Guest "hello-world" { body = Some "Hi" } with
+    | Err p -> expect (Problem.status_int p) |> to.equal 401
+    | Ok _ -> Test.check (Test.is_true "expected 401 for guest add_comment" false)
+
+    match Comments.run_add_comment alice "hello-world" { body = None } with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 422
+      expect (Problem.code_to_string (Problem.code p)) |> to.equal "comment.body_required"
+    | Ok _ -> Test.check (Test.is_true "expected 422 for missing comment body" false)
+
+    match Comments.run_add_comment alice "hello-world" { body = Some "   \t\n  " } with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 422
+      expect (Problem.code_to_string (Problem.code p)) |> to.equal "comment.body_blank"
+    | Ok _ -> Test.check (Test.is_true "expected 422 for whitespace comment body" false)
+
+    match Comments.run_add_comment alice "hello-world" { body = Some "  Great article!  " } with
+    | Ok reply ->
+      expect reply.body.body |> to.equal "Great article!"
+      expect (List.map Operation.header_pair reply.headers)
+        |> to.equal [("location", "/articles/hello-world/comments/101")]
+    | Err p -> Test.check (Test.is_true "expected 201 Ok, got \{show p}" false)
+
+    // delete_comment: Guest -> 401, missing parent -> 404 article.not_found, missing comment -> 404 comment.not_found, bob -> 403 comment.not_author, alice -> 204
+    match Comments.run_delete_comment Guest "hello-world" "101" with
+    | Err p -> expect (Problem.status_int p) |> to.equal 401
+    | Ok _ -> Test.check (Test.is_true "expected 401 for guest delete_comment" false)
+
+    match Comments.run_delete_comment bob "missing-slug" "101" with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 404
+      expect (Problem.code_to_string (Problem.code p)) |> to.equal "article.not_found"
+    | Ok _ -> Test.check (Test.is_true "expected 404 missing parent" false)
+
+    match Comments.run_delete_comment bob "hello-world" "999" with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 404
+      expect (Problem.code_to_string (Problem.code p)) |> to.equal "comment.not_found"
+    | Ok _ -> Test.check (Test.is_true "expected 404 missing comment" false)
+
+    match Comments.run_delete_comment bob "hello-world" "101" with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 403
+      expect (Problem.code_to_string (Problem.code p)) |> to.equal "comment.not_author"
+    | Ok _ -> Test.check (Test.is_true "expected 403 non-author delete" false)
+
+    expect (Comments.run_delete_comment alice "hello-world" "101") |> to.equal (Operation.no_content [])
+
+    // 4. Separate public_set and admin_set OpenAPI exports; unpublished internal_health absent from both
+    let public_pubs =
+      match OpenApi.resolve_publication_set OpenApi.public_set all_openapi_contribs with
+      | Ok ps -> ps
+      | Err err ->
+        Test.check (Test.is_true "public slot resolve failed: \{show err}" false)
+        []
+    let admin_pubs =
+      match OpenApi.resolve_publication_set OpenApi.admin_set all_openapi_contribs with
+      | Ok ps -> ps
+      | Err err ->
+        Test.check (Test.is_true "admin slot resolve failed: \{show err}" false)
+        []
+
+    match OpenApi.export_document Domain.api_export_config OpenApi.public_set public_pubs with
+    | Err err -> Test.check (Test.is_true "public export failed: \{show err}" false)
+    | Ok pub_out ->
+      expect pub_out.operation_count |> to.equal 4
+      expect pub_out.warnings |> to.equal []
+      let doc = must_parse_doc pub_out.json
+      expect (j_path ["paths", "/articles/feed", "get", "operationId"] doc)
+        |> to.equal (Some (JString "articles.feed"))
+      expect (j_path ["paths", "/articles/{slug}", "get", "operationId"] doc)
+        |> to.equal (Some (JString "articles.get"))
+      expect (j_path ["paths", "/articles/{slug}/comments", "post", "operationId"] doc)
+        |> to.equal (Some (JString "comments.add"))
+      expect
+        (j_path
+          [
+            "paths",
+            "/articles/{slug}/comments/{comment_id}",
+            "delete",
+            "responses",
+            "404",
+            "content",
+            "application/problem+json",
+            "schema",
+            "properties",
+            "code",
+            "enum",
+          ]
+          doc)
+        |> to.equal (Some (JArray [JString "article.not_found", JString "comment.not_found"]))
+      expect (j_path ["paths", "/internal/reindex"] doc) |> to.equal None
+      expect (j_path ["paths", "/internal/health"] doc) |> to.equal None
+
+    match OpenApi.export_document Domain.api_export_config OpenApi.admin_set admin_pubs with
+    | Err err -> Test.check (Test.is_true "admin export failed: \{show err}" false)
+    | Ok admin_out ->
+      expect admin_out.operation_count |> to.equal 1
+      let doc = must_parse_doc admin_out.json
+      expect (j_path ["paths", "/internal/reindex", "post", "operationId"] doc)
+        |> to.equal (Some (JString "admin.reindex"))
+      expect (j_path ["paths", "/internal/reindex", "post", "security"] doc)
+        |> to.equal (Some (JArray [JObject [("adminKey", JArray [])]]))
+      expect (j_path ["paths", "/articles/feed"] doc) |> to.equal None
+      expect (j_path ["paths", "/internal/health"] doc) |> to.equal None
+  }
+
+  test "checks Compat.diff across Compatible, Additive, and Breaking evolutions of the neutral API" {
+    let all_contribs = Articles.openapi_contributions ++ Comments.openapi_contributions
+    let base_pubs =
+      match OpenApi.resolve_publication_set OpenApi.public_set all_contribs with
+      | Ok ps -> ps
+      | Err _ -> []
+
+    let snap_v1 = must_snapshot base_pubs
+
+    // Compatible
+    expect (OpenApi.diff snap_v1 snap_v1) |> to.equal { level = Compatible; changes = [] }
+
+    // Additive: publish a new public endpoint
+    let tags_pub =
+      Domain.static_publish
+        (Operation.operation_spec Get (Domain.static_path "/tags") Public
+          |> Operation.with_success_kind NoContentSuccess)
+        {
+          id = Domain.static_op_id "tags.list"
+          sets = [OpenApi.public_set]
+          access = PublicAccess
+          summary = Some "List tags"
+          description = None
+          tags = ["tags"]
+          deprecated = false
+          extra_rules = []
+        }
+    match OpenApi.snapshot Domain.api_export_config OpenApi.public_set (base_pubs ++ [tags_pub]) with
+    | Err err -> Test.check (Test.is_true "snap_additive failed: \{show err}" false)
+    | Ok snap_additive ->
+      let rep = OpenApi.diff snap_v1 snap_additive
+      expect rep.level |> to.equal Additive
+      expect rep.changes |> to.equal [OperationAdded (Domain.static_op_id "tags.list")]
+
+    // Breaking: remove delete_comment from public_set
+    let without_delete =
+      List.filter
+        (fun p -> OpenApi.operation_id_to_string (OpenApi.publication_id p) != "comments.delete")
+        base_pubs
+    match OpenApi.snapshot Domain.api_export_config OpenApi.public_set without_delete with
+    | Err err -> Test.check (Test.is_true "snap_breaking failed: \{show err}" false)
+    | Ok snap_breaking ->
+      let rep = OpenApi.diff snap_v1 snap_breaking
+      expect rep.level |> to.equal Breaking
+      expect rep.changes |> to.equal [OperationRemoved (Domain.static_op_id "comments.delete")]
+  }
+}

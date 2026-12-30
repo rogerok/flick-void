@@ -1,0 +1,321 @@
+/// Pure, `std`-only JSON value tree, RFC 8259 parser, deterministic serializer,
+/// canonicalizer, and JSON Schema `$defs` hoister used internally by
+/// `Void.OpenApi.Export` and `Void.OpenApi.Compat`.
+///
+/// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero `Http.*`
+/// or `foreign` dependencies.
+module Void.OpenApi.JsonDoc exposing (
+  JValue(..),
+  parse,
+  stringify,
+  canonicalize,
+  canonical_stringify,
+  strip_meta_schema,
+  hoist_schema,
+)
+
+import Codec
+import Int
+import Json
+
+/// Pure JSON value representation preserving exact numeric token spelling
+/// (`VOID-08`) and explicit object field ordering.
+type JValue =
+  | JNull
+  | JBool Bool
+  | JNumber String
+  | JString String
+  | JArray (List JValue)
+  | JObject (List (String, JValue))
+  deriving Eq, Show
+
+type alias ParseCursor = {
+  src : String
+  len : Int
+}
+
+is_ws : Int -> Bool
+let is_ws c = c == 32 || c == 9 || c == 10 || c == 13
+
+skip_ws : ParseCursor -> Int -> Int
+let rec skip_ws cursor pos =
+  match String.char_code_at pos cursor.src with
+  | Some c -> if is_ws c then skip_ws cursor (pos + 1) else pos
+  | None -> pos
+
+scan_string_end : ParseCursor -> Int -> Result String Int
+let rec scan_string_end cursor pos =
+  match String.char_code_at pos cursor.src with
+  | None -> Err "unterminated JSON string"
+  | Some 34 -> Ok (pos + 1)
+  | Some 92 ->
+    if pos + 1 < cursor.len then
+      scan_string_end cursor (pos + 2)
+    else
+      Err "unterminated JSON string escape"
+  | Some c ->
+    if c < 32 then
+      Err "unescaped control character in JSON string"
+    else
+      scan_string_end cursor (pos + 1)
+
+parse_string_token : ParseCursor -> Int -> Result String (String, Int)
+let parse_string_token cursor start =
+  match scan_string_end cursor (start + 1) with
+  | Err err -> Err err
+  | Ok end_pos ->
+    let raw = String.slice start end_pos cursor.src
+    match Json.parse raw with
+    | Err _ -> Err "invalid JSON string escape"
+    | Ok unknown_val ->
+      match Codec.decode_result String.json unknown_val with
+      | Ok decoded -> Ok (decoded, end_pos)
+      | Err _ -> Err "failed to decode JSON string"
+
+is_digit : Int -> Bool
+let is_digit c = c >= 48 && c <= 57
+
+is_number_char : Int -> Bool
+let is_number_char c = is_digit c || c == 45 || c == 43 || c == 46 || c == 101 || c == 69
+
+scan_number_end : ParseCursor -> Int -> Int
+let rec scan_number_end cursor pos =
+  match String.char_code_at pos cursor.src with
+  | Some c -> if is_number_char c then scan_number_end cursor (pos + 1) else pos
+  | None -> pos
+
+parse_number_token : ParseCursor -> Int -> Result String (JValue, Int)
+let parse_number_token cursor start =
+  let end_pos = scan_number_end cursor start
+  let raw = String.slice start end_pos cursor.src
+  match Json.parse raw with
+  | Ok _ -> Ok (JNumber raw, end_pos)
+  | Err _ -> Err ("invalid JSON number: " ++ raw)
+
+parse_literal : ParseCursor -> Int -> String -> JValue -> Result String (JValue, Int)
+let parse_literal cursor start expected value =
+  let end_pos = start + String.length expected
+  if end_pos <= cursor.len && String.slice start end_pos cursor.src == expected then
+    Ok (value, end_pos)
+  else
+    Err ("unexpected JSON token, expected " ++ expected)
+
+rec {
+  parse_value : ParseCursor -> Int -> Result String (JValue, Int)
+  let parse_value cursor raw_pos =
+    let pos = skip_ws cursor raw_pos
+    match String.char_code_at pos cursor.src with
+    | None -> Err "unexpected end of JSON input"
+    | Some 123 -> parse_object_start cursor (pos + 1)
+    | Some 91 -> parse_array_start cursor (pos + 1)
+    | Some 34 -> Result.map (fun (s, next) -> (JString s, next)) (parse_string_token cursor pos)
+    | Some 116 -> parse_literal cursor pos "true" (JBool true)
+    | Some 102 -> parse_literal cursor pos "false" (JBool false)
+    | Some 110 -> parse_literal cursor pos "null" JNull
+    | Some c ->
+      if c == 45 || is_digit c then
+        parse_number_token cursor pos
+      else
+        Err ("unexpected character in JSON at offset " ++ Int.to_string pos)
+
+  parse_array_start : ParseCursor -> Int -> Result String (JValue, Int)
+  let parse_array_start cursor raw_pos =
+    let pos = skip_ws cursor raw_pos
+    match String.char_code_at pos cursor.src with
+    | Some 93 -> Ok (JArray [], pos + 1)
+    | _ -> parse_array_items cursor pos []
+
+  parse_array_items : ParseCursor -> Int -> List JValue -> Result String (JValue, Int)
+  let parse_array_items cursor raw_pos acc =
+    match parse_value cursor raw_pos with
+    | Err err -> Err err
+    | Ok (item, after_item) ->
+      let pos = skip_ws cursor after_item
+      match String.char_code_at pos cursor.src with
+      | Some 44 -> parse_array_items cursor (pos + 1) ([item] ++ acc)
+      | Some 93 -> Ok (JArray (List.reverse ([item] ++ acc)), pos + 1)
+      | _ -> Err "expected ',' or ']' in JSON array"
+
+  parse_object_start : ParseCursor -> Int -> Result String (JValue, Int)
+  let parse_object_start cursor raw_pos =
+    let pos = skip_ws cursor raw_pos
+    match String.char_code_at pos cursor.src with
+    | Some 125 -> Ok (JObject [], pos + 1)
+    | _ -> parse_object_fields cursor pos []
+
+  parse_object_entry : ParseCursor -> Int -> Result String ((String, JValue), Int)
+  let parse_object_entry cursor raw_pos =
+    let pos = skip_ws cursor raw_pos
+    match String.char_code_at pos cursor.src with
+    | Some 34 ->
+      match parse_string_token cursor pos with
+      | Err err -> Err err
+      | Ok (key, after_key) ->
+        let colon_pos = skip_ws cursor after_key
+        match String.char_code_at colon_pos cursor.src with
+        | Some 58 ->
+          Result.map (fun (val, next) -> ((key, val), next)) (parse_value cursor (colon_pos + 1))
+        | _ -> Err "expected ':' after JSON object key"
+    | _ -> Err "expected JSON object key string"
+
+  parse_object_fields : ParseCursor -> Int -> List (String, JValue) -> Result String (JValue, Int)
+  let parse_object_fields cursor raw_pos acc =
+    match parse_object_entry cursor raw_pos with
+    | Err err -> Err err
+    | Ok (entry, after_val) ->
+      let pos = skip_ws cursor after_val
+      match String.char_code_at pos cursor.src with
+      | Some 44 -> parse_object_fields cursor (pos + 1) ([entry] ++ acc)
+      | Some 125 -> Ok (JObject (List.reverse ([entry] ++ acc)), pos + 1)
+      | _ -> Err "expected ',' or '}' in JSON object"
+}
+
+/// Parses a complete JSON document into a pure `JValue`.
+parse : String -> Result String JValue
+let parse raw =
+  let cursor = { src = raw; len = String.length raw }
+  match parse_value cursor 0 with
+  | Err err -> Err err
+  | Ok (value, after_val) ->
+    if skip_ws cursor after_val == cursor.len then
+      Ok value
+    else
+      Err "trailing tokens after JSON value"
+
+quote_string : String -> String
+let quote_string raw =
+  match Codec.encode_result String.json raw with
+  | Ok encoded -> Json.stringify encoded
+  | Err _ -> "\"" ++ raw ++ "\""
+
+/// Serializes a `JValue` deterministically into compact valid JSON text.
+stringify : JValue -> String
+let rec stringify value =
+  match value with
+  | JNull -> "null"
+  | JBool true -> "true"
+  | JBool false -> "false"
+  | JNumber raw -> raw
+  | JString s -> quote_string s
+  | JArray items -> "[" ++ String.join "," (List.map stringify items) ++ "]"
+  | JObject fields ->
+    let rendered = List.map (fun (k, v) -> quote_string k ++ ":" ++ stringify v) fields
+    "{" ++ String.join "," rendered ++ "}"
+
+compare_field : (String, JValue) -> (String, JValue) -> Ordering
+let compare_field (k1, _) (k2, _) = compare k1 k2
+
+/// Recursively sorts every `JObject`'s keys lexicographically for canonical
+/// cross-target comparison.
+canonicalize : JValue -> JValue
+let rec canonicalize value =
+  match value with
+  | JArray items -> JArray (List.map canonicalize items)
+  | JObject fields ->
+    let mapped = List.map (fun (k, v) -> (k, canonicalize v)) fields
+    JObject (List.sort_by compare_field mapped)
+  | other -> other
+
+/// Returns the canonical compact JSON string of a `JValue`.
+canonical_stringify : JValue -> String
+let canonical_stringify value = stringify (canonicalize value)
+
+/// Strips the top-level `"$schema"` keyword from a parsed JSON Schema object.
+strip_meta_schema : JValue -> JValue
+let strip_meta_schema value =
+  match value with
+  | JObject fields -> JObject (List.filter (fun (k, _) -> k != "$schema") fields)
+  | other -> other
+
+rewrite_ref_string : List (String, String) -> String -> String
+let rewrite_ref_string ref_map raw =
+  match List.find (fun (from_ref, _) -> from_ref == raw) ref_map with
+  | Some (_, to_ref) -> to_ref
+  | None ->
+    if String.starts_with "#/$defs/" raw then
+      "#/components/schemas/" ++ String.slice 8 (String.length raw) raw
+    else
+      raw
+
+rewrite_refs : List (String, String) -> JValue -> JValue
+let rec rewrite_refs ref_map value =
+  match value with
+  | JArray items -> JArray (List.map (rewrite_refs ref_map) items)
+  | JObject fields ->
+    JObject
+      (List.map
+        (fun (k, v) ->
+          match (k, v) with
+          | ("$ref", JString target) -> ("$ref", JString (rewrite_ref_string ref_map target))
+          | _ -> (k, rewrite_refs ref_map v)
+        )
+        fields)
+  | other -> other
+
+lookup_def : String -> List (String, JValue) -> Option JValue
+let lookup_def name defs =
+  match List.find (fun (k, _) -> k == name) defs with
+  | Some (_, v) -> Some v
+  | None -> None
+
+choose_unique_def_name : String -> String -> List (String, JValue) -> String
+let choose_unique_def_name prefix base_name existing =
+  let candidate = prefix ++ "_" ++ base_name
+  match lookup_def candidate existing with
+  | None -> candidate
+  | Some _ -> candidate ++ "_" ++ Int.to_string (List.length existing)
+
+plan_def_mapping : String -> List (String, JValue) -> List (String, JValue) -> List (String, String)
+let plan_def_mapping prefix new_defs existing =
+  List.map
+    (fun (name, raw_schema) ->
+      let preliminary = rewrite_refs [] raw_schema
+      let target_name =
+        match lookup_def name existing with
+        | None -> name
+        | Some prev ->
+          if canonical_stringify prev == canonical_stringify preliminary then
+            name
+          else
+            choose_unique_def_name prefix name existing
+      ("#/$defs/" ++ name, "#/components/schemas/" ++ target_name)
+    )
+    new_defs
+
+extract_target_name : String -> String
+let extract_target_name ref_path =
+  if String.starts_with "#/components/schemas/" ref_path then
+    String.slice 21 (String.length ref_path) ref_path
+  else
+    ref_path
+
+merge_hoisted_defs :
+  List (String, String) -> List (String, JValue) -> List (String, JValue) -> List (String, JValue)
+let merge_hoisted_defs ref_map new_defs existing =
+  List.fold_left
+    (fun acc (orig_name, raw_schema) ->
+      let target_ref = rewrite_ref_string ref_map ("#/$defs/" ++ orig_name)
+      let target_name = extract_target_name target_ref
+      match lookup_def target_name acc with
+      | Some _ -> acc
+      | None -> acc ++ [(target_name, rewrite_refs ref_map raw_schema)]
+    )
+    existing
+    new_defs
+
+/// Strips `"$schema"`, hoists any top-level `"$defs"` entries into
+/// `existing_defs` (for `components.schemas`), and rewrites `"#/$defs/..."`
+/// references into `"#/components/schemas/..."`.
+hoist_schema : String -> JValue -> List (String, JValue) -> (JValue, List (String, JValue))
+let hoist_schema prefix schema_val existing_defs =
+  match schema_val with
+  | JObject fields ->
+    let defs_entries =
+      match List.find (fun (k, _) -> k == "$defs") fields with
+      | Some (_, JObject defs) -> defs
+      | _ -> []
+    let ref_map = plan_def_mapping prefix defs_entries existing_defs
+    let next_defs = merge_hoisted_defs ref_map defs_entries existing_defs
+    let stripped = List.filter (fun (k, _) -> k != "$schema" && k != "$defs") fields
+    (rewrite_refs ref_map (JObject stripped), next_defs)
+  | other -> (rewrite_refs [] other, existing_defs)
