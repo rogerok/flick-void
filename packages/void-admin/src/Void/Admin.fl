@@ -1,0 +1,268 @@
+/// Opt-in server-side table reads. Only a scoped policy operation can be
+/// published. The application owns the lookup, ordered page read and public
+/// column types; the table enforces scope and page size before projection.
+///
+/// ```flick
+/// import Void.Admin as Admin
+/// import Void.Admin.Query as Query
+/// import Void.Auth as Auth exposing (Viewer)
+/// import Void.Core as Core
+/// import Void.Http.Problem as Problem
+/// import Void.Policy as Policy exposing (ScopedLookup(..))
+/// import Void.Rest.Operation as Operation exposing (AccessMode(..))
+///
+/// type Method = Session
+/// type Reason = NotOwner
+/// type alias Article = { slug : String; owner : Int }
+/// type alias Comment = { article : String; text : String; internal_note : String }
+/// type alias Visible = { text : String }
+/// type alias Input = Admin.Input String Unit Unit
+///
+/// comments : Operation.ScopedPolicyOperation {} {} Method Int Article Reason Input (List Comment)
+/// let comments = {
+///   policy = Policy.owner identity .owner NotOwner
+///   problems = {
+///     on_missing_parent = Problem.not_found "Article missing"
+///     on_missing_resource = Problem.not_found "Discussion missing"
+///     on_denied = fun NotOwner -> Problem.forbidden "Not article owner"
+///   }
+///   load = fun _ input ->
+///     if input.scope_key == "news" then ScopedFound { slug = "news"; owner = 7 } else ParentMissing
+///   execute = fun _ permit input ->
+///     let slug = (Policy.permitted permit).slug
+///     let rows = [{ article = "news"; text = "Hello"; internal_note = "private" }]
+///     let scoped = List.filter (_.article == slug) rows
+///     let page = input.query.page
+///     Operation.ok (List.take (Query.limit page) (List.drop (Query.offset page) scoped))
+/// }
+///
+/// read_comments : Viewer Method Int -> Result String (List Visible)
+/// let read_comments viewer =
+///   match (Admin.parse_table_name "comments", Query.schema [] [], Core.parse_contribution_id "blog.comments", Admin.slot ()) with
+///   | (Ok name, Ok query, Ok id, Ok (target, stage)) ->
+///     let publication = Admin.publish {
+///       name
+///       access = RequirePolicy
+///       query
+///       scope_key = .slug
+///       row_scope = .article
+///       columns = ({ text = _.text })
+///     } comments
+///     let entry = Core.contribute target { id; stage; constraints = []; value = publication }
+///     match Admin.assemble [entry] with
+///     | Err _ -> Err "assembly failed"
+///     | Ok tables ->
+///       match Admin.dispatch tables name viewer { scope_key = "news"; query = "limit=5" } with
+///       | Err _ -> Err "read failed"
+///       | Ok rows -> Ok rows
+///   | _ -> Err "invalid configuration"
+///
+/// session : Int -> Auth.Attempt Method Int Unit
+/// let session = Auth.with_method Session Some Ok
+/// let visible =
+///   match Auth.resolve_optional [session] 7 with
+///   | Ok viewer -> read_comments viewer
+///   | Err _ -> Err "authentication failed"
+/// let matches = visible == Ok [{ text = "Hello" }]
+/// ```
+module Void.Admin exposing (
+  TableName,
+  parse_table_name,
+  table_name,
+  TableSlotTag,
+  AssemblyError(..),
+  ReadError(..),
+  Table,
+  Input,
+  Request,
+  Publication,
+  Tables,
+  publish,
+  slot,
+  assemble,
+  names,
+  dispatch,
+)
+
+import EqHash
+import HashMap
+import Void.Admin.Query as Query
+import Void.Auth exposing (Viewer)
+import Void.Core as Core exposing (Contribution, Slot, StageId)
+import Void.Http.Problem as Problem exposing (Problem)
+import Void.Policy as Policy
+import Void.Rest.Operation as Operation exposing (AccessMode(..), ScopedPolicyOperation)
+
+/// Validated public table name, independent of the contribution's internal id.
+opaque unboxed type TableName = TableName Core.ContributionId
+  deriving Eq, Show
+
+/// Parse a 1..64 byte lowercase identifier using `Void.Core`'s grammar.
+parse_table_name : String -> Result Core.IdentifierError TableName
+let parse_table_name raw = Result.map TableName (Core.parse_contribution_id raw)
+
+/// Stable external name for server-side discovery.
+table_name : TableName -> String
+let table_name (TableName id) = Core.contribution_id_to_string id
+
+/// Nominal identity of the admin table slot, distinct from other protocols.
+type TableSlotTag = TableSlotTag
+
+/// Assembly is atomic: no table is dispatched from an invalid collection.
+type AssemblyError =
+  | InvalidSlot
+  | SlotFailure Core.ResolveError
+  | DuplicateTable TableName
+  | AccessWideningNotAllowed TableName AccessMode
+  deriving Eq, Show
+
+/// Query failures and missing publications are separate from policy and
+/// storage failures. The latter preserve the operation's original `Problem`.
+type ReadError = UnknownTable TableName | BadQuery Query.QueryError | OperationFailed Problem
+  deriving Eq, Show
+
+/// Application-owned typed column projection and both sides of the scope
+/// relation. The key must identify the full scope (e.g. tenant and article).
+type alias Table key resource row columns filter order = {
+  name : TableName
+  access : AccessMode
+  query : Query.QuerySchema filter order
+  scope_key : resource -> key
+  row_scope : row -> key
+  columns : row -> columns
+}
+
+/// Validated operation input. During execution `scope_key` comes from the Permit,
+/// not a filter or the request. The operation must apply filters and sorting
+/// before slicing the requested window.
+type alias Input key filter order = { scope_key : key; query : Query.Selection filter order }
+
+/// Caller-selected scope and raw query string, before strict parsing.
+type alias Request key = { scope_key : key; query : String }
+
+/// An explicit admin contribution. The row, filter and sort types stay local
+/// to its operation; tables in a slot share the caller, scope and output types.
+opaque type Publication (r : ServiceRow) (e : ErrorRow) method subject key columns =
+  | Publication {
+    name : TableName
+    access : AccessMode
+    read : Viewer method subject -> Request key ->{r; e} Result ReadError (List columns)
+  }
+
+/// Only successful slot resolution and publication checks produce this index.
+opaque type Tables (r : ServiceRow) (e : ErrorRow) method subject key columns =
+  | Tables {
+    names : List TableName
+    index : HashMap.HashMap EqHash.Canonical String (Publication r e method subject key columns)
+  }
+
+project :
+  Eq key =>
+  Table key resource row columns filter order ->
+  key ->
+  Query.Page ->
+  List row ->
+  Operation.OperationOutcome (List columns)
+let project table authorized page rows =
+  if List.length rows > Query.limit page then
+    Err (Problem.internal_error "Table page exceeds limit")
+  else if List.any (fun row -> table.row_scope row != authorized) rows then
+    Err (Problem.forbidden "Table scope mismatch")
+  else
+    Operation.ok (List.map table.columns rows)
+
+/// Bind an actual scoped operation, not an `OperationSpec` or route handler.
+/// The runner checks authentication and policy before reading any rows. Both
+/// a lookup outside the selected scope and mixed-scope pages fail closed.
+/// Only projected rows are returned, never storage rows or response headers.
+publish :
+  Eq key =>
+  Table key resource row columns filter order ->
+  ScopedPolicyOperation r e method subject resource reason (Input key filter order) (List row) ->
+  Publication r e method subject key columns
+let publish table operation =
+  let execute identity permit input =
+    let authorized = table.scope_key (Policy.permitted permit)
+    if authorized != input.scope_key then
+      Err (Problem.forbidden "Table scope mismatch")
+    else
+      match operation.execute identity permit { scope_key = authorized; query = input.query } with
+      | Err problem -> Err problem
+      | Ok reply -> project table authorized input.query.page reply.body
+  let scoped = {
+    policy = operation.policy
+    problems = operation.problems
+    load = operation.load
+    execute
+  }
+  let read viewer request =
+    match Query.parse table.query request.query with
+    | Err err -> Err (BadQuery err)
+    | Ok query ->
+      match
+        Operation.run_require_scoped_policy scoped viewer { scope_key = request.scope_key; query }
+      with
+      | Err problem -> Err (OperationFailed problem)
+      | Ok reply -> Ok reply.body
+  Publication { name = table.name; access = table.access; read }
+
+/// Admin's sole `tables` stage supports `Void.Core` ordering constraints.
+/// Use `Core.contribute` with this slot and stage to opt in.
+slot :
+  Unit ->
+  Result AssemblyError (Slot TableSlotTag (Publication r e method subject key columns), StageId)
+let slot () =
+  match (Core.parse_slot_id "void.admin.tables", Core.parse_stage_id "tables") with
+  | (Ok id, Ok stage) ->
+    match Core.slot id [stage] with
+    | Ok target -> Ok (target, stage)
+    | Err _ -> Err InvalidSlot
+  | _ -> Err InvalidSlot
+
+index_tables :
+  List (Publication r e method subject key columns) ->
+  HashMap.HashMap EqHash.Canonical String (Publication r e method subject key columns) ->
+  List TableName ->
+  Result AssemblyError (Tables r e method subject key columns)
+let rec index_tables publications index acc =
+  match publications with
+  | [] -> Ok (Tables { names = List.reverse acc; index })
+  | [publication, ...rest] ->
+    let (Publication entry) = publication
+    let key = table_name entry.name
+    if entry.access != RequirePolicy then
+      Err (AccessWideningNotAllowed entry.name entry.access)
+    else if HashMap.has key index then
+      Err (DuplicateTable entry.name)
+    else
+      index_tables rest (HashMap.insert key publication index) ([entry.name] ++ acc)
+
+/// Resolve explicit contributions and reject duplicate external names and any
+/// requested access weaker than the mandatory scoped policy runner.
+assemble :
+  List (Contribution TableSlotTag (Publication r e method subject key columns)) ->
+  Result AssemblyError (Tables r e method subject key columns)
+let assemble contributions =
+  match slot () with
+  | Err err -> Err err
+  | Ok (target, _) ->
+    match Core.resolve target contributions with
+    | Err err -> Err (SlotFailure err)
+    | Ok resolved -> index_tables (Core.resolved_items resolved) HashMap.empty []
+
+/// Published table names in deterministic slot order, for the server host.
+names : Tables r e method subject key columns -> List TableName
+let names (Tables tables) = tables.names
+
+/// Select only an assembled table, parse its query, authorize the requested
+/// scope and return its typed projection. There is no public fallback.
+dispatch :
+  Tables r e method subject key columns ->
+  TableName ->
+  Viewer method subject ->
+  Request key ->{r; e}
+  Result ReadError (List columns)
+let dispatch (Tables tables) name viewer request =
+  match HashMap.get (table_name name) tables.index with
+  | None -> Err (UnknownTable name)
+  | Some (Publication entry) -> entry.read viewer request

@@ -1,0 +1,78 @@
+module Void.Admin.QueryTest
+
+import Test exposing (expect, to)
+import Void.Admin.Query as Query exposing (QueryError(..), SchemaError(..))
+import Void.Rest.Query as Rest
+
+type Filter = Flagged | ByAuthor String
+  deriving Eq, Show
+
+type Sort = Newest | Oldest
+  deriving Eq, Show
+
+parse : String ->{; Test.AssertionFailed} Result QueryError (Query.Selection Filter Sort)
+let parse raw =
+  let flagged value = if value == "yes" then Some Flagged else None
+  let filters = [("flagged", flagged), ("author", fun name -> Some (ByAuthor name))]
+  match Query.schema filters [("newest", Newest), ("oldest", Oldest)] with
+  | Ok schema -> Query.parse schema raw
+  | Err err ->
+    Test.check (Test.is_true (show err) false)
+    Err InvalidSort
+
+bounds : String ->{; Test.AssertionFailed} Result QueryError (Int, Int)
+let bounds raw = Result.map (fun q -> (Query.limit q.page, Query.offset q.page)) (parse raw)
+
+suite "Strict typed table queries" {
+  test "decoded filters preserve request order; sorting and paging remain separate" {
+    let decoded = parse "?author=Ada+L&sort=newest&%66lagged=yes"
+    expect (Result.map (fun q -> (q.filters, q.sort)) decoded)
+      |> to.equal (Ok ([ByAuthor "Ada L", Flagged], Some Newest))
+    expect (Result.map (fun q -> (q.filters, q.sort)) (parse "")) |> to.equal (Ok ([], None))
+    expect (bounds "") |> to.equal (Ok (25, 0))
+  }
+
+  test.each [
+    ("article=other", InvalidQuery (Rest.UnknownParam "article")),
+    ("limit=1&%6Cimit=2", InvalidQuery (Rest.DuplicateScalar "limit")),
+    ("offset=0&offset=0", InvalidQuery (Rest.DuplicateScalar "offset")),
+    ("sort=newest&sort=oldest", InvalidQuery (Rest.DuplicateScalar "sort")),
+    ("author=A&author=B", InvalidQuery (Rest.DuplicateScalar "author")),
+    ("author=%XY", InvalidQuery (Rest.MalformedEncoding "author")),
+    ("flagged=no", InvalidFilter "flagged"),
+    ("sort=private", InvalidSort),
+    ("sort=", InvalidSort),
+  ] "rejects {0}" (raw, err) {
+    expect (bounds raw) |> to.equal (Err err)
+  }
+
+  test "bounds the exclusive page end before arithmetic, even at signed 32-bit max" {
+    expect (bounds "limit=1&offset=0") |> to.equal (Ok (1, 0))
+    expect (bounds "limit=2&offset=1") |> to.equal (Ok (2, 1))
+    expect (bounds "limit=99&offset=2147483547") |> to.equal (Ok (99, 2147483547))
+    expect (bounds "limit=100&offset=2147483547") |> to.equal (Ok (100, 2147483547))
+    expect (bounds "limit=100&offset=2147483548") |> to.equal (Err InvalidOffset)
+    expect (bounds "limit=1&offset=2147483646") |> to.equal (Ok (1, 2147483646))
+    expect (bounds "limit=1&offset=2147483647") |> to.equal (Err InvalidOffset)
+  }
+
+  test.each ["0", "-1", "101", "", "01", "1.0", "+1", "1e1", "4294967297", "18446744073709551617"]
+    "invalid limit {0}" (raw) {
+    expect (bounds ("limit=" ++ raw)) |> to.equal (Err InvalidLimit)
+  }
+
+  test.each ["-1", "", "00", "1.0", "2147483648", "4294967296", "9007199254740993", "18446744073709551616"]
+    "invalid offset {0}" (raw) {
+    expect (bounds ("offset=" ++ raw)) |> to.equal (Err InvalidOffset)
+  }
+
+  test "rejects ambiguous declarations instead of shadowing built-ins or another decoder" {
+    let flag = ("flagged", fun _ -> Some Flagged)
+    let sorts = [("new", Newest)]
+    let check filters choices = Result.map (fun _ -> ()) (Query.schema filters choices)
+    expect (check [flag, flag] sorts) |> to.equal (Err (DuplicateKey "flagged"))
+    expect (check [("limit", fun _ -> Some Flagged)] sorts) |> to.equal (Err (DuplicateKey "limit"))
+    expect (check [flag] [("new", Newest), ("new", Oldest)]) |> to.equal (Err (DuplicateKey "new"))
+    expect (check [flag] [("", Newest)]) |> to.equal (Err (InvalidKey ""))
+  }
+}

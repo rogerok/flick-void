@@ -1,0 +1,182 @@
+/// Strict, scalar-only admin queries. Filter decoders and sort values are
+/// application-owned; no raw request key or sort expression reaches storage.
+module Void.Admin.Query exposing (
+  SchemaError(..),
+  QueryError(..),
+  QuerySchema,
+  Page,
+  Selection,
+  schema,
+  parse,
+  limit,
+  offset,
+)
+
+import Bytes
+import Void.Core as Core
+import Void.Rest.Query as Rest exposing (
+  QueryCardinality(..),
+  QueryPresence(..),
+  UnknownFieldPolicy(..),
+)
+
+/// Invalid or ambiguous allow-list entries, including reserved filter keys.
+type SchemaError = InvalidKey String | DuplicateKey String
+  deriving Eq, Show
+
+/// A REST syntax/cardinality failure or an invalid value for a declared key.
+type QueryError =
+  | InvalidQuery Rest.QueryError
+  | InvalidFilter String
+  | InvalidSort
+  | InvalidLimit
+  | InvalidOffset
+  deriving Eq, Show
+
+/// Parsed once at assembly; `limit`, `offset` and `sort` belong to the table.
+opaque type QuerySchema filter order =
+  | QuerySchema {
+    specs : List Rest.QueryParamSpec
+    filters : List (String, String -> Option filter)
+    sorts : List (String, order)
+  }
+
+/// A nonempty page window whose exclusive end fits a signed 32-bit index.
+opaque type Page = Page { limit : Int; offset : Int }
+  deriving Eq, Show
+
+/// Ordered decoded filters, optional application sort and validated page.
+type alias Selection filter order = {
+  filters : List filter
+  sort : Option order
+  page : Page
+}
+
+/// Maximum rows the operation may return (1..100, default 25).
+limit : Page -> Int
+let limit (Page page) = page.limit
+
+/// Zero-based row offset (default 0, at most 2147483647 minus the limit).
+offset : Page -> Int
+let offset (Page page) = page.offset
+
+check_keys : List String -> List (String, a) -> Result SchemaError (List String)
+let rec check_keys seen entries =
+  match entries with
+  | [] -> Ok seen
+  | [(name, _), ...rest] ->
+    match Core.parse_contribution_id name with
+    | Err _ -> Err (InvalidKey name)
+    | Ok _ ->
+      if List.any (== name) seen then Err (DuplicateKey name) else check_keys ([name] ++ seen) rest
+
+scalar : String -> Rest.QueryParamSpec
+let scalar name = { name; cardinality = Scalar; presence = OptionalParam; description = None }
+
+/// Declare scalar filter decoders and named sort orders. Both namespaces use
+/// the same 1..64 byte lowercase identifier grammar as `Void.Core`.
+///
+/// ```flick
+/// import Void.Admin.Query as Query
+///
+/// type Filter = Approved
+/// type Order = RecentFirst
+///
+/// approved : String -> Option Filter
+/// let approved value = if value == "yes" then Some Approved else None
+/// let schema = Query.schema [("approved", approved)] [("recent", RecentFirst)]
+/// page_start : Result String Int
+/// let page_start =
+///   match schema with
+///   | Err _ -> Err "invalid definition"
+///   | Ok definition ->
+///     match Query.parse definition "approved=yes&sort=recent&limit=5&offset=10" with
+///     | Ok selection -> Ok (Query.offset selection.page)
+///     | Err _ -> Err "invalid request"
+/// ```
+schema :
+  List (String, String -> Option filter) ->
+  List (String, order) ->
+  Result SchemaError (QuerySchema filter order)
+let schema filters sorts =
+  match check_keys ["limit", "offset", "sort"] filters with
+  | Err err -> Err err
+  | Ok keys ->
+    match check_keys [] sorts with
+    | Err err -> Err err
+    | Ok _ -> Ok (QuerySchema { specs = List.map scalar keys; filters; sorts })
+
+// Compare canonical ASCII magnitudes before any conversion, including on JS.
+within : Int -> String -> Option Int
+let within maximum raw =
+  let bound = Int.to_string maximum
+  let width = String.length raw
+  let digits = String.length bound
+  if width == 0 || width > digits || (width == digits && raw > bound) then
+    None
+  else if width > 1 && String.starts_with "0" raw then
+    None
+  else if List.all (fun byte -> byte >= 48 && byte <= 57) (Bytes.from_string raw) then
+    Int.parse raw
+  else
+    None
+
+parse_page : Rest.ParsedQuery -> Result QueryError Page
+let parse_page parsed =
+  let size =
+    match Rest.scalar "limit" parsed with
+    | None -> Some 25
+    | Some raw -> within 100 raw
+  match size with
+  | None -> Err InvalidLimit
+  | Some 0 -> Err InvalidLimit
+  | Some count ->
+    match Rest.scalar "offset" parsed with
+    | None -> Ok (Page { limit = count; offset = 0 })
+    | Some raw ->
+      match within (2147483647 - count) raw with
+      | Some start -> Ok (Page { limit = count; offset = start })
+      | None -> Err InvalidOffset
+
+parse_sort : List (String, order) -> Rest.ParsedQuery -> Result QueryError (Option order)
+let parse_sort sorts parsed =
+  match Rest.scalar "sort" parsed with
+  | None -> Ok None
+  | Some name ->
+    match List.find (fun (key, _) -> key == name) sorts with
+    | Some (_, order) -> Ok (Some order)
+    | None -> Err InvalidSort
+
+parse_filters :
+  List (String, String -> Option filter) ->
+  List (String, List String) ->
+  List filter ->
+  Result QueryError (List filter)
+let rec parse_filters filters entries acc =
+  match entries with
+  | [] -> Ok (List.reverse acc)
+  | [(name, [raw]), ...rest] ->
+    match List.find (fun (key, _) -> key == name) filters with
+    | None -> parse_filters filters rest acc
+    | Some (_, decode) ->
+      match decode raw with
+      | None -> Err (InvalidFilter name)
+      | Some value -> parse_filters filters rest ([value] ++ acc)
+  | [(name, _), ..._] -> Err (InvalidFilter name)
+
+/// Parse a raw query (optional leading `?`), rejecting unknown and duplicate
+/// decoded keys. Pagination accepts canonical unsigned decimal strings only.
+parse : QuerySchema filter order -> String -> Result QueryError (Selection filter order)
+let parse (QuerySchema config) raw =
+  match Rest.parse_query_string StrictUnknown config.specs raw with
+  | Err err -> Err (InvalidQuery err)
+  | Ok parsed ->
+    match parse_page parsed with
+    | Err err -> Err err
+    | Ok page ->
+      match parse_sort config.sorts parsed with
+      | Err err -> Err err
+      | Ok sort ->
+        Result.map
+          (fun filters -> { filters; sort; page })
+          (parse_filters config.filters (Rest.entries parsed) [])
