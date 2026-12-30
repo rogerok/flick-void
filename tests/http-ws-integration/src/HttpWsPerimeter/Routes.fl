@@ -37,7 +37,7 @@ import Void.Http.RequestIdHandler as RequestIdHandler
 import Void.Http.RequestIdMiddleware as RequestIdMiddleware
 import Void.Http.Ssr as Ssr exposing (SsrLoadOutcome(..), SsrRendered(..))
 import Void.Http.SsrModel as SsrModel exposing (SsrCachePolicy(..))
-import Void.Policy as Policy exposing (Access(..))
+import Void.Policy exposing (Access(..))
 import Void.Security exposing (SecurityDecision(..))
 import Void.Security.Csrf as Csrf
 import Void.Security.Headers as Headers
@@ -189,13 +189,13 @@ let get_order_1_handler cookie_policy req =
   match Auth.resolve_required (build_auth_methods cookie_policy) req with
   | Err _ -> problem_with_rid (Problem.unauthorized "Authentication required")
   | Ok identity ->
-    match Policy.authorize State.read_policy (Auth.subject identity) (Some State.order_1) with
+    match State.authorize_order_1_read (Auth.subject identity) with
     | Denied _ -> problem_with_rid (Problem.forbidden "Forbidden")
     | Missing _ -> problem_with_rid (Problem.not_found "Not Found")
     | Granted permit ->
-      let order = Policy.permitted permit
-      json_ok
-        ("{\"id\":" ++ Int.to_string order.id ++ ",\"secret\":\"" ++ order.secret_body ++ "\"}")
+      let id = State.order_id permit
+      let secret_body = State.order_secret_body permit
+      json_ok ("{\"id\":" ++ Int.to_string id ++ ",\"secret\":\"" ++ secret_body ++ "\"}")
 
 mutate_order_1_handler :
   CookiePolicy ->
@@ -208,10 +208,7 @@ let mutate_order_1_handler cookie_policy req =
   match Auth.resolve_required (build_auth_methods cookie_policy) req with
   | Err _ -> problem_with_rid (Problem.unauthorized "Authentication required")
   | Ok identity ->
-    let write_ok = State.is_write_allowed st
-    match
-      Policy.authorize (State.write_policy write_ok) (Auth.subject identity) (Some State.order_1)
-    with
+    match State.authorize_order_1_write st (Auth.subject identity) with
     | Denied _ -> problem_with_rid (Problem.forbidden "Forbidden")
     | Missing _ -> problem_with_rid (Problem.not_found "Not Found")
     | Granted permit ->
@@ -326,10 +323,7 @@ let authorize_ws cookie_policy req =
     | Err _ -> Err (problem_with_rid (Problem.unauthorized "WebSocket authentication required"))
     | Ok identity ->
       let st = State.current_state ()
-      let ws_ok = State.is_ws_allowed st
-      match
-        Policy.authorize (State.ws_policy ws_ok) (Auth.subject identity) (Some State.order_1)
-      with
+      match State.authorize_order_1_ws st (Auth.subject identity) with
       | Denied _ -> Err (problem_with_rid (Problem.forbidden "WebSocket access denied"))
       | Missing _ -> Err (problem_with_rid (Problem.not_found "Not Found"))
       | Granted _ ->
@@ -351,10 +345,7 @@ let handle_ws_message st ws session msg =
   | Binary _ -> ()
   | Text body ->
     if body == "mutate" then
-      let write_ok = State.is_write_allowed st
-      match
-        Policy.authorize (State.write_policy write_ok) session.principal (Some State.order_1)
-      with
+      match State.authorize_order_1_write st session.principal with
       | Granted permit ->
         let rev = State.mutate_order_1 st permit
         try Http.WebSocket.send_text ws ("ack:mutate:" ++ Int.to_string rev) with
@@ -388,13 +379,10 @@ let attach_ws grant ws =
       {
         max_message_bytes = WsCore.default_max_message_bytes
         recheck = fun s _msg ->
-          if State.is_write_allowed st then
-            match Policy.authorize (State.write_policy true) s.principal (Some State.order_1) with
-            | Granted _ -> AccessAllowed
-            | Denied _ -> PermissionRevoked
-            | Missing _ -> PermissionRevoked
-          else
-            PermissionRevoked
+          match State.authorize_order_1_write st s.principal with
+          | Granted _ -> AccessAllowed
+          | Denied _ -> PermissionRevoked
+          | Missing _ -> PermissionRevoked
         is_active = fun () -> if State.is_feed_active st then AccessAllowed else SubscriptionExpired
         on_message = handle_ws_message st ws
         on_disconnect = fun reason ->
