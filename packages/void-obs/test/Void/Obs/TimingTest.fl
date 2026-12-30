@@ -1,0 +1,54 @@
+/// Unit and property tests for `Void.Obs.Timing` covering exact `BigInt`
+/// `ElapsedNanos`, explicit `ClockSkew` rejection on backwards clocks, and
+/// strictly increasing positive `HistogramBuckets` (`VOID-08`).
+module Void.Obs.TimingTest
+
+import Std.Base exposing (into)
+import Test exposing (expect, to)
+import Void.Obs.Timing as Timing exposing (BucketsError(..), ElapsedError(..))
+
+make_increasing_bounds : Int -> List BigInt
+let make_increasing_bounds count = List.map (fun i -> into (i + 1) * 1000n) (List.range 0 count)
+
+suite "Void.Obs.Timing ElapsedNanos" {
+  test "from_nanos accepts 0n and large BigInt values and rejects negative values" {
+    expect (Timing.from_nanos (-1n)) |> to.equal (Err NegativeElapsedNanos)
+    expect (Result.map Timing.elapsed_nanos (Timing.from_nanos 0n)) |> to.equal (Ok 0n)
+    let large = 900719925474099999n
+    expect (Result.map Timing.elapsed_nanos (Timing.from_nanos large)) |> to.equal (Ok large)
+  }
+
+  test "between and from_interval compute exact delta and reject backwards clocks as ClockSkew" {
+    expect (Result.map Timing.elapsed_nanos (Timing.between 5000n 5000n)) |> to.equal (Ok 0n)
+    expect (Result.map Timing.elapsed_nanos (Timing.between 5000n 5001n)) |> to.equal (Ok 1n)
+    expect (Result.map Timing.elapsed_nanos (Timing.from_interval 1000n 9007199254740999n))
+      |> to.equal (Ok 9007199254739999n)
+    expect (Timing.between 5000n 4999n) |> to.equal (Err ClockSkew)
+    expect (Timing.from_interval 10n 0n) |> to.equal (Err ClockSkew)
+  }
+}
+
+suite "Void.Obs.Timing HistogramBuckets" {
+  test "validates non-empty, bounded, positive, strictly increasing bounds" {
+    expect (Timing.histogram_buckets []) |> to.equal (Err EmptyBuckets)
+    expect (Timing.histogram_buckets [0n]) |> to.equal (Err NonPositiveBucket)
+    expect (Timing.histogram_buckets [-5n, 10n]) |> to.equal (Err NonPositiveBucket)
+    expect (Timing.histogram_buckets [10n, 10n]) |> to.equal (Err UnsortedBuckets)
+    expect (Timing.histogram_buckets [20n, 10n]) |> to.equal (Err UnsortedBuckets)
+
+    expect (Result.map Timing.bucket_bounds (Timing.histogram_buckets [1n])) |> to.equal (Ok [1n])
+    let exact_max = make_increasing_bounds Timing.max_histogram_buckets
+    expect (Result.map Timing.bucket_bounds (Timing.histogram_buckets exact_max))
+      |> to.equal (Ok exact_max)
+    let over_max = make_increasing_bounds (Timing.max_histogram_buckets + 1)
+    expect (Timing.histogram_buckets over_max) |> to.equal (Err TooManyBuckets)
+  }
+
+  test "http_latency_buckets spans 1ms to 10s strictly increasing" {
+    let bounds = Timing.bucket_bounds Timing.http_latency_buckets
+    expect (List.head bounds) |> to.equal (Some 1000000n)
+    expect (List.last bounds) |> to.equal (Some 10000000000n)
+    expect (List.length bounds) |> to.equal 12
+    expect (Timing.histogram_buckets bounds) |> to.equal (Ok Timing.http_latency_buckets)
+  }
+}

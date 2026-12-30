@@ -1,0 +1,418 @@
+/// Non-invasive Epic #14 (#407) reuse verification for `Conduit.Server.App`:
+/// runs the exact same multi-actor `Void.Scenario` script both in-process
+/// (`Void.Scenario.InProcessHandled`) and over ephemeral loopback HTTP
+/// (`Void.Scenario.Http.with_ephemeral_server`), while composing
+/// `Void.Obs.Http.Middleware.with_router_metrics` and
+/// `Void.Http.RequestIdMiddleware.with_request_id` around the unmodified
+/// production router (`Conduit.Server.App.router`).
+module Conduit.Server.ScenarioObsTest
+
+import AtomicRef
+import Conduit.Model as ConduitModel
+import Conduit.Server.App as ServerApp
+import Conduit.Server.Comments as Comments
+import Conduit.Server.Diagnostics as Diagnostics
+import Conduit.Server.People exposing (Account)
+import Conduit.Server.Session as AuthSession
+import Crypto
+import Database exposing (Database)
+import Effect
+import Host
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Layer
+import PlatformError
+import Redacted
+import Test exposing (expect, to)
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Http.RequestId as RequestId exposing (IncomingPolicy(..))
+import Void.Http.RequestIdMiddleware as RequestIdMiddleware
+import Void.Obs.Http.Handler as ObsHandler
+import Void.Obs.Http.Middleware as ObsMiddleware
+import Void.Obs.Http.Route as ObsRoute exposing (
+  HttpMethodLabel(..),
+  HttpOutcome(..),
+  RouteMatcher,
+  RouteTemplate,
+  StatusClass(..),
+)
+import Void.Obs.Labels as ObsLabels
+import Void.Obs.Metrics as ObsMetrics exposing (SeriesIdentity(..))
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Http as ScenarioHttp
+import Void.Scenario.InProcessHandled as InProcessHandled
+import Void.Scenario.Types as ScenarioTypes exposing (
+  ActorId,
+  ScenarioFailed,
+  StepName,
+  TransportKind(..),
+)
+
+/// Test-only row coercion for controlled in-memory `Database` layers on Go,
+/// matching `Conduit.Server.CoreTest`.
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+type ScriptedRow = RowEmpty | RowAccount Account | RowId { id : BigInt } | RowComment Comments.Row
+
+alice_account : Account
+let alice_account = {
+  id = 10n
+  username = "alice"
+  email = "alice@example.com"
+  bio = Some "Scenario test author"
+  image = None
+  password_hash = "synthetic-password-hash-alice"
+}
+
+created_comment_row : Comments.Row
+let created_comment_row = {
+  id = 201n
+  body = "Hello from Void.Scenario"
+  created_at = "2026-12-30T10:00:00.000Z"
+  updated_at = "2026-12-30T10:00:00.000Z"
+  author_id = 10n
+  username = "alice"
+  bio = Some "Scenario test author"
+  image = None
+  follower_id = None
+}
+
+must_actor_id : String -> ActorId
+let must_actor_id raw =
+  match ScenarioTypes.parse_actor_id raw with
+  | Ok id -> id
+  | Err err -> Effect.die ("invalid test actor id: " ++ show err)
+
+must_step_name : String -> StepName
+let must_step_name raw =
+  match ScenarioTypes.parse_step_name raw with
+  | Ok name -> name
+  | Err err -> Effect.die ("invalid test step name: " ++ show err)
+
+must_route : String -> RouteTemplate
+let must_route raw =
+  match ObsRoute.parse_route_template raw with
+  | Ok tpl -> tpl
+  | Err err -> Effect.die ("invalid test route template: " ++ show err)
+
+must_request_id : String -> RequestId.RequestId
+let must_request_id raw =
+  match RequestId.parse raw with
+  | Ok rid -> rid
+  | Err err -> Effect.die ("invalid test request id: " ++ show err)
+
+must_signing_key : String -> SigningKey
+let must_signing_key raw =
+  match Secret.from_redacted_string (Redacted.make raw) with
+  | Ok key -> key
+  | Err err -> Effect.die ("invalid test signing key: " ++ show err)
+
+tags_route : RouteTemplate
+let tags_route = must_route "/api/tags"
+
+user_route : RouteTemplate
+let user_route = must_route "/api/user"
+
+comments_route : RouteTemplate
+let comments_route = must_route "/api/articles/:slug/comments"
+
+conduit_route_matcher : RouteMatcher
+let conduit_route_matcher =
+  let entries = [
+    { method = Get; template = tags_route },
+    { method = Get; template = user_route },
+    { method = Post; template = comments_route },
+  ]
+  match ObsRoute.route_matcher entries with
+  | Ok matcher -> matcher
+  | Err err -> Effect.die ("invalid conduit test route matcher: " ++ show err)
+
+step_clock_layer : AtomicRef.AtomicRef BigInt -> Layer {State} none {Host.Clock}
+let step_clock_layer tick_ref =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> 1700000000000.0
+    current_time_nanos = fun () -> 1700000000000000000n
+    monotonic_time_nanos = fun () ->
+      AtomicRef.modify_retry (fun cur -> (cur, cur + 5000000n)) tick_ref
+  }
+
+scripted_db_layer : AtomicRef.AtomicRef (List ScriptedRow) -> Layer {State} none {Database}
+let scripted_db_layer queue_ref =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      let next =
+        AtomicRef.modify_retry
+          (fun rows ->
+            match rows with
+            | [] -> (None, [])
+            | [head, ...rest] -> (Some head, rest)
+          )
+          queue_ref
+      match next with
+      | None -> Effect.die "scripted conduit DB query queue exhausted unexpectedly"
+      | Some RowEmpty -> []
+      | Some (RowAccount row) -> [test_db_row row]
+      | Some (RowId row) -> [test_db_row row]
+      | Some (RowComment row) -> [test_db_row row]
+    run_execute = fun _q -> Effect.die "unexpected DB execute in conduit scenario test"
+  }
+
+issue_alice_token : SigningKey ->{IO, Async, State} Redacted String
+let issue_alice_token key =
+  let clock_ref = AtomicRef.make 1000n
+  let layers =
+    Layer.merge (Layer.merge (ServerApp.keys key) (step_clock_layer clock_ref)) Crypto.system
+  provide layers { Redacted.make (AuthSession.issue alice_account) }
+
+expect_security_and_rid :
+  Scenario.Step -> String -> ScenarioTypes.ScenarioResponse ->{Async; ScenarioFailed} Unit
+let expect_security_and_rid st expected_rid resp =
+  Scenario.expect_header st "x-content-type-options" "nosniff" resp
+  Scenario.expect_header st "x-frame-options" "DENY" resp
+  Scenario.expect_header st "referrer-policy" "strict-origin-when-cross-origin" resp
+  Scenario.expect_header st "x-request-id" expected_rid resp
+
+run_guest_and_auth_steps :
+  Scenario.Scenario ->
+  Actor.Actor ->
+  Actor.Actor ->
+  Redacted String ->{IO, Async, State, Scenario.Transport; ScenarioFailed}
+  Unit
+let run_guest_and_auth_steps sc guest bad_actor bad_secret =
+  let s1 = Scenario.step sc (must_step_name "guest-tags") guest
+  let r1 =
+    Scenario.step_send
+      s1
+      (Scenario.get "/api/tags" |> Scenario.with_header "x-request-id" "req-tags-1")
+  Scenario.expect_status s1 200 r1
+  Scenario.expect_body_contains s1 "{\"tags\":[]}" r1
+  expect_security_and_rid s1 "req-tags-1" r1
+
+  let s2 = Scenario.step sc (must_step_name "guest-user-401") guest
+  let r2 = Scenario.step_send s2 (Scenario.get "/api/user")
+  Scenario.expect_status s2 401 r2
+  expect_security_and_rid s2 "conduit-gen-rid" r2
+
+  let s3 = Scenario.step sc (must_step_name "bad-token-user-401") bad_actor
+  let r3 = Scenario.step_send s3 (Scenario.get "/api/user")
+  Scenario.expect_status s3 401 r3
+  Scenario.expect_no_secret_in_body s3 bad_secret r3
+  expect_security_and_rid s3 "conduit-gen-rid" r3
+
+run_comment_and_scanner_steps :
+  Scenario.Scenario ->
+  Actor.Actor ->
+  Actor.Actor ->
+  Redacted String ->{IO, Async, State, Scenario.Transport; ScenarioFailed}
+  Int
+let run_comment_and_scanner_steps sc guest alice alice_token =
+  let s4 = Scenario.step sc (must_step_name "alice-blank-comment-422") alice
+  let blank_req =
+    Scenario.post "/api/articles/hello-world/comments"
+    |> Scenario.with_body "{\"comment\":{\"body\":\"   \"}}"
+    |> Scenario.with_content_type "application/json"
+  let r4 = Scenario.step_send s4 blank_req
+  Scenario.expect_status s4 422 r4
+  Scenario.expect_no_secret_in_body s4 alice_token r4
+  expect_security_and_rid s4 "conduit-gen-rid" r4
+
+  let s5 = Scenario.step sc (must_step_name "alice-create-comment-201") alice
+  let ok_req =
+    Scenario.post "/api/articles/hello-world/comments"
+    |> Scenario.with_body "{\"comment\":{\"body\":\"Hello from Void.Scenario\"}}"
+    |> Scenario.with_content_type "application/json"
+    |> Scenario.with_header "x-request-id" "req-comment-201"
+  let r5 = Scenario.step_send s5 ok_req
+  Scenario.expect_status s5 201 r5
+  Scenario.expect_no_secret_in_body s5 alice_token r5
+  expect_security_and_rid s5 "req-comment-201" r5
+
+  let s6 = Scenario.step sc (must_step_name "scanner-404-a") guest
+  let r6 = Scenario.step_send s6 (Scenario.get "/api/unknown/scanner-a?probe=1")
+  Scenario.expect_status s6 404 r6
+  expect_security_and_rid s6 "conduit-gen-rid" r6
+
+  let s7 = Scenario.step sc (must_step_name "scanner-404-b") guest
+  let r7 = Scenario.step_send s7 (Scenario.get "/api/unknown/scanner-b?probe=2")
+  Scenario.expect_status s7 404 r7
+  expect_security_and_rid s7 "conduit-gen-rid" r7
+
+  match ConduitModel.decode_comment_body_json r5.body with
+  | Ok decoded -> decoded.comment.id
+  | Err _ -> 0
+
+forged_conduit_secret : String
+let forged_conduit_secret = "forged-conduit-token-999"
+
+conduit_perimeter_scenario :
+  Redacted String -> Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed} Int
+let conduit_perimeter_scenario alice_token sc =
+  let guest = Actor.guest (must_actor_id "guest")
+  let alice = Actor.with_token (must_actor_id "alice") alice_token
+  let bad_secret = Redacted.make forged_conduit_secret
+  let bad_actor = Actor.with_token (must_actor_id "bad-actor") bad_secret
+  run_guest_and_auth_steps sc guest bad_actor bad_secret
+  run_comment_and_scanner_steps sc guest alice alice_token
+
+build_observed_conduit_handler :
+  Unit ->{Alloc, Async, Database, AuthSession.Keys, Crypto.Crypto, Diagnostics.Diagnostics, Host.Clock; PlatformError.PlatformError}
+  (Http.ServerRequest.ServerRequest ->{Async, Database, AuthSession.Keys, Crypto.Crypto, Diagnostics.Diagnostics, ObsMetrics.Metrics, Host.Clock; Http.ServerError.HttpServerError}
+    Http.ServerResponse.ServerResponse)
+let build_observed_conduit_handler () =
+  let obs_cfg = ObsHandler.default_config conduit_route_matcher
+  let rid_cfg = {
+    header = RequestId.default_header
+    policy = TrustValidHeader
+    generate = fun () -> must_request_id "conduit-gen-rid"
+  }
+  ServerApp.router None
+  |> ObsMiddleware.with_router_metrics obs_cfg
+  |> RequestIdMiddleware.with_request_id rid_cfg
+
+has_forbidden_conduit_label : ObsMetrics.CounterEntry -> Bool
+let has_forbidden_conduit_label entry =
+  match entry.series with
+  | OverflowSeries -> false
+  | BoundedSeries ls ->
+    List.any
+      (fun (k, v) ->
+        k == "request_id"
+          || k == "user_id"
+          || String.contains "hello-world" v
+          || String.contains "scanner-a" v
+          || String.contains "req-tags-1" v
+      )
+      (ObsLabels.label_set_pairs ls)
+
+assert_no_high_cardinality_labels : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_no_high_cardinality_labels snap =
+  expect (List.any has_forbidden_conduit_label snap.counters) |> to.equal false
+
+assert_conduit_gauges_zero : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_conduit_gauges_zero snap =
+  let tags_g = ObsRoute.in_flight_labels conduit_route_matcher Get tags_route
+  let user_g = ObsRoute.in_flight_labels conduit_route_matcher Get user_route
+  let comments_g = ObsRoute.in_flight_labels conduit_route_matcher Post comments_route
+  let unmatched_g = ObsRoute.in_flight_labels conduit_route_matcher Get ObsRoute.unmatched
+  expect (List.length snap.gauges) |> to.equal 4
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries tags_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries user_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries comments_g) snap)
+  |> to.equal (Some 0n)
+  expect
+    (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries unmatched_g) snap)
+  |> to.equal (Some 0n)
+  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+
+assert_conduit_metrics : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_conduit_metrics snap =
+  let tags_ls = ObsRoute.request_labels conduit_route_matcher Get tags_route (Completed Success2xx)
+  let user_4xx =
+    ObsRoute.request_labels conduit_route_matcher Get user_route (Completed ClientError4xx)
+  let comment_2xx =
+    ObsRoute.request_labels conduit_route_matcher Post comments_route (Completed Success2xx)
+  let comment_4xx =
+    ObsRoute.request_labels conduit_route_matcher Post comments_route (Completed ClientError4xx)
+  let unmatched_4xx =
+    ObsRoute.request_labels conduit_route_matcher Get ObsRoute.unmatched (Completed ClientError4xx)
+
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries tags_ls) snap)
+  |> to.equal (Some 1n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries user_4xx) snap)
+  |> to.equal (Some 2n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries comment_2xx) snap)
+  |> to.equal (Some 1n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries comment_4xx) snap)
+  |> to.equal (Some 1n)
+  expect
+    (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries unmatched_4xx) snap)
+  |> to.equal (Some 2n)
+  expect (ObsMetrics.total_counter_volume ObsRoute.requests_total_metric snap) |> to.equal 7n
+  expect snap.overflow_events |> to.equal 0n
+  assert_conduit_gauges_zero snap
+  assert_no_high_cardinality_labels snap
+
+assert_transcript_redacted :
+  TransportKind ->
+  Redacted String ->
+  ScenarioTypes.ScenarioReport Int ->{Async; Test.AssertionFailed}
+  Unit
+let assert_transcript_redacted expected_transport alice_token report =
+  expect report.transport |> to.equal expected_transport
+  expect report.value |> to.equal 201
+  expect (List.length report.transcript.entries) |> to.equal 7
+  let rendered = ScenarioTypes.format_transcript report.transcript
+  expect (String.contains (Redacted.reveal alice_token) rendered) |> to.equal false
+  expect (String.contains forged_conduit_secret rendered) |> to.equal false
+
+scripted_comment_rows : List ScriptedRow
+let scripted_comment_rows = [
+  // Step 1: GET /api/tags -> empty list
+  RowEmpty,
+  // Step 4: blank comment 422 (session account lookup + article key lookup before body validation)
+  RowAccount alice_account,
+  RowId { id = 100n },
+  // Step 5: valid comment 201 (session lookup, article id, inserted comment id, comment row)
+  RowAccount alice_account,
+  RowId { id = 100n },
+  RowId { id = 201n },
+  RowComment created_comment_row,
+]
+
+run_conduit_mode : Bool ->{IO, Async, State; Test.AssertionFailed} Unit
+let run_conduit_mode live_http =
+  let key = must_signing_key "conduit-scenario-obs-secret-407"
+  let alice_token = issue_alice_token key
+  let collector = ObsMetrics.new_collector ObsMetrics.default_collector_config
+  let tick_ref = AtomicRef.make 10000000n
+  let db_queue = AtomicRef.make scripted_comment_rows
+  let base_layers =
+    Layer.merge
+      (Layer.merge (scripted_db_layer db_queue) Diagnostics.noop_layer)
+      (Layer.merge (ServerApp.keys key) Crypto.system)
+  let obs_layers = Layer.merge (ObsMetrics.collector_layer collector) (step_clock_layer tick_ref)
+  let all_layers = Layer.merge base_layers obs_layers
+  provide all_layers {
+    let maybe_app =
+      try Some (build_observed_conduit_handler ()) with
+      | PlatformError.PlatformError _ -> None
+    match maybe_app with
+    | None -> Test.check (Test.is_true "expected Conduit router construction to succeed" false)
+    | Some app ->
+      if live_http then
+        let outcome =
+          try
+            Ok
+              (ScenarioHttp.with_ephemeral_server
+                app
+                (Scenario.run _ (conduit_perimeter_scenario alice_token)))
+          with
+          | Http.ServerError.ServeError msg -> Err msg
+        match outcome with
+        | Err msg -> Test.check (Test.is_true "ephemeral server failed: \{msg}" false)
+        | Ok res ->
+          let report = Scenario.assert_ok res
+          assert_transcript_redacted LiveHttp alice_token report
+      else
+        let transport = InProcessHandled.from_handled_with_layer all_layers app
+        let report =
+          Scenario.assert_ok (Scenario.run transport (conduit_perimeter_scenario alice_token))
+        assert_transcript_redacted InProcessHandled alice_token report
+  }
+  expect (List.is_empty (AtomicRef.get db_queue)) |> to.be_true
+  assert_conduit_metrics (ObsMetrics.collector_snapshot collector)
+
+suite "Conduit.Server Void.Scenario + Void.Obs.Http integration (#407)" {
+  test "runs identical multi-actor Conduit scenario in-process with RequestId + low-cardinality metrics" {
+    run_conduit_mode false
+  }
+
+  test "runs identical multi-actor Conduit scenario over ephemeral loopback HTTP with RequestId + low-cardinality metrics" {
+    run_conduit_mode true
+  }
+}

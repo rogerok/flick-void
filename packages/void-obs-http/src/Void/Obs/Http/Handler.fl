@@ -1,0 +1,131 @@
+/// Portable HTTP latency, outcome, and in-flight gauge handler instrumentation
+/// verified across Go, JS `rt`, and JS `effect`.
+///
+/// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
+/// `flick:http/*` bindings (`FLICK-P012`). Requires `Void.Obs.Metrics.Metrics`
+/// and `Host.Clock` services directly (`FLICK-E002` when omitted), preserves
+/// `101 Switching Protocols` responses completely untouched
+/// (`bondiano/flick-lang#2859`), records `ClockSkew` without fake `0n` latency
+/// samples on backwards monotonic clock readings, and decrements `in_flight`
+/// after `handler req` exits (success, typed error, defect, or in-handler
+/// interruption via `Effect.exit`). For strict `Effect.uninterruptible_mask`
+/// protection across the outer gauge increment/decrement boundary on Go and
+/// JS `effect`, prefer `Void.Obs.Http.Middleware.with_http_metrics` or
+/// `with_router_metrics`.
+@when "go || js"
+module Void.Obs.Http.Handler exposing (
+  HttpObsConfig,
+  default_config,
+  method_from_http,
+  classify_exit,
+  record_completion,
+  observe_handler,
+)
+
+import Effect
+import Exit
+import Failure
+import Host
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest
+import Http.ServerResponse exposing (ServerResponse)
+import Void.Obs.Http.Route as Route exposing (HttpMethodLabel(..), HttpOutcome(..), RouteMatcher)
+import Void.Obs.Labels exposing (LabelSet)
+import Void.Obs.Metrics as Metrics
+import Void.Obs.Timing as Timing exposing (HistogramBuckets)
+
+/// Configuration for HTTP request observability.
+type alias HttpObsConfig = { matcher : RouteMatcher; buckets : HistogramBuckets }
+
+/// Builds an `HttpObsConfig` using `Timing.http_latency_buckets` (`1ms`–`10s`).
+default_config : RouteMatcher -> HttpObsConfig
+let default_config matcher = { matcher; buckets = Timing.http_latency_buckets }
+
+/// Maps a Flick `Http.Method.Method` into its bounded `HttpMethodLabel`.
+method_from_http : Http.Method.Method -> HttpMethodLabel
+let method_from_http method =
+  match method with
+  | Http.Method.GET -> Get
+  | Http.Method.POST -> Post
+  | Http.Method.PUT -> Put
+  | Http.Method.PATCH -> Patch
+  | Http.Method.DELETE -> Delete
+  | Http.Method.HEAD -> Head
+  | Http.Method.OPTIONS -> Options
+  | Http.Method.QUERY -> Query
+  | Http.Method.TRACE -> OtherMethod
+
+/// Classifies a handler `Exit e ServerResponse` into a bounded `HttpOutcome`.
+classify_exit : Exit e ServerResponse -> HttpOutcome
+let classify_exit outcome =
+  match Exit.value outcome with
+  | Some resp -> Completed (Route.status_class_from_code (Http.ServerResponse.status resp))
+  | None ->
+    if Exit.has_fails outcome then
+      Failed
+    else if Exit.has_dies outcome then
+      Defect
+    else if Exit.has_interrupts outcome then
+      Interrupted
+    else
+      Defect
+
+/// Records the request counter and either the exact latency histogram sample
+/// or a bounded `ClockSkew` counter when `end_ns < start_ns`.
+record_completion : HttpObsConfig -> LabelSet -> BigInt -> BigInt ->{Metrics.Metrics} Unit
+let record_completion config req_labels start_ns end_ns =
+  let _ = Metrics.increment_counter Route.requests_total_metric req_labels
+  match Timing.between start_ns end_ns with
+  | Ok elapsed ->
+    let _ =
+      Metrics.observe_histogram Route.request_duration_metric req_labels config.buckets elapsed
+    ()
+  | Err _ ->
+    let _ = Metrics.record_clock_skew Route.clock_skew_metric req_labels
+    ()
+
+/// Wraps an HTTP `Handler r e` with low-cardinality request count, latency
+/// histogram (or `ClockSkew` counter), and `in_flight` gauge instrumentation.
+///
+/// Never mutates responses (leaving `101 Switching Protocols` untouched) and
+/// decrements `in_flight` on every `Exit` of `handler req` (success, typed
+/// error, defect, or interruption inside `handler req`). To also shield the
+/// outer gauge increment/decrement window with `Effect.uninterruptible_mask`
+/// on Go and JS `effect`, use `Void.Obs.Http.Middleware.with_http_metrics` or
+/// `with_router_metrics`.
+///
+/// ```flick
+/// import Host
+/// import Http.Middleware exposing (Handler)
+/// import Http.ServerResponse
+/// import Void.Obs.Http.Handler as ObsHandler
+/// import Void.Obs.Http.Route as Route
+/// import Void.Obs.Metrics as Metrics
+///
+/// ok_handler : Handler {} {}
+/// let ok_handler _req = Http.ServerResponse.text "ok" Http.ServerResponse.defaults
+///
+/// observed_app : Handler {Metrics.Metrics, Host.Clock} {}
+/// let observed_app =
+///   ok_handler |> ObsHandler.observe_handler (ObsHandler.default_config Route.empty_route_matcher)
+/// ```
+observe_handler : HttpObsConfig -> Handler r e -> Handler {Metrics.Metrics, Host.Clock | r} e
+let observe_handler config handler req =
+  let method_lbl = method_from_http (Http.ServerRequest.method req)
+  let route_tpl = Route.match_route config.matcher method_lbl (Http.ServerRequest.original_url req)
+  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
+  let start_ns = Host.Clock.monotonic_time_nanos ()
+  let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls 1n
+  let outcome = Effect.exit (task { handler req })
+  let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls (-1n)
+  let end_ns = Host.Clock.monotonic_time_nanos ()
+  let http_outcome = classify_exit outcome
+  let req_ls = Route.request_labels config.matcher method_lbl route_tpl http_outcome
+  record_completion config req_ls start_ns end_ns
+  match Exit.value outcome with
+  | Some resp -> resp
+  | None ->
+    match Exit.failure outcome with
+    | Some cause -> Failure.rethrow cause
+    | None -> Effect.die "unreachable: Exit without value or failure"

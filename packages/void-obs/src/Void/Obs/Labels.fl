@@ -1,0 +1,371 @@
+/// Low-cardinality metric names, label keys, finite label dimensions, and
+/// canonical label sets portable across Flick VM, Go, JS `rt`, and JS `effect`.
+///
+/// Every metric recording API in `void-obs` requires `LabelSet` built solely
+/// from `BoundLabel` values produced by a pre-declared `FiniteDimension a`,
+/// preventing raw `String`, `RequestId`, or `Redacted String` values from
+/// entering metric cardinality at compile time (`ADR-0001`, `FLICK-T003`,
+/// `FLICK-T001`).
+module Void.Obs.Labels exposing (
+  MetricNameError(..),
+  LabelKeyError(..),
+  DimensionError(..),
+  LabelSetError(..),
+  MetricName,
+  LabelKey,
+  FiniteDimension,
+  BoundLabel,
+  LabelSet,
+  max_metric_name_length,
+  max_label_key_length,
+  max_dimension_values,
+  max_label_value_length,
+  max_labels_per_set,
+  reserved_label_keys,
+  unmapped_label_value,
+  parse_metric_name,
+  metric_name_text,
+  parse_label_key,
+  label_key_text,
+  finite_dimension,
+  dimension_key,
+  dimension_size,
+  dimension_values,
+  try_bind,
+  bind,
+  bound_label_key,
+  bound_label_value,
+  empty_labels,
+  label_set,
+  label_set_entries,
+  label_set_pairs,
+)
+
+import Bytes
+
+/// Maximum accepted ASCII byte length for a `MetricName` (`128`).
+max_metric_name_length : Int
+let max_metric_name_length = 128
+
+/// Maximum accepted ASCII byte length for a `LabelKey` (`64`).
+max_label_key_length : Int
+let max_label_key_length = 64
+
+/// Maximum number of distinct values permitted in a single `FiniteDimension` (`64`).
+max_dimension_values : Int
+let max_dimension_values = 64
+
+/// Maximum accepted ASCII byte length for a dimension label value (`128`).
+max_label_value_length : Int
+let max_label_value_length = 128
+
+/// Maximum number of bound labels permitted in a single `LabelSet` (`16`).
+max_labels_per_set : Int
+let max_labels_per_set = 16
+
+/// Reserved high-cardinality and PII label keys rejected by `parse_label_key`.
+reserved_label_keys : List String
+let reserved_label_keys = [
+  "user_id",
+  "request_id",
+  "trace_id",
+  "span_id",
+  "session_id",
+  "email",
+  "token",
+  "password",
+  "authorization",
+  "client_ip",
+]
+
+/// Bounded fallback label value emitted by `bind` when a value is not present
+/// in a `FiniteDimension`. Never formats or leaks the unmapped value.
+unmapped_label_value : String
+let unmapped_label_value = "<other>"
+
+/// Failure when parsing a `MetricName`.
+type MetricNameError = EmptyMetricName | MetricNameTooLong | InvalidMetricName
+  deriving Eq, Show
+
+/// Failure when parsing a `LabelKey`.
+type LabelKeyError =
+  | EmptyLabelKey
+  | LabelKeyTooLong
+  | InvalidLabelKey
+  | ReservedHighCardinalityKey String
+  deriving Eq, Show
+
+/// Failure when constructing a bounded `FiniteDimension`.
+type DimensionError =
+  | EmptyDimension
+  | DimensionTooLarge
+  | DuplicateDimensionValue
+  | DuplicateDimensionLabel
+  | EmptyLabelValue
+  | LabelValueTooLong
+  | InvalidLabelValue
+  deriving Eq, Show
+
+/// Failure when constructing a canonical `LabelSet`.
+type LabelSetError = DuplicateLabelKey LabelKey | TooManyLabels
+  deriving Eq, Show
+
+/// Opaque validated metric name (`1..=128` ASCII `[a-z][a-z0-9_.]*`).
+opaque unboxed type MetricName = MetricName String
+  deriving Eq, Ord, Show
+
+/// Opaque validated low-cardinality label key (`1..=64` ASCII `[a-z][a-z0-9_]*`),
+/// excluding reserved high-cardinality and PII keys.
+opaque unboxed type LabelKey = LabelKey String
+  deriving Eq, Ord, Show
+
+/// Opaque bounded mapping from a finite domain `a` (`1..=64` unique values)
+/// to validated ASCII label value strings.
+opaque type FiniteDimension a = FiniteDimension { key : LabelKey; entries : List (a, String) }
+
+/// Opaque key/value label produced exclusively by `FiniteDimension.bind` or
+/// `FiniteDimension.try_bind`. Never constructible from an arbitrary `String`.
+opaque type BoundLabel = BoundLabel { key : LabelKey; value : String }
+  deriving Eq, Ord, Show
+
+/// Opaque canonicalized set of bound labels sorted ascending by `LabelKey`
+/// with unique keys and bounded count (`<= 16`).
+opaque type LabelSet = LabelSet (List BoundLabel)
+  deriving Eq, Ord, Show
+
+is_lower_alpha : Int -> Bool
+let is_lower_alpha b = b >= 97 && b <= 122
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit b = b >= 48 && b <= 57
+
+is_metric_name_tail : Int -> Bool
+let is_metric_name_tail b = is_lower_alpha b || is_ascii_digit b || b == 95 || b == 46
+
+is_label_key_tail : Int -> Bool
+let is_label_key_tail b = is_lower_alpha b || is_ascii_digit b || b == 95
+
+is_label_value_byte : Int -> Bool
+let is_label_value_byte b = b >= 33 && b <= 126
+
+has_valid_prefix_and_tail : (Int -> Bool) -> List Int -> Bool
+let has_valid_prefix_and_tail tail_ok bytes =
+  match bytes with
+  | [] -> false
+  | [first, ...rest] -> is_lower_alpha first && List.all tail_ok rest
+
+/// Parses a validated `MetricName` (`1..=128` ASCII `[a-z][a-z0-9_.]*`).
+///
+/// ```flick
+/// import Void.Obs.Labels as Labels
+///
+/// example_metric_name : Result Labels.MetricNameError String
+/// let example_metric_name =
+///   match Labels.parse_metric_name "http.server.requests_total" with
+///   | Ok name -> Ok (Labels.metric_name_text name)
+///   | Err err -> Err err
+/// ```
+parse_metric_name : String -> Result MetricNameError MetricName
+let parse_metric_name raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyMetricName
+  else if len > max_metric_name_length then
+    Err MetricNameTooLong
+  else if has_valid_prefix_and_tail is_metric_name_tail bytes then
+    Ok (MetricName raw)
+  else
+    Err InvalidMetricName
+
+/// Extracts the validated ASCII text of a `MetricName`.
+metric_name_text : MetricName -> String
+let metric_name_text (MetricName raw) = raw
+
+/// Parses a validated `LabelKey` (`1..=64` ASCII `[a-z][a-z0-9_]*`),
+/// rejecting reserved high-cardinality and PII keys such as `user_id`,
+/// `request_id`, `email`, and `token`.
+///
+/// ```flick
+/// import Void.Obs.Labels as Labels
+///
+/// example_label_key : Result Labels.LabelKeyError String
+/// let example_label_key =
+///   match Labels.parse_label_key "status_class" with
+///   | Ok key -> Ok (Labels.label_key_text key)
+///   | Err err -> Err err
+/// ```
+parse_label_key : String -> Result LabelKeyError LabelKey
+let parse_label_key raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyLabelKey
+  else if len > max_label_key_length then
+    Err LabelKeyTooLong
+  else if not (has_valid_prefix_and_tail is_label_key_tail bytes) then
+    Err InvalidLabelKey
+  else if List.contains raw reserved_label_keys then
+    Err (ReservedHighCardinalityKey raw)
+  else
+    Ok (LabelKey raw)
+
+/// Extracts the validated ASCII text of a `LabelKey`.
+label_key_text : LabelKey -> String
+let label_key_text (LabelKey raw) = raw
+
+validate_label_value : String -> Result DimensionError String
+let validate_label_value raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyLabelValue
+  else if len > max_label_value_length then
+    Err LabelValueTooLong
+  else if List.all is_label_value_byte bytes then
+    Ok raw
+  else
+    Err InvalidLabelValue
+
+validate_dimension_entries :
+  Eq a => List (a, String) -> List (a, String) -> Result DimensionError (List (a, String))
+let rec validate_dimension_entries seen remaining =
+  match remaining with
+  | [] -> Ok (List.reverse seen)
+  | [(domain_val, raw_label), ...rest] ->
+    if List.any (fun (v, _) -> v == domain_val) seen then
+      Err DuplicateDimensionValue
+    else if List.any (fun (_, lbl) -> lbl == raw_label) seen then
+      Err DuplicateDimensionLabel
+    else
+      match validate_label_value raw_label with
+      | Err err -> Err err
+      | Ok valid_label -> validate_dimension_entries ([(domain_val, valid_label)] ++ seen) rest
+
+/// Constructs a bounded `FiniteDimension` from a non-empty list of unique
+/// `(value, label_text)` mappings (`1..=64` entries, printable non-whitespace
+/// ASCII label values of `1..=128` bytes).
+///
+/// ```flick
+/// import Void.Obs.Labels as Labels
+///
+/// type QueueKind = EmailQueue | BillingQueue
+///   deriving Eq
+///
+/// example_dimension : Result Labels.DimensionError String
+/// let example_dimension =
+///   match Labels.parse_label_key "queue_kind" with
+///   | Err _ -> Err Labels.EmptyDimension
+///   | Ok key ->
+///     match Labels.finite_dimension key [(EmailQueue, "email"), (BillingQueue, "billing")] with
+///     | Ok dim -> Ok (Labels.bound_label_value (Labels.bind dim EmailQueue))
+///     | Err err -> Err err
+/// ```
+finite_dimension : Eq a => LabelKey -> List (a, String) -> Result DimensionError (FiniteDimension a)
+let finite_dimension key entries =
+  let count = List.length entries
+  if count == 0 then
+    Err EmptyDimension
+  else if count > max_dimension_values then
+    Err DimensionTooLarge
+  else
+    match validate_dimension_entries [] entries with
+    | Err err -> Err err
+    | Ok validated -> Ok (FiniteDimension { key; entries = validated })
+
+/// Returns the `LabelKey` owned by a `FiniteDimension`.
+dimension_key : FiniteDimension a -> LabelKey
+let dimension_key (FiniteDimension dim) = dim.key
+
+/// Returns the number of registered values in a `FiniteDimension`.
+dimension_size : FiniteDimension a -> Int
+let dimension_size (FiniteDimension dim) = List.length dim.entries
+
+/// Returns the registered label value strings in declaration order.
+dimension_values : FiniteDimension a -> List String
+let dimension_values (FiniteDimension dim) = List.map (fun (_, lbl) -> lbl) dim.entries
+
+/// Looks up `value` in `dimension`, returning `None` if `value` was not
+/// registered in the finite mapping.
+try_bind : Eq a => FiniteDimension a -> a -> Option BoundLabel
+let try_bind (FiniteDimension dim) value =
+  match List.find (fun (entry_val, _) -> entry_val == value) dim.entries with
+  | Some (_, lbl) -> Some (BoundLabel { key = dim.key; value = lbl })
+  | None -> None
+
+/// Binds a domain value to an opaque `BoundLabel` using `dimension`.
+///
+/// If `value` is not registered in `dimension`, falls back to the single
+/// constant sentinel `"<other>"` so cardinality remains strictly bounded and
+/// unmapped inputs are never formatted into label values.
+bind : Eq a => FiniteDimension a -> a -> BoundLabel
+let bind dimension value =
+  match try_bind dimension value with
+  | Some bound -> bound
+  | None -> BoundLabel { key = dimension_key dimension; value = unmapped_label_value }
+
+/// Returns the validated `LabelKey` of a `BoundLabel`.
+bound_label_key : BoundLabel -> LabelKey
+let bound_label_key (BoundLabel lbl) = lbl.key
+
+/// Returns the validated low-cardinality string value of a `BoundLabel`.
+bound_label_value : BoundLabel -> String
+let bound_label_value (BoundLabel lbl) = lbl.value
+
+/// The empty `LabelSet` carrying zero labels.
+empty_labels : LabelSet
+let empty_labels = LabelSet []
+
+insert_sorted_label : BoundLabel -> List BoundLabel -> Result LabelSetError (List BoundLabel)
+let rec insert_sorted_label item sorted =
+  match sorted with
+  | [] -> Ok [item]
+  | [head, ...tail] ->
+    match compare (bound_label_key item) (bound_label_key head) with
+    | EQ -> Err (DuplicateLabelKey (bound_label_key item))
+    | LT -> Ok ([item, head] ++ tail)
+    | GT ->
+      match insert_sorted_label item tail with
+      | Err err -> Err err
+      | Ok rest -> Ok ([head] ++ rest)
+
+build_sorted_labels : List BoundLabel -> List BoundLabel -> Result LabelSetError (List BoundLabel)
+let rec build_sorted_labels acc remaining =
+  match remaining with
+  | [] -> Ok acc
+  | [item, ...rest] ->
+    match insert_sorted_label item acc with
+    | Err err -> Err err
+    | Ok next -> build_sorted_labels next rest
+
+/// Constructs a canonical `LabelSet` from bounded `BoundLabel` entries,
+/// sorting ascending by `LabelKey` and rejecting duplicate keys or sets
+/// exceeding `max_labels_per_set` (`16`).
+///
+/// ```flick
+/// import Void.Obs.Labels as Labels
+///
+/// example_label_set : Result Labels.LabelSetError (List (String, String))
+/// let example_label_set =
+///   match Labels.label_set [] with
+///   | Ok ls -> Ok (Labels.label_set_pairs ls)
+///   | Err err -> Err err
+/// ```
+label_set : List BoundLabel -> Result LabelSetError LabelSet
+let label_set labels =
+  if List.length labels > max_labels_per_set then
+    Err TooManyLabels
+  else
+    match build_sorted_labels [] labels with
+    | Err err -> Err err
+    | Ok sorted -> Ok (LabelSet sorted)
+
+/// Returns the canonical `BoundLabel` entries sorted ascending by `LabelKey`.
+label_set_entries : LabelSet -> List BoundLabel
+let label_set_entries (LabelSet entries) = entries
+
+/// Projects a canonical `LabelSet` into `(key, value)` string pairs sorted
+/// ascending by key.
+label_set_pairs : LabelSet -> List (String, String)
+let label_set_pairs (LabelSet entries) =
+  List.map (fun lbl -> (label_key_text (bound_label_key lbl), bound_label_value lbl)) entries

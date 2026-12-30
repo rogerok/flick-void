@@ -1,0 +1,72 @@
+/// In-process handled transport tests (`@when "go || (js && (effect || effect-adapter))"`).
+///
+/// Runs the exact same multi-actor scenario (`ParitySupport.run_multi_actor_resource_story`)
+/// through `Void.Scenario.InProcessHandled.from_handled`, and verifies
+/// `with_pre_response_handler` security headers on `500` error responses.
+@when "go || (js && (effect || effect-adapter))"
+module Void.Scenario.InProcessHandledTest
+
+import Http.Middleware
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Test
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.InProcessHandled as InProcessHandled
+import Void.Scenario.ParitySupport as Parity
+import Void.Scenario.Types as Types exposing (TransportKind(..))
+
+must_actor_id : String ->{; Test.AssertionFailed} Types.ActorId
+let rec must_actor_id raw =
+  match Types.parse_actor_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid ActorId '\{raw}', got \{show err}" false)
+    must_actor_id "fallback"
+
+must_step_name : String ->{; Test.AssertionFailed} Types.StepName
+let rec must_step_name raw =
+  match Types.parse_step_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid StepName '\{raw}', got \{show err}" false)
+    must_step_name "fallback"
+
+attach_security_headers :
+  Http.ServerRequest.ServerRequest ->
+  Http.ServerResponse.ServerResponse ->{; Http.ServerError.HttpServerError}
+  Http.ServerResponse.ServerResponse
+let attach_security_headers _req resp =
+  resp
+  |> Http.ServerResponse.set_header "x-content-type-options" "nosniff"
+  |> Http.ServerResponse.set_header "x-frame-options" "DENY"
+
+suite "Void.Scenario.InProcessHandled parity and pre-response error headers" {
+  test "runs the exact same multi-actor scenario through to_handled pipeline" {
+    let app =
+      Parity.make_parity_app false
+      |> Http.Middleware.with_pre_response_handler attach_security_headers
+    let report =
+      Scenario.run (InProcessHandled.from_handled app) Parity.run_multi_actor_resource_story
+      |> Scenario.assert_ok
+    Parity.assert_parity_report InProcessHandled report
+  }
+
+  test "preserves with_pre_response_handler security headers on 500 handler failures" {
+    let app =
+      Parity.make_parity_app true
+      |> Http.Middleware.with_pre_response_handler attach_security_headers
+    let _ =
+      Scenario.run (InProcessHandled.from_handled app) (fun sc ->
+        let guest = Actor.guest (must_actor_id "guest")
+        let st = Scenario.step sc (must_step_name "trigger 500") guest
+        let resp = Scenario.step_send st (Scenario.get "/boom")
+        Scenario.expect_status st 500 resp
+        Scenario.expect_header st "x-content-type-options" "nosniff" resp
+        Scenario.expect_header st "x-frame-options" "DENY" resp
+      )
+      |> Scenario.assert_ok
+    ()
+  }
+}

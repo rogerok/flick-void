@@ -1,0 +1,495 @@
+/// Pure, `std`-only HTTP route templates, bounded method/status/outcome enums,
+/// deterministic `RouteMatcher`, and canonical HTTP metric label builders
+/// portable across Flick VM, Go, JS `rt`, and JS `effect`.
+///
+/// Unknown paths always collapse to the single constant `RouteTemplate.unmatched`
+/// (`"<unmatched>"`) after stripping query strings and fragments, preventing
+/// 404 scanner traffic from expanding metric cardinality.
+module Void.Obs.Http.Route exposing (
+  RouteTemplateError(..),
+  RouteMatcherError(..),
+  HttpMethodLabel(..),
+  StatusClass(..),
+  HttpOutcome(..),
+  RouteTemplate,
+  RouteEntry,
+  RouteMatcher,
+  max_route_template_bytes,
+  max_matcher_routes,
+  unmatched,
+  parse_route_template,
+  route_template_text,
+  method_label_text,
+  status_class_from_code,
+  status_class_text,
+  outcome_text,
+  method_dimension,
+  outcome_dimension,
+  strip_url_path,
+  empty_route_matcher,
+  route_matcher,
+  match_route,
+  route_dimension,
+  bind_route,
+  bind_method,
+  bind_outcome,
+  requests_total_metric,
+  request_duration_metric,
+  requests_in_flight_metric,
+  clock_skew_metric,
+  request_labels,
+  in_flight_labels,
+)
+
+import Bytes
+import Effect
+import Void.Obs.Labels as Labels exposing (
+  BoundLabel,
+  FiniteDimension,
+  LabelKey,
+  LabelSet,
+  MetricName,
+)
+
+/// Maximum accepted ASCII byte length for a `RouteTemplate` (`128`).
+max_route_template_bytes : Int
+let max_route_template_bytes = 128
+
+/// Maximum number of distinct non-unmatched `RouteTemplate` patterns permitted
+/// in a single `RouteMatcher` (`63`, reserving 1 slot for `unmatched` within
+/// `Labels.max_dimension_values = 64`).
+max_matcher_routes : Int
+let max_matcher_routes = 63
+
+/// Failure when parsing a `RouteTemplate`.
+type RouteTemplateError =
+  | EmptyRouteTemplate
+  | RouteTemplateTooLong
+  | MissingLeadingSlash
+  | ForbiddenRouteChar
+  | InvalidRouteSegment
+  deriving Eq, Show
+
+/// Failure when constructing a `RouteMatcher`.
+type RouteMatcherError = TooManyRoutes | DuplicateRoutePattern | ReservedUnmatchedTemplate
+  deriving Eq, Show
+
+/// Bounded low-cardinality HTTP method label.
+type HttpMethodLabel = Get | Post | Put | Patch | Delete | Head | Options | Query | OtherMethod
+  deriving Eq, Ord, Show
+
+/// Bounded HTTP response status code class (`1xx`–`5xx`).
+type StatusClass = Informational1xx | Success2xx | Redirect3xx | ClientError4xx | ServerError5xx
+  deriving Eq, Ord, Show
+
+/// Bounded HTTP request completion outcome distinguishing completed responses
+/// by status class from typed errors, fiber interruptions, and defects (`VOID-06`).
+type HttpOutcome = Completed StatusClass | Failed | Interrupted | Defect
+  deriving Eq, Ord, Show
+
+/// Opaque validated HTTP route template (e.g. `"/api/articles/:slug"`) or the
+/// constant `unmatched` (`"<unmatched>"`).
+opaque unboxed type RouteTemplate = RouteTemplate String
+  deriving Eq, Ord, Show
+
+/// A single method + validated route template registered in a `RouteMatcher`.
+type alias RouteEntry = { method : HttpMethodLabel; template : RouteTemplate }
+
+type Segment = StaticSegment String | ParamSegment
+  deriving Eq, Show
+
+type alias CompiledRoute = {
+  method : HttpMethodLabel
+  segments : List Segment
+  template : RouteTemplate
+}
+
+/// Opaque deterministic HTTP route matcher holding compiled route patterns and
+/// a pre-validated `FiniteDimension RouteTemplate`.
+opaque type RouteMatcher =
+  | RouteMatcher {
+    entries : List CompiledRoute
+    dimension : FiniteDimension RouteTemplate
+  }
+
+/// Constant `RouteTemplate` emitted for every unmatched HTTP path (`"<unmatched>"`).
+unmatched : RouteTemplate
+let unmatched = RouteTemplate "<unmatched>"
+
+is_ascii_alpha : Int -> Bool
+let is_ascii_alpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit b = b >= 48 && b <= 57
+
+is_static_segment_byte : Int -> Bool
+let is_static_segment_byte b =
+  is_ascii_alpha b || is_ascii_digit b || b == 45 || b == 46 || b == 95 || b == 126
+
+is_param_start_byte : Int -> Bool
+let is_param_start_byte b = is_ascii_alpha b || b == 95
+
+is_param_tail_byte : Int -> Bool
+let is_param_tail_byte b = is_ascii_alpha b || is_ascii_digit b || b == 95
+
+is_forbidden_route_byte : Int -> Bool
+let is_forbidden_route_byte b = b <= 32 || b >= 127 || b == 35 || b == 63
+
+parse_segment : String -> Result RouteTemplateError Segment
+let parse_segment seg =
+  let bytes = Bytes.from_string seg
+  match bytes with
+  | [] -> Err InvalidRouteSegment
+  | [58, first, ...rest] ->
+    if is_param_start_byte first && List.all is_param_tail_byte rest then
+      Ok ParamSegment
+    else
+      Err InvalidRouteSegment
+  | [58] -> Err InvalidRouteSegment
+  | _ ->
+    if List.all is_static_segment_byte bytes then
+      Ok (StaticSegment seg)
+    else
+      Err InvalidRouteSegment
+
+parse_segments_loop : List Segment -> List String -> Result RouteTemplateError (List Segment)
+let rec parse_segments_loop acc remaining =
+  match remaining with
+  | [] -> Ok (List.reverse acc)
+  | [seg, ...rest] ->
+    match parse_segment seg with
+    | Err err -> Err err
+    | Ok parsed -> parse_segments_loop ([parsed] ++ acc) rest
+
+parse_template_segments : String -> Result RouteTemplateError (List Segment)
+let parse_template_segments raw =
+  if raw == "/" then
+    Ok []
+  else
+    let tail = String.slice 1 (String.length raw) raw
+    parse_segments_loop [] (String.split "/" tail)
+
+/// Parses a validated `RouteTemplate` (`1..=128` ASCII bytes, leading `/`,
+/// static ASCII or `:param` segments, no `?`, `#`, whitespace, or control chars).
+///
+/// ```flick
+/// import Void.Obs.Http.Route as Route
+///
+/// example_route : Result Route.RouteTemplateError String
+/// let example_route =
+///   match Route.parse_route_template "/api/articles/:slug" with
+///   | Ok tpl -> Ok (Route.route_template_text tpl)
+///   | Err err -> Err err
+/// ```
+parse_route_template : String -> Result RouteTemplateError RouteTemplate
+let parse_route_template raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyRouteTemplate
+  else if len > max_route_template_bytes then
+    Err RouteTemplateTooLong
+  else if List.head bytes != Some 47 then
+    Err MissingLeadingSlash
+  else if List.any is_forbidden_route_byte bytes then
+    Err ForbiddenRouteChar
+  else
+    match parse_template_segments raw with
+    | Err err -> Err err
+    | Ok _ -> Ok (RouteTemplate raw)
+
+/// Extracts the validated route template text (or `"<unmatched>"`).
+route_template_text : RouteTemplate -> String
+let route_template_text (RouteTemplate raw) = raw
+
+/// Renders an `HttpMethodLabel` as its bounded uppercase ASCII token.
+method_label_text : HttpMethodLabel -> String
+let method_label_text method =
+  match method with
+  | Get -> "GET"
+  | Post -> "POST"
+  | Put -> "PUT"
+  | Patch -> "PATCH"
+  | Delete -> "DELETE"
+  | Head -> "HEAD"
+  | Options -> "OPTIONS"
+  | Query -> "QUERY"
+  | OtherMethod -> "OTHER"
+
+/// Classifies an HTTP status code into one of the five bounded `StatusClass`
+/// buckets (`1xx`–`5xx`). Out-of-range status codes (`< 100` or `>= 600`) fold
+/// into `ServerError5xx` so the dimension remains closed at five buckets.
+status_class_from_code : Int -> StatusClass
+let status_class_from_code status =
+  if status >= 100 && status <= 199 then
+    Informational1xx
+  else if status >= 200 && status <= 299 then
+    Success2xx
+  else if status >= 300 && status <= 399 then
+    Redirect3xx
+  else if status >= 400 && status <= 499 then
+    ClientError4xx
+  else
+    ServerError5xx
+
+/// Renders a `StatusClass` as its bounded label value (`"1xx"`..`"5xx"`).
+status_class_text : StatusClass -> String
+let status_class_text cls =
+  match cls with
+  | Informational1xx -> "1xx"
+  | Success2xx -> "2xx"
+  | Redirect3xx -> "3xx"
+  | ClientError4xx -> "4xx"
+  | ServerError5xx -> "5xx"
+
+/// Renders an `HttpOutcome` as its bounded label value.
+outcome_text : HttpOutcome -> String
+let outcome_text outcome =
+  match outcome with
+  | Completed cls -> status_class_text cls
+  | Failed -> "failed"
+  | Interrupted -> "interrupted"
+  | Defect -> "defect"
+
+static_metric_name : String -> MetricName
+let static_metric_name raw =
+  match Labels.parse_metric_name raw with
+  | Ok name -> name
+  | Err _ -> Effect.die ("invalid static metric name: " ++ raw)
+
+static_label_key : String -> LabelKey
+let static_label_key raw =
+  match Labels.parse_label_key raw with
+  | Ok key -> key
+  | Err _ -> Effect.die ("invalid static label key: " ++ raw)
+
+static_dimension : Eq a => LabelKey -> List (a, String) -> FiniteDimension a
+let static_dimension key entries =
+  match Labels.finite_dimension key entries with
+  | Ok dim -> dim
+  | Err _ -> Effect.die ("invalid static finite dimension for key: " ++ Labels.label_key_text key)
+
+static_label_set : List BoundLabel -> LabelSet
+let static_label_set labels =
+  match Labels.label_set labels with
+  | Ok ls -> ls
+  | Err _ -> Effect.die "invalid static HTTP label set"
+
+method_key : LabelKey
+let method_key = static_label_key "method"
+
+route_key : LabelKey
+let route_key = static_label_key "route"
+
+outcome_key : LabelKey
+let outcome_key = static_label_key "outcome"
+
+/// Finite dimension for `HttpMethodLabel` under label key `"method"`.
+method_dimension : FiniteDimension HttpMethodLabel
+let method_dimension =
+  static_dimension method_key [
+    (Get, "GET"),
+    (Post, "POST"),
+    (Put, "PUT"),
+    (Patch, "PATCH"),
+    (Delete, "DELETE"),
+    (Head, "HEAD"),
+    (Options, "OPTIONS"),
+    (Query, "QUERY"),
+    (OtherMethod, "OTHER"),
+  ]
+
+/// Finite dimension for `HttpOutcome` under label key `"outcome"`.
+outcome_dimension : FiniteDimension HttpOutcome
+let outcome_dimension =
+  static_dimension outcome_key [
+    (Completed Informational1xx, "1xx"),
+    (Completed Success2xx, "2xx"),
+    (Completed Redirect3xx, "3xx"),
+    (Completed ClientError4xx, "4xx"),
+    (Completed ServerError5xx, "5xx"),
+    (Failed, "failed"),
+    (Interrupted, "interrupted"),
+    (Defect, "defect"),
+  ]
+
+/// Standard HTTP request counter metric name (`"http.server.requests_total"`).
+requests_total_metric : MetricName
+let requests_total_metric = static_metric_name "http.server.requests_total"
+
+/// Standard HTTP request duration histogram metric name (`"http.server.request_duration_nanos"`).
+request_duration_metric : MetricName
+let request_duration_metric = static_metric_name "http.server.request_duration_nanos"
+
+/// Standard HTTP in-flight requests gauge metric name (`"http.server.requests_in_flight"`).
+requests_in_flight_metric : MetricName
+let requests_in_flight_metric = static_metric_name "http.server.requests_in_flight"
+
+/// Standard HTTP clock-skew counter metric name (`"http.server.clock_skew_total"`).
+clock_skew_metric : MetricName
+let clock_skew_metric = static_metric_name "http.server.clock_skew_total"
+
+strip_before_char : String -> String -> String
+let strip_before_char delim text =
+  match String.index_of delim text with
+  | Some idx -> String.slice 0 idx text
+  | None -> text
+
+is_scheme_tail_byte : Int -> Bool
+let is_scheme_tail_byte b = is_ascii_alpha b || is_ascii_digit b || b == 43 || b == 45 || b == 46
+
+is_rfc3986_scheme : String -> Bool
+let is_rfc3986_scheme candidate =
+  match Bytes.from_string candidate with
+  | [first, ...rest] -> is_ascii_alpha first && List.all is_scheme_tail_byte rest
+  | [] -> false
+
+strip_scheme_authority : String -> String
+let strip_scheme_authority raw =
+  match String.index_of "://" raw with
+  | None -> raw
+  | Some scheme_idx ->
+    let scheme = String.slice 0 scheme_idx raw
+    if not (is_rfc3986_scheme scheme) then
+      raw
+    else
+      let after_scheme = String.slice (scheme_idx + 3) (String.length raw) raw
+      match String.index_of "/" after_scheme with
+      | Some slash_idx -> String.slice slash_idx (String.length after_scheme) after_scheme
+      | None -> "/"
+
+/// Strips `#fragment`, `?query`, and any leading `scheme://authority` from a
+/// raw request URL, returning the normalized origin-form path.
+strip_url_path : String -> String
+let strip_url_path raw =
+  let no_frag = strip_before_char "#" raw
+  let no_query = strip_before_char "?" no_frag
+  let path = strip_scheme_authority no_query
+  if path == "" then "/" else path
+
+split_path_segments : String -> List String
+let split_path_segments path =
+  if path == "/" then
+    []
+  else if String.starts_with "/" path then
+    String.split "/" (String.slice 1 (String.length path) path)
+  else
+    String.split "/" path
+
+compile_template : RouteTemplate -> List Segment
+let compile_template tpl =
+  match parse_template_segments (route_template_text tpl) with
+  | Ok segs -> segs
+  | Err _ -> Effect.die "unreachable: already-validated RouteTemplate"
+
+add_unique_template : RouteTemplate -> List RouteTemplate -> List RouteTemplate
+let add_unique_template tpl seen = if List.contains tpl seen then seen else seen ++ [tpl]
+
+compile_entries :
+  List CompiledRoute ->
+  List RouteTemplate ->
+  List RouteEntry ->
+  Result RouteMatcherError (List CompiledRoute, List RouteTemplate)
+let rec compile_entries compiled unique_templates remaining =
+  match remaining with
+  | [] -> Ok (List.reverse compiled, unique_templates)
+  | [entry, ...rest] ->
+    if entry.template == unmatched then
+      Err ReservedUnmatchedTemplate
+    else if List.any (fun c -> c.method == entry.method && c.template == entry.template) compiled then
+      Err DuplicateRoutePattern
+    else
+      let next_unique = add_unique_template entry.template unique_templates
+      if List.length next_unique > max_matcher_routes then
+        Err TooManyRoutes
+      else
+        let next_compiled = {
+          method = entry.method
+          segments = compile_template entry.template
+          template = entry.template
+        }
+        compile_entries ([next_compiled] ++ compiled) next_unique rest
+
+/// An empty `RouteMatcher` that collapses every request path to `unmatched`.
+empty_route_matcher : RouteMatcher
+let empty_route_matcher =
+  RouteMatcher {
+    entries = []
+    dimension = static_dimension route_key [(unmatched, route_template_text unmatched)]
+  }
+
+/// Builds a deterministic `RouteMatcher` from validated `RouteEntry` patterns
+/// (at most `63` unique templates plus `unmatched`), rejecting duplicate
+/// `(method, template)` entries or explicit `unmatched` registrations.
+///
+/// ```flick
+/// import Void.Obs.Http.Route as Route exposing (HttpMethodLabel(..))
+///
+/// example_matcher : Result Route.RouteMatcherError Route.RouteTemplate
+/// let example_matcher =
+///   match Route.parse_route_template "/api/articles/:slug" with
+///   | Err _ -> Ok Route.unmatched
+///   | Ok tpl ->
+///     match Route.route_matcher [{ method = Get; template = tpl }] with
+///     | Err err -> Err err
+///     | Ok matcher -> Ok (Route.match_route matcher Get "/api/articles/hello?draft=1#top")
+/// ```
+route_matcher : List RouteEntry -> Result RouteMatcherError RouteMatcher
+let route_matcher entries =
+  match compile_entries [] [] entries with
+  | Err err -> Err err
+  | Ok (compiled, unique_templates) ->
+    let dim_entries =
+      [(unmatched, route_template_text unmatched)]
+        ++ List.map (fun tpl -> (tpl, route_template_text tpl)) unique_templates
+    Ok (RouteMatcher { entries = compiled; dimension = static_dimension route_key dim_entries })
+
+segments_match : List Segment -> List String -> Bool
+let rec segments_match pattern actual =
+  match (pattern, actual) with
+  | ([], []) -> true
+  | ([StaticSegment expected, ...p_rest], [seg, ...a_rest]) ->
+    expected == seg && segments_match p_rest a_rest
+  | ([ParamSegment, ...p_rest], [seg, ...a_rest]) -> seg != "" && segments_match p_rest a_rest
+  | _ -> false
+
+/// Matches `(method, raw_url)` against `matcher` in declaration order after
+/// stripping `?query` and `#fragment`, ALWAYS returning `unmatched` on miss.
+match_route : RouteMatcher -> HttpMethodLabel -> String -> RouteTemplate
+let match_route (RouteMatcher m) method raw_url =
+  let actual_segments = split_path_segments (strip_url_path raw_url)
+  match
+    List.find
+      (fun entry -> entry.method == method && segments_match entry.segments actual_segments)
+      m.entries
+  with
+  | Some matched -> matched.template
+  | None -> unmatched
+
+/// Returns the `FiniteDimension RouteTemplate` owned by `matcher`.
+route_dimension : RouteMatcher -> FiniteDimension RouteTemplate
+let route_dimension (RouteMatcher m) = m.dimension
+
+/// Binds a `RouteTemplate` to a `BoundLabel` using `matcher`'s finite dimension.
+bind_route : RouteMatcher -> RouteTemplate -> BoundLabel
+let bind_route matcher tpl = Labels.bind (route_dimension matcher) tpl
+
+/// Binds an `HttpMethodLabel` to a `BoundLabel` under key `"method"`.
+bind_method : HttpMethodLabel -> BoundLabel
+let bind_method method = Labels.bind method_dimension method
+
+/// Binds an `HttpOutcome` to a `BoundLabel` under key `"outcome"`.
+bind_outcome : HttpOutcome -> BoundLabel
+let bind_outcome outcome = Labels.bind outcome_dimension outcome
+
+/// Builds the canonical low-cardinality `LabelSet` `(method, outcome, route)`
+/// for HTTP request counters, latency histograms, and clock-skew counters.
+request_labels : RouteMatcher -> HttpMethodLabel -> RouteTemplate -> HttpOutcome -> LabelSet
+let request_labels matcher method tpl outcome =
+  static_label_set [bind_method method, bind_outcome outcome, bind_route matcher tpl]
+
+/// Builds the canonical low-cardinality `LabelSet` `(method, route)` for
+/// the HTTP in-flight requests gauge.
+in_flight_labels : RouteMatcher -> HttpMethodLabel -> RouteTemplate -> LabelSet
+let in_flight_labels matcher method tpl =
+  static_label_set [bind_method method, bind_route matcher tpl]

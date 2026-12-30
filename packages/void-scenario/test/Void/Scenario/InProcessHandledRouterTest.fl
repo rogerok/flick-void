@@ -1,0 +1,63 @@
+/// Router 404 pre-response test for `Void.Scenario.InProcessHandled` (`@when "go"`).
+///
+/// `@flick-lang/effect-ts@0.5.0` maps unmatched `Http.Router` routes
+/// (`RouteNotFound`) into HTTP `500` before `HttpEffect.toHandled` inspects
+/// `causeResponse`, whereas Go renders HTTP `404` with pre-response security
+/// headers intact.
+@when "go"
+module Void.Scenario.InProcessHandledRouterTest
+
+import Http.Middleware
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Test
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.InProcessHandled as InProcessHandled
+import Void.Scenario.ParitySupport as Parity
+import Void.Scenario.Types as Types
+
+must_actor_id : String ->{; Test.AssertionFailed} Types.ActorId
+let rec must_actor_id raw =
+  match Types.parse_actor_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid ActorId '\{raw}', got \{show err}" false)
+    must_actor_id "fallback"
+
+must_step_name : String ->{; Test.AssertionFailed} Types.StepName
+let rec must_step_name raw =
+  match Types.parse_step_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid StepName '\{raw}', got \{show err}" false)
+    must_step_name "fallback"
+
+attach_security_headers :
+  Http.ServerRequest.ServerRequest ->
+  Http.ServerResponse.ServerResponse ->{; Http.ServerError.HttpServerError}
+  Http.ServerResponse.ServerResponse
+let attach_security_headers _req resp =
+  resp
+  |> Http.ServerResponse.set_header "x-content-type-options" "nosniff"
+  |> Http.ServerResponse.set_header "x-frame-options" "DENY"
+
+suite "Void.Scenario.InProcessHandled router 404 pre-response headers (Go)" {
+  test "attaches pre-response security headers to unmatched router 404 responses" {
+    let app =
+      Parity.make_parity_app false
+      |> Http.Middleware.with_pre_response_handler attach_security_headers
+    let _ =
+      Scenario.run (InProcessHandled.from_handled app) (fun sc ->
+        let guest = Actor.guest (must_actor_id "guest")
+        let st = Scenario.step sc (must_step_name "unmatched route 404") guest
+        let resp = Scenario.step_send st (Scenario.get "/does-not-exist")
+        Scenario.expect_status st 404 resp
+        Scenario.expect_header st "x-content-type-options" "nosniff" resp
+        Scenario.expect_header st "x-frame-options" "DENY" resp
+      )
+      |> Scenario.assert_ok
+    ()
+  }
+}

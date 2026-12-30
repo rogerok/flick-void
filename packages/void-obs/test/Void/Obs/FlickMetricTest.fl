@@ -1,0 +1,169 @@
+/// Tests for `Void.Obs.FlickMetric` verifying `VOID-08` IEEE-754 safe-integer
+/// narrowing guards, bounded overflow forwarding, and native Flick `Metric`
+/// registry updates across Flick VM, Go, and JS `effect`.
+@when "vm || go || (js && (effect || effect-adapter))"
+module Void.Obs.FlickMetricTest
+
+import AtomicRef
+import Metric
+import Test exposing (expect, to)
+import Void.Obs.FlickMetric as FlickMetric exposing (FloatNarrowingError(..))
+import Void.Obs.Labels as Labels
+import Void.Obs.Metrics as Metrics exposing (OverflowPolicy(..), SeriesIdentity(..))
+import Void.Obs.Timing as Timing
+
+must_metric : String ->{; Test.AssertionFailed} Labels.MetricName
+let rec must_metric raw =
+  match Labels.parse_metric_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid MetricName \{raw}, got \{show err}" false)
+    must_metric "fallback.metric"
+
+must_key : String ->{; Test.AssertionFailed} Labels.LabelKey
+let rec must_key raw =
+  match Labels.parse_label_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid LabelKey \{raw}, got \{show err}" false)
+    must_key "fallback_key"
+
+must_max_series : Int ->{; Test.AssertionFailed} Metrics.MaxSeries
+let rec must_max_series n =
+  match Metrics.parse_max_series n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxSeries, got \{show err}" false)
+    must_max_series 1
+
+must_elapsed : BigInt ->{; Test.AssertionFailed} Timing.ElapsedNanos
+let rec must_elapsed ns =
+  match Timing.from_nanos ns with
+  | Ok e -> e
+  | Err err ->
+    Test.check (Test.is_true "expected valid ElapsedNanos, got \{show err}" false)
+    must_elapsed 0n
+
+must_buckets : List BigInt ->{; Test.AssertionFailed} Timing.HistogramBuckets
+let rec must_buckets bs =
+  match Timing.histogram_buckets bs with
+  | Ok b -> b
+  | Err err ->
+    Test.check (Test.is_true "expected valid HistogramBuckets, got \{show err}" false)
+    must_buckets [1n]
+
+find_counter_count : String -> Metric.Attributes -> List Metric.Snapshot -> Option Float
+let find_counter_count id attrs snaps =
+  match List.find (fun s -> s.id == id && s.attributes == attrs) snaps with
+  | Some snap ->
+    match snap.state with
+    | Metric.CounterValue st -> Some st.count
+    | _ -> None
+  | None -> None
+
+find_gauge_value : String -> Metric.Attributes -> List Metric.Snapshot -> Option Float
+let find_gauge_value id attrs snaps =
+  match List.find (fun s -> s.id == id && s.attributes == attrs) snaps with
+  | Some snap ->
+    match snap.state with
+    | Metric.GaugeValue st -> Some st.value
+    | _ -> None
+  | None -> None
+
+find_histogram_count_sum :
+  String -> Metric.Attributes -> List Metric.Snapshot -> Option (Float, Float)
+let find_histogram_count_sum id attrs snaps =
+  match List.find (fun s -> s.id == id && s.attributes == attrs) snaps with
+  | Some snap ->
+    match snap.state with
+    | Metric.HistogramValue st -> Some (st.count, st.sum)
+    | _ -> None
+  | None -> None
+
+suite "Void.Obs.FlickMetric VOID-08 safe-integer narrowing" {
+  test "accepts exact IEEE-754 bounds and rejects first out-of-range integers" {
+    expect (FlickMetric.narrow_exact_float 0n) |> to.equal (Ok 0.0)
+    expect (FlickMetric.narrow_exact_float FlickMetric.max_safe_float_int)
+      |> to.equal (Ok 9007199254740991.0)
+    expect (FlickMetric.narrow_exact_float FlickMetric.min_safe_float_int)
+      |> to.equal (Ok (-9007199254740991.0))
+    expect (FlickMetric.narrow_exact_float (FlickMetric.max_safe_float_int + 1n))
+      |> to.equal (Err ExceedsSafeIntegerBound)
+    expect (FlickMetric.narrow_exact_float (FlickMetric.min_safe_float_int - 1n))
+      |> to.equal (Err ExceedsSafeIntegerBound)
+  }
+}
+
+suite "Void.Obs.FlickMetric native Flick Metric registry bridge" {
+  test "forwards validated counter, gauge, histogram, clock skew, and overflow into Metric.snapshot" {
+    let cfg = { max_series = must_max_series 4; overflow_policy = RollupToOverflow }
+    let collector = Metrics.new_collector cfg
+    let overflows = AtomicRef.make 0n
+    let c_name = must_metric "void.obs.bridge_test.requests_total"
+    let g_name = must_metric "void.obs.bridge_test.in_flight"
+    let h_name = must_metric "void.obs.bridge_test.duration_nanos"
+    let s_name = must_metric "void.obs.bridge_test.clock"
+    let buckets = must_buckets [100n, 1000n]
+    let k_route = must_key "route"
+
+    match Labels.finite_dimension k_route [(1, "/ok"), (2, "/excess")] with
+    | Err err -> Test.check (Test.is_true "unexpected dim error \{show err}" false)
+    | Ok dim ->
+      match (Labels.label_set [Labels.bind dim 1], Labels.label_set [Labels.bind dim 2]) with
+      | (Ok ls_ok, Ok ls_excess) ->
+        let _ =
+          provide (FlickMetric.flick_metric_layer_with collector overflows) {
+            let _ = Metrics.add_counter c_name ls_ok 3n
+            let _ = Metrics.add_gauge g_name ls_ok 2n
+            let _ = Metrics.add_gauge g_name ls_ok (-1n)
+            let _ = Metrics.observe_histogram h_name ls_ok buckets (must_elapsed 250n)
+            let _ = Metrics.record_clock_skew s_name ls_ok
+            // 5th distinct series triggers RollupToOverflow into single bounded overflow attributes.
+            let _ = Metrics.add_counter c_name ls_excess 5n
+            ()
+          }
+
+        let native_snaps = Metric.snapshot ()
+        let ok_attrs = [("route", "/ok")]
+        expect (find_counter_count "void.obs.bridge_test.requests_total" ok_attrs native_snaps)
+          |> to.equal (Some 3.0)
+        expect
+          (find_counter_count
+            "void.obs.bridge_test.requests_total"
+            FlickMetric.overflow_attributes
+            native_snaps)
+          |> to.equal (Some 5.0)
+        expect (find_gauge_value "void.obs.bridge_test.in_flight" ok_attrs native_snaps)
+          |> to.equal (Some 1.0)
+        expect
+          (find_histogram_count_sum "void.obs.bridge_test.duration_nanos" ok_attrs native_snaps)
+          |> to.equal (Some (1.0, 250.0))
+        expect
+          (find_counter_count "void.obs.bridge_test.clock.clock_skew" ok_attrs native_snaps)
+          |> to.equal (Some 1.0)
+        expect (AtomicRef.get overflows) |> to.equal 0n
+      | _ -> Test.check (Test.is_true "expected valid label sets" false)
+  }
+
+  test "skips lossy Float forward beyond 2^53-1 while preserving exact BigInt collector state" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let overflows = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.huge_counter"
+    let huge = FlickMetric.max_safe_float_int + 1n
+
+    let res =
+      provide (FlickMetric.flick_metric_layer_with collector overflows) {
+        Metrics.add_counter name Labels.empty_labels huge
+      }
+    expect res |> to.equal (Ok ())
+    expect (AtomicRef.get overflows) |> to.equal 1n
+    expect
+      (Metrics.counter_value
+        name
+        (BoundedSeries Labels.empty_labels)
+        (Metrics.collector_snapshot collector))
+      |> to.equal (Some huge)
+    expect (find_counter_count "void.obs.bridge_test.huge_counter" [] (Metric.snapshot ()))
+      |> to.equal None
+  }
+}

@@ -1,0 +1,74 @@
+/// Deterministic `Test.clock_test` verification for `Void.Obs.Http.Middleware`
+/// advancing virtual time via `Test.adjust` without real wall-clock sleeps.
+@when "go || (js && (effect || effect-adapter))"
+module Void.Obs.Http.MiddlewareClockTest exposing (tests)
+
+import Duration
+import Http.ClientRequest
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest
+import Http.ServerResponse
+import Test exposing (expect, to)
+import Void.Obs.Http.Handler as ObsHandler
+import Void.Obs.Http.Middleware as ObsMiddleware
+import Void.Obs.Http.Route as Route exposing (
+  HttpMethodLabel(..),
+  HttpOutcome(..),
+  StatusClass(..),
+)
+import Void.Obs.Metrics as Metrics exposing (SeriesIdentity(..))
+
+must_template : String ->{; Test.AssertionFailed} Route.RouteTemplate
+let rec must_template raw =
+  match Route.parse_route_template raw with
+  | Ok tpl -> tpl
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteTemplate \{raw}, got \{show err}" false)
+    must_template "/"
+
+must_matcher : List Route.RouteEntry ->{; Test.AssertionFailed} Route.RouteMatcher
+let rec must_matcher entries =
+  match Route.route_matcher entries with
+  | Ok m -> m
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteMatcher, got \{show err}" false)
+    must_matcher []
+
+tests : List Test.Test
+let tests = [
+  Test.clock_test
+    "Void.Obs.Http.Middleware records exact virtual-clock latency under Test.clock_test"
+    (task {
+      let work_tpl = must_template "/work"
+      let matcher = must_matcher [{ method = Get; template = work_tpl }]
+      let collector = Metrics.new_collector Metrics.default_collector_config
+      let step_25ms = Result.with_default Duration.zero (Duration.millis 25.0)
+
+      virtual_work : Handler {Async, Test.VirtualTime} {}
+      let virtual_work _req =
+        Test.adjust step_25ms
+        Http.ServerResponse.text "done" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+      let app = virtual_work |> ObsMiddleware.with_http_metrics (ObsHandler.default_config matcher)
+      let req =
+        Http.ClientRequest.make
+          Http.Method.GET
+          "http://app.example/work"
+          Http.ClientRequest.defaults
+        |> Http.ServerRequest.from_client_request
+
+      let resp = provide (Metrics.collector_layer collector) { app req }
+      expect (Http.ServerResponse.status resp) |> to.equal 200
+
+      let snap = Metrics.collector_snapshot collector
+      let req_ls = Route.request_labels matcher Get work_tpl (Completed Success2xx)
+      expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries req_ls) snap)
+      |> to.equal (Some 1n)
+      match Metrics.histogram_sample Route.request_duration_metric (BoundedSeries req_ls) snap with
+      | None -> Test.check (Test.is_true "expected histogram sample under Test.clock_test" false)
+      | Some sample ->
+        expect sample.count |> to.equal 1n
+        expect sample.sum_nanos |> to.equal 25000000n
+    }),
+]

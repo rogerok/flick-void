@@ -1,0 +1,276 @@
+/// Tests for `Void.Obs.Http.Middleware` across Go and JS `effect` covering
+/// span annotation (`"http.route"`), `200`/`404`/`500` + `Http.Router` +
+/// `to_handled` composition, `101 Switching Protocols` pass-through, and
+/// guaranteed `in_flight` cleanup on fiber interruption (zero `sleep`).
+@when "go || (js && (effect || effect-adapter))"
+module Void.Obs.Http.MiddlewareTest
+
+import AtomicRef
+import Deferred
+import Effect
+import Exit
+import Fail
+import Fiber
+import Host
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Layer
+import Ref
+import References
+import Test exposing (expect, to)
+import Void.Obs.Http.Handler as ObsHandler
+import Void.Obs.Http.Middleware as ObsMiddleware
+import Void.Obs.Http.Route as Route exposing (
+  HttpMethodLabel(..),
+  HttpOutcome(..),
+  StatusClass(..),
+)
+import Void.Obs.Metrics as Metrics exposing (SeriesIdentity(..))
+
+type error MiddlewareBoom = MiddlewareBoom
+  deriving Eq, Show
+
+type HandledOutcome = HandledOk ServerResponse | HandledErr ServerResponse | HandledEmpty
+
+run_handled : Handler r e -> ServerRequest ->{Async, State | r} HandledOutcome
+let run_handled handler req =
+  let captured = Ref.make None
+  let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+  let outcome = Effect.exit (task { handled req })
+  match (Exit.is_success outcome, Ref.get captured) with
+  | (true, Some resp) -> HandledOk resp
+  | (false, Some resp) -> HandledErr resp
+  | _ -> HandledEmpty
+
+must_template : String ->{; Test.AssertionFailed} Route.RouteTemplate
+let rec must_template raw =
+  match Route.parse_route_template raw with
+  | Ok tpl -> tpl
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteTemplate \{raw}, got \{show err}" false)
+    must_template "/"
+
+must_matcher : List Route.RouteEntry ->{; Test.AssertionFailed} Route.RouteMatcher
+let rec must_matcher entries =
+  match Route.route_matcher entries with
+  | Ok m -> m
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteMatcher, got \{show err}" false)
+    must_matcher []
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+scripted_clock_layer : List BigInt ->{Alloc} Layer {State} none {Host.Clock}
+let scripted_clock_layer ticks =
+  let remaining = AtomicRef.make ticks
+  let next_tick = fun () ->
+    AtomicRef.modify_retry
+      (fun list ->
+        match list with
+        | [head, ...tail] -> (head, tail)
+        | [] -> (0n, [])
+      )
+      remaining
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> 0.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = next_tick
+  }
+
+upgrade_101_handler : Handler {} {}
+let upgrade_101_handler _req =
+  Http.ServerResponse.empty {
+    ...Http.ServerResponse.defaults
+    status = Some 101
+    headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
+  }
+
+suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-through" {
+  test "annotates spans with low-cardinality http.route and records 200 metrics" {
+    let article = must_template "/api/articles/:slug"
+    let matcher = must_matcher [{ method = Get; template = article }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [2000000n, 7000000n]
+
+    inspecting : Handler {IO} {}
+    let inspecting _req =
+      ObsMiddleware.annotate_route_span article
+      let has_route_span =
+        List.any (== ("http.route", "/api/articles/:slug")) (References.span_annotations ())
+      Http.ServerResponse.text (show has_route_span) {
+        ...Http.ServerResponse.defaults
+        status = Some 200
+      }
+
+    let app = inspecting |> ObsMiddleware.with_http_metrics (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+
+    match provide env { run_handled app (make_req Http.Method.GET "/api/articles/slug-99?a=1" []) } with
+    | HandledOk resp ->
+      expect (Http.ServerResponse.status resp) |> to.equal 200
+      expect (Http.Body.to_text (Http.ServerResponse.body resp)) |> to.equal (Some "true")
+    | _ -> Test.check (Test.is_true "expected HandledOk 200" false)
+
+    let snap = Metrics.collector_snapshot collector
+    let req_ls = Route.request_labels matcher Get article (Completed Success2xx)
+    let inflight_ls = Route.in_flight_labels matcher Get article
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries req_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.gauge_value Route.requests_in_flight_metric (BoundedSeries inflight_ls) snap)
+      |> to.equal (Some 0n)
+    match Metrics.histogram_sample Route.request_duration_metric (BoundedSeries req_ls) snap with
+    | None -> Test.check (Test.is_true "expected histogram sample" false)
+    | Some sample -> expect sample.sum_nanos |> to.equal 5000000n
+  }
+
+  test "observes 404 RouteNotFound via with_router_metrics and 500 failures via with_http_metrics" {
+    let known = must_template "/health"
+    let fail_tpl = must_template "/boom"
+    let matcher =
+      must_matcher [{ method = Get; template = known }, { method = Get; template = fail_tpl }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [1000n, 3000n, 4000n, 9000n]
+
+    let empty_router =
+      Http.Router.router Http.Router.config []
+      |> ObsMiddleware.with_router_metrics (ObsHandler.default_config matcher)
+
+    failing : Handler {} {MiddlewareBoom}
+    let failing _req = Fail.fail MiddlewareBoom
+
+    let fail_app =
+      failing
+      |> ObsMiddleware.with_http_metrics (ObsHandler.default_config matcher)
+      |> Http.Middleware.with_pre_response_handler
+        (fun _r resp -> Http.ServerResponse.set_header "x-obs-test" "seen" resp)
+
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+
+    match provide env { run_handled empty_router (make_req Http.Method.GET "/missing-path-123" []) }
+      with
+    | HandledErr _ -> ()
+    | _ -> Test.check (Test.is_true "expected HandledErr for router 404" false)
+
+    match provide env { run_handled fail_app (make_req Http.Method.GET "/boom" []) } with
+    | HandledErr err_resp ->
+      expect (Http.ServerResponse.status err_resp) |> to.equal 500
+      expect (Http.Headers.get "x-obs-test" (Http.ServerResponse.headers err_resp))
+        |> to.equal (Some "seen")
+    | _ -> Test.check (Test.is_true "expected HandledErr 500" false)
+
+    let snap = Metrics.collector_snapshot collector
+    let missing_ls = Route.request_labels matcher Get Route.unmatched (Completed ClientError4xx)
+    let fail_ls = Route.request_labels matcher Get fail_tpl Failed
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries missing_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries fail_ls) snap)
+      |> to.equal (Some 1n)
+    expect
+      (Metrics.gauge_value
+        Route.requests_in_flight_metric
+        (BoundedSeries (Route.in_flight_labels matcher Get Route.unmatched))
+        snap)
+      |> to.equal (Some 0n)
+    expect
+      (Metrics.gauge_value
+        Route.requests_in_flight_metric
+        (BoundedSeries (Route.in_flight_labels matcher Get fail_tpl))
+        snap)
+      |> to.equal (Some 0n)
+  }
+
+  test "preserves 101 Switching Protocols untouched through to_handled" {
+    let ws = must_template "/ws"
+    let matcher = must_matcher [{ method = Get; template = ws }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [100n, 400n]
+
+    let app = upgrade_101_handler |> ObsMiddleware.with_http_metrics (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+
+    match
+      provide env {
+        run_handled
+          app
+          (make_req
+            Http.Method.GET
+            "/ws"
+            [("upgrade", "websocket"), ("connection", "Upgrade")])
+      }
+    with
+    | HandledOk resp ->
+      expect (Http.ServerResponse.status resp) |> to.equal 101
+      expect (Http.Headers.get "upgrade" (Http.ServerResponse.headers resp))
+        |> to.equal (Some "websocket")
+    | _ -> Test.check (Test.is_true "expected HandledOk 101" false)
+
+    let snap = Metrics.collector_snapshot collector
+    let ws_ls = Route.request_labels matcher Get ws (Completed Informational1xx)
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries ws_ls) snap)
+      |> to.equal (Some 1n)
+    expect
+      (Metrics.gauge_value
+        Route.requests_in_flight_metric
+        (BoundedSeries (Route.in_flight_labels matcher Get ws))
+        snap)
+      |> to.equal (Some 0n)
+  }
+
+  test "decrements in_flight to 0n and records Interrupted when handler fiber is interrupted" {
+    let slow = must_template "/slow"
+    let matcher = must_matcher [{ method = Get; template = slow }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [1000n, 6000n]
+    let entered : Deferred.Deferred none Unit = Deferred.make ()
+
+    let obs_cfg = ObsHandler.default_config matcher
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+    let inflight_ls = Route.in_flight_labels matcher Get slow
+
+    let fiber_exit =
+      provide env {
+        scope s {
+          let fiber =
+            Fiber.spawn
+              s
+              (fun _ -> ())
+              (task {
+                ObsMiddleware.with_http_metrics
+                  obs_cfg
+                  (fun _req ->
+                    let _ = Deferred.succeed () entered
+                    Effect.never ()
+                  )
+                  (make_req Http.Method.GET "/slow" [])
+              })
+          Deferred.await_ entered
+          let during =
+            Metrics.gauge_value
+              Route.requests_in_flight_metric
+              (BoundedSeries inflight_ls)
+              (Metrics.collector_snapshot collector)
+          expect during |> to.equal (Some 1n)
+          Fiber.interrupt fiber
+          Fiber.await_ fiber
+        }
+      }
+
+    expect (Exit.has_interrupts fiber_exit) |> to.be_true
+    let snap = Metrics.collector_snapshot collector
+    let int_ls = Route.request_labels matcher Get slow Interrupted
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries int_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.gauge_value Route.requests_in_flight_metric (BoundedSeries inflight_ls) snap)
+      |> to.equal (Some 0n)
+  }
+}

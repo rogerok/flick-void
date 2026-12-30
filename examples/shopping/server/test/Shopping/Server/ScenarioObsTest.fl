@@ -1,0 +1,429 @@
+/// Non-invasive Epic #14 (#407) reuse verification for `Shopping.Server.App`:
+/// runs the exact same multi-actor `Void.Scenario` script (Guest, Alice, Bob,
+/// `401`/`403`/`404`/`422`/`201`/`204`, `Void.Policy` `Permit DeleteItem`,
+/// security headers, and `X-Request-Id`) both in-process
+/// (`Void.Scenario.InProcessHandled`) and over ephemeral loopback HTTP
+/// (`Void.Scenario.Http.with_ephemeral_server`), while composing
+/// `Void.Obs.Http.Middleware.with_router_metrics` and
+/// `Void.Http.RequestIdMiddleware.with_request_id` around the unmodified
+/// production router (`Shopping.Server.App.router`).
+module Shopping.Server.ScenarioObsTest
+
+import AtomicRef
+import Crypto
+import Database exposing (Database)
+import Effect
+import Host
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Layer
+import Redacted
+import Shopping.Contract as Contract
+import Shopping.Server.App as ServerApp
+import Shopping.Server.Session as Session
+import Shopping.Server.Users as Users exposing (User)
+import Test exposing (expect, to)
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Http.RequestId as RequestId exposing (IncomingPolicy(..))
+import Void.Http.RequestIdMiddleware as RequestIdMiddleware
+import Void.Obs.Http.Handler as ObsHandler
+import Void.Obs.Http.Middleware as ObsMiddleware
+import Void.Obs.Http.Route as ObsRoute exposing (
+  HttpMethodLabel(..),
+  HttpOutcome(..),
+  RouteMatcher,
+  RouteTemplate,
+  StatusClass(..),
+)
+import Void.Obs.Labels as ObsLabels
+import Void.Obs.Metrics as ObsMetrics exposing (SeriesIdentity(..))
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Http as ScenarioHttp
+import Void.Scenario.InProcessHandled as InProcessHandled
+import Void.Scenario.Types as ScenarioTypes exposing (
+  ActorId,
+  ScenarioFailed,
+  StepName,
+  TransportKind(..),
+)
+
+/// Test-only row coercion for controlled in-memory `Database` layers on Go.
+test_db_row : row -> a
+foreign pure test_db_row from "flick:rt" "identity"
+
+type ScriptedQuery =
+  | QueryEmpty
+  | QueryUser User
+  | QueryInserted { id : BigInt; name : String; created_at : String }
+  | QueryDeleteTarget { author_id : BigInt }
+
+must_actor_id : String -> ActorId
+let must_actor_id raw =
+  match ScenarioTypes.parse_actor_id raw with
+  | Ok id -> id
+  | Err err -> Effect.die ("invalid test actor id: " ++ show err)
+
+must_step_name : String -> StepName
+let must_step_name raw =
+  match ScenarioTypes.parse_step_name raw with
+  | Ok name -> name
+  | Err err -> Effect.die ("invalid test step name: " ++ show err)
+
+must_route : String -> RouteTemplate
+let must_route raw =
+  match ObsRoute.parse_route_template raw with
+  | Ok tpl -> tpl
+  | Err err -> Effect.die ("invalid test route template: " ++ show err)
+
+must_request_id : String -> RequestId.RequestId
+let must_request_id raw =
+  match RequestId.parse raw with
+  | Ok rid -> rid
+  | Err err -> Effect.die ("invalid test request id: " ++ show err)
+
+must_signing_key : String -> SigningKey
+let must_signing_key raw =
+  match Secret.from_redacted_string (Redacted.make raw) with
+  | Ok key -> key
+  | Err err -> Effect.die ("invalid test signing key: " ++ show err)
+
+items_route : RouteTemplate
+let items_route = must_route "/api/items"
+
+item_by_id_route : RouteTemplate
+let item_by_id_route = must_route "/api/items/:id"
+
+shopping_route_matcher : RouteMatcher
+let shopping_route_matcher =
+  let entries = [
+    { method = Get; template = items_route },
+    { method = Post; template = items_route },
+    { method = Delete; template = item_by_id_route },
+  ]
+  match ObsRoute.route_matcher entries with
+  | Ok matcher -> matcher
+  | Err err -> Effect.die ("invalid shopping test route matcher: " ++ show err)
+
+step_clock_layer : AtomicRef.AtomicRef BigInt -> Layer {State} none {Host.Clock}
+let step_clock_layer tick_ref =
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> 1700000000000.0
+    current_time_nanos = fun () -> 1700000000000000000n
+    monotonic_time_nanos = fun () ->
+      AtomicRef.modify_retry (fun cur -> (cur, cur + 4000000n)) tick_ref
+  }
+
+scripted_db_layer :
+  AtomicRef.AtomicRef (List ScriptedQuery) ->
+  AtomicRef.AtomicRef (List Int) ->
+  Layer {State} none {Database}
+let scripted_db_layer query_ref exec_ref =
+  Layer.succeed Database {
+    run_query = fun _q ->
+      let next =
+        AtomicRef.modify_retry
+          (fun rows ->
+            match rows with
+            | [] -> (None, [])
+            | [head, ...rest] -> (Some head, rest)
+          )
+          query_ref
+      match next with
+      | None -> Effect.die "scripted shopping DB query queue exhausted unexpectedly"
+      | Some QueryEmpty -> []
+      | Some (QueryUser row) -> [test_db_row row]
+      | Some (QueryInserted row) -> [test_db_row row]
+      | Some (QueryDeleteTarget row) -> [test_db_row row]
+    run_execute = fun _q ->
+      let next =
+        AtomicRef.modify_retry
+          (fun counts ->
+            match counts with
+            | [] -> (None, [])
+            | [head, ...rest] -> (Some head, rest)
+          )
+          exec_ref
+      match next with
+      | None -> Effect.die "scripted shopping DB execute queue exhausted unexpectedly"
+      | Some count -> count
+  }
+
+issue_bearer_token : SigningKey -> User ->{IO, Async} Redacted String
+let issue_bearer_token key user =
+  let layers = Layer.merge (Session.keys_layer key) Crypto.system
+  provide layers {
+    match Session.issue_at 1700000000.0 user with
+    | Ok raw -> Redacted.make raw
+    | Err err -> Effect.die ("expected valid shopping token: " ++ show err)
+  }
+
+expect_security_and_rid :
+  Scenario.Step -> String -> ScenarioTypes.ScenarioResponse ->{Async; ScenarioFailed} Unit
+let expect_security_and_rid st expected_rid resp =
+  Scenario.expect_header st "x-content-type-options" "nosniff" resp
+  Scenario.expect_header st "x-frame-options" "DENY" resp
+  Scenario.expect_header st "referrer-policy" "strict-origin-when-cross-origin" resp
+  Scenario.expect_header st "x-request-id" expected_rid resp
+
+run_guest_and_create_steps :
+  Scenario.Scenario ->
+  Actor.Actor ->
+  Actor.Actor ->
+  Redacted String ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
+  String
+let run_guest_and_create_steps sc guest alice alice_token =
+  let s1 = Scenario.step sc (must_step_name "guest-list-items") guest
+  let r1 =
+    Scenario.step_send
+      s1
+      (Scenario.get "/api/items" |> Scenario.with_header "x-request-id" "shop-req-1")
+  Scenario.expect_status s1 200 r1
+  let list_body = Scenario.expect_json Contract.item_list_response_codec s1 r1
+  expect (List.is_empty list_body.items) |> to.be_true
+  expect_security_and_rid s1 "shop-req-1" r1
+
+  let s2 = Scenario.step sc (must_step_name "guest-create-401") guest
+  let r2 =
+    Scenario.step_send
+      s2
+      (Scenario.post "/api/items"
+        |> Scenario.with_body "{\"name\":\"Bread\"}"
+        |> Scenario.with_content_type "application/json")
+  Scenario.expect_status s2 401 r2
+  expect_security_and_rid s2 "shop-gen-rid" r2
+
+  let s3 = Scenario.step sc (must_step_name "alice-blank-422") alice
+  let r3 =
+    Scenario.step_send
+      s3
+      (Scenario.post "/api/items"
+        |> Scenario.with_body "{\"name\":\"   \"}"
+        |> Scenario.with_content_type "application/json")
+  Scenario.expect_status s3 422 r3
+  Scenario.expect_no_secret_in_body s3 alice_token r3
+  expect_security_and_rid s3 "shop-gen-rid" r3
+
+  let s4 = Scenario.step sc (must_step_name "alice-create-201") alice
+  let r4 =
+    Scenario.step_send
+      s4
+      (Scenario.post "/api/items"
+        |> Scenario.with_body "{\"name\":\"  Oat Milk  \",\"author\":\"bob\"}"
+        |> Scenario.with_content_type "application/json"
+        |> Scenario.with_header "x-request-id" "shop-req-create")
+  Scenario.expect_status s4 201 r4
+  Scenario.expect_no_secret_in_body s4 alice_token r4
+  expect_security_and_rid s4 "shop-req-create" r4
+  let created = Scenario.expect_json Contract.item_response_codec s4 r4
+  expect created.item.author |> to.equal "alice"
+  expect created.item.name |> to.equal "Oat Milk"
+  created.item.id
+
+run_delete_and_scanner_steps :
+  Scenario.Scenario ->
+  (Actor.Actor, Actor.Actor, Actor.Actor) ->
+  (Redacted String, Redacted String) ->
+  String ->{IO, Async, State, Scenario.Transport; ScenarioFailed}
+  Unit
+let run_delete_and_scanner_steps sc (guest, alice, bob) (alice_token, bob_token) item_id =
+  let item_path = "/api/items/" ++ item_id
+
+  let s5 = Scenario.step sc (must_step_name "bob-delete-alice-item-403") bob
+  let r5 = Scenario.step_send s5 (Scenario.delete item_path)
+  Scenario.expect_status s5 403 r5
+  Scenario.expect_no_secret_in_body s5 bob_token r5
+  expect_security_and_rid s5 "shop-gen-rid" r5
+
+  let s6 = Scenario.step sc (must_step_name "alice-delete-own-item-204") alice
+  let r6 = Scenario.step_send s6 (Scenario.delete item_path)
+  Scenario.expect_status s6 204 r6
+  Scenario.expect_no_secret_in_body s6 alice_token r6
+  expect_security_and_rid s6 "shop-gen-rid" r6
+
+  let s7 = Scenario.step sc (must_step_name "scanner-404-a") guest
+  let r7 = Scenario.step_send s7 (Scenario.get "/api/not-found/scan-1?foo=bar")
+  Scenario.expect_status s7 404 r7
+  expect_security_and_rid s7 "shop-gen-rid" r7
+
+  let s8 = Scenario.step sc (must_step_name "scanner-404-b") guest
+  let r8 = Scenario.step_send s8 (Scenario.get "/api/not-found/scan-2?foo=baz")
+  Scenario.expect_status s8 404 r8
+  expect_security_and_rid s8 "shop-gen-rid" r8
+
+shopping_multi_actor_scenario :
+  Redacted String ->
+  Redacted String ->
+  Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
+  String
+let shopping_multi_actor_scenario alice_token bob_token sc =
+  let guest = Actor.guest (must_actor_id "guest")
+  let alice = Actor.with_bearer (must_actor_id "alice") alice_token
+  let bob = Actor.with_bearer (must_actor_id "bob") bob_token
+  let created_id = run_guest_and_create_steps sc guest alice alice_token
+  run_delete_and_scanner_steps sc (guest, alice, bob) (alice_token, bob_token) created_id
+  created_id
+
+build_observed_shopping_handler :
+  Unit ->{Alloc, Async, Database, Session.Keys, Crypto.Crypto, Host.Clock}
+  (Http.ServerRequest.ServerRequest ->{Async, Database, Session.Keys, Crypto.Crypto, ObsMetrics.Metrics, Host.Clock; Http.ServerError.HttpServerError}
+    Http.ServerResponse.ServerResponse)
+let build_observed_shopping_handler () =
+  let obs_cfg = ObsHandler.default_config shopping_route_matcher
+  let rid_cfg = {
+    header = RequestId.default_header
+    policy = TrustValidHeader
+    generate = fun () -> must_request_id "shop-gen-rid"
+  }
+  ServerApp.router ()
+  |> ObsMiddleware.with_router_metrics obs_cfg
+  |> RequestIdMiddleware.with_request_id rid_cfg
+
+has_forbidden_shopping_label : ObsMetrics.CounterEntry -> Bool
+let has_forbidden_shopping_label entry =
+  match entry.series with
+  | OverflowSeries -> false
+  | BoundedSeries ls ->
+    List.any
+      (fun (k, v) ->
+        k == "request_id" || k == "user_id" || String.contains "101" v || String.contains "scan-1" v
+      )
+      (ObsLabels.label_set_pairs ls)
+
+assert_shopping_gauges_zero : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_shopping_gauges_zero snap =
+  let get_g = ObsRoute.in_flight_labels shopping_route_matcher Get items_route
+  let post_g = ObsRoute.in_flight_labels shopping_route_matcher Post items_route
+  let del_g = ObsRoute.in_flight_labels shopping_route_matcher Delete item_by_id_route
+  let unmatched_g = ObsRoute.in_flight_labels shopping_route_matcher Get ObsRoute.unmatched
+  expect (List.length snap.gauges) |> to.equal 4
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries get_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries post_g) snap)
+  |> to.equal (Some 0n)
+  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries del_g) snap)
+  |> to.equal (Some 0n)
+  expect
+    (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries unmatched_g) snap)
+  |> to.equal (Some 0n)
+  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+
+assert_shopping_metrics : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
+let assert_shopping_metrics snap =
+  let get_2xx =
+    ObsRoute.request_labels shopping_route_matcher Get items_route (Completed Success2xx)
+  let post_2xx =
+    ObsRoute.request_labels shopping_route_matcher Post items_route (Completed Success2xx)
+  let post_4xx =
+    ObsRoute.request_labels shopping_route_matcher Post items_route (Completed ClientError4xx)
+  let del_2xx =
+    ObsRoute.request_labels shopping_route_matcher Delete item_by_id_route (Completed Success2xx)
+  let del_4xx =
+    ObsRoute.request_labels
+      shopping_route_matcher
+      Delete
+      item_by_id_route
+      (Completed ClientError4xx)
+  let unmatched_4xx =
+    ObsRoute.request_labels shopping_route_matcher Get ObsRoute.unmatched (Completed ClientError4xx)
+
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries get_2xx) snap)
+  |> to.equal (Some 1n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries post_2xx) snap)
+  |> to.equal (Some 1n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries post_4xx) snap)
+  |> to.equal (Some 2n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries del_2xx) snap)
+  |> to.equal (Some 1n)
+  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries del_4xx) snap)
+  |> to.equal (Some 1n)
+  expect
+    (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries unmatched_4xx) snap)
+  |> to.equal (Some 2n)
+  expect (ObsMetrics.total_counter_volume ObsRoute.requests_total_metric snap) |> to.equal 8n
+  expect snap.overflow_events |> to.equal 0n
+  assert_shopping_gauges_zero snap
+  expect (List.any has_forbidden_shopping_label snap.counters) |> to.equal false
+
+assert_shopping_transcript :
+  TransportKind ->
+  (Redacted String, Redacted String) ->
+  ScenarioTypes.ScenarioReport String ->{Async; Test.AssertionFailed}
+  Unit
+let assert_shopping_transcript expected_transport (alice_token, bob_token) report =
+  expect report.transport |> to.equal expected_transport
+  expect report.value |> to.equal "101"
+  expect (List.length report.transcript.entries) |> to.equal 8
+  let rendered = ScenarioTypes.format_transcript report.transcript
+  expect (String.contains (Redacted.reveal alice_token) rendered) |> to.equal false
+  expect (String.contains (Redacted.reveal bob_token) rendered) |> to.equal false
+
+scripted_shopping_queries : List ScriptedQuery
+let scripted_shopping_queries = [
+  // Step 1: GET /api/items -> empty list
+  QueryEmpty,
+  // Step 3: Alice blank POST -> 422 (only session user lookup)
+  QueryUser Users.alice,
+  // Step 4: Alice valid POST -> 201 (session user lookup + insert returning)
+  QueryUser Users.alice,
+  QueryInserted { id = 101n; name = "Oat Milk"; created_at = "2026-12-30T10:00:00Z" },
+  // Step 5: Bob DELETE /api/items/101 -> 403 (session user lookup + target lookup owned by alice)
+  QueryUser Users.bob,
+  QueryDeleteTarget { author_id = Users.alice.id },
+  // Step 6: Alice DELETE /api/items/101 -> 204 (session user lookup + target lookup owned by alice)
+  QueryUser Users.alice,
+  QueryDeleteTarget { author_id = Users.alice.id },
+]
+
+run_shopping_mode : Bool ->{IO, Async, State; Test.AssertionFailed} Unit
+let run_shopping_mode live_http =
+  let key = must_signing_key "shopping-scenario-obs-secret-407"
+  let alice_token = issue_bearer_token key Users.alice
+  let bob_token = issue_bearer_token key Users.bob
+  let collector = ObsMetrics.new_collector ObsMetrics.default_collector_config
+  let tick_ref = AtomicRef.make 20000000n
+  let query_ref = AtomicRef.make scripted_shopping_queries
+  let exec_ref = AtomicRef.make [1]
+  let base_layers =
+    Layer.merge
+      (Layer.merge (scripted_db_layer query_ref exec_ref) (Session.keys_layer key))
+      Crypto.system
+  let obs_layers = Layer.merge (ObsMetrics.collector_layer collector) (step_clock_layer tick_ref)
+  let all_layers = Layer.merge base_layers obs_layers
+  provide all_layers {
+    let app = build_observed_shopping_handler ()
+    if live_http then
+      let outcome =
+        try
+          Ok
+            (ScenarioHttp.with_ephemeral_server
+              app
+              (Scenario.run _ (shopping_multi_actor_scenario alice_token bob_token)))
+        with
+        | Http.ServerError.ServeError msg -> Err msg
+      match outcome with
+      | Err msg -> Test.check (Test.is_true "ephemeral shopping server failed: \{msg}" false)
+      | Ok res ->
+        let report = Scenario.assert_ok res
+        assert_shopping_transcript LiveHttp (alice_token, bob_token) report
+    else
+      let transport = InProcessHandled.from_handled_with_layer all_layers app
+      let report =
+        Scenario.assert_ok
+          (Scenario.run transport (shopping_multi_actor_scenario alice_token bob_token))
+      assert_shopping_transcript InProcessHandled (alice_token, bob_token) report
+  }
+  expect (List.is_empty (AtomicRef.get query_ref)) |> to.be_true
+  expect (List.is_empty (AtomicRef.get exec_ref)) |> to.be_true
+  assert_shopping_metrics (ObsMetrics.collector_snapshot collector)
+
+suite "Shopping.Server Void.Scenario + Void.Obs.Http integration (#407)" {
+  test "runs identical multi-actor Shopping scenario in-process with RequestId + low-cardinality metrics" {
+    run_shopping_mode false
+  }
+
+  test "runs identical multi-actor Shopping scenario over ephemeral loopback HTTP with RequestId + low-cardinality metrics" {
+    run_shopping_mode true
+  }
+}

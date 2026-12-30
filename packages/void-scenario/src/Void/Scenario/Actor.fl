@@ -1,0 +1,230 @@
+/// Isolated multi-actor session handles and per-actor redacted cookie jars for
+/// `Void.Scenario` (`std`-only, portable across VM, Go, JS `rt`, and JS `effect`).
+///
+/// Each `Actor` owns an independent `SynchronizedRef` cookie jar storing cookie
+/// values inside `Redacted String`. Responses updating one actor's cookies never
+/// mutate or leak into any other actor or guest session.
+module Void.Scenario.Actor exposing (
+  Actor,
+  guest,
+  with_bearer,
+  with_token,
+  with_custom_auth,
+  with_default_headers,
+  actor_id,
+  actor_auth,
+  actor_default_headers,
+  cookie_names,
+  has_cookie,
+  cookie_value,
+  clear_cookies,
+  apply_set_cookies,
+  prepare_request_headers,
+)
+
+import Int
+import Redacted
+import SynchronizedRef
+import Void.Scenario.Types exposing (
+  ActorAuth(..),
+  ActorId,
+  ScenarioRequest,
+  actor_id_text,
+)
+
+type alias CookieEntry = (String, Redacted String)
+
+/// Isolated scenario actor holding an immutable identity, authentication
+/// strategy, default headers, and a private concurrency-safe cookie jar.
+opaque type Actor =
+  | Actor {
+    id : ActorId
+    auth : ActorAuth
+    default_headers : List (String, String)
+    cookies : SynchronizedRef.SynchronizedRef (List CookieEntry)
+  }
+
+instance Show Actor =
+  let show (Actor inner) = "Actor(id=\{actor_id_text inner.id}, auth=\{show inner.auth})"
+
+make_actor : ActorId -> ActorAuth ->{Alloc} Actor
+let make_actor id auth =
+  let cookies = SynchronizedRef.make []
+  Actor { id; auth; default_headers = []; cookies }
+
+/// Creates an unauthenticated guest actor with its own isolated cookie jar.
+///
+/// ```flick
+/// import Void.Scenario.Actor as Actor
+/// import Void.Scenario.Types as Types
+///
+/// make_guest : Unit ->{Alloc} Option Actor.Actor
+/// let make_guest () =
+///   match Types.parse_actor_id "guest" with
+///   | Ok id -> Some (Actor.guest id)
+///   | Err _ -> None
+/// ```
+guest : ActorId ->{Alloc} Actor
+let guest id = make_actor id Guest
+
+/// Creates an actor authenticating with `Authorization: Bearer <secret>`.
+with_bearer : ActorId -> Redacted String ->{Alloc} Actor
+let with_bearer id secret = make_actor id (Bearer secret)
+
+/// Creates an actor authenticating with `Authorization: Token <secret>`.
+with_token : ActorId -> Redacted String ->{Alloc} Actor
+let with_token id secret = make_actor id (Token secret)
+
+/// Creates an actor authenticating with `Authorization: <scheme> <secret>`.
+with_custom_auth : ActorId -> String -> Redacted String ->{Alloc} Actor
+let with_custom_auth id scheme secret = make_actor id (CustomScheme scheme secret)
+
+/// Returns an actor view with additional default headers while preserving the
+/// same isolated cookie jar.
+with_default_headers : List (String, String) -> Actor -> Actor
+let with_default_headers headers (Actor inner) =
+  Actor { ...inner; default_headers = List.append inner.default_headers headers }
+
+/// Returns the actor's validated `ActorId`.
+actor_id : Actor -> ActorId
+let actor_id (Actor inner) = inner.id
+
+/// Returns the actor's `ActorAuth`.
+actor_auth : Actor -> ActorAuth
+let actor_auth (Actor inner) = inner.auth
+
+/// Returns the actor's configured default headers.
+actor_default_headers : Actor -> List (String, String)
+let actor_default_headers (Actor inner) = inner.default_headers
+
+/// Returns the list of cookie names currently stored in the actor's cookie jar
+/// (never exposing cookie values).
+cookie_names : Actor ->{Async} List String
+let cookie_names (Actor inner) =
+  List.map (fun (name, _) -> name) (SynchronizedRef.get inner.cookies)
+
+/// Returns `true` when the actor's cookie jar currently holds `name`.
+has_cookie : String -> Actor ->{Async} Bool
+let has_cookie name (Actor inner) =
+  List.any (fun (k, _) -> k == name) (SynchronizedRef.get inner.cookies)
+
+/// Looks up a cookie's `Redacted String` value in the actor's cookie jar.
+cookie_value : String -> Actor ->{Async} Option (Redacted String)
+let cookie_value name (Actor inner) =
+  match List.find (fun (k, _) -> k == name) (SynchronizedRef.get inner.cookies) with
+  | Some (_, value) -> Some value
+  | None -> None
+
+/// Removes all cookies from the actor's cookie jar without affecting any other
+/// actor.
+clear_cookies : Actor ->{Async} Unit
+let clear_cookies (Actor inner) = SynchronizedRef.set [] inner.cookies
+
+type SetCookieAction = SetCookieValue String String | RemoveCookie String | IgnoreSetCookie
+
+is_expired_attribute : String -> Bool
+let is_expired_attribute raw_attr =
+  let trimmed = String.trim raw_attr
+  match String.index_of "=" trimmed with
+  | None -> false
+  | Some eq_idx ->
+    let attr_name = String.to_lower (String.trim (String.slice 0 eq_idx trimmed))
+    let attr_val = String.trim (String.slice (eq_idx + 1) (String.length trimmed) trimmed)
+    if attr_name == "max-age" then
+      match Int.parse attr_val with
+      | Some n -> n <= 0
+      | None -> false
+    else
+      false
+
+parse_set_cookie_header : String -> SetCookieAction
+let parse_set_cookie_header raw =
+  match String.split ";" raw with
+  | [] -> IgnoreSetCookie
+  | [first, ...attrs] ->
+    match String.index_of "=" first with
+    | None -> IgnoreSetCookie
+    | Some eq_idx ->
+      let name = String.trim (String.slice 0 eq_idx first)
+      let value = String.trim (String.slice (eq_idx + 1) (String.length first) first)
+      if name == "" then
+        IgnoreSetCookie
+      else if value == "" || List.any is_expired_attribute attrs then
+        RemoveCookie name
+      else
+        SetCookieValue name value
+
+upsert_cookie : String -> Redacted String -> List CookieEntry -> List CookieEntry
+let rec upsert_cookie name value entries =
+  match entries with
+  | [] -> [(name, value)]
+  | [(k, v), ...rest] ->
+    if k == name then [(name, value)] ++ rest else [(k, v)] ++ upsert_cookie name value rest
+
+remove_cookie : String -> List CookieEntry -> List CookieEntry
+let remove_cookie name entries = List.filter (fun (k, _) -> k != name) entries
+
+apply_one_set_cookie : List CookieEntry -> String -> List CookieEntry
+let apply_one_set_cookie entries raw_value =
+  match parse_set_cookie_header raw_value with
+  | IgnoreSetCookie -> entries
+  | RemoveCookie name -> remove_cookie name entries
+  | SetCookieValue name value -> upsert_cookie name (Redacted.make value) entries
+
+/// Applies all `Set-Cookie` headers from a response strictly to `actor`'s
+/// isolated cookie jar, respecting `Max-Age <= 0` and empty-value removal.
+apply_set_cookies : List (String, String) -> Actor ->{Async} Unit
+let apply_set_cookies response_headers (Actor inner) =
+  let set_cookie_values =
+    List.filter_map
+      (fun (name, value) -> if String.to_lower name == "set-cookie" then Some value else None)
+      response_headers
+  if not (List.is_empty set_cookie_values) then
+    SynchronizedRef.update (List.fold_left apply_one_set_cookie _ set_cookie_values) inner.cookies
+
+has_header_ci : String -> List (String, String) -> Bool
+let has_header_ci target headers =
+  let lower = String.to_lower target
+  List.any (fun (name, _) -> String.to_lower name == lower) headers
+
+set_header_ci : String -> String -> List (String, String) -> List (String, String)
+let set_header_ci name value headers =
+  let lower = String.to_lower name
+  let filtered = List.filter (fun (k, _) -> String.to_lower k != lower) headers
+  List.append filtered [(name, value)]
+
+merge_headers_ci : List (String, String) -> List (String, String) -> List (String, String)
+let merge_headers_ci base overrides =
+  List.fold_left (fun acc (k, v) -> set_header_ci k v acc) base overrides
+
+auth_header_value : ActorAuth -> Option String
+let auth_header_value auth =
+  match auth with
+  | Guest -> None
+  | Bearer secret -> Some ("Bearer " ++ Redacted.reveal secret)
+  | Token secret -> Some ("Token " ++ Redacted.reveal secret)
+  | CustomScheme scheme secret -> Some (scheme ++ " " ++ Redacted.reveal secret)
+
+format_cookie_header : List CookieEntry -> Option String
+let format_cookie_header entries =
+  match entries with
+  | [] -> None
+  | _ -> Some (String.join "; " (List.map (fun (k, v) -> k ++ "=" ++ Redacted.reveal v) entries))
+
+with_optional_header : String -> Option String -> List (String, String) -> List (String, String)
+let with_optional_header name maybe_val headers =
+  match maybe_val with
+  | None -> headers
+  | Some value ->
+    if has_header_ci name headers then headers else List.append headers [(name, value)]
+
+/// Computes the outbound request headers for `actor` sending `req`, merging
+/// actor defaults, `Authorization`, actor cookies, optional `Content-Type`, and
+/// explicit per-request overrides.
+prepare_request_headers : Actor -> ScenarioRequest ->{Async} List (String, String)
+let prepare_request_headers (Actor inner) req =
+  let merged = merge_headers_ci inner.default_headers req.headers
+  let with_auth = with_optional_header "authorization" (auth_header_value inner.auth) merged
+  let cookie_hdr = format_cookie_header (SynchronizedRef.get inner.cookies)
+  let with_cookie = with_optional_header "cookie" cookie_hdr with_auth
+  with_optional_header "content-type" req.content_type with_cookie

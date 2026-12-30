@@ -1,0 +1,534 @@
+/// Portable `std`-only test suite for `Void.Scenario` running across
+/// Flick VM, Go, JS `rt`, and JS `effect`:
+/// - opaque `ActorId`, `StepName`, `BaseUrl` parsing & boundary validation;
+/// - `Show` and `Transcript` secret redaction (`VOID-04`);
+/// - strict multi-actor auth & cookie jar isolation (`Set-Cookie`, `Max-Age=0`,
+///   empty removal, `clear_cookies`);
+/// - typed JSON helpers (`send_json`, `expect_json`) & assertion error paths;
+/// - deterministic concurrent overlapping actor steps via `FiberSet` + `Deferred`
+///   barriers with zero `sleep`.
+module Void.Scenario.CoreTest
+
+import Codec
+import Deferred
+import FiberSet
+import Redacted
+import SynchronizedRef
+import Test exposing (expect, to)
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Memory as Memory
+import Void.Scenario.Types as Types exposing (
+  ActorId,
+  ActorIdError(..),
+  BaseUrlError(..),
+  ScenarioOutcome(..),
+  StepName,
+  StepNameError(..),
+  TransportKind(..),
+)
+
+type alias EchoPayload = {
+  message : String
+  count : Int
+} deriving Schema
+
+echo_codec : PureCodec Json EchoPayload
+let echo_codec = Codec.json EchoPayload.schema
+
+must_actor_id : String ->{; Test.AssertionFailed} ActorId
+let rec must_actor_id raw =
+  match Types.parse_actor_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid ActorId '\{raw}', got \{show err}" false)
+    must_actor_id "fallback"
+
+must_step_name : String ->{; Test.AssertionFailed} StepName
+let rec must_step_name raw =
+  match Types.parse_step_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid StepName '\{raw}', got \{show err}" false)
+    must_step_name "fallback"
+
+header_ci : String -> List (String, String) -> Option String
+let header_ci name headers =
+  let lower = String.to_lower name
+  match List.find (fun (k, _) -> String.to_lower k == lower) headers with
+  | Some (_, value) -> Some value
+  | None -> None
+
+assert_no_leaks : String -> List String -> String ->{; Test.AssertionFailed} Unit
+let rec assert_no_leaks label secrets text =
+  match secrets with
+  | [] -> ()
+  | [secret, ...rest] ->
+    Test.check
+      (Test.is_true
+        "\{label} leaked secret canary '\{secret}' in: \{text}"
+        (not (String.contains secret text)))
+    assert_no_leaks label rest text
+
+suite "Void.Scenario.Types opaque boundaries" {
+  test "ActorId enforces 1..=64 ASCII [A-Za-z0-9._-] boundary" {
+    let max64 = String.repeat 64 "a"
+    let over65 = String.repeat 65 "a"
+    expect (Result.map Types.actor_id_text (Types.parse_actor_id "alice_1.test-ok"))
+      |> to.equal (Ok "alice_1.test-ok")
+    expect (Result.map Types.actor_id_text (Types.parse_actor_id max64)) |> to.equal (Ok max64)
+    expect (Types.parse_actor_id "") |> to.equal (Err EmptyActorId)
+    expect (Types.parse_actor_id over65) |> to.equal (Err ActorIdTooLong)
+    expect (Types.parse_actor_id "alice bob") |> to.equal (Err InvalidActorIdChar)
+    expect (Types.parse_actor_id "alice\nbob") |> to.equal (Err InvalidActorIdChar)
+    expect (Types.parse_actor_id "alice@example") |> to.equal (Err InvalidActorIdChar)
+    expect (Types.parse_actor_id "алиса") |> to.equal (Err InvalidActorIdChar)
+  }
+
+  test "StepName enforces 1..=128 non-blank printable ASCII without control chars" {
+    let max128 = String.repeat 128 "s"
+    let over129 = String.repeat 129 "s"
+    expect (Result.map Types.step_name_text (Types.parse_step_name "alice creates article"))
+      |> to.equal (Ok "alice creates article")
+    expect (Result.map Types.step_name_text (Types.parse_step_name max128)) |> to.equal (Ok max128)
+    expect (Types.parse_step_name "") |> to.equal (Err EmptyStepName)
+    expect (Types.parse_step_name "   ") |> to.equal (Err EmptyStepName)
+    expect (Types.parse_step_name over129) |> to.equal (Err StepNameTooLong)
+    expect (Types.parse_step_name "line1\nline2") |> to.equal (Err InvalidStepNameChar)
+    expect (Types.parse_step_name "tab\tstep") |> to.equal (Err InvalidStepNameChar)
+    expect (Types.parse_step_name "step\r") |> to.equal (Err InvalidStepNameChar)
+  }
+
+  test "BaseUrl validates http/https origin, normalizes host and strips trailing slash" {
+    expect (Result.map Types.base_url_text (Types.parse_base_url "HTTP://127.0.0.1:8080/"))
+      |> to.equal (Ok "http://127.0.0.1:8080")
+    expect (Result.map Types.base_url_text (Types.parse_base_url "https://API.Example.com/v1///"))
+      |> to.equal (Ok "https://api.example.com/v1")
+    expect (Result.map Types.base_url_text (Types.parse_base_url "http://[::1]:9000/"))
+      |> to.equal (Ok "http://[::1]:9000")
+    expect (Types.parse_base_url "") |> to.equal (Err EmptyBaseUrl)
+    expect (Types.parse_base_url "ftp://example.com") |> to.equal (Err InvalidBaseUrlScheme)
+    expect (Types.parse_base_url "http://") |> to.equal (Err InvalidBaseUrlAuthority)
+    expect (Types.parse_base_url "http://user:pass@example.com")
+      |> to.equal (Err InvalidBaseUrlAuthority)
+    expect (Types.parse_base_url "http://127.0.0.1:0") |> to.equal (Err InvalidBaseUrlAuthority)
+    expect (Types.parse_base_url "http://127.0.0.1:65536")
+      |> to.equal (Err InvalidBaseUrlAuthority)
+    expect (Types.parse_base_url "http://example.com/api?secret=1")
+      |> to.equal (Err InvalidBaseUrlPath)
+    expect (Types.parse_base_url "http://example.com/api#frag")
+      |> to.equal (Err InvalidBaseUrlPath)
+    expect (Types.parse_base_url "http://example.com/has space")
+      |> to.equal (Err InvalidBaseUrlPath)
+
+    match Types.parse_base_url "http://127.0.0.1:8080/api/" with
+    | Ok base ->
+      expect (Types.join_base_url base "/items?page=1")
+        |> to.equal "http://127.0.0.1:8080/api/items?page=1"
+      expect (Types.join_base_url base "items") |> to.equal "http://127.0.0.1:8080/api/items"
+    | Err err -> Test.check (Test.is_true "unexpected BaseUrl error: \{show err}" false)
+  }
+}
+
+suite "Void.Scenario secret redaction (VOID-04)" {
+  test "Show and failure transcripts never reveal credentials or sensitive headers" {
+    let bearer_canary = "CANARY_BEARER_SECRET_991"
+    let token_canary = "CANARY_TOKEN_SECRET_992"
+    let custom_canary = "CANARY_CUSTOM_SECRET_993"
+    let apikey_canary = "CANARY_APIKEY_SECRET_994"
+    let proxy_canary = "CANARY_PROXY_SECRET_995"
+    let cookie_canary = "CANARY_COOKIE_SECRET_996"
+    let all_canaries = [
+      bearer_canary,
+      token_canary,
+      custom_canary,
+      apikey_canary,
+      proxy_canary,
+      cookie_canary,
+    ]
+
+    let alice_id = must_actor_id "alice"
+    let bob_id = must_actor_id "bob"
+    let carol_id = must_actor_id "carol"
+    let alice = Actor.with_bearer alice_id (Redacted.make bearer_canary)
+    let bob = Actor.with_token bob_id (Redacted.make token_canary)
+    let carol = Actor.with_custom_auth carol_id "ApiKey" (Redacted.make custom_canary)
+
+    assert_no_leaks "show ActorAuth" all_canaries (show (Actor.actor_auth alice))
+    assert_no_leaks "show ActorAuth" all_canaries (show (Actor.actor_auth bob))
+    assert_no_leaks "show ActorAuth" all_canaries (show (Actor.actor_auth carol))
+    assert_no_leaks "show Actor" all_canaries (show alice)
+    assert_no_leaks "show Actor" all_canaries (show bob)
+    assert_no_leaks "show Actor" all_canaries (show carol)
+
+    let transport =
+      Memory.from_router (fun _req -> {
+        status = 200
+        headers = [("Set-Cookie", "sid=" ++ cookie_canary ++ "; HttpOnly; Path=/")]
+        body = "ok"
+      })
+    let step_login = must_step_name "login and fail status"
+
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let st = Scenario.step sc step_login alice
+        let req =
+          Scenario.post "/login"
+          |> Scenario.with_header "X-Api-Key" apikey_canary
+          |> Scenario.with_header "Proxy-Authorization" ("Basic " ++ proxy_canary)
+        let resp = Scenario.step_send st req
+        Scenario.expect_status st 201 resp
+      )
+
+    match outcome with
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected ScenarioErrored, got passed" false)
+    | ScenarioErrored failure ->
+      let rendered_transcript = Types.format_transcript failure.transcript
+      let rendered_failure = Types.format_failure failure
+      let shown_failure = show failure
+      assert_no_leaks "format_transcript" all_canaries rendered_transcript
+      assert_no_leaks "format_failure" all_canaries rendered_failure
+      assert_no_leaks "show failure" all_canaries shown_failure
+      Test.check
+        (Test.is_true
+          "expected <redacted> placeholder in transcript"
+          (String.contains Types.redacted_placeholder rendered_transcript))
+      let assertion_msg =
+        try
+          let _ = Scenario.assert_ok outcome
+          ""
+        with
+        | Test.AssertionFailed msg -> msg
+      assert_no_leaks "assert_ok AssertionFailed" all_canaries assertion_msg
+      Test.check
+        (Test.is_true
+          "expected failure message to mention step name"
+          (String.contains "login and fail status" assertion_msg))
+  }
+
+  test "expect_no_secret_in_body catches leaks in body or headers without printing the secret" {
+    let secret_canary = "SUPER_SECRET_BODY_LEAK_777"
+    let secret = Redacted.make secret_canary
+    let alice = Actor.guest (must_actor_id "alice")
+    let st_name = must_step_name "leak check"
+
+    let body_leak_transport =
+      Memory.from_router (fun _req -> {
+        status = 200
+        headers = []
+        body = "debug: " ++ secret_canary
+      })
+    let body_outcome =
+      Scenario.run body_leak_transport (fun sc ->
+        let st = Scenario.step sc st_name alice
+        let resp = Scenario.step_send st (Scenario.get "/profile")
+        Scenario.expect_no_secret_in_body st secret resp
+      )
+    match body_outcome with
+    | ScenarioErrored failure ->
+      assert_no_leaks "body leak failure" [secret_canary] (Types.format_failure failure)
+      Test.check
+        (Test.is_true
+          "expected body leak reason"
+          (String.contains "body leaked" failure.reason))
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected body leak failure" false)
+
+    let hdr_leak_transport =
+      Memory.from_router (fun _req -> {
+        status = 200
+        headers = [("x-debug-token", "prefix-" ++ secret_canary)]
+        body = "clean body"
+      })
+    let hdr_outcome =
+      Scenario.run hdr_leak_transport (fun sc ->
+        let st = Scenario.step sc st_name alice
+        let resp = Scenario.step_send st (Scenario.get "/profile")
+        Scenario.expect_no_secret_in_body st secret resp
+      )
+    match hdr_outcome with
+    | ScenarioErrored failure ->
+      assert_no_leaks "header leak failure" [secret_canary] (Types.format_failure failure)
+      Test.check
+        (Test.is_true
+          "expected header leak reason"
+          (String.contains "x-debug-token" failure.reason))
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected header leak failure" false)
+
+    // Failing expect_header on a sensitive header masks expected and actual values.
+    let sensitive_canary = "SENSITIVE_HEADER_VALUE_888"
+    let expected_canary = "EXPECTED_SENSITIVE_VALUE_889"
+    let sensitive_transport =
+      Memory.from_router (fun _req -> {
+        status = 200
+        headers = [("Set-Cookie", "sid=" ++ sensitive_canary ++ "; Path=/")]
+        body = "ok"
+      })
+    let sensitive_outcome =
+      Scenario.run sensitive_transport (fun sc ->
+        let st = Scenario.step sc st_name alice
+        let resp = Scenario.step_send st (Scenario.get "/cookie")
+        Scenario.expect_header st "set-cookie" expected_canary resp
+      )
+    match sensitive_outcome with
+    | ScenarioErrored failure ->
+      assert_no_leaks
+        "sensitive expect_header failure"
+        [sensitive_canary, expected_canary]
+        (Types.format_failure failure)
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected sensitive expect_header failure" false)
+  }
+}
+
+suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
+  test "isolates credentials and cookie jars across Guest, Alice, and Bob and respects Max-Age=0" {
+    let seen_requests : SynchronizedRef.SynchronizedRef (List (String, Option String, Option String)) =
+      SynchronizedRef.make []
+    let transport =
+      Memory.from_router (fun req ->
+        let auth = header_ci "authorization" req.headers
+        let cookie = header_ci "cookie" req.headers
+        SynchronizedRef.update (++ [(req.path, auth, cookie)]) seen_requests
+        match req.path with
+        | "/login/alice" ->
+          {
+            status = 200
+            headers = [
+              ("Set-Cookie", "sid=alice-cookie-val; HttpOnly; Path=/"),
+              ("Set-Cookie", "theme=dark; Path=/"),
+            ]
+            body = "logged-in"
+          }
+        | "/logout/alice" ->
+          {
+            status = 204
+            headers = [
+              ("Set-Cookie", "sid=expired; Max-Age=0; Path=/"),
+              ("Set-Cookie", "theme=; Path=/"),
+            ]
+            body = ""
+          }
+        | _ -> { status = 200; headers = [("x-echo", "ok")]; body = "ok" }
+      )
+
+    let report =
+      Scenario.run transport (fun sc ->
+        let guest = Actor.guest (must_actor_id "guest")
+        let alice = Actor.with_bearer (must_actor_id "alice") (Redacted.make "alice-jwt")
+        let bob = Actor.with_token (must_actor_id "bob") (Redacted.make "bob-tok")
+
+        let s1 = Scenario.step sc (must_step_name "alice logs in") alice
+        let r1 = Scenario.step_send s1 (Scenario.post "/login/alice")
+        Scenario.expect_status s1 200 r1
+        Scenario.expect_cookie s1 "sid"
+        Scenario.expect_cookie s1 "theme"
+
+        let s2 = Scenario.step sc (must_step_name "alice calls me") alice
+        let r2 = Scenario.step_send s2 (Scenario.get "/me/alice")
+        Scenario.expect_status s2 200 r2
+
+        let s3 = Scenario.step sc (must_step_name "bob calls me") bob
+        let r3 = Scenario.step_send s3 (Scenario.get "/me/bob")
+        Scenario.expect_status s3 200 r3
+        Scenario.expect_no_cookie s3 "sid"
+
+        let s4 = Scenario.step sc (must_step_name "guest calls public") guest
+        let r4 = Scenario.step_send s4 (Scenario.get "/public")
+        Scenario.expect_status s4 200 r4
+        Scenario.expect_no_cookie s4 "sid"
+
+        let s5 = Scenario.step sc (must_step_name "alice logs out") alice
+        let r5 = Scenario.step_send s5 (Scenario.post "/logout/alice")
+        Scenario.expect_status s5 204 r5
+        Scenario.expect_no_cookie s5 "sid"
+        Scenario.expect_no_cookie s5 "theme"
+
+        let s6 = Scenario.step sc (must_step_name "alice after logout") alice
+        let r6 = Scenario.step_send s6 (Scenario.get "/after-logout")
+        Scenario.expect_status s6 200 r6
+        Actor.cookie_names alice
+      )
+      |> Scenario.assert_ok
+
+    expect report.transport |> to.equal InMemory
+    expect report.value |> to.equal []
+    expect (List.length report.transcript.entries) |> to.equal 6
+    expect (SynchronizedRef.get seen_requests)
+      |> to.equal [
+        ("/login/alice", Some "Bearer alice-jwt", None),
+        ("/me/alice", Some "Bearer alice-jwt", Some "sid=alice-cookie-val; theme=dark"),
+        ("/me/bob", Some "Token bob-tok", None),
+        ("/public", None, None),
+        ("/logout/alice", Some "Bearer alice-jwt", Some "sid=alice-cookie-val; theme=dark"),
+        ("/after-logout", Some "Bearer alice-jwt", None),
+      ]
+  }
+
+  test "send_json and expect_json round-trip typed payloads and surface transport/decode errors" {
+    let transport =
+      Memory.from_router (fun req ->
+        match req.path with
+        | "/echo" ->
+          let ct = Option.with_default "" (header_ci "content-type" req.headers)
+          {
+            status = 201
+            headers = [("x-seen-ct", ct)]
+            body = Option.with_default "" req.body
+          }
+        | _ -> { status = 200; headers = []; body = "not-json" }
+      )
+
+    let report =
+      Scenario.run transport (fun sc ->
+        let actor = Actor.guest (must_actor_id "client")
+        let st = Scenario.step sc (must_step_name "post json") actor
+        let resp =
+          Scenario.send_json
+            echo_codec
+            { message = "hello"; count = 7 }
+            st
+            (Scenario.post "/echo")
+        Scenario.expect_status st 201 resp
+        Scenario.expect_header st "x-seen-ct" "application/json" resp
+        Scenario.expect_no_header st "x-missing" resp
+        Scenario.expect_body_contains st "hello" resp
+        Scenario.expect_json echo_codec st resp
+      )
+      |> Scenario.assert_ok
+
+    expect report.value |> to.equal { message = "hello"; count = 7 }
+
+    let fail_transport = Memory.from_fallible_router (fun _req -> Err "connection refused")
+    let failed_outcome =
+      Scenario.run fail_transport (fun sc ->
+        let actor = Actor.guest (must_actor_id "client")
+        Scenario.send sc (must_step_name "unreachable") actor (Scenario.get "/ping")
+      )
+    match failed_outcome with
+    | ScenarioErrored failure ->
+      expect failure.step_index |> to.equal 1
+      Test.check
+        (Test.is_true
+          "expected connection refused reason"
+          (String.contains "connection refused" failure.reason))
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected transport error" false)
+
+    // Invalid JSON body fails expect_json cleanly with ScenarioErrored.
+    let bad_json_outcome =
+      Scenario.run transport (fun sc ->
+        let actor =
+          Actor.guest (must_actor_id "client")
+          |> Actor.with_default_headers [("x-client", "scenario-core")]
+        let st = Scenario.step sc (must_step_name "bad json") actor
+        let resp = Scenario.step_send st (Scenario.get "/not-json")
+        expect (Scenario.transport_kind sc) |> to.equal InMemory
+        expect (List.length (Scenario.transcript sc).entries) |> to.equal 1
+        Scenario.expect_json echo_codec st resp
+      )
+    match Types.outcome_to_result bad_json_outcome with
+    | Err failure ->
+      Test.check
+        (Test.is_true
+          "expected invalid JSON reason"
+          (String.contains "invalid JSON" failure.reason))
+    | Ok _ -> Test.check (Test.is_true "expected invalid JSON decode error" false)
+
+    // clear_cookies clears only the targeted actor and preserves peer cookies.
+    let cookie_transport =
+      Memory.from_router (fun _req -> {
+        status = 200
+        headers = [("Set-Cookie", "sid=keep-me; Path=/"), ("X-Req-Id", "req-42")]
+        body = "ok"
+      })
+    let cookie_report =
+      Scenario.run cookie_transport (fun sc ->
+        let a1 = Actor.guest (must_actor_id "a1")
+        let a2 = Actor.guest (must_actor_id "a2")
+        let s1 = Scenario.step sc (must_step_name "a1 set cookie") a1
+        let s2 = Scenario.step sc (must_step_name "a2 set cookie") a2
+        let r1 = Scenario.step_send s1 (Scenario.get "/c")
+        let _ = Scenario.step_send s2 (Scenario.get "/c")
+        let req_id = Scenario.expect_header_present s1 "x-req-id" r1
+        Actor.clear_cookies a1
+        Scenario.expect_no_cookie s1 "sid"
+        Scenario.expect_cookie s2 "sid"
+        req_id
+      )
+      |> Scenario.assert_ok
+    expect cookie_report.value |> to.equal "req-42"
+  }
+}
+
+suite "Void.Scenario deterministic concurrency without sleep" {
+  test "overlapping actor fibers coordinate via Deferred barriers without corrupting transcript or cookies" {
+    let alice_entered = Deferred.make ()
+    let release_alice = Deferred.make ()
+    let bob_done = Deferred.make ()
+    let seen_order : SynchronizedRef.SynchronizedRef (List String) = SynchronizedRef.make []
+
+    let transport =
+      Memory.from_router (fun req ->
+        match req.path with
+        | "/slow-alice" ->
+          SynchronizedRef.update (++ ["alice-enter"]) seen_order
+          let _ = Deferred.succeed () alice_entered
+          Deferred.await_ release_alice
+          SynchronizedRef.update (++ ["alice-exit"]) seen_order
+          {
+            status = 200
+            headers = [("Set-Cookie", "sid=alice-concurrent-secret; Path=/")]
+            body = "alice-ok"
+          }
+        | "/fast-bob" ->
+          SynchronizedRef.update (++ ["bob-run"]) seen_order
+          {
+            status = 200
+            headers = [("Set-Cookie", "sid=bob-concurrent-secret; Path=/")]
+            body = "bob-ok"
+          }
+        | _ -> { status = 404; headers = []; body = "missing" }
+      )
+
+    let report =
+      Scenario.run transport (fun sc ->
+        let alice = Actor.with_bearer (must_actor_id "alice") (Redacted.make "alice-conc-tok")
+        let bob = Actor.with_bearer (must_actor_id "bob") (Redacted.make "bob-conc-tok")
+        let s_alice = Scenario.step sc (must_step_name "alice overlapping") alice
+        let s_bob = Scenario.step sc (must_step_name "bob overlapping") bob
+
+        scope s {
+          let fibers : FiberSet.FiberSet s {Types.ScenarioFailed} Unit = FiberSet.make ()
+          let _ =
+            FiberSet.run
+              { propagateInterruption = false; startImmediately = true }
+              (task {
+                let r_alice = Scenario.step_send s_alice (Scenario.get "/slow-alice")
+                Scenario.expect_status s_alice 200 r_alice
+              })
+              fibers
+          Deferred.await_ alice_entered
+          let r_bob = Scenario.step_send s_bob (Scenario.get "/fast-bob")
+          Scenario.expect_status s_bob 200 r_bob
+          let _ = Deferred.succeed () bob_done
+          let _ = Deferred.succeed () release_alice
+          FiberSet.await_empty fibers
+        }
+
+        Deferred.await_ bob_done
+        let alice_val = Option.map Redacted.reveal (Actor.cookie_value "sid" alice)
+        let bob_val = Option.map Redacted.reveal (Actor.cookie_value "sid" bob)
+        (alice_val, bob_val)
+      )
+      |> Scenario.assert_ok
+
+    expect report.value
+      |> to.equal (Some "alice-concurrent-secret", Some "bob-concurrent-secret")
+    expect (SynchronizedRef.get seen_order) |> to.equal ["alice-enter", "bob-run", "alice-exit"]
+    let indices = List.map .step_index report.transcript.entries
+    expect indices |> to.equal [1, 2]
+    let rendered = Types.format_transcript report.transcript
+    assert_no_leaks
+      "concurrent transcript"
+      ["alice-conc-tok", "bob-conc-tok", "alice-concurrent-secret", "bob-concurrent-secret"]
+      rendered
+  }
+}

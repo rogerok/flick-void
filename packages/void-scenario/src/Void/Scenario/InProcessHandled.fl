@@ -1,0 +1,58 @@
+/// In-process handled HTTP pipeline transport for `Void.Scenario`
+/// (`@when "go || (js && (effect || effect-adapter))"`).
+///
+/// Executes a real `Http.Middleware.Handler r e` through
+/// `Http.Middleware.to_handled` and `Effect.exit` so `with_pre_response_handler`
+/// middleware (security headers, `X-Request-Id`, error responses on `404`/`500`)
+/// runs identically to production Go HTTP servers.
+///
+/// Caveat on JS `effect` (`@flick-lang/effect-ts@0.5.0`): `Http.Router` maps
+/// unmatched routes (`RouteNotFound`) into Flick's `HttpServerError` ADT before
+/// `HttpEffect.toHandled` inspects `causeResponse`, rendering HTTP `500` instead
+/// of `404` on JS `effect`, whereas Go renders HTTP `404` with pre-response
+/// headers intact. Isolate router-404 status assertions to `@when "go"` when
+/// testing through `from_handled`.
+@when "go || (js && (effect || effect-adapter))"
+module Void.Scenario.InProcessHandled exposing (from_handled, from_handled_with_layer)
+
+import Effect
+import Http.Middleware exposing (Handler)
+import Ref
+import Void.Scenario exposing (ScenarioTransport)
+import Void.Scenario.InProcess as InProcess
+import Void.Scenario.Types exposing (TransportKind(..))
+
+/// Adapts a real `Http.Middleware.Handler r e` through
+/// `Http.Middleware.to_handled` + `Effect.exit` into an `InProcessHandled`
+/// `ScenarioTransport`.
+///
+/// ```flick
+/// import Http.ServerResponse
+/// import Void.Scenario as Scenario
+/// import Void.Scenario.InProcessHandled as InProcessHandled
+///
+/// transport : Scenario.ScenarioTransport
+/// let transport =
+///   InProcessHandled.from_handled (fun _req ->
+///     Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+///   )
+/// ```
+from_handled : Handler {IO, Async, State} e -> ScenarioTransport
+let from_handled handler = {
+  transport = InProcessHandled
+  execute = fun req ->
+    let server_req = InProcess.build_server_request req
+    let captured = Ref.make None
+    let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
+    let _ = Effect.exit (task { handled server_req })
+    match Ref.get captured with
+    | Some resp -> Ok (InProcess.from_server_response resp)
+    | None -> Err "in-process handled pipeline produced no response"
+}
+
+/// Adapts a handled pipeline requiring custom service layers `r` by providing
+/// `layers` around each request.
+from_handled_with_layer :
+  Layer {IO, Async, State} none r -> Handler {IO, Async, State | r} e -> ScenarioTransport
+let from_handled_with_layer layers handler =
+  from_handled (fun req -> provide layers { handler req })

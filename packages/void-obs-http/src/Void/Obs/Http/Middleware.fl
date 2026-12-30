@@ -1,0 +1,197 @@
+/// Span-annotating and router/pre-response-aware HTTP observability middleware
+/// for Go and JS `effect`.
+///
+/// Gated to `@when "go || (js && (effect || effect-adapter))"` because
+/// `Effect.uninterruptible_mask`, `Effect.annotate_spans`,
+/// `Effect.annotate_current_span`, and `Http.Middleware.with_pre_response_handler`
+/// require `effect || effect-adapter` on JS (`FLICK-P064`), and Flick `0.5.0`
+/// VM lacks `flick:http/*` (`FLICK-P012`).
+///
+/// Note on Flick `0.5.0` `Http.Middleware.with_pre_response_handler`: its
+/// callback carries an empty service row (`{; HttpServerError}`) and therefore
+/// cannot invoke `{Metrics}` directly; `with_router_metrics` observes typed
+/// `HttpServerError` outcomes (`400`/`404`/`500`) explicitly and re-fails
+/// unchanged so `Http.Middleware.to_handled` and downstream pre-response
+/// middleware (such as `RequestIdMiddleware`) still render and decorate the
+/// error response, while `101 Switching Protocols` responses pass through
+/// untouched (`bondiano/flick-lang#2859`).
+@when "go || (js && (effect || effect-adapter))"
+module Void.Obs.Http.Middleware exposing (
+  annotate_route_span,
+  with_route_span,
+  with_http_metrics,
+  with_router_metrics,
+)
+
+import Effect
+import Exit
+import Fail
+import Failure
+import Host
+import Http.Middleware exposing (Handler)
+import Http.ServerError exposing (HttpServerError(..))
+import Http.ServerRequest
+import Http.ServerResponse exposing (ServerResponse)
+import Void.Obs.Http.Handler as ObsHandler exposing (HttpObsConfig)
+import Void.Obs.Http.Route as Route exposing (HttpOutcome(..), RouteTemplate)
+import Void.Obs.Metrics as Metrics
+
+type RouterObservation = ObservedResponse ServerResponse | ObservedServerError HttpServerError
+
+/// Annotates the current trace span with `"http.route"` using a validated
+/// low-cardinality `RouteTemplate` without wrapping `Tracer` (`#53`).
+///
+/// ```flick
+/// import Void.Obs.Http.Middleware as ObsMiddleware
+/// import Void.Obs.Http.Route as Route
+///
+/// tag_unmatched : Unit ->{IO} Unit
+/// let tag_unmatched () = ObsMiddleware.annotate_route_span Route.unmatched
+/// ```
+annotate_route_span : RouteTemplate ->{IO} Unit
+let annotate_route_span route =
+  Effect.annotate_current_span "http.route" (Route.route_template_text route)
+
+/// Runs `body` with `"http.route"` annotated on every span created inside it.
+with_route_span : RouteTemplate -> (Eff r e a)^c ->{r; e} a
+let with_route_span route body =
+  Effect.annotate_spans "http.route" (Route.route_template_text route) body
+
+finish_observed_exit :
+  HttpObsConfig ->
+  (Route.HttpMethodLabel, RouteTemplate) ->
+  BigInt ->
+  Exit e ServerResponse ->{Metrics.Metrics, Host.Clock; e}
+  ServerResponse
+let finish_observed_exit config (method_lbl, route_tpl) start_ns outcome =
+  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
+  let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls (-1n)
+  let end_ns = Host.Clock.monotonic_time_nanos ()
+  let http_outcome = ObsHandler.classify_exit outcome
+  let req_ls = Route.request_labels config.matcher method_lbl route_tpl http_outcome
+  ObsHandler.record_completion config req_ls start_ns end_ns
+  match Exit.value outcome with
+  | Some resp -> resp
+  | None ->
+    match Exit.failure outcome with
+    | Some cause -> Failure.rethrow cause
+    | None -> Effect.die "unreachable: Exit without value or failure"
+
+/// Pre-response-composable HTTP observability middleware measuring latency,
+/// status classes (`1xx`–`5xx`), failures, defects, interruptions, and
+/// guaranteed `in_flight` cleanup under `Effect.uninterruptible_mask`, while
+/// annotating spans with `"http.route"` and preserving `101` untouched.
+///
+/// ```flick
+/// import Host
+/// import Http.Middleware exposing (Handler)
+/// import Http.ServerResponse
+/// import Void.Obs.Http.Handler as ObsHandler
+/// import Void.Obs.Http.Middleware as ObsMiddleware
+/// import Void.Obs.Http.Route as Route
+/// import Void.Obs.Metrics as Metrics
+///
+/// ping : Handler {} {}
+/// let ping _req = Http.ServerResponse.text "pong" Http.ServerResponse.defaults
+///
+/// app : Handler {Metrics.Metrics, Host.Clock} {}
+/// let app =
+///   ping |> ObsMiddleware.with_http_metrics (ObsHandler.default_config Route.empty_route_matcher)
+/// ```
+with_http_metrics : HttpObsConfig -> Handler r e -> Handler {Metrics.Metrics, Host.Clock | r} e
+let with_http_metrics config handler req =
+  let method_lbl = ObsHandler.method_from_http (Http.ServerRequest.method req)
+  let route_tpl = Route.match_route config.matcher method_lbl (Http.ServerRequest.original_url req)
+  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
+  Effect.uninterruptible_mask (fun restore ->
+    let start_ns = Host.Clock.monotonic_time_nanos ()
+    let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls 1n
+    let outcome =
+      Effect.exit
+        (restore
+          (task {
+            with_route_span
+              route_tpl
+              (task {
+                let wrapped =
+                  Http.Middleware.with_pre_response_handler (fun _r resp -> resp) handler
+                wrapped req
+              })
+          }))
+    finish_observed_exit config (method_lbl, route_tpl) start_ns outcome
+  )
+
+classify_router_exit : Exit e RouterObservation -> HttpOutcome
+let classify_router_exit outcome =
+  match Exit.value outcome with
+  | Some (ObservedResponse resp) ->
+    Completed (Route.status_class_from_code (Http.ServerResponse.status resp))
+  | Some (ObservedServerError err) ->
+    Completed (Route.status_class_from_code (Http.ServerError.status err))
+  | None ->
+    if Exit.has_fails outcome then
+      Failed
+    else if Exit.has_dies outcome then
+      Defect
+    else if Exit.has_interrupts outcome then
+      Interrupted
+    else
+      Defect
+
+finish_router_exit :
+  HttpObsConfig ->
+  (Route.HttpMethodLabel, RouteTemplate) ->
+  BigInt ->
+  Exit e RouterObservation ->{Metrics.Metrics, Host.Clock; HttpServerError | e}
+  ServerResponse
+let finish_router_exit config (method_lbl, route_tpl) start_ns outcome =
+  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
+  let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls (-1n)
+  let end_ns = Host.Clock.monotonic_time_nanos ()
+  let http_outcome = classify_router_exit outcome
+  let req_ls = Route.request_labels config.matcher method_lbl route_tpl http_outcome
+  ObsHandler.record_completion config req_ls start_ns end_ns
+  match Exit.value outcome with
+  | Some (ObservedResponse resp) -> resp
+  | Some (ObservedServerError err) -> Fail.fail err
+  | None ->
+    match Exit.failure outcome with
+    | Some cause -> Failure.rethrow cause
+    | None -> Effect.die "unreachable: Exit without value or failure"
+
+/// Router-aware HTTP observability middleware classifying `Http.Router`
+/// `HttpServerError` failures (`404 RouteNotFound`, `400 RequestParseError`,
+/// `500 InternalError`) into their semantic `Completed StatusClass` from
+/// `Http.ServerError.status err` while re-failing unchanged for
+/// `Http.Middleware.to_handled` and downstream pre-response handlers.
+///
+/// Note on Flick `0.5.0` `@flick-lang/effect-ts`: `to_handled` renders
+/// `RouteNotFound` as HTTP `500` on JS `effect` (and `404` on Go), while this
+/// middleware still classifies `RouteNotFound` semantically as `4xx` via
+/// `Http.ServerError.status`.
+with_router_metrics :
+  HttpObsConfig ->
+  Handler r {HttpServerError | e} ->
+  Handler {Metrics.Metrics, Host.Clock | r} {HttpServerError | e}
+let with_router_metrics config handler req =
+  let method_lbl = ObsHandler.method_from_http (Http.ServerRequest.method req)
+  let route_tpl = Route.match_route config.matcher method_lbl (Http.ServerRequest.original_url req)
+  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
+  Effect.uninterruptible_mask (fun restore ->
+    let start_ns = Host.Clock.monotonic_time_nanos ()
+    let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls 1n
+    let outcome =
+      Effect.exit
+        (restore
+          (task {
+            with_route_span
+              route_tpl
+              (task {
+                let wrapped =
+                  Http.Middleware.with_pre_response_handler (fun _r resp -> resp) handler
+                try ObservedResponse (wrapped req) with
+                | HttpServerError reason -> ObservedServerError (HttpServerError reason)
+              })
+          }))
+    finish_router_exit config (method_lbl, route_tpl) start_ns outcome
+  )
