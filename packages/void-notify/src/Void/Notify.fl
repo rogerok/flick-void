@@ -142,12 +142,12 @@ type QuietWindowError = DegenerateQuietWindow
   deriving Eq, Show
 
 /// Opaque, validated non-empty notification identifier (trimmed, `<= 256` UTF-8
-/// bytes, free of whitespace and control characters).
+/// bytes, free of ASCII/Unicode whitespace, line separators, and control characters).
 opaque unboxed type NotificationId = NotificationId String
   deriving Eq, Show
 
 /// Opaque, validated non-empty recipient identifier (trimmed, `<= 256` UTF-8
-/// bytes, free of whitespace and control characters).
+/// bytes, free of ASCII/Unicode whitespace, line separators, and control characters).
 opaque unboxed type RecipientId = RecipientId String
   deriving Eq, Show
 
@@ -258,11 +258,30 @@ type alias DispatchReport channel = {
 // Opaque domain parsers & accessors
 // ---------------------------------------------------------------------------
 
+is_ascii_whitespace_or_control : Int -> Bool
+let is_ascii_whitespace_or_control byte = byte <= 32 || byte == 127
+
+is_e2_whitespace_bytes : Int -> Int -> Bool
+let is_e2_whitespace_bytes b2 b3 =
+  (b2 == 128 && ((b3 >= 128 && b3 <= 138) || b3 == 168 || b3 == 169 || b3 == 175))
+    || (b2 == 129 && b3 == 159)
+
+is_other_3byte_whitespace : Int -> Int -> Int -> Bool
+let is_other_3byte_whitespace b1 b2 b3 =
+  (b1 == 225 && b2 == 154 && b3 == 128)
+    || (b1 == 227 && b2 == 128 && b3 == 128)
+    || (b1 == 239 && b2 == 187 && b3 == 191)
+
+is_3byte_whitespace : Int -> Int -> Int -> Bool
+let is_3byte_whitespace b1 b2 b3 =
+  (b1 == 226 && is_e2_whitespace_bytes b2 b3) || is_other_3byte_whitespace b1 b2 b3
+
 has_control_bytes : List Int -> Bool
 let rec has_control_bytes bytes =
   match bytes with
   | [] -> false
   | [194, b2, ...rest] -> if b2 >= 128 && b2 <= 159 then true else has_control_bytes rest
+  | [226, 128, b3, ...rest] -> if b3 == 168 || b3 == 169 then true else has_control_bytes rest
   | [b, ...rest] -> if b < 32 || b == 127 then true else has_control_bytes rest
 
 has_whitespace_or_control_bytes : List Int -> Bool
@@ -271,7 +290,13 @@ let rec has_whitespace_or_control_bytes bytes =
   | [] -> false
   | [194, b2, ...rest] ->
     if b2 >= 128 && b2 <= 160 then true else has_whitespace_or_control_bytes rest
-  | [b, ...rest] -> if b <= 32 || b == 127 then true else has_whitespace_or_control_bytes rest
+  | [b1, b2, b3, ...rest] ->
+    if is_3byte_whitespace b1 b2 b3 || is_ascii_whitespace_or_control b1 then
+      true
+    else
+      has_whitespace_or_control_bytes ([b2, b3] ++ rest)
+  | [b, ...rest] ->
+    if is_ascii_whitespace_or_control b then true else has_whitespace_or_control_bytes rest
 
 validate_id_text : String -> Result IdError String
 let validate_id_text raw =
@@ -601,25 +626,11 @@ let uncertain_channels report =
 
 /// Returns `true` if at least one channel recorded a `Failed` outcome.
 has_failures : DispatchReport channel -> Bool
-let has_failures report =
-  List.any
-    (fun entry ->
-      match entry.outcome with
-      | Failed _ -> true
-      | _ -> false
-    )
-    report.results
+let has_failures report = not (List.is_empty (failed_channels report))
 
 /// Returns `true` if at least one channel recorded an `Uncertain` outcome.
 has_uncertain : DispatchReport channel -> Bool
-let has_uncertain report =
-  List.any
-    (fun entry ->
-      match entry.outcome with
-      | Uncertain _ -> true
-      | _ -> false
-    )
-    report.results
+let has_uncertain report = not (List.is_empty (uncertain_channels report))
 
 /// Returns `true` iff `report.results` is non-empty and **every** channel in
 /// the report achieved `Delivered` (no skipped, deferred, failed, or uncertain
