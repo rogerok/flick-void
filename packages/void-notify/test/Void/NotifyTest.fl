@@ -1,0 +1,520 @@
+/// Deterministic unit tests for `Void.Notify` across Flick VM, Go, JS `rt`,
+/// and JS `effect`.
+module Void.NotifyTest
+
+import Bytes
+import Int
+import Ref
+import Test exposing (expect, to)
+import Void.Notify as Notify exposing (
+  ChannelCandidate,
+  ChannelOutcome(..),
+  ChannelPreference(..),
+  ChannelSender,
+  IdError(..),
+  LocalHour,
+  LocalHourError(..),
+  Notification,
+  NotificationId,
+  OverridePolicy(..),
+  PlannedChannel(..),
+  QuietWindow,
+  QuietWindowError(..),
+  RecipientId,
+  SendOutcome(..),
+  SkipReason(..),
+  Urgency(..),
+)
+
+type AppChannel = Email | Sms | Push | Webhook | InApp
+  deriving Eq, Show
+
+type alias AlertPayload = {
+  topic : String
+  reference : Int
+}
+
+must_notification_id : String ->{; Test.AssertionFailed} NotificationId
+let rec must_notification_id raw =
+  match Notify.parse_notification_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid NotificationId \{raw}, got \{show err}" false)
+    must_notification_id "fallback-notif"
+
+must_recipient_id : String ->{; Test.AssertionFailed} RecipientId
+let rec must_recipient_id raw =
+  match Notify.parse_recipient_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid RecipientId \{raw}, got \{show err}" false)
+    must_recipient_id "fallback-recipient"
+
+must_hour : Int ->{; Test.AssertionFailed} LocalHour
+let rec must_hour h =
+  match Notify.local_hour h with
+  | Ok hour -> hour
+  | Err err ->
+    Test.check (Test.is_true "expected valid LocalHour \{show h}, got \{show err}" false)
+    must_hour 0
+
+must_window : Int -> Int ->{; Test.AssertionFailed} QuietWindow
+let rec must_window start_raw end_raw =
+  match Notify.quiet_window (must_hour start_raw) (must_hour end_raw) with
+  | Ok window -> window
+  | Err err ->
+    Test.check
+      (Test.is_true
+        "expected valid QuietWindow \{show start_raw}..\{show end_raw}, got \{show err}"
+        false)
+    must_window 22 7
+
+repeat_text : Int -> String -> String
+let rec repeat_text count chunk = if count <= 0 then "" else chunk ++ repeat_text (count - 1) chunk
+
+all_24_hours : List Int
+let all_24_hours = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+]
+
+quiet_hours_for : QuietWindow ->{; Test.AssertionFailed} List Int
+let quiet_hours_for window =
+  List.filter (fun h -> Notify.is_quiet window (must_hour h)) all_24_hours
+
+sample_notification : Urgency ->{; Test.AssertionFailed} Notification AlertPayload
+let sample_notification urgency = {
+  id = must_notification_id "notif-101"
+  recipient = must_recipient_id "user-42"
+  urgency
+  payload = { topic = "security_alert"; reference = 9 }
+}
+
+make_candidate : AppChannel -> Bool -> Bool -> ChannelPreference -> ChannelCandidate AppChannel
+let make_candidate channel has_destination allowed_by_policy preference = {
+  channel
+  has_destination
+  allowed_by_policy
+  preference
+}
+
+suite "opaque domain types" {
+  test "NotificationId and RecipientId trim spaces and accept boundary length 256" {
+    expect (Result.map Notify.notification_id_text (Notify.parse_notification_id "  notif-1  "))
+      |> to.equal (Ok "notif-1")
+    expect (Result.map Notify.recipient_id_text (Notify.parse_recipient_id "  user-99  "))
+      |> to.equal (Ok "user-99")
+
+    let exact_256 = repeat_text 256 "a"
+    let over_257 = repeat_text 257 "a"
+    expect (Result.map Notify.notification_id_text (Notify.parse_notification_id exact_256))
+      |> to.equal (Ok exact_256)
+    expect (Notify.parse_notification_id over_257) |> to.equal (Err IdTooLong)
+    expect (Result.map Notify.recipient_id_text (Notify.parse_recipient_id exact_256))
+      |> to.equal (Ok exact_256)
+    expect (Notify.parse_recipient_id over_257) |> to.equal (Err IdTooLong)
+
+    // Multi-byte UTF-8: 128 x 2-byte char == 256 UTF-8 bytes (Ok); 129 x 2-byte == 258 (IdTooLong).
+    let exact_utf8_256 = repeat_text 128 "é"
+    let over_utf8_258 = repeat_text 129 "é"
+    expect (Result.map Notify.notification_id_text (Notify.parse_notification_id exact_utf8_256))
+      |> to.equal (Ok exact_utf8_256)
+    expect (Notify.parse_notification_id over_utf8_258) |> to.equal (Err IdTooLong)
+  }
+
+  test.each ["", "   ", "\t\r\n"] "rejects blank IDs ({0})" (raw) {
+    expect (Notify.parse_notification_id raw) |> to.equal (Err EmptyId)
+    expect (Notify.parse_recipient_id raw) |> to.equal (Err EmptyId)
+  }
+
+  test "rejects internal whitespace and control characters in IDs" {
+    let invalid_samples = [
+      "notif 1",
+      "notif\t1",
+      "notif\n1",
+      "notif\r1",
+      "notif-1\n",
+      "\tnotif-1",
+      "notif-1\r\n",
+    ]
+    List.each
+      (fun raw ->
+        expect (Notify.parse_notification_id raw) |> to.equal (Err InvalidIdCharacters)
+        expect (Notify.parse_recipient_id raw) |> to.equal (Err InvalidIdCharacters)
+      )
+      invalid_samples
+
+    // NUL (0x00), DEL (0x7F), C1 NEL (0xC2 0x85), NBSP (0xC2 0xA0),
+    // Ogham space (U+1680), EM space (U+2003), Line/Paragraph separators
+    // (U+2028/U+2029), NNBSP (U+202F), MMSP (U+205F), Ideographic space
+    // (U+3000), and BOM (U+FEFF) via UTF-8 bytes.
+    let byte_samples = [
+      [97, 0, 98],
+      [97, 127, 98],
+      [97, 194, 133, 98],
+      [97, 194, 160, 98],
+      [97, 225, 154, 128, 98],
+      [97, 226, 128, 131, 98],
+      [97, 226, 128, 168, 98],
+      [97, 226, 128, 169, 98],
+      [97, 226, 128, 175, 98],
+      [97, 226, 129, 159, 98],
+      [97, 227, 128, 128, 98],
+      [97, 239, 187, 191, 98],
+    ]
+    List.each
+      (fun raw_bytes ->
+        match Bytes.to_string raw_bytes with
+        | Some raw ->
+          expect (Notify.parse_notification_id raw) |> to.equal (Err InvalidIdCharacters)
+          expect (Notify.parse_recipient_id raw) |> to.equal (Err InvalidIdCharacters)
+        | None -> Test.check (Test.is_true "expected valid UTF-8 test sample" false)
+      )
+      byte_samples
+  }
+
+  test "LocalHour accepts 0..23 and rejects out-of-range bounds including Int extremes" {
+    List.each
+      (fun h ->
+        expect (Result.map Notify.local_hour_value (Notify.local_hour h)) |> to.equal (Ok h)
+      )
+      all_24_hours
+
+    let invalid_hours = [Int.min_value, -100, -1, 24, 25, 100, Int.max_value]
+    List.each
+      (fun h -> expect (Notify.local_hour h) |> to.equal (Err InvalidLocalHour))
+      invalid_hours
+  }
+
+  test "QuietWindow rejects all degenerate start == end pairs" {
+    List.each
+      (fun h ->
+        let hour = must_hour h
+        expect (Notify.quiet_window hour hour) |> to.equal (Err DegenerateQuietWindow)
+      )
+      all_24_hours
+  }
+
+  test "QuietWindow is_quiet handles same-day and midnight wrap-around boundaries exactly" {
+    let afternoon = must_window 13 17
+    expect (Notify.quiet_window_start afternoon) |> to.equal (must_hour 13)
+    expect (Notify.quiet_window_end afternoon) |> to.equal (must_hour 17)
+    expect (quiet_hours_for afternoon) |> to.equal [13, 14, 15, 16]
+
+    let night = must_window 22 7
+    expect (Notify.quiet_window_start night) |> to.equal (must_hour 22)
+    expect (Notify.quiet_window_end night) |> to.equal (must_hour 7)
+    expect (quiet_hours_for night) |> to.equal [0, 1, 2, 3, 4, 5, 6, 22, 23]
+
+    let single_midnight = must_window 0 1
+    expect (quiet_hours_for single_midnight) |> to.equal [0]
+
+    let single_wrap = must_window 23 0
+    expect (quiet_hours_for single_wrap) |> to.equal [23]
+
+    let almost_all_day = must_window 7 6
+    let expected_almost_all = List.filter (!= 6) all_24_hours
+    expect (quiet_hours_for almost_all_day) |> to.equal expected_almost_all
+  }
+}
+
+suite "phase 1: plan_deliveries routing & precedence" {
+  test "default_override_policy respects user preferences" {
+    expect Notify.default_override_policy |> to.equal RespectUserPreferences
+  }
+
+  test "preserves candidate order and deduplicates repeated channels keeping first occurrence" {
+    let notif = sample_notification Normal
+    let night = must_window 22 7
+    let candidates = [
+      make_candidate Email true true Disabled,
+      make_candidate Sms true true Enabled,
+      make_candidate Email true true Enabled,
+      make_candidate Push false true Enabled,
+      make_candidate Push true true Enabled,
+      make_candidate Webhook true true (DeferDuring night),
+      make_candidate Sms false false Disabled,
+    ]
+
+    let plan = Notify.plan_deliveries notif candidates RespectUserPreferences (must_hour 23)
+    expect (Notify.plan_notification plan) |> to.equal notif
+    expect (Notify.plan_decisions plan)
+      |> to.equal
+        [
+          SkipChannel { channel = Email; reason = ChannelDisabled },
+          DeliverNow Sms,
+          SkipChannel { channel = Push; reason = MissingDestination },
+          SkipChannel { channel = Webhook; reason = QuietHoursDeferred },
+        ]
+    expect (Notify.deliverable_channels plan) |> to.equal [Sms]
+    expect (Notify.plan_deferred_channels plan) |> to.equal [Webhook]
+    expect (Notify.plan_skipped_channels plan)
+      |> to.equal
+        [
+          (Email, ChannelDisabled),
+          (Push, MissingDestination),
+          (Webhook, QuietHoursDeferred),
+        ]
+  }
+
+  test "MissingDestination and PolicyExcluded always win even under Critical + CriticalBypassesOptOut" {
+    let notif = sample_notification Critical
+    let candidates = [
+      make_candidate Email false false Disabled,
+      make_candidate Sms true false Disabled,
+      make_candidate Push true true Disabled,
+    ]
+
+    let plan = Notify.plan_deliveries notif candidates CriticalBypassesOptOut (must_hour 23)
+    expect (Notify.plan_decisions plan)
+      |> to.equal
+        [
+          SkipChannel { channel = Email; reason = MissingDestination },
+          SkipChannel { channel = Sms; reason = PolicyExcluded },
+          DeliverNow Push,
+        ]
+  }
+
+  test "evaluates Disabled channel across full Urgency x OverridePolicy matrix" {
+    let cases = [
+      (Critical, RespectUserPreferences, SkipChannel { channel = Email; reason = ChannelDisabled }),
+      (
+        Critical,
+        CriticalBypassesQuietHours,
+        SkipChannel { channel = Email; reason = ChannelDisabled },
+      ),
+      (Critical, CriticalBypassesOptOut, DeliverNow Email),
+      (Normal, RespectUserPreferences, SkipChannel { channel = Email; reason = ChannelDisabled }),
+      (
+        Normal,
+        CriticalBypassesQuietHours,
+        SkipChannel { channel = Email; reason = ChannelDisabled },
+      ),
+      (Normal, CriticalBypassesOptOut, SkipChannel { channel = Email; reason = ChannelDisabled }),
+      (Low, RespectUserPreferences, SkipChannel { channel = Email; reason = ChannelDisabled }),
+      (Low, CriticalBypassesQuietHours, SkipChannel { channel = Email; reason = ChannelDisabled }),
+      (Low, CriticalBypassesOptOut, SkipChannel { channel = Email; reason = ChannelDisabled }),
+    ]
+
+    List.each
+      (fun (urgency, policy, expected) ->
+        let plan =
+          Notify.plan_deliveries
+            (sample_notification urgency)
+            [make_candidate Email true true Disabled]
+            policy
+            (must_hour 12)
+        expect (Notify.plan_decisions plan) |> to.equal [expected]
+      )
+      cases
+  }
+
+  test "evaluates DeferDuring quiet window across Urgency x OverridePolicy inside and outside quiet hours" {
+    let night = must_window 22 7
+    let quiet_cases = [
+      (
+        Critical,
+        RespectUserPreferences,
+        SkipChannel { channel = Sms; reason = QuietHoursDeferred },
+      ),
+      (Critical, CriticalBypassesQuietHours, DeliverNow Sms),
+      (Critical, CriticalBypassesOptOut, DeliverNow Sms),
+      (Normal, RespectUserPreferences, SkipChannel { channel = Sms; reason = QuietHoursDeferred }),
+      (
+        Normal,
+        CriticalBypassesQuietHours,
+        SkipChannel { channel = Sms; reason = QuietHoursDeferred },
+      ),
+      (Normal, CriticalBypassesOptOut, SkipChannel { channel = Sms; reason = QuietHoursDeferred }),
+      (Low, RespectUserPreferences, SkipChannel { channel = Sms; reason = QuietHoursDeferred }),
+      (Low, CriticalBypassesQuietHours, SkipChannel { channel = Sms; reason = QuietHoursDeferred }),
+      (Low, CriticalBypassesOptOut, SkipChannel { channel = Sms; reason = QuietHoursDeferred }),
+    ]
+
+    List.each
+      (fun (urgency, policy, expected) ->
+        let cand = [make_candidate Sms true true (DeferDuring night)]
+        let plan_during =
+          Notify.plan_deliveries (sample_notification urgency) cand policy (must_hour 2)
+        expect (Notify.plan_decisions plan_during) |> to.equal [expected]
+
+        // Outside quiet hours (e.g. 07:00, exclusive end boundary), every urgency delivers now.
+        let plan_outside =
+          Notify.plan_deliveries (sample_notification urgency) cand policy (must_hour 7)
+        expect (Notify.plan_decisions plan_outside) |> to.equal [DeliverNow Sms]
+      )
+      quiet_cases
+  }
+}
+
+suite "phase 2: dispatch_plan execution, no-retry & partial failure visibility" {
+  test "never invokes sender for skipped or deferred channels and never aborts after failure or uncertain" {
+    let notif = sample_notification Normal
+    let night = must_window 22 7
+    let candidates = [
+      make_candidate Email true true Enabled,
+      make_candidate Sms true true (DeferDuring night),
+      make_candidate Push true true Enabled,
+      make_candidate Webhook true false Enabled,
+      make_candidate InApp true true Enabled,
+    ]
+    let plan = Notify.plan_deliveries notif candidates RespectUserPreferences (must_hour 23)
+
+    let calls : Ref (List (NotificationId, AppChannel)) = Ref.make []
+    let sender : ChannelSender AppChannel AlertPayload {State} = {
+      send = fun n ch ->
+        Ref.update calls (++ [(n.id, ch)])
+        match ch with
+        | Email -> SendFailed { reason = "smtp 550" }
+        | Push -> SendUncertain { reason = "gateway timeout" }
+        | InApp -> Sent
+        | Sms -> Sent
+        | Webhook -> Sent
+    }
+
+    let report = Notify.dispatch_plan sender plan
+
+    // Sender must only be called for DeliverNow channels, in exact plan order, once each.
+    expect (Ref.get calls)
+      |> to.equal [(notif.id, Email), (notif.id, Push), (notif.id, InApp)]
+
+    expect report.notification_id |> to.equal notif.id
+    expect report.recipient |> to.equal notif.recipient
+    expect report.results
+      |> to.equal
+        [
+          { channel = Email; outcome = Failed "smtp 550" },
+          { channel = Sms; outcome = DeferredQuietHours },
+          { channel = Push; outcome = Uncertain "gateway timeout" },
+          { channel = Webhook; outcome = Skipped PolicyExcluded },
+          { channel = InApp; outcome = Delivered },
+        ]
+
+    expect (Notify.delivered_channels report) |> to.equal [InApp]
+    expect (Notify.deferred_channels report) |> to.equal [Sms]
+    expect (Notify.skipped_channels report) |> to.equal [(Webhook, PolicyExcluded)]
+    expect (Notify.failed_channels report) |> to.equal [(Email, "smtp 550")]
+    expect (Notify.uncertain_channels report) |> to.equal [(Push, "gateway timeout")]
+    expect (Notify.has_failures report) |> to.be_true
+    expect (Notify.has_uncertain report) |> to.be_true
+    expect (Notify.all_delivered report) |> to.equal false
+    expect (Notify.all_planned_delivered report) |> to.equal false
+  }
+
+  test "never auto-retries SendUncertain or SendFailed even when a second call would succeed (VOID-04)" {
+    let notif = sample_notification Critical
+    let candidates = [
+      make_candidate Email true true Enabled,
+      make_candidate Sms true true Enabled,
+    ]
+    let plan = Notify.plan_deliveries notif candidates RespectUserPreferences (must_hour 10)
+
+    let email_attempts : Ref Int = Ref.make 0
+    let sms_attempts : Ref Int = Ref.make 0
+    let sender : ChannelSender AppChannel AlertPayload {State} = {
+      send = fun _n ch ->
+        match ch with
+        | Email ->
+          let n = Ref.get email_attempts + 1
+          Ref.set email_attempts n
+          if n == 1 then SendUncertain { reason = "dropped tcp" } else Sent
+        | Sms ->
+          let n = Ref.get sms_attempts + 1
+          Ref.set sms_attempts n
+          if n == 1 then SendFailed { reason = "429 rate limited" } else Sent
+        | Push -> Sent
+        | Webhook -> Sent
+        | InApp -> Sent
+    }
+
+    let report = Notify.dispatch_plan sender plan
+    expect (Ref.get email_attempts) |> to.equal 1
+    expect (Ref.get sms_attempts) |> to.equal 1
+    expect (Notify.uncertain_channels report) |> to.equal [(Email, "dropped tcp")]
+    expect (Notify.failed_channels report) |> to.equal [(Sms, "429 rate limited")]
+    expect (Notify.delivered_channels report) |> to.equal []
+  }
+
+  test "report predicates distinguish empty, skipped-only, partial-deferred, and all-delivered reports" {
+    let notif = sample_notification Normal
+    let night = must_window 22 7
+    let sender : ChannelSender AppChannel AlertPayload {} = { send = fun _n _ch -> Sent }
+
+    // 1. Empty candidate list
+    let empty_plan = Notify.plan_deliveries notif [] RespectUserPreferences (must_hour 12)
+    let empty_report = Notify.dispatch_plan sender empty_plan
+    expect empty_report.results |> to.equal []
+    expect (Notify.all_delivered empty_report) |> to.equal false
+    expect (Notify.all_planned_delivered empty_report) |> to.equal false
+    expect (Notify.has_failures empty_report) |> to.equal false
+    expect (Notify.has_uncertain empty_report) |> to.equal false
+
+    // 2. All channels skipped / deferred (zero deliveries attempted)
+    let skipped_plan =
+      Notify.plan_deliveries
+        notif
+        [
+          make_candidate Email false true Enabled,
+          make_candidate Sms true true (DeferDuring night),
+        ]
+        RespectUserPreferences
+        (must_hour 23)
+    let skipped_report = Notify.dispatch_plan sender skipped_plan
+    expect (Notify.all_delivered skipped_report) |> to.equal false
+    expect (Notify.all_planned_delivered skipped_report) |> to.equal false
+    expect (Notify.skipped_channels skipped_report) |> to.equal [(Email, MissingDestination)]
+    expect (Notify.deferred_channels skipped_report) |> to.equal [Sms]
+
+    // 3. One delivered + one deferred -> all_delivered is false, all_planned_delivered is true
+    let mixed_plan =
+      Notify.plan_deliveries
+        notif
+        [
+          make_candidate Email true true Enabled,
+          make_candidate Sms true true (DeferDuring night),
+        ]
+        RespectUserPreferences
+        (must_hour 23)
+    let mixed_report = Notify.dispatch_plan sender mixed_plan
+    expect (Notify.all_delivered mixed_report) |> to.equal false
+    expect (Notify.all_planned_delivered mixed_report) |> to.be_true
+
+    // 4. All channels delivered -> both all_delivered and all_planned_delivered are true
+    let full_plan =
+      Notify.plan_deliveries
+        notif
+        [
+          make_candidate Email true true Enabled,
+          make_candidate Push true true Enabled,
+        ]
+        RespectUserPreferences
+        (must_hour 12)
+    let full_report = Notify.dispatch_plan sender full_plan
+    expect (Notify.all_delivered full_report) |> to.be_true
+    expect (Notify.all_planned_delivered full_report) |> to.be_true
+  }
+
+  test "works polymorphically over unrelated caller channel and payload types" {
+    let notif : Notification String = {
+      id = must_notification_id "evt-9"
+      recipient = must_recipient_id "tenant-1:acct-7"
+      urgency = Low
+      payload = "invoice paid"
+    }
+    let candidates : List (ChannelCandidate Int) = [
+      { channel = 10; has_destination = true; allowed_by_policy = true; preference = Enabled },
+      { channel = 20; has_destination = true; allowed_by_policy = true; preference = Disabled },
+      { channel = 10; has_destination = false; allowed_by_policy = false; preference = Disabled },
+    ]
+    let plan = Notify.plan_deliveries notif candidates RespectUserPreferences (must_hour 14)
+    let seen_payloads : Ref (List (Int, String)) = Ref.make []
+    let sender : ChannelSender Int String {State} = {
+      send = fun n ch ->
+        Ref.update seen_payloads (++ [(ch, n.payload)])
+        Sent
+    }
+    let report = Notify.dispatch_plan sender plan
+    expect (Ref.get seen_payloads) |> to.equal [(10, "invoice paid")]
+    expect (Notify.delivered_channels report) |> to.equal [10]
+    expect (Notify.skipped_channels report) |> to.equal [(20, ChannelDisabled)]
+  }
+}
