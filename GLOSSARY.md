@@ -233,3 +233,33 @@ _Avoid_: SMTP client, send function, retryable email transport
 **Uncertain Delivery**:
 A mail delivery outcome where the provider may have accepted and queued the message despite a lost response or timeout; distinct from a temporary failure and never eligible for blind automatic retry.
 _Avoid_: Network error, temporary failure, retryable timeout
+
+## Notifications
+
+**Notification**:
+A recipient-targeted message carrying a validated identity, a validated recipient identifier, an explicit urgency tier, and an application-defined payload independent of any delivery transport.
+_Avoid_: Email job, push payload, raw alert
+
+**Local Hour**:
+A validated hour of the recipient's local day between 0 and 23 used to evaluate quiet hours deterministically without embedding timezone tables in pure routing logic.
+_Avoid_: Raw hour int, UTC offset, server timestamp
+
+**Quiet Window**:
+A validated half-open interval of local hours with distinct start and end boundaries — spanning either within a single day or across midnight — during which deferrable notifications are held back.
+_Avoid_: Sleep schedule, DND flag, raw hour pair
+
+**Channel Preference**:
+A recipient's explicit per-channel delivery setting — enabled, disabled, or deferred during a quiet window — evaluated after destination availability and system policy checks.
+_Avoid_: Opt-out boolean, muted flag, raw preference map
+
+**Override Policy**:
+An explicit rule governing whether critical notifications may bypass quiet hours or recipient opt-out, defaulting to respecting user preferences unless the caller opts in.
+_Avoid_: Force flag, bypass toggle, global override
+
+**Delivery Plan**:
+An immutable, deduplicated routing plan produced purely before any side effects occur, classifying each unique candidate channel as deliverable now or skipped for an explicit reason.
+_Avoid_: Channel list, send queue, mutable dispatch state
+
+**Dispatch Report**:
+The complete, order-preserving record of per-channel outcomes produced after executing a delivery plan — distinguishing delivered, quiet-hours deferred, skipped, confirmed failure, and uncertain delivery without aborting remaining channels or auto-retrying uncertain sends.
+_Avoid_: Boolean sent flag, first error, silent partial failure

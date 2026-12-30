@@ -1,0 +1,648 @@
+/// Polymorphic notification routing, quiet-hours preference evaluation, and
+/// partial-failure-preserving `DispatchReport` core portable across Flick VM,
+/// Go, JS `rt`, and JS `effect` (№89, №147, `VOID-01`, `VOID-03`, `VOID-04`,
+/// `VOID-06`, `VOID-08`).
+///
+/// `Void.Notify` is strictly `std`-only and channel/payload polymorphic: it
+/// never imports `void-mail`, HTTP, UI, database, or JWT packages, and never
+/// depends on timezone databases. Callers supply the recipient's local hour
+/// (`LocalHour` in `0..23`) and execute delivery in two explicit phases:
+///
+/// 1. **Pure planning (`plan_deliveries`):** deduplicates candidate channels
+///    (preserving first occurrence and candidate order) and evaluates
+///    destination presence, policy allowance, user preferences, quiet windows,
+///    and `OverridePolicy` into an opaque `DeliveryPlan`.
+/// 2. **Effectful dispatch (`dispatch_plan`):** invokes the caller-supplied
+///    `ChannelSender` once per `DeliverNow` channel in plan order, never
+///    invoking the sender for skipped or quiet-hours-deferred channels, never
+///    auto-retrying `SendFailed` or `SendUncertain` outcomes (`VOID-04`, №147),
+///    and never aborting remaining channels when one channel fails or is
+///    uncertain.
+///
+/// ```flick
+/// import Void.Notify as Notify exposing (
+///   ChannelPreference(..),
+///   OverridePolicy(..),
+///   SendOutcome(..),
+///   Urgency(..),
+/// )
+///
+/// type AppChannel = Email | Sms | InApp
+///   deriving Eq, Show
+///
+/// type alias Alert = { subject : String }
+///
+/// let built =
+///   match (
+///     Notify.parse_notification_id "notif-42",
+///     Notify.parse_recipient_id "user-7",
+///     Notify.local_hour 22,
+///     Notify.local_hour 7,
+///     Notify.local_hour 23,
+///   ) with
+///   | (Ok id, Ok recipient, Ok start_h, Ok end_h, Ok now_h) ->
+///     match Notify.quiet_window start_h end_h with
+///     | Ok night ->
+///       let notif = { id; recipient; urgency = Normal; payload = { subject = "New comment" } }
+///       let candidates = [
+///         { channel = Email; has_destination = true; allowed_by_policy = true; preference = Enabled },
+///         {
+///           channel = Sms
+///           has_destination = true
+///           allowed_by_policy = true
+///           preference = DeferDuring night
+///         },
+///         {
+///           channel = InApp
+///           has_destination = true
+///           allowed_by_policy = true
+///           preference = Disabled
+///         },
+///       ]
+///       let plan = Notify.plan_deliveries notif candidates Notify.default_override_policy now_h
+///       let sender = { send = fun _n _ch -> Sent }
+///       let report = Notify.dispatch_plan sender plan
+///       (
+///         Notify.delivered_channels report == [Email],
+///         Notify.deferred_channels report == [Sms],
+///         Notify.all_planned_delivered report,
+///       )
+///     | Err _ -> (false, false, false)
+///   | _ -> (false, false, false)
+///
+/// let ok : Bool = built == (true, true, true)
+/// ```
+module Void.Notify exposing (
+  IdError(..),
+  LocalHourError(..),
+  QuietWindowError(..),
+  NotificationId,
+  RecipientId,
+  LocalHour,
+  QuietWindow,
+  Urgency(..),
+  ChannelPreference(..),
+  OverridePolicy(..),
+  SkipReason(..),
+  ChannelCandidate,
+  Notification,
+  PlannedChannel(..),
+  DeliveryPlan,
+  SendOutcome(..),
+  ChannelSender,
+  ChannelOutcome(..),
+  ChannelResult,
+  DispatchReport,
+  max_id_bytes,
+  parse_notification_id,
+  notification_id_text,
+  parse_recipient_id,
+  recipient_id_text,
+  local_hour,
+  local_hour_value,
+  quiet_window,
+  quiet_window_start,
+  quiet_window_end,
+  is_quiet,
+  default_override_policy,
+  plan_deliveries,
+  plan_notification,
+  plan_decisions,
+  deliverable_channels,
+  plan_skipped_channels,
+  plan_deferred_channels,
+  dispatch_plan,
+  delivered_channels,
+  deferred_channels,
+  skipped_channels,
+  failed_channels,
+  uncertain_channels,
+  has_failures,
+  has_uncertain,
+  all_delivered,
+  all_planned_delivered,
+)
+
+import Bytes
+
+/// Maximum UTF-8 byte length permitted for `NotificationId` and `RecipientId`.
+max_id_bytes : Int
+let max_id_bytes = 256
+
+/// Failure when parsing a `NotificationId` or `RecipientId`.
+type IdError = EmptyId | IdTooLong | InvalidIdCharacters
+  deriving Eq, Show
+
+/// Failure when parsing a `LocalHour` outside the valid `0..23` range.
+type LocalHourError = InvalidLocalHour
+  deriving Eq, Show
+
+/// Failure when constructing a `QuietWindow` whose start and end hours coincide.
+type QuietWindowError = DegenerateQuietWindow
+  deriving Eq, Show
+
+/// Opaque, validated non-empty notification identifier (trimmed, `<= 256` UTF-8
+/// bytes, free of whitespace and control characters).
+opaque unboxed type NotificationId = NotificationId String
+  deriving Eq, Show
+
+/// Opaque, validated non-empty recipient identifier (trimmed, `<= 256` UTF-8
+/// bytes, free of whitespace and control characters).
+opaque unboxed type RecipientId = RecipientId String
+  deriving Eq, Show
+
+/// Opaque, validated wall-clock hour of day strictly in `0..23`, keeping quiet
+/// window evaluation timezone-table-free and deterministic across all targets.
+opaque unboxed type LocalHour = LocalHour Int
+  deriving Eq, Ord, Show
+
+/// Opaque, validated half-open quiet window `[start_hour, end_hour)` where
+/// `start_hour != end_hour`. Supports both same-day windows (`start < end`)
+/// and midnight wrap-around windows (`start > end`).
+opaque type QuietWindow =
+  | QuietWindow {
+    start_hour : LocalHour
+    end_hour : LocalHour
+  }
+  deriving Eq, Show
+
+/// Priority tier of a notification evaluated against `OverridePolicy`.
+type Urgency = Critical | Normal | Low
+  deriving Eq, Show
+
+/// Per-channel delivery preference configured for a recipient.
+type ChannelPreference = Enabled | Disabled | DeferDuring QuietWindow
+  deriving Eq, Show
+
+/// Explicit policy controlling whether `Critical` notifications may override
+/// quiet hours or user opt-out preferences. Defaults to `RespectUserPreferences`.
+type OverridePolicy = RespectUserPreferences | CriticalBypassesQuietHours | CriticalBypassesOptOut
+  deriving Eq, Show
+
+/// Authoritative reason why a candidate channel was not scheduled for immediate
+/// delivery during `plan_deliveries`.
+type SkipReason = ChannelDisabled | QuietHoursDeferred | PolicyExcluded | MissingDestination
+  deriving Eq, Show
+
+/// Caller-supplied routing input for one candidate channel.
+type alias ChannelCandidate channel = {
+  channel : channel
+  has_destination : Bool
+  allowed_by_policy : Bool
+  preference : ChannelPreference
+}
+
+/// Polymorphic notification envelope carrying validated identifiers, urgency,
+/// and caller-owned payload.
+type alias Notification payload = {
+  id : NotificationId
+  recipient : RecipientId
+  urgency : Urgency
+  payload : payload
+}
+
+/// Routing decision computed for a single deduplicated candidate channel.
+type PlannedChannel channel =
+  | DeliverNow channel
+  | SkipChannel { channel : channel; reason : SkipReason }
+  deriving Eq, Show
+
+/// Opaque, immutable delivery plan produced exclusively by `plan_deliveries`.
+/// Holding a `DeliveryPlan` guarantees candidate deduplication, precedence
+/// checks, quiet-hours evaluation, and override policy enforcement have run.
+opaque type DeliveryPlan channel payload =
+  | DeliveryPlan {
+    notification : Notification payload
+    decisions : List (PlannedChannel channel)
+  }
+  deriving Eq, Show
+
+/// Per-channel delivery result returned by a `ChannelSender`.
+///
+/// `SendUncertain` marks a write/send whose remote effect could not be
+/// confirmed (timeout, dropped connection, or ambiguous 5xx). `dispatch_plan`
+/// records it as `Uncertain` and never auto-retries it (`VOID-04`, №147).
+type SendOutcome = Sent | SendFailed { reason : String } | SendUncertain { reason : String }
+  deriving Eq, Show
+
+/// Pluggable delivery port invoked once per `DeliverNow` channel in a
+/// `DeliveryPlan`.
+type alias ChannelSender channel payload r = {
+  send : Notification payload -> channel ->{r} SendOutcome
+}
+
+/// Final outcome recorded for one channel in a `DispatchReport`.
+type ChannelOutcome =
+  | Delivered
+  | DeferredQuietHours
+  | Skipped SkipReason
+  | Failed String
+  | Uncertain String
+  deriving Eq, Show
+
+/// Per-channel entry inside a `DispatchReport`.
+type alias ChannelResult channel = {
+  channel : channel
+  outcome : ChannelOutcome
+}
+
+/// Complete, order-preserving dispatch outcome across every planned channel of
+/// a notification, preserving partial-failure and uncertain-outcome visibility.
+type alias DispatchReport channel = {
+  notification_id : NotificationId
+  recipient : RecipientId
+  results : List (ChannelResult channel)
+}
+
+// ---------------------------------------------------------------------------
+// Opaque domain parsers & accessors
+// ---------------------------------------------------------------------------
+
+has_control_bytes : List Int -> Bool
+let rec has_control_bytes bytes =
+  match bytes with
+  | [] -> false
+  | [194, b2, ...rest] -> if b2 >= 128 && b2 <= 159 then true else has_control_bytes rest
+  | [b, ...rest] -> if b < 32 || b == 127 then true else has_control_bytes rest
+
+has_whitespace_or_control_bytes : List Int -> Bool
+let rec has_whitespace_or_control_bytes bytes =
+  match bytes with
+  | [] -> false
+  | [194, b2, ...rest] ->
+    if b2 >= 128 && b2 <= 160 then true else has_whitespace_or_control_bytes rest
+  | [b, ...rest] -> if b <= 32 || b == 127 then true else has_whitespace_or_control_bytes rest
+
+validate_id_text : String -> Result IdError String
+let validate_id_text raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err EmptyId
+  else if has_control_bytes (Bytes.from_string raw) then
+    Err InvalidIdCharacters
+  else
+    let trimmed_bytes = Bytes.from_string trimmed
+    if has_whitespace_or_control_bytes trimmed_bytes then
+      Err InvalidIdCharacters
+    else if List.length trimmed_bytes > max_id_bytes then
+      Err IdTooLong
+    else
+      Ok trimmed
+
+/// Validates and constructs an opaque `NotificationId`.
+///
+/// Trims leading and trailing spaces, rejects empty/blank values, rejects
+/// internal whitespace or control characters (including CR/LF/NUL/DEL/C1/NBSP),
+/// and enforces `<= 256` UTF-8 bytes.
+parse_notification_id : String -> Result IdError NotificationId
+let parse_notification_id raw = Result.map NotificationId (validate_id_text raw)
+
+/// Extracts the validated string value of a `NotificationId`.
+notification_id_text : NotificationId -> String
+let notification_id_text (NotificationId text) = text
+
+/// Validates and constructs an opaque `RecipientId`.
+///
+/// Trims leading and trailing spaces, rejects empty/blank values, rejects
+/// internal whitespace or control characters (including CR/LF/NUL/DEL/C1/NBSP),
+/// and enforces `<= 256` UTF-8 bytes.
+parse_recipient_id : String -> Result IdError RecipientId
+let parse_recipient_id raw = Result.map RecipientId (validate_id_text raw)
+
+/// Extracts the validated string value of a `RecipientId`.
+recipient_id_text : RecipientId -> String
+let recipient_id_text (RecipientId text) = text
+
+/// Validates and constructs an opaque `LocalHour` strictly in `0..23`.
+local_hour : Int -> Result LocalHourError LocalHour
+let local_hour hour = if hour >= 0 && hour <= 23 then Ok (LocalHour hour) else Err InvalidLocalHour
+
+/// Extracts the integer hour (`0..23`) from a `LocalHour`.
+local_hour_value : LocalHour -> Int
+let local_hour_value (LocalHour hour) = hour
+
+/// Validates and constructs an opaque `QuietWindow` `[start_hour, end_hour)`,
+/// rejecting degenerate windows where `start_hour == end_hour`.
+quiet_window : LocalHour -> LocalHour -> Result QuietWindowError QuietWindow
+let quiet_window start_hour end_hour =
+  if start_hour == end_hour then
+    Err DegenerateQuietWindow
+  else
+    Ok (QuietWindow { start_hour; end_hour })
+
+/// Returns the inclusive starting `LocalHour` of a `QuietWindow`.
+quiet_window_start : QuietWindow -> LocalHour
+let quiet_window_start (QuietWindow inner) = inner.start_hour
+
+/// Returns the exclusive ending `LocalHour` of a `QuietWindow`.
+quiet_window_end : QuietWindow -> LocalHour
+let quiet_window_end (QuietWindow inner) = inner.end_hour
+
+/// Returns `true` when `hour` falls inside the half-open `QuietWindow`.
+///
+/// - Same-day window (`start < end`, e.g. `13..17`): active when
+///   `hour >= start && hour < end`.
+/// - Midnight wrap-around window (`start > end`, e.g. `22..07`): active when
+///   `hour >= start || hour < end`.
+is_quiet : QuietWindow -> LocalHour -> Bool
+let is_quiet (QuietWindow inner) hour =
+  let start = local_hour_value inner.start_hour
+  let end = local_hour_value inner.end_hour
+  let h = local_hour_value hour
+  if start < end then h >= start && h < end else h >= start || h < end
+
+// ---------------------------------------------------------------------------
+// Phase 1: Pure routing & DeliveryPlan inspection
+// ---------------------------------------------------------------------------
+
+/// Default `OverridePolicy`: always respects recipient preferences and quiet
+/// hours unless the caller explicitly opts into a critical override.
+default_override_policy : OverridePolicy
+let default_override_policy = RespectUserPreferences
+
+channel_seen : Eq channel => channel -> List channel -> Bool
+let channel_seen target seen = List.any (== target) seen
+
+deduplicate_candidates :
+  Eq channel =>
+  List (ChannelCandidate channel) ->
+  List channel ->
+  List (ChannelCandidate channel) ->
+  List (ChannelCandidate channel)
+let rec deduplicate_candidates remaining seen acc =
+  match remaining with
+  | [] -> List.reverse acc
+  | [cand, ...rest] ->
+    if channel_seen cand.channel seen then
+      deduplicate_candidates rest seen acc
+    else
+      deduplicate_candidates rest ([cand.channel] ++ seen) ([cand] ++ acc)
+
+bypasses_quiet_hours : Urgency -> OverridePolicy -> Bool
+let bypasses_quiet_hours urgency override_policy =
+  urgency == Critical
+    && (override_policy == CriticalBypassesQuietHours || override_policy == CriticalBypassesOptOut)
+
+evaluate_quiet_window : Urgency -> OverridePolicy -> LocalHour -> QuietWindow -> Option SkipReason
+let evaluate_quiet_window urgency override_policy hour window =
+  if not (is_quiet window hour) || bypasses_quiet_hours urgency override_policy then
+    None
+  else
+    Some QuietHoursDeferred
+
+evaluate_preference :
+  Urgency -> OverridePolicy -> LocalHour -> ChannelPreference -> Option SkipReason
+let evaluate_preference urgency override_policy hour preference =
+  match preference with
+  | Enabled -> None
+  | Disabled ->
+    if urgency == Critical && override_policy == CriticalBypassesOptOut then
+      None
+    else
+      Some ChannelDisabled
+  | DeferDuring window -> evaluate_quiet_window urgency override_policy hour window
+
+evaluate_candidate :
+  Urgency -> OverridePolicy -> LocalHour -> ChannelCandidate channel -> PlannedChannel channel
+let evaluate_candidate urgency override_policy hour cand =
+  if not cand.has_destination then
+    SkipChannel { channel = cand.channel; reason = MissingDestination }
+  else if not cand.allowed_by_policy then
+    SkipChannel { channel = cand.channel; reason = PolicyExcluded }
+  else
+    match evaluate_preference urgency override_policy hour cand.preference with
+    | None -> DeliverNow cand.channel
+    | Some reason -> SkipChannel { channel = cand.channel; reason }
+
+/// Purely computes an immutable `DeliveryPlan` for a notification.
+///
+/// Preserves candidate order and deduplicates repeated `channel` entries
+/// (keeping the first occurrence). Evaluates each unique candidate with strict
+/// precedence:
+/// 1. `not has_destination` -> `SkipChannel { reason = MissingDestination }`
+///    (never overridden).
+/// 2. `not allowed_by_policy` -> `SkipChannel { reason = PolicyExcluded }`
+///    (never overridden).
+/// 3. `Disabled` -> `DeliverNow` only when `urgency == Critical` and
+///    `override_policy == CriticalBypassesOptOut`; otherwise `ChannelDisabled`.
+/// 4. `DeferDuring window` -> when `is_quiet window hour`, `DeliverNow` only
+///    when `urgency == Critical` and `override_policy` bypasses quiet hours or
+///    opt-out; otherwise `QuietHoursDeferred`. Outside quiet hours -> `DeliverNow`.
+/// 5. `Enabled` -> `DeliverNow`.
+plan_deliveries :
+  Eq channel =>
+  Notification payload ->
+  List (ChannelCandidate channel) ->
+  OverridePolicy ->
+  LocalHour ->
+  DeliveryPlan channel payload
+let plan_deliveries notif candidates override_policy hour =
+  let unique = deduplicate_candidates candidates [] []
+  let decisions = List.map (evaluate_candidate notif.urgency override_policy hour) unique
+  DeliveryPlan { notification = notif; decisions }
+
+/// Returns the `Notification` carried by a `DeliveryPlan`.
+plan_notification : DeliveryPlan channel payload -> Notification payload
+let plan_notification (DeliveryPlan inner) = inner.notification
+
+/// Returns the ordered list of per-channel `PlannedChannel` decisions.
+plan_decisions : DeliveryPlan channel payload -> List (PlannedChannel channel)
+let plan_decisions (DeliveryPlan inner) = inner.decisions
+
+/// Returns channels scheduled for immediate delivery (`DeliverNow`) in plan order.
+deliverable_channels : DeliveryPlan channel payload -> List channel
+let deliverable_channels (DeliveryPlan inner) =
+  List.filter_map
+    (fun decision ->
+      match decision with
+      | DeliverNow channel -> Some channel
+      | SkipChannel _ -> None
+    )
+    inner.decisions
+
+/// Returns all skipped `(channel, SkipReason)` pairs from a `DeliveryPlan` in
+/// plan order (including `QuietHoursDeferred` entries).
+plan_skipped_channels : DeliveryPlan channel payload -> List (channel, SkipReason)
+let plan_skipped_channels (DeliveryPlan inner) =
+  List.filter_map
+    (fun decision ->
+      match decision with
+      | DeliverNow _ -> None
+      | SkipChannel entry -> Some (entry.channel, entry.reason)
+    )
+    inner.decisions
+
+/// Returns channels deferred specifically due to quiet hours in plan order.
+plan_deferred_channels : DeliveryPlan channel payload -> List channel
+let plan_deferred_channels (DeliveryPlan inner) =
+  List.filter_map
+    (fun decision ->
+      match decision with
+      | DeliverNow _ -> None
+      | SkipChannel { channel; reason = QuietHoursDeferred } -> Some channel
+      | SkipChannel _ -> None
+    )
+    inner.decisions
+
+// ---------------------------------------------------------------------------
+// Phase 2: Effectful dispatch & DispatchReport inspection
+// ---------------------------------------------------------------------------
+
+outcome_from_send : SendOutcome -> ChannelOutcome
+let outcome_from_send result =
+  match result with
+  | Sent -> Delivered
+  | SendFailed { reason } -> Failed reason
+  | SendUncertain { reason } -> Uncertain reason
+
+dispatch_decision :
+  ChannelSender channel payload r ->
+  Notification payload ->
+  PlannedChannel channel ->{r}
+  ChannelResult channel
+let dispatch_decision sender notif decision =
+  match decision with
+  | SkipChannel { channel; reason = QuietHoursDeferred } -> {
+    channel
+    outcome = DeferredQuietHours
+  }
+  | SkipChannel { channel; reason } -> { channel; outcome = Skipped reason }
+  | DeliverNow channel -> { channel; outcome = outcome_from_send (sender.send notif channel) }
+
+dispatch_decisions :
+  ChannelSender channel payload r ->
+  Notification payload ->
+  List (PlannedChannel channel) ->
+  List (ChannelResult channel) ->{r}
+  List (ChannelResult channel)
+let rec dispatch_decisions sender notif remaining acc =
+  match remaining with
+  | [] -> List.reverse acc
+  | [decision, ...rest] ->
+    let result = dispatch_decision sender notif decision
+    dispatch_decisions sender notif rest ([result] ++ acc)
+
+/// Executes an immutable `DeliveryPlan` against a polymorphic `ChannelSender`.
+///
+/// - Invokes `sender.send` strictly in plan order and strictly once per
+///   `DeliverNow` channel.
+/// - Never invokes `sender.send` for `SkipChannel` entries (`DeferredQuietHours`
+///   or `Skipped reason`).
+/// - Never auto-retries `SendFailed` or `SendUncertain` (`VOID-04`, №147).
+/// - Never aborts remaining channels when an earlier channel fails or returns
+///   `SendUncertain`, returning full per-channel outcomes in `DispatchReport`.
+dispatch_plan :
+  ChannelSender channel payload r -> DeliveryPlan channel payload ->{r} DispatchReport channel
+let dispatch_plan sender (DeliveryPlan inner) =
+  let results = dispatch_decisions sender inner.notification inner.decisions []
+  {
+    notification_id = inner.notification.id
+    recipient = inner.notification.recipient
+    results
+  }
+
+/// Returns channels whose outcome in `report` is `Delivered`, in plan order.
+delivered_channels : DispatchReport channel -> List channel
+let delivered_channels report =
+  List.filter_map
+    (fun entry ->
+      match entry.outcome with
+      | Delivered -> Some entry.channel
+      | _ -> None
+    )
+    report.results
+
+/// Returns channels whose outcome in `report` is `DeferredQuietHours`, in plan order.
+deferred_channels : DispatchReport channel -> List channel
+let deferred_channels report =
+  List.filter_map
+    (fun entry ->
+      match entry.outcome with
+      | DeferredQuietHours -> Some entry.channel
+      | _ -> None
+    )
+    report.results
+
+/// Returns `(channel, SkipReason)` pairs whose outcome in `report` is `Skipped`,
+/// in plan order.
+skipped_channels : DispatchReport channel -> List (channel, SkipReason)
+let skipped_channels report =
+  List.filter_map
+    (fun entry ->
+      match entry.outcome with
+      | Skipped reason -> Some (entry.channel, reason)
+      | _ -> None
+    )
+    report.results
+
+/// Returns `(channel, reason)` pairs whose outcome in `report` is `Failed`,
+/// in plan order.
+failed_channels : DispatchReport channel -> List (channel, String)
+let failed_channels report =
+  List.filter_map
+    (fun entry ->
+      match entry.outcome with
+      | Failed reason -> Some (entry.channel, reason)
+      | _ -> None
+    )
+    report.results
+
+/// Returns `(channel, reason)` pairs whose outcome in `report` is `Uncertain`,
+/// in plan order.
+uncertain_channels : DispatchReport channel -> List (channel, String)
+let uncertain_channels report =
+  List.filter_map
+    (fun entry ->
+      match entry.outcome with
+      | Uncertain reason -> Some (entry.channel, reason)
+      | _ -> None
+    )
+    report.results
+
+/// Returns `true` if at least one channel recorded a `Failed` outcome.
+has_failures : DispatchReport channel -> Bool
+let has_failures report =
+  List.any
+    (fun entry ->
+      match entry.outcome with
+      | Failed _ -> true
+      | _ -> false
+    )
+    report.results
+
+/// Returns `true` if at least one channel recorded an `Uncertain` outcome.
+has_uncertain : DispatchReport channel -> Bool
+let has_uncertain report =
+  List.any
+    (fun entry ->
+      match entry.outcome with
+      | Uncertain _ -> true
+      | _ -> false
+    )
+    report.results
+
+/// Returns `true` iff `report.results` is non-empty and **every** channel in
+/// the report achieved `Delivered` (no skipped, deferred, failed, or uncertain
+/// entries). Returns `false` for empty reports.
+all_delivered : DispatchReport channel -> Bool
+let all_delivered report =
+  not (List.is_empty report.results)
+    && List.all
+      (fun entry ->
+        match entry.outcome with
+        | Delivered -> true
+        | _ -> false
+      )
+      report.results
+
+/// Returns `true` iff at least one channel was delivered (`Delivered`) and
+/// zero attempted channels ended in `Failed` or `Uncertain`.
+///
+/// Unlike `all_delivered`, skipped and quiet-hours-deferred channels do not
+/// cause this predicate to return `false`; however, an empty report or a
+/// report where every channel was skipped/deferred returns `false`.
+all_planned_delivered : DispatchReport channel -> Bool
+let all_planned_delivered report =
+  not (List.is_empty (delivered_channels report))
+    && not (has_failures report)
+    && not (has_uncertain report)
