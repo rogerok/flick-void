@@ -40,13 +40,13 @@ SECRET_PATTERNS = (
 )
 
 UNSUPPORTED_MAX_RE = re.compile(
-    r"(unknown variant [`'\"]?max[`'\"]?|unsupported_capability|reasoning_effort.*max|"
-    r"does not support.*max|invalid.*reasoning_effort)",
+    r"(unknown variant [`'\"]?max[`'\"]?|unsupported_capability|"
+    r"reasoning_effort.*[`'\"]?max[`'\"]?|does not support.*max)",
     re.IGNORECASE,
 )
 QUOTA_429_RE = re.compile(
     r"(quota_exhausted|rate_limited|insufficient_quota|too many requests|"
-    r"\b(?:http|status)[ =:]+(?:429|402)\b|\b429\b)",
+    r"\b(?:http|status)[ =:]+(?:429|402)\b|\b429\s+too\s+many)",
     re.IGNORECASE,
 )
 TIMEOUT_RE = re.compile(
@@ -282,7 +282,9 @@ def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec
         overage_raw.lower() == "true" if isinstance(overage_raw, str) else None
     )
     chains_empty = (
-        all(v == "{}" for v in fallback_chains.values()) if fallback_chains else None
+        all(bool(re.fullmatch(r"\{\s*\}", v)) for v in fallback_chains.values())
+        if fallback_chains
+        else None
     )
     return ProfileConfigSpec(
         profile=profile_name,
@@ -686,7 +688,6 @@ def run_sych_review(
         proc = subprocess.run(
             cmd,
             check=False,
-            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
         )
@@ -1068,11 +1069,14 @@ def render_summary(
         lines.append(f"- **Запуск CI:** [{link_text}]({run_url})" if ru else f"- **CI run:** [{link_text}]({run_url})")
 
     if cov != "COMPLETE_FOR_SCOPE" or outcome != "PLAN_EXECUTED":
-        stop_note = (
-            f" Причина остановки: `{_safe_code_token(outcome)}`."
-            if outcome != "PLAN_EXECUTED"
-            else ""
-        )
+        if outcome != "PLAN_EXECUTED":
+            stop_note = (
+                f" Причина остановки: `{_safe_code_token(outcome)}`."
+                if ru
+                else f" Stop reason: `{_safe_code_token(outcome)}`."
+            )
+        else:
+            stop_note = ""
         lines.extend(
             [
                 "",
@@ -1503,13 +1507,17 @@ def main(argv: list[str]) -> int:
                     cfg_for_meta, args.models, check_catalog=True
                 )
             elif cfg_for_meta:
-                spec = read_profile_spec(Path(cfg_for_meta), args.models)
-                runtime_meta = RuntimeMeta(
-                    requested_profile=args.models,
-                    requested_model=spec.model,
-                    requested_effort=spec.reasoning_effort,
-                    overage_disabled=spec.overage_disabled,
-                )
+                try:
+                    spec = read_profile_spec(Path(cfg_for_meta), args.models)
+                except OSError:
+                    spec = None
+                if spec is not None:
+                    runtime_meta = RuntimeMeta(
+                        requested_profile=args.models,
+                        requested_model=spec.model,
+                        requested_effort=spec.reasoning_effort,
+                        overage_disabled=spec.overage_disabled,
+                    )
         else:
             runtime_meta = verify_preflight(
                 args.config, args.models, check_catalog=args.check_catalog
@@ -1684,6 +1692,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _sigterm_to_interrupt)
     try:
         sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("[sych-pr-review] Cancelled before publication; leaving PR comments intact.", file=sys.stderr)
+        sys.exit(130)
     except PublishError as exc:
         print(f"[sych-pr-review] ERROR: {redact_sensitive(str(exc))}", file=sys.stderr)
         sys.exit(1)

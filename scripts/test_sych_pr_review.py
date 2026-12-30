@@ -907,6 +907,18 @@ class Q10CanaryAndGuardrailTests(unittest.TestCase):
                 pub.verify_preflight(str(p), "cheap_go", check_catalog=False)
             self.assertEqual(ctx.exception.stop_reason, "CONFIG_GUARD_FAILED")
 
+        # Line number 429 in a JSON parse error must NOT be misclassified as HTTP 429 quota error.
+        stop_json, _ = pub.classify_sych_failure(1, "JSONDecodeError at line 429 column 5")
+        self.assertEqual(stop_json, "MALFORMED_RESPONSE")
+
+        # English summary must not mix Russian 'Причина остановки'.
+        en_res = _make_report(findings=[], coverage="PARTIAL", rec="NEEDS_EVIDENCE")["review_result"]
+        en_res["language"] = "en"
+        en_res["execution_outcome"] = "LIMIT_REACHED"
+        en_summary = pub.render_summary(en_res, "a" * 40, "main", {}, set())
+        self.assertIn("Stop reason: `LIMIT_REACHED`", en_summary)
+        self.assertNotIn("Причина остановки", en_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

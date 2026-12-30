@@ -256,6 +256,7 @@ class Q10HarnessTests(unittest.TestCase):
     def test_version_matches_rejects_substring_false_positives(self):
         self.assertTrue(q10._version_matches("sych 0.3.0", "0.3.0"))
         self.assertTrue(q10._version_matches("sych 0.5.0", "0.5.0"))
+        self.assertTrue(q10._version_matches("sych 0.5.0+5deccb64", "0.5.0"))
         self.assertFalse(q10._version_matches("sych 10.3.0", "0.3.0"))
         self.assertFalse(q10._version_matches("sych 0.3.0-rc1", "0.3.0"))
         self.assertFalse(q10._version_matches("sych 0.5.0-beta.1", "0.5.0"))

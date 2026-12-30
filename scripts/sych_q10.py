@@ -429,7 +429,12 @@ def run_live_review(
 
 
 def _version_matches(version_output: str, expected: str) -> bool:
-    return bool(re.search(rf"(?:^|\s)sych\s+{re.escape(expected)}(?:\s|$)", version_output.strip()))
+    return bool(
+        re.search(
+            rf"(?:^|\s)sych\s+{re.escape(expected)}(?:\+[0-9a-f]+)?(?:\s|$)",
+            version_output.strip(),
+        )
+    )
 
 
 def _resolve_binaries(
@@ -523,12 +528,18 @@ def evaluate_gates(summary: dict[str, Any], baseline_arm: str, candidate_arm: st
         base_rate = base["partial_or_none_reviews"] / base_n
         cand_rate = cand["partial_or_none_reviews"] / cand_n
         incomplete_pass = cand_rate <= base_rate
+        incomplete_improved = cand_rate < base_rate
     else:
+        base_rate = None
+        cand_rate = None
         incomplete_pass = cand["partial_or_none_reviews"] <= base["partial_or_none_reviews"]
+        incomplete_improved = cand["partial_or_none_reviews"] < base["partial_or_none_reviews"]
     checks["no_incomplete_rate_increase"] = {
         "pass": incomplete_pass,
         "baseline": base["partial_or_none_reviews"],
         "candidate": cand["partial_or_none_reviews"],
+        "baseline_rate": round(base_rate, 4) if base_rate is not None else None,
+        "candidate_rate": round(cand_rate, 4) if cand_rate is not None else None,
     }
 
     # Gate 4: Zero failures/timeouts regression
@@ -548,7 +559,7 @@ def evaluate_gates(summary: dict[str, Any], baseline_arm: str, candidate_arm: st
             cand["detected_faults"] == base["detected_faults"]
             and (
                 cand["actionable_findings"] > base["actionable_findings"]
-                or cand["partial_or_none_reviews"] < base["partial_or_none_reviews"]
+                or incomplete_improved
                 or cand["unknown_obligations"] < base["unknown_obligations"]
                 or cand["modeled_usd"] < base["modeled_usd"]
             )
