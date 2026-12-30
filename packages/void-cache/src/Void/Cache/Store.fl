@@ -130,12 +130,14 @@ type alias LoadRequest = {
 // CachedEntry helpers
 // ---------------------------------------------------------------------------
 
-/// Constructs a validated `CachedEntry` after checking `now` finiteness and
+/// Constructs a validated `CachedEntry` after checking `now` finiteness,
+/// safe timestamp range (`0.0 <= now <= max_cache_timestamp_seconds`), and
 /// strictly advancing expiry (`now + ttl > now`, `VOID-08`).
 make_cached_entry : PutEntryRequest value -> Float -> Result CacheError (CachedEntry value)
 let make_cached_entry req now =
   match Cache.compute_expires_at now req.ttl with
   | Err Cache.NonFiniteTimestamp -> Err InvalidTimestamp
+  | Err Cache.TimestampOutOfRange -> Err InvalidTimestamp
   | Err Cache.NonAdvancingExpiry -> Err NonAdvancingExpiry
   | Ok expires_at ->
     Ok
@@ -147,14 +149,23 @@ let make_cached_entry req now =
         expires_at
       })
 
+max_snapshot_expires_at : Float
+let max_snapshot_expires_at = Cache.max_cache_timestamp_seconds + Cache.max_cache_ttl_seconds
+
+is_valid_clock : Float -> Bool
+let is_valid_clock now = Float.is_finite now && now >= 0.0
+
 /// Validates and reconstructs an opaque `CachedEntry` from a persisted
-/// `CachedEntrySnapshot`, rejecting non-finite timestamps (`InvalidTimestamp`)
-/// and non-advancing expiry (`expires_at <= stored_at`, `NonAdvancingExpiry`)
-/// so external persistence adapters cannot bypass `CachedEntry` invariants
-/// (`VOID-06`, `VOID-08`).
+/// `CachedEntrySnapshot`, rejecting non-finite or out-of-range timestamps
+/// (`InvalidTimestamp`) and non-advancing expiry (`expires_at <= stored_at`,
+/// `NonAdvancingExpiry`) so external persistence adapters cannot bypass
+/// `CachedEntry` invariants (`VOID-06`, `VOID-08`).
 parse_cached_entry : CachedEntrySnapshot value -> Result CacheError (CachedEntry value)
 let parse_cached_entry snap =
-  if not (Float.is_finite snap.stored_at) || not (Float.is_finite snap.expires_at) then
+  let stored_ok =
+    is_valid_clock snap.stored_at && snap.stored_at <= Cache.max_cache_timestamp_seconds
+  let expires_ok = is_valid_clock snap.expires_at && snap.expires_at <= max_snapshot_expires_at
+  if not stored_ok || not expires_ok then
     Err InvalidTimestamp
   else if snap.expires_at <= snap.stored_at then
     Err NonAdvancingExpiry
@@ -199,29 +210,16 @@ type alias StoredEntry value = {
   access_seq : BigInt
 }
 
-type alias StoredWatermark = {
-  watermark : InvalidationWatermark
-  updated_at : Float
-  seq : BigInt
-}
-
 type alias EntryEvictCandidate = {
   key : String
   last_accessed_at : Float
   access_seq : BigInt
 }
 
-type alias WatermarkEvictCandidate = {
-  key : String
-  updated_at : Float
-  seq : BigInt
-}
-
 type alias CacheTable value = {
   entries : HashMap.HashMap EqHash.Canonical String (StoredEntry value)
-  watermarks : HashMap.HashMap EqHash.Canonical String StoredWatermark
+  watermarks : HashMap.HashMap EqHash.Canonical String InvalidationWatermark
   access_seq : BigInt
-  watermark_seq : BigInt
 }
 
 type alias MemoryStoreState value = {
@@ -269,36 +267,6 @@ let oldest_entry_key entries =
       entries
   Option.map .key picked
 
-is_older_watermark : StoredWatermark -> String -> WatermarkEvictCandidate -> Bool
-let is_older_watermark stored key best =
-  if stored.updated_at < best.updated_at then
-    true
-  else if stored.updated_at > best.updated_at then
-    false
-  else if stored.seq < best.seq then
-    true
-  else if stored.seq > best.seq then
-    false
-  else
-    key < best.key
-
-oldest_watermark_key : HashMap.HashMap EqHash.Canonical String StoredWatermark -> Option String
-let oldest_watermark_key watermarks =
-  let picked =
-    HashMap.reduce
-      (None : Option WatermarkEvictCandidate)
-      (fun best stored key ->
-        match best with
-        | None -> Some { key; updated_at = stored.updated_at; seq = stored.seq }
-        | Some current ->
-          if is_older_watermark stored key current then
-            Some { key; updated_at = stored.updated_at; seq = stored.seq }
-          else
-            best
-      )
-      watermarks
-  Option.map .key picked
-
 filter_live_entries :
   Float ->
   HashMap.HashMap EqHash.Canonical String (StoredEntry value) ->
@@ -327,22 +295,6 @@ let prepare_entry_capacity limit policy now current =
         | Some victim -> Ok (HashMap.remove victim pruned)
         | None -> Ok pruned
 
-prepare_watermark_capacity :
-  Int ->
-  EvictionPolicy ->
-  HashMap.HashMap EqHash.Canonical String StoredWatermark ->
-  Result CacheError (HashMap.HashMap EqHash.Canonical String StoredWatermark)
-let prepare_watermark_capacity limit policy current =
-  if HashMap.size current < limit then
-    Ok current
-  else
-    match policy with
-    | RejectWhenFull -> Err CacheFull
-    | EvictExpiredThenLru ->
-      match oldest_watermark_key current with
-      | Some victim -> Ok (HashMap.remove victim current)
-      | None -> Ok current
-
 get_from_table :
   String -> Float -> CacheTable value -> (Result CacheError (CacheLookup value), CacheTable value)
 let get_from_table key_str now tbl =
@@ -368,7 +320,7 @@ let get_from_table key_str now tbl =
 get_in_memory :
   MemoryStoreState value -> CacheKey -> Float ->{State} Result CacheError (CacheLookup value)
 let get_in_memory state key now =
-  if Float.is_finite now then
+  if is_valid_clock now then
     Ref.modify state.table (get_from_table (Cache.cache_key_text key) now)
   else
     Err InvalidTimestamp
@@ -389,7 +341,6 @@ type alias InsertContext value = {
 type alias InvalidateContext = {
   key_str : String
   watermark : InvalidationWatermark
-  now : Float
 }
 
 insert_fresh_into_table :
@@ -419,7 +370,7 @@ put_into_table :
   (Result CacheError (PutOutcome value), CacheTable value)
 let put_into_table state ctx version tbl =
   let existing = live_existing_version (HashMap.get ctx.key_str tbl.entries) ctx.now
-  let watermark = Option.map .watermark (HashMap.get ctx.key_str tbl.watermarks)
+  let watermark = HashMap.get ctx.key_str tbl.watermarks
   match Cache.check_entry_freshness existing watermark version with
   | Err reason -> (Ok (RejectedStale reason), tbl)
   | Ok () -> insert_fresh_into_table state ctx tbl
@@ -457,27 +408,21 @@ invalidate_in_table :
 let invalidate_in_table state ctx tbl =
   match HashMap.get ctx.key_str tbl.watermarks with
   | Some prev ->
-    let merged = Cache.merge_watermarks prev.watermark ctx.watermark
-    let seq = tbl.watermark_seq + 1n
-    let updated = { watermark = merged; updated_at = Float.max prev.updated_at ctx.now; seq }
+    let merged = Cache.merge_watermarks prev ctx.watermark
     let next_tbl = {
       ...tbl
       entries = drop_entry_below_watermark ctx.key_str merged tbl.entries
-      watermarks = HashMap.insert ctx.key_str updated tbl.watermarks
-      watermark_seq = seq
+      watermarks = HashMap.insert ctx.key_str merged tbl.watermarks
     }
     (Ok (), next_tbl)
   | None ->
-    match prepare_watermark_capacity state.limit state.policy tbl.watermarks with
-    | Err err -> (Err err, tbl)
-    | Ok base ->
-      let seq = tbl.watermark_seq + 1n
-      let inserted = { watermark = ctx.watermark; updated_at = ctx.now; seq }
+    if HashMap.size tbl.watermarks >= state.limit then
+      (Err CacheFull, tbl)
+    else
       let next_tbl = {
         ...tbl
         entries = drop_entry_below_watermark ctx.key_str ctx.watermark tbl.entries
-        watermarks = HashMap.insert ctx.key_str inserted base
-        watermark_seq = seq
+        watermarks = HashMap.insert ctx.key_str ctx.watermark tbl.watermarks
       }
       (Ok (), next_tbl)
 
@@ -488,15 +433,15 @@ invalidate_below_in_memory :
   Float ->{State}
   Result CacheError Unit
 let invalidate_below_in_memory state key watermark now =
-  if Float.is_finite now then
-    let ctx = { key_str = Cache.cache_key_text key; watermark; now }
+  if is_valid_clock now then
+    let ctx = { key_str = Cache.cache_key_text key; watermark }
     Ref.modify state.table (invalidate_in_table state ctx)
   else
     Err InvalidTimestamp
 
 purge_expired_in_memory : MemoryStoreState value -> Float ->{State} Result CacheError Int
 let purge_expired_in_memory state now =
-  if Float.is_finite now then
+  if is_valid_clock now then
     Ref.modify state.table (fun tbl ->
       let after = filter_live_entries now tbl.entries
       let removed = HashMap.size tbl.entries - HashMap.size after
@@ -506,22 +451,25 @@ let purge_expired_in_memory state now =
     Err InvalidTimestamp
 
 /// Creates a bounded `Ref`-backed in-memory `CacheStore` enforcing `MaxEntries`
-/// across both live entries and invalidation watermarks under `policy`.
+/// across both live entries and invalidation watermarks.
 ///
 /// - `get` treats `now >= expires_at` as `CacheMiss` and updates LRU recency on
 ///   live hits.
 /// - `put` enforces version freshness against both live entries and monotonic
-///   watermarks, purges expired entries before capacity eviction/rejection, and
-///   updates existing keys in place without triggering `CacheFull`.
-/// - `invalidate_below` merges watermarks monotonically (`max`) and immediately
-///   drops any cached entry below the merged watermark.
+///   watermarks, purges expired entries before capacity eviction/rejection
+///   under `policy`, and updates existing keys in place without triggering
+///   `CacheFull`.
+/// - `invalidate_below` merges existing watermarks monotonically (`max`) in
+///   place and immediately drops any cached entry below the merged watermark.
+///   New keys fail closed with `CacheFull` once `MaxEntries` distinct
+///   watermarks are stored (never silently evicting an active freshness fence,
+///   `VOID-10`).
 new_in_memory_cache_store : MaxEntries -> EvictionPolicy ->{Alloc} InMemoryCacheStore value
 let new_in_memory_cache_store capacity policy =
   let empty_table : CacheTable value = {
     entries = HashMap.empty
     watermarks = HashMap.empty
     access_seq = 0n
-    watermark_seq = 0n
   }
   let state : MemoryStoreState value = {
     limit = Cache.max_entries_value capacity
@@ -614,9 +562,11 @@ get_or_load :
   (Unit ->{r} Result err value) ->{r}
   Result (LoadError err) (LoadOutcome value)
 let get_or_load store req load =
-  if not (Float.is_finite req.now) then
-    Err (CacheStoreError InvalidTimestamp)
-  else
+  match Cache.compute_expires_at req.now req.ttl with
+  | Err Cache.NonFiniteTimestamp -> Err (CacheStoreError InvalidTimestamp)
+  | Err Cache.TimestampOutOfRange -> Err (CacheStoreError InvalidTimestamp)
+  | Err Cache.NonAdvancingExpiry -> Err (CacheStoreError NonAdvancingExpiry)
+  | Ok _ ->
     match store.get req.key req.now with
     | Err store_err -> Err (CacheStoreError store_err)
     | Ok (CacheHit entry) -> Ok (FromCache entry)

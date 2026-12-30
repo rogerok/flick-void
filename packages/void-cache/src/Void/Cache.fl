@@ -35,6 +35,7 @@ module Void.Cache exposing (
   MaxEntries,
   max_identifier_bytes,
   max_cache_ttl_seconds,
+  max_cache_timestamp_seconds,
   max_entries_limit,
   parse_namespace,
   namespace_text,
@@ -95,6 +96,14 @@ let max_identifier_bytes = 256
 max_cache_ttl_seconds : Float
 let max_cache_ttl_seconds = 604800.0
 
+/// Maximum non-negative timestamp accepted by `compute_expires_at` (`2^42`
+/// seconds, ~139,368 years). Keeping `0.0 <= now <= max_cache_timestamp_seconds`
+/// guarantees `now + ttl < 2^43` across all valid `CacheTtl` values, keeping
+/// binary64 ULP `<= 2^-10` s (`< 1 ms`) and preventing multi-second rounding
+/// shifts near `2^53` (`VOID-08`).
+max_cache_timestamp_seconds : Float
+let max_cache_timestamp_seconds = 4398046511104.0
+
 /// Maximum entry capacity accepted by `max_entries`.
 max_entries_limit : Int
 let max_entries_limit = 1000000
@@ -118,14 +127,18 @@ type CacheConfigError =
   deriving Eq, Show
 
 /// Failure when computing cache entry expiry against an explicit clock (`VOID-08`).
-type CacheTimeError = NonFiniteTimestamp | NonAdvancingExpiry
+type CacheTimeError = NonFiniteTimestamp | TimestampOutOfRange | NonAdvancingExpiry
   deriving Eq, Show
 
 /// Explicit reason why an incoming cache write was rejected as stale (`VOID-10`).
 type StaleReason = StaleReadVersion | StaleRowVersion | UnversionedOverVersioned
   deriving Eq, Show
 
-/// Explicit capacity policy for bounded cache stores (`VOID-06`).
+/// Explicit capacity policy for disposable cached entries (`VOID-06`).
+///
+/// Invalidation watermarks are security/consistency fences (`VOID-10`) and
+/// always fail closed (`CacheFull`) at capacity rather than silently evicting
+/// an existing watermark.
 type EvictionPolicy = EvictExpiredThenLru | RejectWhenFull
   deriving Eq, Show
 
@@ -624,12 +637,17 @@ let max_entries_value (MaxEntries limit) = limit
 /// Computes a finite, strictly advancing expiry timestamp `now + ttl` before
 /// storing a cache entry (`VOID-08`).
 ///
-/// Rejects `NaN`/`Infinity`/`-Infinity` (`NonFiniteTimestamp`) as well as large
-/// binary64 timestamps where `now + ttl == now` or overflows (`NonAdvancingExpiry`).
+/// Rejects `NaN`/`Infinity`/`-Infinity` (`NonFiniteTimestamp`), negative
+/// timestamps or timestamps above `max_cache_timestamp_seconds` (`2^42`,
+/// checked **before** addition so binary64 ULP stays `<= 2^-10` s and integer
+/// seconds never suffer multi-second rounding shifts; `TimestampOutOfRange`),
+/// and sub-ULP TTLs where `now + ttl <= now` (`NonAdvancingExpiry`).
 compute_expires_at : Float -> CacheTtl -> Result CacheTimeError Float
 let compute_expires_at now ttl =
   if not (Float.is_finite now) then
     Err NonFiniteTimestamp
+  else if now < 0.0 || now > max_cache_timestamp_seconds then
+    Err TimestampOutOfRange
   else
     let expires_at = now + cache_ttl_value ttl
     if not (Float.is_finite expires_at) || expires_at <= now then

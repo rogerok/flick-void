@@ -314,6 +314,32 @@ suite "watermark merging and entry freshness (VOID-10)" {
         (MinVersions { read_version = r2; row_version = row7 })
       )
       |> to.equal (MinVersions { read_version = r5; row_version = row7 })
+
+    // Mixed MinVersions with single-dimension watermarks preserve both dimensions monotonically.
+    expect
+      (Cache.merge_watermarks
+        (MinVersions { read_version = r2; row_version = row7 })
+        (MinReadVersion r5)
+      )
+      |> to.equal (MinVersions { read_version = r5; row_version = row7 })
+    expect
+      (Cache.merge_watermarks
+        (MinReadVersion r2)
+        (MinVersions { read_version = r5; row_version = row3 })
+      )
+      |> to.equal (MinVersions { read_version = r5; row_version = row3 })
+    expect
+      (Cache.merge_watermarks
+        (MinVersions { read_version = r5; row_version = row3 })
+        (MinRowVersion row7)
+      )
+      |> to.equal (MinVersions { read_version = r5; row_version = row7 })
+    expect
+      (Cache.merge_watermarks
+        (MinRowVersion row7)
+        (MinVersions { read_version = r5; row_version = row3 })
+      )
+      |> to.equal (MinVersions { read_version = r5; row_version = row7 })
   }
 
   test "rejects incoming writes below or missing watermark dimensions" {
@@ -420,18 +446,30 @@ suite "numeric bounds and expiry arithmetic (VOID-08)" {
     expect (Cache.max_entries 1000001) |> to.equal (Err MaxEntriesExceedsLimit)
   }
 
-  test "checks finiteness and strictly advancing expiry before storing" {
+  test "checks finiteness, safe range before addition, and strictly advancing expiry" {
     let ttl = must_ttl 1.0
     let nan = 0.0 / 0.0
     let pos_inf = 1.0 / 0.0
     let neg_inf = -1.0 / 0.0
 
+    expect (Cache.compute_expires_at 0.0 ttl) |> to.equal (Ok 1.0)
     expect (Cache.compute_expires_at 1000.0 ttl) |> to.equal (Ok 1001.0)
+    expect (Cache.compute_expires_at Cache.max_cache_timestamp_seconds (must_ttl 3.0))
+      |> to.equal (Ok (Cache.max_cache_timestamp_seconds + 3.0))
     expect (Cache.compute_expires_at nan ttl) |> to.equal (Err NonFiniteTimestamp)
     expect (Cache.compute_expires_at pos_inf ttl) |> to.equal (Err NonFiniteTimestamp)
     expect (Cache.compute_expires_at neg_inf ttl) |> to.equal (Err NonFiniteTimestamp)
-    expect (Cache.compute_expires_at 1.0e20 ttl) |> to.equal (Err NonAdvancingExpiry)
+    // Out-of-domain timestamps are rejected BEFORE lossy addition (including 2^53 + 3.0).
+    expect (Cache.compute_expires_at (-0.001) ttl) |> to.equal (Err TimestampOutOfRange)
+    expect (Cache.compute_expires_at (Cache.max_cache_timestamp_seconds + 1.0) (must_ttl 3.0))
+      |> to.equal (Err TimestampOutOfRange)
+    expect (Cache.compute_expires_at 9007199254740992.0 (must_ttl 3.0))
+      |> to.equal (Err TimestampOutOfRange)
+    expect (Cache.compute_expires_at 1.0e20 ttl) |> to.equal (Err TimestampOutOfRange)
     expect (Cache.compute_expires_at 1.7976931348623157e308 (must_ttl 604800.0))
+      |> to.equal (Err TimestampOutOfRange)
+    // Sub-ULP positive TTL within valid timestamp range still fails with NonAdvancingExpiry.
+    expect (Cache.compute_expires_at 1700000000.0 (must_ttl 1.0e-12))
       |> to.equal (Err NonAdvancingExpiry)
   }
 }

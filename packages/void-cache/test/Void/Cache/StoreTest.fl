@@ -200,7 +200,7 @@ suite "version fencing and VOID-10 stale-write interleavings" {
     expect_hit_value (store.get key 103.0) "row-v5"
   }
 
-  test "merges invalidation watermarks monotonically and survives delete and expiry" {
+  test "merges invalidation watermarks monotonically and survives delete" {
     let mem = Store.new_in_memory_cache_store (must_cap 16) EvictExpiredThenLru
     let store = mem.store
     let ttl = must_ttl 10.0
@@ -282,13 +282,21 @@ suite "clock and expiry boundaries (VOID-08)" {
     expect (store.get key nan) |> to.equal (Err InvalidTimestamp)
     expect (store.get key pos_inf) |> to.equal (Err InvalidTimestamp)
     expect (store.get key neg_inf) |> to.equal (Err InvalidTimestamp)
+    expect (store.get key (-1.0)) |> to.equal (Err InvalidTimestamp)
     expect (store.put { key; value = "x"; version = Unversioned; ttl } nan)
       |> to.equal (Err InvalidTimestamp)
+    expect (store.put { key; value = "x"; version = Unversioned; ttl = must_ttl 3.0 } 9007199254740992.0)
+      |> to.equal (Err InvalidTimestamp)
     expect (store.put { key; value = "x"; version = Unversioned; ttl } 1.0e20)
+      |> to.equal (Err InvalidTimestamp)
+    expect (store.put { key; value = "x"; version = Unversioned; ttl = must_ttl 1.0e-12 } 1700000000.0)
       |> to.equal (Err NonAdvancingExpiry)
     expect (store.invalidate_below key (MinReadVersion Cache.initial_read_version) pos_inf)
       |> to.equal (Err InvalidTimestamp)
+    expect (store.invalidate_below key (MinReadVersion Cache.initial_read_version) (-1.0))
+      |> to.equal (Err InvalidTimestamp)
     expect (store.purge_expired neg_inf) |> to.equal (Err InvalidTimestamp)
+    expect (store.purge_expired (-1.0)) |> to.equal (Err InvalidTimestamp)
     expect (mem.entry_count ()) |> to.equal 0
   }
 
@@ -309,7 +317,13 @@ suite "clock and expiry boundaries (VOID-08)" {
 
     expect (Store.parse_cached_entry { ...valid_snap; stored_at = nan })
       |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; stored_at = -1.0 })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; stored_at = 9007199254740992.0 })
+      |> to.equal (Err InvalidTimestamp)
     expect (Store.parse_cached_entry { ...valid_snap; expires_at = pos_inf })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; expires_at = 9007199254740992.0 })
       |> to.equal (Err InvalidTimestamp)
     expect (Store.parse_cached_entry { ...valid_snap; expires_at = 100.0 })
       |> to.equal (Err NonAdvancingExpiry)
@@ -331,8 +345,12 @@ suite "capacity, LRU eviction, and bounded watermarks" {
       (store.put { key = k1; value = "v1"; version = Unversioned; ttl = must_ttl 5.0 } 100.0)
     expect_stored
       (store.put { key = k2; value = "v2"; version = Unversioned; ttl = must_ttl 60.0 } 101.0)
+    // Touch k1 at t=104 so k1 is MORE recently accessed than k2 (last touched at t=101),
+    // distinguishing expired-first purging from plain LRU eviction.
+    expect_hit_value (store.get k1 104.0) "v1"
 
-    // At t=105, k1 is expired (expires_at=105): inserting k3 purges k1 and keeps k2.
+    // At t=105, k1 is expired (expires_at=105) while k2 is live and older by access:
+    // inserting k3 purges expired k1 rather than LRU-evicting live k2.
     expect_stored
       (store.put { key = k3; value = "v3"; version = Unversioned; ttl = must_ttl 60.0 } 105.0)
     expect (mem.entry_count ()) |> to.equal 2
@@ -383,25 +401,43 @@ suite "capacity, LRU eviction, and bounded watermarks" {
     expect (mem.entry_count ()) |> to.equal 0
   }
 
-  test "bounds watermark table under both EvictExpiredThenLru and RejectWhenFull" {
-    let lru = Store.new_in_memory_cache_store (must_cap 2) EvictExpiredThenLru
-    let wm = MinReadVersion (must_read_ver 2n)
-    expect (lru.store.invalidate_below (public_key "w1") wm 10.0) |> to.equal (Ok ())
-    expect (lru.store.invalidate_below (public_key "w2") wm 20.0) |> to.equal (Ok ())
-    expect (lru.store.invalidate_below (public_key "w3") wm 30.0) |> to.equal (Ok ())
-    expect (lru.watermark_count ()) |> to.equal 2
+  test "fails closed on watermark capacity under both policies without dropping fences (VOID-10)" {
+    let ttl = must_ttl 60.0
+    let v1 = must_read_ver 1n
+    let v5 = must_read_ver 5n
+    let v6 = must_read_ver 6n
+    let k1 = public_key "w1"
+    let k2 = public_key "w2"
+    let k3 = public_key "w3"
+
+    // Under EvictExpiredThenLru (via default in_memory_cache_store), a full watermark table
+    // must fail closed rather than silently evicting k1's monotonic watermark.
+    let lru_one = Store.new_in_memory_cache_store (must_cap 1) EvictExpiredThenLru
+    expect (lru_one.store.invalidate_below k1 (MinReadVersion v5) 10.0) |> to.equal (Ok ())
+    expect (lru_one.store.invalidate_below k2 (MinReadVersion v5) 20.0) |> to.equal (Err CacheFull)
+    expect (lru_one.watermark_count ()) |> to.equal 1
+    expect (lru_one.store.put { key = k1; value = "stale-v1"; version = ByReadVersion v1; ttl } 25.0)
+      |> to.equal (Ok (RejectedStale StaleReadVersion))
+    expect (lru_one.store.get k1 25.0) |> to.equal (Ok CacheMiss)
+    // Monotonic in-place merge for an existing key still succeeds at capacity.
+    expect (lru_one.store.invalidate_below k1 (MinReadVersion v6) 30.0) |> to.equal (Ok ())
+    expect (lru_one.store.put { key = k1; value = "stale-v5"; version = ByReadVersion v5; ttl } 31.0)
+      |> to.equal (Ok (RejectedStale StaleReadVersion))
 
     let strict = Store.new_in_memory_cache_store (must_cap 2) RejectWhenFull
-    expect (strict.store.invalidate_below (public_key "w1") wm 10.0) |> to.equal (Ok ())
-    expect (strict.store.invalidate_below (public_key "w2") wm 20.0) |> to.equal (Ok ())
-    expect (strict.store.invalidate_below (public_key "w3") wm 30.0) |> to.equal (Err CacheFull)
-    // Updating an existing watermark still succeeds at capacity.
-    expect (strict.store.invalidate_below (public_key "w2") (MinReadVersion (must_read_ver 3n)) 40.0)
-      |> to.equal (Ok ())
+    expect (strict.store.invalidate_below k1 (MinReadVersion v5) 10.0) |> to.equal (Ok ())
+    expect (strict.store.invalidate_below k2 (MinReadVersion v5) 20.0) |> to.equal (Ok ())
+    expect (strict.store.invalidate_below k3 (MinReadVersion v5) 30.0) |> to.equal (Err CacheFull)
+    // Updating an existing watermark still succeeds at capacity and both existing fences stay active.
+    expect (strict.store.invalidate_below k2 (MinReadVersion v6) 40.0) |> to.equal (Ok ())
     expect (strict.watermark_count ()) |> to.equal 2
+    expect (strict.store.put { key = k1; value = "stale"; version = ByReadVersion v1; ttl } 45.0)
+      |> to.equal (Ok (RejectedStale StaleReadVersion))
+    expect (strict.store.put { key = k2; value = "stale"; version = ByReadVersion v5; ttl } 45.0)
+      |> to.equal (Ok (RejectedStale StaleReadVersion))
   }
 
-  test "breaks same-timestamp LRU ties by monotonic access_seq" {
+  test "in_memory_cache_store defaults to EvictExpiredThenLru and breaks same-timestamp LRU ties by access_seq" {
     let store = Store.in_memory_cache_store (must_cap 2)
     let ttl = must_ttl 60.0
     let k1 = public_key "tie-1"
@@ -533,6 +569,24 @@ suite "get_or_load read-through traces and failure isolation" {
           Ok "never"
         )
     expect bad_clock |> to.equal (Err (CacheStoreError InvalidTimestamp))
+    let oob_clock : Result (LoadError String) (LoadOutcome String) =
+      Store.get_or_load
+        spy_store
+        { key = k1; version = Unversioned; ttl = must_ttl 3.0; now = 9007199254740992.0 }
+        (fun () ->
+          Ref.update load_calls (+ 1)
+          Ok "never"
+        )
+    expect oob_clock |> to.equal (Err (CacheStoreError InvalidTimestamp))
+    let sub_ulp : Result (LoadError String) (LoadOutcome String) =
+      Store.get_or_load
+        spy_store
+        { key = k1; version = Unversioned; ttl = must_ttl 1.0e-12; now = 1700000000.0 }
+        (fun () ->
+          Ref.update load_calls (+ 1)
+          Ok "never"
+        )
+    expect sub_ulp |> to.equal (Err (CacheStoreError NonAdvancingExpiry))
     expect (Ref.get get_calls) |> to.equal 0
     expect (Ref.get load_calls) |> to.equal 0
   }
