@@ -601,3 +601,13 @@ _Avoid_: Request dump, public contract, authorization verdict
 **Scenario Replay**:
 A fresh execution of a selected scenario against a ready server generation, not a resubmission of previously recorded requests.
 _Avoid_: Write retry, traffic replay, hot reload
+
+## Server Tables & External Tools
+
+**Admin Table**:
+An explicitly published, read-only view of selected columns and rows within an authorized parent scope, with a declared set of filters and sort orders.
+_Avoid_: Admin UI, database table, CRUD endpoint
+
+**MCP Tool**:
+An operation explicitly offered to a Model Context Protocol client under a unique name and an argument schema. Discovering a tool does not authorize a later call.
+_Avoid_: Auto-exported route, permission hint, generic RPC method

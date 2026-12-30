@@ -11,7 +11,7 @@ Implements the reproducible external-consumer verification for issue #49:
 3. Instantiate the external consumer fixture in an isolated temporary workspace with a
    completely isolated Flick package store (`FLICK_STORE`), compiler cache
    (`XDG_CACHE_HOME`), home directory (`HOME`), and Go build cache (`GOCACHE`,
-   `GOPROXY=off`). The consumer installs policy, HTTP auth and server development packages
+   `GOPROXY=off`). The consumer installs policy, HTTP auth, server development packages and protocol adapters
    via the temporary Git URL + tag + `subdir`, resolving transitive `../void-auth` from
    the same Git snapshot.
 4. Run 1 (install + lock + build + test + execute):
@@ -72,7 +72,7 @@ OFFICIAL_PACKAGE_SOURCES: dict[str, str] = {
     "cli": CLI_SOURCE_PREFIX,
     "rpc": RPC_SOURCE_PREFIX,
 }
-CONSUMER_VOID_PACKAGES = ("void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev")
+CONSUMER_VOID_PACKAGES = ("void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev", "void-admin", "void-mcp")
 _REQUIRED_MANIFESTS = tuple(
     Path("packages") / name / "flick.toml" for name in (*CONSUMER_VOID_PACKAGES, "void-auth")
 )
