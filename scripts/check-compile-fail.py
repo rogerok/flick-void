@@ -1563,6 +1563,39 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_span_text="Bus.PlannedTransition",
         expected_line_substring="Bus.PlannedTransition {",
     ),
+    CompileFailCase(
+        name="bus1-delivery-plan-as-reconcile-plan",
+        project_dir="tests/compile-fail/bus1-delivery-plan-as-reconcile-plan",
+        expected_path="tests/compile-fail/bus1-delivery-plan-as-reconcile-plan/src/Bus1DeliveryPlanAsReconcilePlan.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `ReconcilePlan`, found `PlannedTransition`",
+        expected_related_substrings=(
+            "this function takes `ReconcilePlan` as its 1st argument",
+        ),
+        expected_span_text="delivery_plan",
+        expected_line_substring="store.reconcile_ack delivery_plan",
+    ),
+    CompileFailCase(
+        name="bus1-raw-record-reconcile-plan",
+        project_dir="tests/compile-fail/bus1-raw-record-reconcile-plan",
+        expected_path="tests/compile-fail/bus1-raw-record-reconcile-plan/src/Bus1RawRecordReconcilePlan.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `ReconcilePlan`, found `ForgedReconcilePlan`",
+        expected_related_substrings=(
+            "`Bus.reconcile_next_status` takes `ReconcilePlan` as its 1st argument",
+        ),
+        expected_span_text="raw_plan",
+        expected_line_substring="Bus.reconcile_next_status raw_plan",
+    ),
+    CompileFailCase(
+        name="bus1-private-reconcile-plan-ctor",
+        project_dir="tests/compile-fail/bus1-private-reconcile-plan-ctor",
+        expected_path="tests/compile-fail/bus1-private-reconcile-plan-ctor/src/Bus1PrivateReconcilePlanCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Bus.ReconcilePlan` is a type, not a constructor or a service",
+        expected_span_text="Bus.ReconcilePlan",
+        expected_line_substring="Bus.ReconcilePlan {",
+    ),
 )
 
 POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (

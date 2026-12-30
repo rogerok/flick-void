@@ -29,6 +29,7 @@ module Void.Mail.Mailer exposing (
 import BigInt
 import Bytes
 import Ref
+import Void.Mail.Ascii as Ascii
 import Void.Mail.Message exposing (EmailMessage)
 
 /// Failure when parsing an opaque `MessageId`.
@@ -103,14 +104,11 @@ let max_message_id_bytes = 256
 hard_max_sent_messages : Int
 let hard_max_sent_messages = 100000
 
-is_ascii_control_byte : Int -> Bool
-let is_ascii_control_byte byte = byte < 32 || byte == 127
-
 /// Parses a validated non-empty `MessageId` (`<= 256` UTF-8 bytes, no ASCII
 /// control characters).
 parse_message_id : String -> Result MessageIdError MessageId
 let parse_message_id raw =
-  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+  if List.any Ascii.is_ascii_control_byte (Bytes.from_string raw) then
     Err DisallowedMessageIdControlChar
   else
     let trimmed = String.trim raw
@@ -171,6 +169,11 @@ let step_failure_mode mode =
     let next_mode = if List.is_empty rest then AlwaysSucceed else FailSequence rest
     (outcome, next_mode)
 
+type alias SentLog = {
+  records : List SentRecord
+  count : Int
+}
+
 /// Creates a bounded, deterministic `Ref`-backed in-memory mailer for tests.
 ///
 /// - Stores full `EmailMessage` values in chronological order up to
@@ -182,8 +185,7 @@ let step_failure_mode mode =
 ///   for testing `TemporaryFailure`, `PermanentFailure`, and `UncertainDelivery`.
 in_memory_mailer : MaxSentMessages ->{Alloc} InMemoryMailer
 let in_memory_mailer (MaxSentMessages limit) =
-  let records_ref : Ref (List SentRecord) = Ref.make []
-  let count_ref : Ref Int = Ref.make 0
+  let log_ref : Ref SentLog = Ref.make { records = []; count = 0 }
   let seq_ref : Ref BigInt = Ref.make 0n
   let mode_ref : Ref FailureMode = Ref.make AlwaysSucceed
   let send msg =
@@ -192,25 +194,22 @@ let in_memory_mailer (MaxSentMessages limit) =
     match injected with
     | Some err -> Err err
     | None ->
-      let count = Ref.get count_ref
-      if count >= limit then
+      let log = Ref.get log_ref
+      if log.count >= limit then
         Err (MailerStoreFull { max_messages = limit })
       else
         let next_seq = Ref.get seq_ref + 1n
         Ref.set seq_ref next_seq
         let msg_id = MessageId ("in-memory-" ++ BigInt.to_string next_seq)
         let entry = { message_id = msg_id; message = msg }
-        Ref.set records_ref ([entry] ++ Ref.get records_ref)
-        Ref.set count_ref (count + 1)
+        Ref.set log_ref { records = [entry] ++ log.records; count = log.count + 1 }
         Ok (MailReceipt { message_id = msg_id })
-  let sent_records () = List.reverse (Ref.get records_ref)
+  let sent_records () = List.reverse (Ref.get log_ref).records
   let sent_messages () = List.map .message (sent_records ())
-  let sent_count () = Ref.get count_ref
+  let sent_count () = (Ref.get log_ref).count
   let set_failure_mode = Ref.set mode_ref _
   let fail_next err = Ref.set mode_ref (FailOnce err)
-  let clear () =
-    Ref.set records_ref []
-    Ref.set count_ref 0
+  let clear () = Ref.set log_ref { records = []; count = 0 }
   {
     mailer = { send }
     sent_messages

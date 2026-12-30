@@ -39,6 +39,7 @@ import Void.Bus as Bus exposing (
   OutboxStatus(..),
   PartitionKey,
   PlannedTransition,
+  ReconcilePlan,
   RetryPolicy,
   SubscriberName,
   TopicName,
@@ -46,14 +47,15 @@ import Void.Bus as Bus exposing (
 
 /// Persistence port for durable outbox storage (in-memory, PostgreSQL, or broker-backed).
 ///
-/// All state-mutating operations accept an opaque `PlannedTransition` constructed
-/// exclusively by `Void.Bus` planners (`VOID-03`, `VOID-06`, `VOID-10`).
+/// Delivery transitions accept an opaque `PlannedTransition` and operator
+/// reconciliation transitions accept a distinct opaque `ReconcilePlan`, both
+/// constructed exclusively by `Void.Bus` planners (`VOID-03`, `VOID-06`, `VOID-10`).
 type alias OutboxStore payload r = {
   append : EventEnvelope payload -> Float ->{r} Result BusStoreError (OutboxEntry payload)
   list_entries : TopicName ->{r} Result BusStoreError (List (OutboxEntry payload))
   transition : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
-  reconcile_ack : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
-  reconcile_requeue : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+  reconcile_ack : ReconcilePlan ->{r} Result BusStoreError (OutboxEntry payload)
+  reconcile_requeue : ReconcilePlan ->{r} Result BusStoreError (OutboxEntry payload)
 }
 
 /// Persistence port tracking `(SubscriberName, EventId)` pairs already applied
@@ -480,24 +482,13 @@ let processed_key subscriber event_id =
   let sub_text = Bus.subscriber_name_text subscriber
   Int.to_string (String.length sub_text) ++ ":" ++ sub_text ++ ":" ++ Bus.event_id_text event_id
 
-validate_delivery_plan :
-  PlannedTransition -> OutboxEntry payload -> Result BusStoreError (OutboxEntry payload)
-let validate_delivery_plan plan existing =
-  if Bus.planned_is_reconciliation plan then
-    Err InvalidStatusTransition
-  else
-    Bus.apply_planned_transition existing plan
-
 validate_reconcile_plan :
-  OutboxStatus ->
-  PlannedTransition ->
-  OutboxEntry payload ->
-  Result BusStoreError (OutboxEntry payload)
+  OutboxStatus -> ReconcilePlan -> OutboxEntry payload -> Result BusStoreError (OutboxEntry payload)
 let validate_reconcile_plan expected_next plan existing =
-  if not (Bus.planned_is_reconciliation plan) || Bus.planned_next_status plan != expected_next then
+  if Bus.reconcile_next_status plan != expected_next then
     Err InvalidStatusTransition
   else
-    Bus.apply_planned_transition existing plan
+    Bus.apply_reconcile_plan existing plan
 
 collect_topic_entries :
   TopicName ->
@@ -548,11 +539,11 @@ let new_in_memory_outbox_store capacity =
       | Ok updated ->
         Ref.set table (HashMap.insert key updated current)
         Ok updated
-  let transition plan = update_entry (Bus.planned_seq plan) (validate_delivery_plan plan)
+  let transition plan = update_entry (Bus.planned_seq plan) (Bus.apply_planned_transition _ plan)
   let reconcile_ack plan =
-    update_entry (Bus.planned_seq plan) (validate_reconcile_plan Acknowledged plan)
+    update_entry (Bus.reconcile_seq plan) (validate_reconcile_plan Acknowledged plan)
   let reconcile_requeue plan =
-    update_entry (Bus.planned_seq plan) (validate_reconcile_plan Pending plan)
+    update_entry (Bus.reconcile_seq plan) (validate_reconcile_plan Pending plan)
   let entry_count () = HashMap.size (Ref.get table)
   let get_entry seq = HashMap.get (seq_key seq) (Ref.get table)
   {

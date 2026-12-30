@@ -294,7 +294,6 @@ suite "pure outbox state-machine transitions" {
         |> to.equal (NeedsReconciliation { reason = "upstream connection reset" })
       expect (Bus.planned_next_attempts plan) |> to.equal 1
       expect (Bus.planned_updated_at plan) |> to.equal 105.0
-      expect (Bus.planned_is_reconciliation plan) |> to.equal false
   }
 
   test "NackRetry schedules backoff until max_attempts then dead-letters" {
@@ -412,7 +411,7 @@ suite "pure outbox state-machine transitions" {
     | Err _ -> Test.check (Test.is_true "expected NeedsReconciliation entry" false)
   }
 
-  test "reconciliation planners accept only NeedsReconciliation with finite timestamps" {
+  test "reconciliation planners produce ReconcilePlan and apply_reconcile_plan enforces fencing and status" {
     let env = must_envelope "evt-rec" "p-1" 10.0
     let pending = must_pending_entry 10.0
     expect (Bus.plan_reconcile_ack pending 20.0) |> to.equal (Err InvalidStatusTransition)
@@ -433,21 +432,59 @@ suite "pure outbox state-machine transitions" {
       let nan = 0.0 / 0.0
       expect (Bus.plan_reconcile_ack halted nan) |> to.equal (Err InvalidStoreTimestamp)
       expect (Bus.plan_reconcile_requeue halted nan) |> to.equal (Err InvalidStoreTimestamp)
+
       match Bus.plan_reconcile_ack halted 30.0 with
       | Err err -> Test.check (Test.is_true "expected reconcile ack plan, got \{show err}" false)
       | Ok ack_plan ->
-        expect (Bus.planned_next_status ack_plan) |> to.equal Acknowledged
-        expect (Bus.planned_next_attempts ack_plan) |> to.equal 2
-        expect (Bus.planned_updated_at ack_plan) |> to.equal 30.0
-        expect (Bus.planned_is_reconciliation ack_plan) |> to.be_true
+        expect (Bus.reconcile_seq ack_plan) |> to.equal Bus.first_outbox_seq
+        expect (Bus.reconcile_expected_version ack_plan) |> to.equal Bus.initial_outbox_version
+        expect (Bus.reconcile_expected_attempts ack_plan) |> to.equal 2
+        expect (Bus.reconcile_next_status ack_plan) |> to.equal Acknowledged
+        expect (Bus.reconcile_updated_at ack_plan) |> to.equal 30.0
+        match Bus.apply_reconcile_plan halted ack_plan with
+        | Err err -> Test.check (Test.is_true "expected apply_reconcile_plan ack, got \{show err}" false)
+        | Ok acked ->
+          expect (Bus.entry_status acked) |> to.equal Acknowledged
+          expect (Bus.entry_attempts acked) |> to.equal 2
+          expect (Bus.entry_version acked)
+            |> to.equal (Bus.next_outbox_version Bus.initial_outbox_version)
+          expect (Bus.entry_updated_at acked) |> to.equal 30.0
+          // Stale version fails closed with StaleTransition.
+          expect (Bus.apply_reconcile_plan acked ack_plan) |> to.equal (Err StaleTransition)
+
       match Bus.plan_reconcile_requeue halted 30.0 with
       | Err err -> Test.check (Test.is_true "expected reconcile requeue plan, got \{show err}" false)
       | Ok req_plan ->
-        expect (Bus.planned_next_status req_plan) |> to.equal Pending
-        expect (Bus.planned_next_attempts req_plan) |> to.equal 2
-        expect (Bus.planned_updated_at req_plan) |> to.equal 30.0
-        expect (Bus.planned_is_reconciliation req_plan) |> to.be_true
-        // Applying a reconciliation plan against a different status entry fails closed.
-        expect (Bus.apply_planned_transition pending req_plan) |> to.equal (Err StaleTransition)
+        expect (Bus.reconcile_seq req_plan) |> to.equal Bus.first_outbox_seq
+        expect (Bus.reconcile_expected_version req_plan) |> to.equal Bus.initial_outbox_version
+        expect (Bus.reconcile_expected_attempts req_plan) |> to.equal 2
+        expect (Bus.reconcile_next_status req_plan) |> to.equal Pending
+        expect (Bus.reconcile_updated_at req_plan) |> to.equal 30.0
+        // Stale attempts mismatch fails closed with StaleTransition.
+        expect (Bus.apply_reconcile_plan pending req_plan) |> to.equal (Err StaleTransition)
+        // Matching (seq, version, attempts) on non-NeedsReconciliation status fails closed.
+        match
+          Bus.parse_outbox_entry {
+            seq = Bus.first_outbox_seq
+            envelope = env
+            status = Pending
+            attempts = 2
+            version = Bus.initial_outbox_version
+            updated_at = 15.0
+          }
+        with
+        | Err err -> Test.check (Test.is_true "expected matching pending entry, got \{show err}" false)
+        | Ok non_reconciling ->
+          expect (Bus.apply_reconcile_plan non_reconciling req_plan)
+            |> to.equal (Err InvalidStatusTransition)
+        match Bus.apply_reconcile_plan halted req_plan with
+        | Err err ->
+          Test.check (Test.is_true "expected apply_reconcile_plan requeue, got \{show err}" false)
+        | Ok requeued ->
+          expect (Bus.entry_status requeued) |> to.equal Pending
+          expect (Bus.entry_attempts requeued) |> to.equal 2
+          expect (Bus.entry_version requeued)
+            |> to.equal (Bus.next_outbox_version Bus.initial_outbox_version)
+          expect (Bus.entry_updated_at requeued) |> to.equal 30.0
   }
 }
