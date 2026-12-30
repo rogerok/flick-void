@@ -730,9 +730,9 @@ class CompileFailRunnerTests(unittest.TestCase):
         t003_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T003"]
         t001_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T001"]
         e002_cases = [c for c in runner.CASES if c.expected_code == "FLICK-E002"]
-        self.assertEqual(len(t003_cases), 80)
-        self.assertEqual(len(t001_cases), 58)
-        self.assertEqual(len(e002_cases), 1)
+        self.assertEqual(len(t003_cases), 88)
+        self.assertEqual(len(t001_cases), 67)
+        self.assertEqual(len(e002_cases), 2)
 
 
 if __name__ == "__main__":

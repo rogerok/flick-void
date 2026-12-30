@@ -377,3 +377,47 @@ _Avoid_: Raw close code, error string, nullable failure
 **Topic Hub**:
 A per-resource publish-subscribe coordinator isolating every subscriber behind its own bounded queue and removing empty topics automatically when the last subscriber leaves.
 _Avoid_: Global event bus, shared ring buffer, leaky room map
+
+## Observability
+
+**Metric Name**:
+An opaque, validated dot-or-underscore identifier naming a counter, gauge, histogram, or skew signal without spaces or control characters.
+_Avoid_: Raw metric string, freeform key, display label
+
+**Finite Dimension**:
+A closed, bounded mapping from a finite domain of application values to safe wire label text so high-cardinality identifiers such as users, requests, or secrets cannot enter metric series.
+_Avoid_: Raw tag map, arbitrary label string, user attribute
+
+**Route Template**:
+An opaque, low-cardinality HTTP path pattern using static segments or named parameter placeholders, paired with a single unmatched sentinel for unknown paths so arbitrary URLs cannot multiply metric series.
+_Avoid_: Raw request URL, query path, full URI
+
+**Series Cap**:
+An opaque positive upper bound on the number of distinct tracked label combinations per metrics collector, enforced independently of caller discipline.
+_Avoid_: Unbounded registry, raw int limit, global metric cap
+
+**Cardinality Overflow**:
+The explicit handling applied when a new label combination would exceed a collector's series cap — either folding excess recordings into one bounded overflow bucket while counting overflow events, or rejecting the new series explicitly.
+_Avoid_: Silent drop, unbounded growth, eviction guess
+
+**Status Class**:
+A five-way grouping of HTTP response status codes (`1xx` through `5xx`) used to measure request outcomes without multiplying series across minor or non-standard status numbers.
+_Avoid_: Raw status string, boolean ok flag, error code
+
+## Scenarios
+
+**Scenario**:
+A typed, deterministic multi-step workflow exercising an application contract through interchangeable in-memory, in-process handler, or live HTTP transports without wall-clock sleeps.
+_Avoid_: Smoke script, sleep-based poll, curl wrapper
+
+**Scenario Actor**:
+An isolated named participant in a scenario owning independent redacted credentials and its own cookie jar so multi-user authorization checks cannot cross-contaminate sessions.
+_Avoid_: Global token, shared headers, raw user string
+
+**Scenario Transport**:
+The interchangeable execution boundary delivering scenario requests and capturing full status, headers, and body responses across pure in-memory routers, in-process HTTP handlers, or live ephemeral/external HTTP servers.
+_Avoid_: Mock client, HTTP-only harness, raw fetch helper
+
+**Scenario Transcript**:
+The ordered, secret-redacted record of every step, actor, request, response status, and assertion outcome produced by a scenario run to diagnose failures without leaking credentials or cookies.
+_Avoid_: Raw HTTP dump, unredacted log, stack trace
