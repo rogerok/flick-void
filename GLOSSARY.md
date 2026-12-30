@@ -118,6 +118,14 @@ _Avoid_: Session handle, raw token, secret key
 An explicit HTTP `Authorization` scheme (such as `Token` or `Bearer`) matched case-insensitively against an application's non-empty allow-list before credential verification.
 _Avoid_: Header prefix, raw auth string
 
+**Cookie Policy**:
+An opaque, validated browser session-cookie delivery policy that always enforces `HttpOnly`, an explicit transport security profile (`__Host-` host-only HTTPS by default, scoped HTTPS, or explicit local HTTP development opt-out), and an explicit session lifetime.
+_Avoid_: Cookie flags, boolean secure toggle, raw Set-Cookie options
+
+**Cookie Credential**:
+A syntactically validated, redacted session credential extracted from a unique matching HTTP `Cookie` pair before authentication verification.
+_Avoid_: Raw cookie string, parsed cookie map, verified session
+
 **Client Key**:
 An opaque, redacted caller-source identifier (such as a normalized IPv4 address, an IPv6 `/64` prefix, or a trusted custom client identifier) used to scope brute-force and spraying contours without trusting spoofable proxy headers.
 _Avoid_: Raw IP string, X-Forwarded-For value, host header

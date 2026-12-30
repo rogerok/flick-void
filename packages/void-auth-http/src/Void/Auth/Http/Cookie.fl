@@ -1,0 +1,761 @@
+/// Pure, `std`-only cookie session delivery policies, strict `Cookie` header
+/// extraction, `Set-Cookie` formatting, and `Void.Auth` composition (№39, №53).
+///
+/// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero `Http.*`,
+/// `void-security`, or `foreign` dependencies. For `Http.ServerRequest` and
+/// `Http.ServerResponse` integration on Go and JS, use `Void.Auth.Http.CookieServer`.
+///
+/// ## Security defaults and explicit opt-out
+///
+/// - `HttpOnly` is always `true` and cannot be disabled.
+/// - `host_only_secure` (`HostOnlySecure Lax`) is the default browser profile:
+///   it requires a `"__Host-"` prefix with a non-empty suffix (returning
+///   `Err MissingHostPrefix` rather than silently renaming), pins `Secure`,
+///   `Path=/`, and `Domain=None`, and defaults to `SameSite=Lax`.
+/// - `SecureScoped` enforces `Secure` and `HttpOnly` with explicit validated
+///   `path`, optional `domain`, and `same_site` (`Lax | Strict | NoneSecure`),
+///   rejecting `"__Host-"` whenever `domain != None || path != "/"`.
+/// - `InsecureLocalDev` is an explicit opt-out for `http://localhost` development
+///   only: it keeps `HttpOnly`, rejects `"__Host-"` and `"__Secure-"` prefixes,
+///   and makes `SameSite=None` unrepresentable at the type level (`LocalLax | LocalStrict`).
+/// - All parsed cookie values and formatted `Set-Cookie` values containing
+///   credentials stay wrapped in `Redacted String` (`VOID-04`).
+///
+/// ## Fail-fast composition with `Authorization` headers
+///
+/// ```flick
+/// import Redacted
+/// import Void.Auth as Auth exposing (AuthError(..), Viewer(..))
+/// import Void.Auth.Http as AuthHttp
+/// import Void.Auth.Http.Cookie as Cookie exposing (CookieLifetime(..))
+/// import Void.Auth.Session exposing (SessionError(..))
+///
+/// type Method = ApiHeader | BrowserCookie
+///   deriving Eq, Show
+///
+/// type alias Request = {
+///   authorization : Option String
+///   cookie : Option String
+/// }
+///
+/// verify_secret : String -> Int -> Redacted String -> Result SessionError Int
+/// let verify_secret expected user_id candidate =
+///   if Redacted.equivalent (==) (Redacted.make expected) candidate then
+///     Ok user_id
+///   else
+///     Err Tampered
+///
+/// let demo_ok : Bool =
+///   match Cookie.parse_cookie_name "__Host-sid" with
+///   | Err _ -> false
+///   | Ok name ->
+///     match Cookie.host_only_secure name BrowserSession with
+///     | Err _ -> false
+///     | Ok policy ->
+///       let header_method =
+///         AuthHttp.with_session_header
+///           {
+///             schemes = AuthHttp.token_or_bearer
+///             tag = ApiHeader
+///             header = fun (req : Request) -> req.authorization
+///           }
+///           (verify_secret "api.jwt" 1)
+///       let cookie_method =
+///         Cookie.with_session_cookie
+///           {
+///             policy
+///             tag = BrowserCookie
+///             cookie_header = fun (req : Request) -> req.cookie
+///           }
+///           (verify_secret "browser.handle" 2)
+///       let methods = [header_method, cookie_method]
+///       let via_cookie =
+///         Auth.resolve_required methods {
+///           authorization = None
+///           cookie = Some "theme=dark; __Host-sid=browser.handle"
+///         }
+///       let bad_header =
+///         Auth.resolve_required methods {
+///           authorization = Some "Basic nope"
+///           cookie = Some "__Host-sid=browser.handle"
+///         }
+///       let guest =
+///         Auth.resolve_optional methods {
+///           authorization = None
+///           cookie = Some "theme=dark"
+///         }
+///       Result.map Auth.method via_cookie == Ok BrowserCookie
+///         && bad_header == Err (RejectedCredentials Malformed)
+///         && guest == Ok Guest
+///         && not (Cookie.has_auth_cookie policy (Some "theme=dark"))
+///         && Cookie.has_auth_cookie policy (Some "theme=dark; __Host-sid=browser.handle")
+/// ```
+module Void.Auth.Http.Cookie exposing (
+  CookieNameError(..),
+  CookiePolicyError(..),
+  CookieValueError(..),
+  SameSite(..),
+  LocalSameSite(..),
+  CookieTransport(..),
+  CookieLifetime(..),
+  CookieName,
+  CookiePolicy,
+  CookieCredential,
+  CookieExtraction(..),
+  CookieMethodSpec,
+  SessionCookieSpec,
+  parse_cookie_name,
+  cookie_name_text,
+  cookie_policy,
+  host_only_secure,
+  host_only_secure_with,
+  insecure_local_dev,
+  policy_name,
+  policy_name_text,
+  policy_transport,
+  policy_lifetime,
+  policy_secure,
+  policy_http_only,
+  policy_path,
+  policy_domain,
+  policy_same_site,
+  policy_max_age,
+  policy_partitioned,
+  cookie_credential_name,
+  cookie_credential_value,
+  extract_cookie_by_name,
+  extract_cookie,
+  has_auth_cookie,
+  with_cookie,
+  with_session_cookie,
+  validate_cookie_value,
+  format_set_cookie_handle,
+  format_set_cookie_token,
+  format_clear_cookie,
+  max_cookie_max_age_seconds,
+)
+
+import Bytes
+import Float
+import Int
+import Redacted
+import Void.Auth exposing (Attempt(..))
+import Void.Auth.Session as Session exposing (SessionError(..), SessionHandle, Ttl)
+
+/// Failure when parsing a `CookieName` from empty or non-token input.
+type CookieNameError = EmptyCookieName | InvalidCookieName
+  deriving Eq, Show
+
+/// Failure when constructing a validated `CookiePolicy`.
+type CookiePolicyError =
+  | MissingHostPrefix
+  | InvalidHostPrefixScope
+  | ReservedPrefixInInsecureMode
+  | InvalidCookiePath
+  | InvalidCookieDomain
+  | MaxAgeOverflow
+  deriving Eq, Show
+
+/// Failure when validating a credential value for `Set-Cookie` emission.
+/// Never embeds the secret value (`VOID-04`).
+type CookieValueError = EmptyCookieValue | InvalidCookieValue | CookieValueTooLong
+  deriving Eq, Show
+
+/// `SameSite` policy for secure HTTPS cookies (`SameSite=None` requires `Secure`).
+type SameSite = Lax | Strict | NoneSecure
+  deriving Eq, Show
+
+/// `SameSite` policy for `InsecureLocalDev`, making `SameSite=None` unrepresentable (`VOID-06`).
+type LocalSameSite = LocalLax | LocalStrict
+  deriving Eq, Show
+
+/// Explicit transport security profile for a session cookie (`VOID-06`).
+/// `HttpOnly` is always `true` across every profile.
+type CookieTransport =
+  | HostOnlySecure SameSite
+  | SecureScoped {
+    path : String
+    domain : Option String
+    same_site : SameSite
+  }
+  | InsecureLocalDev {
+    path : String
+    same_site : LocalSameSite
+  }
+  deriving Eq, Show
+
+/// Explicit browser cookie lifetime (`Persistent Ttl` emits `Max-Age`; `BrowserSession` omits it).
+type CookieLifetime = Persistent Ttl | BrowserSession
+  deriving Eq, Show
+
+/// Opaque validated RFC 6265 cookie token name (`VOID-03`).
+opaque unboxed type CookieName = CookieName String
+  deriving Eq, Show
+
+type alias CookiePolicyFields = {
+  name : CookieName
+  transport : CookieTransport
+  lifetime : CookieLifetime
+  secure : Bool
+  path : String
+  domain : Option String
+  same_site : SameSite
+  max_age : Option Int
+}
+
+/// Opaque validated cookie delivery policy enforcing `HttpOnly`, prefix invariants,
+/// attribute syntax, and bounded `Max-Age` (`VOID-03`, `VOID-06`, `VOID-08`).
+opaque type CookiePolicy = CookiePolicy CookiePolicyFields
+  deriving Eq, Show
+
+/// Opaque parsed session cookie credential pairing a validated `CookieName`
+/// with a `Redacted String` value (`VOID-04`).
+///
+/// `Show` always masks the credential value as `<redacted>`. Holding a
+/// `CookieCredential` proves syntactic cookie validity only, not authentication.
+opaque type CookieCredential =
+  | CookieCredential {
+    name : CookieName
+    value : Redacted String
+  }
+
+instance Show CookieCredential =
+  let show (CookieCredential inner) =
+    "CookieCredential { name = \{cookie_name_text inner.name}; value = <redacted> }"
+
+/// Three-state outcome of extracting a session cookie from a `Cookie` header:
+/// `CookieAbsent` allows fallback to later methods or `Guest`;
+/// `CookieMalformed` fails fast on duplicates, unclosed quotes, empty values,
+/// oversized values (`> 4096` bytes), or invalid `cookie-octet` bytes;
+/// `CookieAccepted` carries a syntactically valid, redacted credential.
+type CookieExtraction = CookieAbsent | CookieMalformed | CookieAccepted CookieCredential
+  deriving Show
+
+/// Method specification for fail-fast `Cookie` header authentication with a custom error.
+type alias CookieMethodSpec method input reason = {
+  policy : CookiePolicy
+  tag : method
+  cookie_header : input -> Option String
+  on_malformed : reason
+}
+
+/// Method specification for fail-fast `Cookie` header authentication using `SessionError`.
+type alias SessionCookieSpec method input = {
+  policy : CookiePolicy
+  tag : method
+  cookie_header : input -> Option String
+}
+
+max_cookie_value_bytes : Int
+let max_cookie_value_bytes = 4096
+
+/// Explicit target-independent upper bound for cookie `Max-Age` in seconds (`2^31 - 1`).
+/// Fits losslessly in IEEE-754 `Float`, JS `Number`, Go `int64`, Go `time.Duration`,
+/// and 32-bit Flick VM `Int` (`VOID-08`).
+max_cookie_max_age_seconds : Int
+let max_cookie_max_age_seconds = 2147483647
+
+max_cookie_max_age_float : Float
+let max_cookie_max_age_float = 2147483647.0
+
+epoch_expires_gmt : String
+let epoch_expires_gmt = "Thu, 01 Jan 1970 00:00:00 GMT"
+
+// RFC 9110 `tchar` non-alphanumeric symbols: `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`.
+http_token_symbol_bytes : List Int
+let http_token_symbol_bytes = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+is_ascii_alnum_byte : Int -> Bool
+let is_ascii_alnum_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+is_http_token_byte : Int -> Bool
+let is_http_token_byte byte = is_ascii_alnum_byte byte || List.any (== byte) http_token_symbol_bytes
+
+/// Parses a validated RFC 6265 / RFC 9110 HTTP token cookie name.
+parse_cookie_name : String -> Result CookieNameError CookieName
+let parse_cookie_name raw =
+  if String.trim raw == "" then
+    Err EmptyCookieName
+  else
+    let bytes = Bytes.from_string raw
+    if not (List.is_empty bytes) && List.all is_http_token_byte bytes then
+      Ok (CookieName raw)
+    else
+      Err InvalidCookieName
+
+/// Extracts the wire text of a validated `CookieName`.
+cookie_name_text : CookieName -> String
+let cookie_name_text (CookieName text) = text
+
+is_valid_path_byte : Int -> Bool
+let is_valid_path_byte byte = byte >= 33 && byte <= 126 && byte != 59
+
+is_valid_cookie_path : String -> Bool
+let is_valid_cookie_path path =
+  String.starts_with "/" path && List.all is_valid_path_byte (Bytes.from_string path)
+
+is_domain_label_byte : Int -> Bool
+let is_domain_label_byte byte = is_ascii_alnum_byte byte || byte == 45
+
+is_valid_domain_label : String -> Bool
+let is_valid_domain_label label =
+  let bytes = Bytes.from_string label
+  let len = List.length bytes
+  len >= 1
+    && len <= 63
+    && not (String.starts_with "-" label)
+    && not (String.ends_with "-" label)
+    && List.all is_domain_label_byte bytes
+
+parse_optional_domain : Option String -> Result CookiePolicyError (Option String)
+let parse_optional_domain raw_domain =
+  match raw_domain with
+  | None -> Ok None
+  | Some raw ->
+    let len = String.length raw
+    if len == 0 || len > 253 then
+      Err InvalidCookieDomain
+    else if List.all is_valid_domain_label (String.split "." raw) then
+      Ok (Some (String.to_lower raw))
+    else
+      Err InvalidCookieDomain
+
+has_exact_host_prefix : String -> Bool
+let has_exact_host_prefix text = String.starts_with "__Host-" text && String.length text > 7
+
+has_any_host_prefix : String -> Bool
+let has_any_host_prefix text = String.starts_with "__host-" (String.to_lower text)
+
+has_any_secure_prefix : String -> Bool
+let has_any_secure_prefix text = String.starts_with "__secure-" (String.to_lower text)
+
+from_local_same_site : LocalSameSite -> SameSite
+let from_local_same_site local =
+  match local with
+  | LocalLax -> Lax
+  | LocalStrict -> Strict
+
+compute_max_age : CookieLifetime -> Result CookiePolicyError (Option Int)
+let compute_max_age lifetime =
+  match lifetime with
+  | BrowserSession -> Ok None
+  | Persistent ttl ->
+    let floored = Float.floor (Session.ttl_value ttl)
+    if not (Float.is_finite floored) || floored > max_cookie_max_age_float then
+      Err MaxAgeOverflow
+    else if floored < 1.0 then
+      Ok (Some 1)
+    else
+      match Int.from_float floored with
+      | Some secs ->
+        if secs > max_cookie_max_age_seconds then Err MaxAgeOverflow else Ok (Some secs)
+      | None -> Err MaxAgeOverflow
+
+validate_host_only :
+  CookieName -> SameSite -> CookieLifetime -> Result CookiePolicyError CookiePolicy
+let validate_host_only name same_site lifetime =
+  if not (has_exact_host_prefix (cookie_name_text name)) then
+    Err MissingHostPrefix
+  else
+    match compute_max_age lifetime with
+    | Err err -> Err err
+    | Ok max_age ->
+      Ok
+        (CookiePolicy {
+          name
+          transport = HostOnlySecure same_site
+          lifetime
+          secure = true
+          path = "/"
+          domain = None
+          same_site
+          max_age
+        })
+
+validate_secure_scoped :
+  CookieName ->
+  { path : String; domain : Option String; same_site : SameSite } ->
+  CookieLifetime ->
+  Result CookiePolicyError CookiePolicy
+let validate_secure_scoped name cfg lifetime =
+  let name_text = cookie_name_text name
+  if not (is_valid_cookie_path cfg.path) then
+    Err InvalidCookiePath
+  else
+    match parse_optional_domain cfg.domain with
+    | Err err -> Err err
+    | Ok domain ->
+      let invalid_host =
+        has_any_host_prefix name_text
+          && (String.length name_text <= 7 || Option.is_some domain || cfg.path != "/")
+      if invalid_host then
+        Err InvalidHostPrefixScope
+      else
+        match compute_max_age lifetime with
+        | Err err -> Err err
+        | Ok max_age ->
+          let normalized_transport =
+            SecureScoped { path = cfg.path; domain; same_site = cfg.same_site }
+          Ok
+            (CookiePolicy {
+              name
+              transport = normalized_transport
+              lifetime
+              secure = true
+              path = cfg.path
+              domain
+              same_site = cfg.same_site
+              max_age
+            })
+
+validate_insecure_local_dev :
+  CookieName ->
+  { path : String; same_site : LocalSameSite } ->
+  CookieLifetime ->
+  Result CookiePolicyError CookiePolicy
+let validate_insecure_local_dev name cfg lifetime =
+  let name_text = cookie_name_text name
+  if has_any_host_prefix name_text || has_any_secure_prefix name_text then
+    Err ReservedPrefixInInsecureMode
+  else if not (is_valid_cookie_path cfg.path) then
+    Err InvalidCookiePath
+  else
+    match compute_max_age lifetime with
+    | Err err -> Err err
+    | Ok max_age ->
+      Ok
+        (CookiePolicy {
+          name
+          transport = InsecureLocalDev cfg
+          lifetime
+          secure = false
+          path = cfg.path
+          domain = None
+          same_site = from_local_same_site cfg.same_site
+          max_age
+        })
+
+/// Validates and constructs an opaque `CookiePolicy` from a `CookieName`,
+/// explicit `CookieTransport`, and `CookieLifetime`.
+cookie_policy :
+  CookieName -> CookieTransport -> CookieLifetime -> Result CookiePolicyError CookiePolicy
+let cookie_policy name transport lifetime =
+  match transport with
+  | HostOnlySecure same_site -> validate_host_only name same_site lifetime
+  | SecureScoped cfg -> validate_secure_scoped name cfg lifetime
+  | InsecureLocalDev cfg -> validate_insecure_local_dev name cfg lifetime
+
+/// Default secure browser policy: `HostOnlySecure Lax` (`__Host-*`, `Secure`,
+/// `HttpOnly`, `Path=/`, `Domain=None`, `SameSite=Lax`).
+host_only_secure : CookieName -> CookieLifetime -> Result CookiePolicyError CookiePolicy
+let host_only_secure name lifetime = cookie_policy name (HostOnlySecure Lax) lifetime
+
+/// `HostOnlySecure` policy with an explicit `SameSite` setting (`Lax | Strict | NoneSecure`).
+host_only_secure_with :
+  CookieName -> SameSite -> CookieLifetime -> Result CookiePolicyError CookiePolicy
+let host_only_secure_with name same_site lifetime =
+  cookie_policy name (HostOnlySecure same_site) lifetime
+
+/// Explicit local HTTP development policy (`Path=/`, `Domain=None`, `Secure=false`,
+/// `HttpOnly=true`, rejecting `__Host-`/`__Secure-` and forbidding `SameSite=None`).
+insecure_local_dev :
+  CookieName -> LocalSameSite -> CookieLifetime -> Result CookiePolicyError CookiePolicy
+let insecure_local_dev name same_site lifetime =
+  cookie_policy name (InsecureLocalDev { path = "/"; same_site }) lifetime
+
+/// Extracts the validated `CookieName` from a `CookiePolicy`.
+policy_name : CookiePolicy -> CookieName
+let policy_name (CookiePolicy inner) = inner.name
+
+/// Extracts the wire cookie name text from a `CookiePolicy`.
+policy_name_text : CookiePolicy -> String
+let policy_name_text (CookiePolicy inner) = cookie_name_text inner.name
+
+/// Extracts the `CookieTransport` profile from a `CookiePolicy`.
+policy_transport : CookiePolicy -> CookieTransport
+let policy_transport (CookiePolicy inner) = inner.transport
+
+/// Extracts the `CookieLifetime` from a `CookiePolicy`.
+policy_lifetime : CookiePolicy -> CookieLifetime
+let policy_lifetime (CookiePolicy inner) = inner.lifetime
+
+/// Reports whether `Secure` is set on a `CookiePolicy`.
+policy_secure : CookiePolicy -> Bool
+let policy_secure (CookiePolicy inner) = inner.secure
+
+/// Always `true`: `HttpOnly` cannot be disabled on a `CookiePolicy`.
+policy_http_only : CookiePolicy -> Bool
+let policy_http_only _policy = true
+
+/// Extracts the validated `Path` attribute from a `CookiePolicy`.
+policy_path : CookiePolicy -> String
+let policy_path (CookiePolicy inner) = inner.path
+
+/// Extracts the optional normalized `Domain` attribute from a `CookiePolicy`.
+policy_domain : CookiePolicy -> Option String
+let policy_domain (CookiePolicy inner) = inner.domain
+
+/// Extracts the `SameSite` attribute from a `CookiePolicy`.
+policy_same_site : CookiePolicy -> SameSite
+let policy_same_site (CookiePolicy inner) = inner.same_site
+
+/// Extracts the validated integer `Max-Age` in seconds (`None` for `BrowserSession`).
+policy_max_age : CookiePolicy -> Option Int
+let policy_max_age (CookiePolicy inner) = inner.max_age
+
+/// Reports whether `Partitioned` is enabled (currently `false`; reserved for future extension).
+policy_partitioned : CookiePolicy -> Bool
+let policy_partitioned _policy = false
+
+/// Extracts the validated `CookieName` from a parsed `CookieCredential`.
+cookie_credential_name : CookieCredential -> CookieName
+let cookie_credential_name (CookieCredential inner) = inner.name
+
+/// Extracts the `Redacted String` value from a parsed `CookieCredential`.
+cookie_credential_value : CookieCredential -> Redacted String
+let cookie_credential_value (CookieCredential inner) = inner.value
+
+is_ows_code : Int -> Bool
+let is_ows_code code = code == 32 || code == 9
+
+trim_ows_start : String -> Int -> Int
+let rec trim_ows_start text idx =
+  match String.char_code_at idx text with
+  | Some code -> if is_ows_code code then trim_ows_start text (idx + 1) else idx
+  | None -> idx
+
+trim_ows_end : String -> Int -> Int -> Int
+let rec trim_ows_end text start end_idx =
+  if end_idx <= start then
+    start
+  else
+    match String.char_code_at (end_idx - 1) text with
+    | Some code -> if is_ows_code code then trim_ows_end text start (end_idx - 1) else end_idx
+    | None -> end_idx
+
+trim_ows : String -> String
+let trim_ows text =
+  let len = String.length text
+  let start = trim_ows_start text 0
+  let stop = trim_ows_end text start len
+  String.slice start stop text
+
+// RFC 6265 §4.1.1 `cookie-octet`: 0x21 / 0x23-0x2B / 0x2D-0x3A / 0x3C-0x5B / 0x5D-0x7E
+// (`33..126` excluding `"` 34, `,` 44, `;` 59, `\` 92).
+is_cookie_octet_code : Int -> Bool
+let is_cookie_octet_code code =
+  code >= 33 && code <= 126 && code != 34 && code != 44 && code != 59 && code != 92
+
+scan_cookie_octets : String -> Int -> Int -> Bool
+let rec scan_cookie_octets text len idx =
+  if idx >= len then
+    true
+  else
+    match String.char_code_at idx text with
+    | Some code -> is_cookie_octet_code code && scan_cookie_octets text len (idx + 1)
+    | None -> false
+
+/// Validates a `Redacted String` credential value against RFC 6265 `cookie-octet`
+/// rules and the `<= 4096` byte limit without percent-encoding or leaking the value.
+validate_cookie_value : Redacted String -> Result CookieValueError (Redacted String)
+let validate_cookie_value raw_redacted =
+  let raw = Redacted.reveal raw_redacted
+  let len = String.length raw
+  if len == 0 then
+    Err EmptyCookieValue
+  else if len > max_cookie_value_bytes then
+    Err CookieValueTooLong
+  else if scan_cookie_octets raw len 0 then
+    Ok (Redacted.make raw)
+  else
+    Err InvalidCookieValue
+
+unwrap_single_quotes : String -> Option String
+let unwrap_single_quotes raw =
+  let len = String.length raw
+  if len == 0 then
+    None
+  else
+    let starts_quote = String.char_code_at 0 raw == Some 34
+    let ends_quote = String.char_code_at (len - 1) raw == Some 34
+    if starts_quote && ends_quote then
+      if len >= 2 then Some (String.slice 1 (len - 1) raw) else None
+    else if starts_quote || ends_quote then
+      None
+    else
+      Some raw
+
+parse_matched_value : CookieName -> String -> CookieExtraction
+let parse_matched_value name raw_value =
+  match unwrap_single_quotes raw_value with
+  | None -> CookieMalformed
+  | Some inner ->
+    match validate_cookie_value (Redacted.make inner) with
+    | Err _ -> CookieMalformed
+    | Ok validated -> CookieAccepted (CookieCredential { name; value = validated })
+
+type ScanMatch = NoMatch | SingleMatch String | DuplicateMatch
+
+match_segment_value : String -> String -> Option String
+let match_segment_value target_name segment =
+  match String.index_of "=" segment with
+  | None -> None
+  | Some eq ->
+    if trim_ows (String.slice 0 eq segment) == target_name then
+      Some (String.slice (eq + 1) (String.length segment) segment)
+    else
+      None
+
+scan_cookie_segments : String -> List String -> ScanMatch -> ScanMatch
+let rec scan_cookie_segments target_name segments state =
+  match segments with
+  | [] -> state
+  | [segment, ...rest] ->
+    match match_segment_value target_name segment with
+    | None -> scan_cookie_segments target_name rest state
+    | Some raw_val ->
+      match state with
+      | NoMatch -> scan_cookie_segments target_name rest (SingleMatch raw_val)
+      | SingleMatch _ -> DuplicateMatch
+      | DuplicateMatch -> DuplicateMatch
+
+/// Strictly extracts a single session cookie matching `name` from a raw `Cookie` header.
+///
+/// - Case-sensitive RFC 6265 name match (trimming ASCII OWS around the name before `=`).
+/// - Ignores unrelated cookies even if they contain non-standard bytes.
+/// - Returns `CookieAbsent` for `0` occurrences.
+/// - Returns `CookieMalformed` (fail-fast) for `>= 2` occurrences (cookie tossing),
+///   unclosed quotes, empty values, values `> 4096` bytes, or bytes outside
+///   RFC 6265 `cookie-octet`. Does not percent-decode.
+extract_cookie_by_name : CookieName -> Option String -> CookieExtraction
+let extract_cookie_by_name name header =
+  match header with
+  | None -> CookieAbsent
+  | Some raw ->
+    let target = cookie_name_text name
+    match scan_cookie_segments target (String.split ";" raw) NoMatch with
+    | NoMatch -> CookieAbsent
+    | DuplicateMatch -> CookieMalformed
+    | SingleMatch raw_value -> parse_matched_value name raw_value
+
+/// Strictly extracts the configured session cookie for `policy` from a raw `Cookie` header.
+extract_cookie : CookiePolicy -> Option String -> CookieExtraction
+let extract_cookie policy header = extract_cookie_by_name (policy_name policy) header
+
+/// Reports whether a raw `Cookie` header carries any occurrence of the configured
+/// session cookie name (ignoring unrelated cookies such as `theme=dark`).
+///
+/// Intended for decoupled `Void.Security.Middleware.CustomScope` wiring so mixed
+/// `Authorization` + cookie deployments do not reject header-authenticated writes
+/// merely because unrelated browser cookies are present.
+has_auth_cookie : CookiePolicy -> Option String -> Bool
+let has_auth_cookie policy header =
+  match header with
+  | None -> false
+  | Some raw ->
+    let target = cookie_name_text (policy_name policy)
+    match scan_cookie_segments target (String.split ";" raw) NoMatch with
+    | NoMatch -> false
+    | SingleMatch _ -> true
+    | DuplicateMatch -> true
+
+/// Builds a fail-fast `Void.Auth` authentication method from a raw `Cookie` header
+/// using a custom error for malformed/duplicated cookies.
+with_cookie :
+  CookieMethodSpec method input reason ->
+  (Redacted String ->{r} Result reason subject) ->
+  input ->{r}
+  Attempt method subject reason
+let with_cookie spec verify input =
+  match extract_cookie spec.policy (spec.cookie_header input) with
+  | CookieAbsent -> Absent
+  | CookieMalformed -> Rejected spec.on_malformed
+  | CookieAccepted cred ->
+    match verify (cookie_credential_value cred) with
+    | Ok found -> Accepted spec.tag found
+    | Err reason -> Rejected reason
+
+/// Builds a fail-fast `Void.Auth` method mapping malformed/duplicated cookies
+/// directly to `SessionError.Malformed`.
+with_session_cookie :
+  SessionCookieSpec method input ->
+  (Redacted String ->{r} Result SessionError subject) ->
+  input ->{r}
+  Attempt method subject SessionError
+let with_session_cookie spec verify input =
+  with_cookie
+    {
+      policy = spec.policy
+      tag = spec.tag
+      cookie_header = spec.cookie_header
+      on_malformed = Malformed
+    }
+    verify
+    input
+
+same_site_text : SameSite -> String
+let same_site_text same_site =
+  match same_site with
+  | Lax -> "Lax"
+  | Strict -> "Strict"
+  | NoneSecure -> "None"
+
+format_cookie_attributes : CookiePolicy -> Option Int -> Option String -> String
+let format_cookie_attributes (CookiePolicy inner) max_age expires =
+  let max_age_part =
+    match max_age with
+    | Some secs -> "; Max-Age=\{show secs}"
+    | None -> ""
+  let domain_part =
+    match inner.domain with
+    | Some d -> "; Domain=\{d}"
+    | None -> ""
+  let path_part = "; Path=\{inner.path}"
+  let expires_part =
+    match expires with
+    | Some exp -> "; Expires=\{exp}"
+    | None -> ""
+  let secure_part = if inner.secure then "; Secure" else ""
+  let same_site_part = "; SameSite=\{same_site_text inner.same_site}"
+  max_age_part
+    ++ domain_part
+    ++ path_part
+    ++ expires_part
+    ++ "; HttpOnly"
+    ++ secure_part
+    ++ same_site_part
+
+/// Formats a `Set-Cookie` header value for a server-stored `SessionHandle`
+/// (the primary recommended browser session representation).
+///
+/// The returned value stays wrapped in `Redacted String` so logs and `show`
+/// mask the live session handle (`VOID-04`).
+format_set_cookie_handle : CookiePolicy -> SessionHandle -> Redacted String
+let format_set_cookie_handle policy handle =
+  let name_text = policy_name_text policy
+  let raw_val = Redacted.reveal (Session.session_handle_redacted handle)
+  let attrs = format_cookie_attributes policy (policy_max_age policy) None
+  Redacted.make ("\{name_text}=\{raw_val}\{attrs}")
+
+/// Validates a signed `Redacted String` token (`cookie-octet`, `<= 4096` bytes)
+/// and formats a redacted `Set-Cookie` header value (`VOID-04`).
+format_set_cookie_token :
+  CookiePolicy -> Redacted String -> Result CookieValueError (Redacted String)
+let format_set_cookie_token policy token =
+  match validate_cookie_value token with
+  | Err err -> Err err
+  | Ok validated ->
+    let name_text = policy_name_text policy
+    let raw_val = Redacted.reveal validated
+    let attrs = format_cookie_attributes policy (policy_max_age policy) None
+    Ok (Redacted.make ("\{name_text}=\{raw_val}\{attrs}"))
+
+/// Formats a `Set-Cookie` clearing header (`""`, `Max-Age=0`, expired `Expires`)
+/// with the exact same `name`, `domain`, `path`, `httpOnly`, `secure`, and
+/// `sameSite` attributes as `policy`.
+format_clear_cookie : CookiePolicy -> String
+let format_clear_cookie policy =
+  let name_text = policy_name_text policy
+  let attrs = format_cookie_attributes policy (Some 0) (Some epoch_expires_gmt)
+  "\{name_text}=\{attrs}"

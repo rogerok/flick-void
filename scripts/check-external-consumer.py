@@ -59,6 +59,15 @@ DEFAULT_TAG = "v0.1.0-test"
 STD_VERSION = "0.5.0"
 GO_BACKEND_ID = "flick/go"
 STD_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/std"
+HTTP_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/http"
+STREAM_SOURCE_PREFIX = (
+    "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/stream"
+)
+OFFICIAL_PACKAGE_SOURCES: dict[str, str] = {
+    "std": STD_SOURCE_PREFIX,
+    "http": HTTP_SOURCE_PREFIX,
+    "stream": STREAM_SOURCE_PREFIX,
+}
 _SHA256_CHECKSUM_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -121,6 +130,8 @@ class CommandResult:
 class LockAudit:
     void_tree_hash: str
     std_tree_hash: str
+    http_tree_hash: str
+    stream_tree_hash: str
     void_revision: str
     package_names: tuple[str, ...]
     backend_ids: tuple[str, ...]
@@ -321,17 +332,17 @@ def _require_sha256_checksum(raw_checksum: object, context: str) -> str:
     return match.group(1)
 
 
-def _verify_std_source(source: object) -> None:
+def _verify_official_source(pkg_name: str, source: object, expected_prefix: str) -> None:
     if not isinstance(source, str):
-        raise VerificationError(f"std: missing source string (got {source!r})")
-    if source == STD_SOURCE_PREFIX:
+        raise VerificationError(f"{pkg_name}: missing source string (got {source!r})")
+    if source == expected_prefix:
         return
-    prefix_with_hash = f"{STD_SOURCE_PREFIX}#"
+    prefix_with_hash = f"{expected_prefix}#"
     if source.startswith(prefix_with_hash):
         rev = source[len(prefix_with_hash) :]
         if _HEX40_RE.match(rev) is not None:
             return
-    raise VerificationError(f"std: unexpected source origin {source!r}")
+    raise VerificationError(f"{pkg_name}: unexpected source origin {source!r}")
 
 
 def verify_lockfile(
@@ -369,26 +380,32 @@ def verify_lockfile(
             raise VerificationError(f"duplicate [[package]] entry `{name}` in flick.lock")
         packages_by_name[name] = entry
 
-    expected_pkg_names = {"std", "void-auth-http", "void-policy"}
+    expected_pkg_names = {"http", "std", "stream", "void-auth-http", "void-policy"}
     if set(packages_by_name) != expected_pkg_names:
         raise VerificationError(
             f"unexpected [[package]] set in flick.lock: expected {sorted(expected_pkg_names)}, "
             f"got {sorted(packages_by_name)}"
         )
 
-    # Verify std entry and store tree.
-    std_entry = packages_by_name["std"]
-    if std_entry.get("version") != STD_VERSION:
-        raise VerificationError(
-            f"std: expected version {STD_VERSION!r}, got {std_entry.get('version')!r}"
+    # Verify official 0.5.0 packages (std, plus transitive http and stream from void-auth-http)
+    # and their isolated store trees.
+    official_hashes: dict[str, str] = {}
+    for pkg_name, expected_prefix in OFFICIAL_PACKAGE_SOURCES.items():
+        entry = packages_by_name[pkg_name]
+        if entry.get("version") != STD_VERSION:
+            raise VerificationError(
+                f"{pkg_name}: expected version {STD_VERSION!r}, got {entry.get('version')!r}"
+            )
+        _verify_official_source(pkg_name, entry.get("source"), expected_prefix)
+        pkg_hash = _require_sha256_checksum(
+            entry.get("checksum"), f"flick.lock package `{pkg_name}`"
         )
-    _verify_std_source(std_entry.get("source"))
-    std_hash = _require_sha256_checksum(std_entry.get("checksum"), "flick.lock package `std`")
-    std_manifest = store_dir / std_hash / "packages" / "std" / "flick.toml"
-    if not std_manifest.is_file():
-        raise VerificationError(
-            f"isolated store missing std manifest for checksum {std_hash}: {std_manifest}"
-        )
+        pkg_manifest = store_dir / pkg_hash / "packages" / pkg_name / "flick.toml"
+        if not pkg_manifest.is_file():
+            raise VerificationError(
+                f"isolated store missing {pkg_name} manifest for checksum {pkg_hash}: {pkg_manifest}"
+            )
+        official_hashes[pkg_name] = pkg_hash
 
     # Verify void-policy and void-auth-http entries share the exact tagged revision and tree hash.
     void_hashes: dict[str, str] = {}
@@ -483,7 +500,9 @@ def verify_lockfile(
 
     return LockAudit(
         void_tree_hash=void_hash,
-        std_tree_hash=std_hash,
+        std_tree_hash=official_hashes["std"],
+        http_tree_hash=official_hashes["http"],
+        stream_tree_hash=official_hashes["stream"],
         void_revision=expected_rev,
         package_names=tuple(sorted(packages_by_name)),
         backend_ids=tuple(sorted(backends_by_id)),
@@ -687,10 +706,12 @@ def _verify_deps_output(
             raise VerificationError(
                 f"`flick deps` output missing expected origin `{expected_source}`:\n{deps_output}"
             )
-    if STD_SOURCE_PREFIX not in deps_output:
-        raise VerificationError(
-            f"`flick deps` output missing expected `std` origin `{STD_SOURCE_PREFIX}`:\n{deps_output}"
-        )
+    for pkg_name, expected_prefix in OFFICIAL_PACKAGE_SOURCES.items():
+        if expected_prefix not in deps_output:
+            raise VerificationError(
+                f"`flick deps` output missing expected `{pkg_name}` origin `{expected_prefix}`:\n"
+                f"{deps_output}"
+            )
 
 
 def _collect_origin_audit_texts(consumer_dir: Path, deps_output: str) -> dict[str, str]:

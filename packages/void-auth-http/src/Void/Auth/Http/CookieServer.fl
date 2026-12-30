@@ -1,0 +1,294 @@
+/// Portable `Http.ServerRequest` / `Http.ServerResponse` cookie session delivery
+/// adapter over `Void.Auth.Http.Cookie` (`@when "go || js"`).
+///
+/// Works natively on Go, JS `rt`, and JS `effect`. Gated out of Flick VM because
+/// Flick `0.5.0` VM lowering lacks `flick:http/*` bindings (`FLICK-P012`).
+///
+/// ## Request extraction (SSR & WebSocket pre-upgrade)
+///
+/// `extract_request_cookie`, `with_request_cookie`, `with_request_session_cookie`,
+/// and `request_has_auth_cookie` read the raw `Cookie` header via
+/// `Http.Headers.get "cookie"` and delegate to `Void.Auth.Http.Cookie`, ensuring
+/// identical duplicate-cookie and unclosed-quote fail-fast semantics across Go and
+/// JS (avoiding `Http.Cookies.parse_header` duplicate overwrites on JS and
+/// unclosed-quote truncation on Go `flickrt`). They work directly in HTTP handlers,
+/// SSR loaders, and WebSocket pre-upgrade `authorize request` hooks.
+///
+/// ## Middleware ordering & CSRF decoupling (`SEAM1-SEC-001`)
+///
+/// `void-auth-http` has zero dependency on `void-security`. In applications that
+/// combine cookie sessions with `Void.Security.Middleware` and CORS:
+///
+/// - Put `protect_writes` **inside** `cors` so `403` CSRF/Origin rejections still
+///   carry `Access-Control-Allow-Origin` (with explicit `origin` and
+///   `credentials = true` aligned to `OriginPolicy.trusted_origins`):
+///
+/// ```text
+/// Router
+/// |> SecurityMiddleware.protect_writes protection
+/// |> Http.Middleware.cors cors_options
+/// |> HeadersMiddleware.security_headers Headers.default_policy
+/// ```
+///
+/// - For mixed `Authorization` + cookie deployments, pass
+///   `CustomScope (CookieServer.request_has_auth_cookie policy)` instead of
+///   `CookieBearingRequests`, and order auth methods `[header_method, cookie_method]`
+///   fail-fast so unrelated cookies (`theme=dark`) never trigger `403` on
+///   header-authenticated writes.
+///
+/// ## Runnable `ServerRequest` / `ServerResponse` example
+///
+/// ```flick
+/// import Bytes
+/// import Http.ClientRequest
+/// import Http.Cookies
+/// import Http.Method
+/// import Http.ServerRequest
+/// import Http.ServerResponse
+/// import Redacted
+/// import Void.Auth as Auth
+/// import Void.Auth.Http.Cookie as Cookie exposing (CookieLifetime(..))
+/// import Void.Auth.Http.CookieServer as CookieServer
+/// import Void.Auth.Session as Session exposing (SessionError(..))
+///
+/// type Method = SessionCookie
+///   deriving Eq, Show
+///
+/// let round_trip_ok : Bool =
+///   match (Cookie.parse_cookie_name "__Host-sid", Bytes.from_list [
+///     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+///     26, 27, 28, 29, 30, 31, 32,
+///   ]) with
+///   | (Ok name, Ok raw_bytes) ->
+///     match (
+///       Cookie.host_only_secure name BrowserSession,
+///       Session.parse_session_handle (Redacted.make (Bytes.encode_base64url raw_bytes)),
+///     ) with
+///     | (Ok policy, Ok handle) ->
+///       let base = Http.ServerResponse.text "ok" Http.ServerResponse.defaults
+///       match (
+///         CookieServer.set_session_handle policy handle base,
+///         CookieServer.clear_cookie policy base,
+///       ) with
+///       | (Ok set_resp, Ok clear_resp) ->
+///         let raw_handle = Redacted.reveal (Session.session_handle_redacted handle)
+///         let req =
+///           Http.ClientRequest.make
+///             Http.Method.GET
+///             "https://app.example/dashboard"
+///             Http.ClientRequest.defaults
+///           |> Http.ClientRequest.set_header "cookie" ("theme=dark; __Host-sid=" ++ raw_handle)
+///           |> Http.ServerRequest.from_client_request
+///         let auth_method =
+///           CookieServer.with_request_session_cookie
+///             { policy; tag = SessionCookie }
+///             (fun candidate ->
+///               match Session.parse_session_handle candidate with
+///               | Ok parsed ->
+///                 if Session.session_handle_equivalent handle parsed then Ok 42 else Err Revoked
+///               | Err err -> Err err
+///             )
+///         let set_headers = Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies set_resp)
+///         let clear_headers =
+///           Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies clear_resp)
+///         Result.map Auth.subject (Auth.resolve_required [auth_method] req) == Ok 42
+///           && CookieServer.request_has_auth_cookie policy req
+///           && List.length set_headers == 1
+///           && List.length clear_headers == 1
+///       | _ -> false
+///     | _ -> false
+///   | _ -> false
+/// ```
+@when "go || js"
+module Void.Auth.Http.CookieServer exposing (
+  CookieResponseError(..),
+  RequestCookieMethodSpec,
+  RequestSessionCookieSpec,
+  extract_request_cookie,
+  with_request_cookie,
+  with_request_session_cookie,
+  request_has_auth_cookie,
+  to_cookie_attributes,
+  set_session_handle,
+  set_token,
+  clear_cookie,
+)
+
+import Duration
+import Http.Cookies
+import Http.Headers
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Int
+import Void.Auth exposing (Attempt)
+import Void.Auth.Http.Cookie as Cookie exposing (
+  CookieExtraction,
+  CookiePolicy,
+  CookieValueError,
+  SameSite(..),
+)
+import Void.Auth.Session as Session exposing (SessionError, SessionHandle)
+
+/// Typed error when writing or expiring a cookie on an `Http.ServerResponse`.
+/// Never embeds raw credential values (`VOID-04`).
+type CookieResponseError =
+  | InvalidTokenValue CookieValueError
+  | CookiesFailed Http.Cookies.CookiesErrorReason
+  deriving Eq, Show
+
+/// Method specification for fail-fast cookie authentication on `Http.ServerRequest`
+/// with a custom error for malformed/duplicated cookies.
+type alias RequestCookieMethodSpec method reason = {
+  policy : CookiePolicy
+  tag : method
+  on_malformed : reason
+}
+
+/// Method specification for fail-fast cookie authentication on `Http.ServerRequest`
+/// mapping malformed/duplicated cookies to `SessionError.Malformed`.
+type alias RequestSessionCookieSpec method = {
+  policy : CookiePolicy
+  tag : method
+}
+
+request_cookie_header : ServerRequest -> Option String
+let request_cookie_header req = Http.Headers.get "cookie" (Http.ServerRequest.headers req)
+
+/// Strictly extracts the configured session cookie from an `Http.ServerRequest`.
+///
+/// Reads the raw `Cookie` header via `Http.Headers.get "cookie"` rather than
+/// `Http.ServerRequest.cookies`, preserving identical duplicate-cookie and
+/// unclosed-quote rejection across Go and JS.
+extract_request_cookie : CookiePolicy -> ServerRequest -> CookieExtraction
+let extract_request_cookie policy req = Cookie.extract_cookie policy (request_cookie_header req)
+
+/// Builds a fail-fast `Void.Auth` authentication method over `Http.ServerRequest`
+/// with a custom error for malformed/duplicated cookies.
+with_request_cookie :
+  RequestCookieMethodSpec method reason ->
+  (Redacted String ->{r} Result reason subject) ->
+  ServerRequest ->{r}
+  Attempt method subject reason
+let with_request_cookie spec verify req =
+  Cookie.with_cookie
+    {
+      policy = spec.policy
+      tag = spec.tag
+      cookie_header = request_cookie_header
+      on_malformed = spec.on_malformed
+    }
+    verify
+    req
+
+/// Builds a fail-fast `Void.Auth` method over `Http.ServerRequest` mapping
+/// malformed/duplicated cookies to `SessionError.Malformed`.
+with_request_session_cookie :
+  RequestSessionCookieSpec method ->
+  (Redacted String ->{r} Result SessionError subject) ->
+  ServerRequest ->{r}
+  Attempt method subject SessionError
+let with_request_session_cookie spec verify req =
+  Cookie.with_session_cookie
+    {
+      policy = spec.policy
+      tag = spec.tag
+      cookie_header = request_cookie_header
+    }
+    verify
+    req
+
+/// Reports whether an `Http.ServerRequest` carries the configured session cookie name
+/// (ignoring unrelated cookies such as `theme=dark`).
+///
+/// Pass `CookieServer.request_has_auth_cookie policy` to
+/// `Void.Security.Middleware.CustomScope` in mixed header + cookie apps.
+request_has_auth_cookie : CookiePolicy -> ServerRequest -> Bool
+let request_has_auth_cookie policy req = Cookie.has_auth_cookie policy (request_cookie_header req)
+
+to_http_same_site : SameSite -> Http.Cookies.SameSite
+let to_http_same_site same_site =
+  match same_site with
+  | Lax -> Http.Cookies.Lax
+  | Strict -> Http.Cookies.Strict
+  | NoneSecure -> Http.Cookies.NoSameSite
+
+resolve_max_age_duration :
+  CookiePolicy -> Result Http.Cookies.CookiesErrorReason (Option Duration.Duration)
+let resolve_max_age_duration policy =
+  match Cookie.policy_max_age policy with
+  | None -> Ok None
+  | Some secs ->
+    match Duration.seconds (Int.to_float secs) with
+    | Ok dur -> Ok (Some dur)
+    | Err _ -> Err Http.Cookies.CookieInfinityMaxAge
+
+build_cookie_attributes : CookiePolicy -> Option Duration.Duration -> Http.Cookies.Attributes
+let build_cookie_attributes policy max_age = {
+  ...Http.Cookies.attributes
+  domain = Cookie.policy_domain policy
+  maxAge = max_age
+  path = Some (Cookie.policy_path policy)
+  httpOnly = Cookie.policy_http_only policy
+  secure = Cookie.policy_secure policy
+  partitioned = Cookie.policy_partitioned policy
+  sameSite = Some (to_http_same_site (Cookie.policy_same_site policy))
+}
+
+resolve_cookie_attributes : CookiePolicy -> Result CookieResponseError Http.Cookies.Attributes
+let resolve_cookie_attributes policy =
+  match resolve_max_age_duration policy with
+  | Err reason -> Err (CookiesFailed reason)
+  | Ok max_age -> Ok (build_cookie_attributes policy max_age)
+
+/// Projects an opaque `CookiePolicy` into `Http.Cookies.Attributes`.
+/// Never downgrades a `Persistent` cookie to `BrowserSession` (`maxAge = None`);
+/// if `Duration.seconds` ever fails, fails closed with `Some Duration.infinity` so
+/// `Http.Cookies` raises `CookieInfinityMaxAge`.
+to_cookie_attributes : CookiePolicy -> Http.Cookies.Attributes
+let to_cookie_attributes policy =
+  match resolve_max_age_duration policy with
+  | Ok max_age -> build_cookie_attributes policy max_age
+  | Err _ -> build_cookie_attributes policy (Some Duration.infinity)
+
+/// Sets a server-stored `SessionHandle` cookie on an `Http.ServerResponse`
+/// using `policy`'s attributes (recommended browser session path).
+set_session_handle :
+  CookiePolicy -> SessionHandle -> ServerResponse -> Result CookieResponseError ServerResponse
+let set_session_handle policy handle response =
+  match resolve_cookie_attributes policy with
+  | Err err -> Err err
+  | Ok attrs ->
+    let name = Cookie.policy_name_text policy
+    let secret = Session.session_handle_redacted handle
+    try Ok (Http.ServerResponse.set_cookie name secret attrs response) with
+    | Http.Cookies.CookiesError reason -> Err (CookiesFailed reason)
+
+/// Validates a signed `Redacted String` token (`cookie-octet`, `<= 4096` bytes)
+/// and sets it on an `Http.ServerResponse` using `policy`'s attributes.
+///
+/// Note: `Http.ServerResponse.set_cookie` delegates to `Http.Cookies`, which
+/// preserves base64url and JWT characters (`A-Za-z0-9-_.~`) verbatim and
+/// percent-encodes other characters, whereas `extract_request_cookie` does not
+/// percent-decode; use base64url/JWT tokens for signed cookie credentials.
+set_token :
+  CookiePolicy -> Redacted String -> ServerResponse -> Result CookieResponseError ServerResponse
+let set_token policy token response =
+  match Cookie.validate_cookie_value token with
+  | Err err -> Err (InvalidTokenValue err)
+  | Ok validated ->
+    match resolve_cookie_attributes policy with
+    | Err err -> Err err
+    | Ok attrs ->
+      let name = Cookie.policy_name_text policy
+      try Ok (Http.ServerResponse.set_cookie name validated attrs response) with
+      | Http.Cookies.CookiesError reason -> Err (CookiesFailed reason)
+
+/// Expires the session cookie on an `Http.ServerResponse` with matching `name`,
+/// `domain`, `path`, `httpOnly`, `secure`, and `sameSite` attributes (`Max-Age=0`
+/// and epoch `Expires`).
+clear_cookie : CookiePolicy -> ServerResponse -> Result CookieResponseError ServerResponse
+let clear_cookie policy response =
+  let name = Cookie.policy_name_text policy
+  let attrs = build_cookie_attributes policy None
+  try Ok (Http.ServerResponse.expire_cookie name attrs response) with
+  | Http.Cookies.CookiesError reason -> Err (CookiesFailed reason)

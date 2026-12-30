@@ -1,0 +1,368 @@
+/// Portable HTTP adapter tests for `Void.Auth.Http.CookieServer` (`SESS-C07`–`SESS-C09`).
+/// Runs on Go, JS `rt`, and JS `effect` via `@when "go || js"`.
+/// Gated from VM because Flick `0.5.0` VM lowering lacks `flick:http/*` bindings
+/// (`FLICK-P012` on `HttpClientRequest.*`, `HttpServerRequest.*`, `HttpServerResponse.*`,
+/// and `Http.Cookies.*`).
+@when "go || js"
+module Void.Auth.Http.CookieServerTest
+
+import Bytes
+import Duration
+import Http.ClientRequest
+import Http.Cookies
+import Http.Headers
+import Http.Method
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse
+import Redacted
+import Ref
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Attempt(..), AuthError(..))
+import Void.Auth.Http as AuthHttp
+import Void.Auth.Http.Cookie as Cookie exposing (
+  CookieExtraction(..),
+  CookieLifetime(..),
+  CookiePolicyError(..),
+  CookieTransport(..),
+  CookieValueError(..),
+  LocalSameSite(..),
+  SameSite(..),
+)
+import Void.Auth.Http.CookieServer as CookieServer exposing (CookieResponseError(..))
+import Void.Auth.Session as Session exposing (SessionError(..))
+
+type MethodTag = AuthHeader | SessionCookie
+  deriving Eq, Show
+
+type CustomError = CustomMalformed | CustomDenied
+  deriving Eq, Show
+
+make_request : Http.Method.Method -> List (String, String) -> ServerRequest
+let make_request method headers =
+  Http.ClientRequest.make method "https://app.example/api/items" Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+must_cookie_name : String ->{Async; Test.AssertionFailed} Cookie.CookieName
+let rec must_cookie_name raw =
+  match Cookie.parse_cookie_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid CookieName \{show raw}, got \{show err}" false)
+    must_cookie_name "__Host-fallback"
+
+must_ttl : Float ->{Async; Test.AssertionFailed} Session.Ttl
+let rec must_ttl seconds =
+  match Session.ttl_seconds seconds with
+  | Ok ttl -> ttl
+  | Err err ->
+    Test.check (Test.is_true "expected valid Ttl \{show seconds}, got \{show err}" false)
+    must_ttl 60.0
+
+must_host_policy : String -> CookieLifetime ->{Async; Test.AssertionFailed} Cookie.CookiePolicy
+let rec must_host_policy raw_name lifetime =
+  match Cookie.host_only_secure (must_cookie_name raw_name) lifetime with
+  | Ok policy -> policy
+  | Err err ->
+    Test.check (Test.is_true "expected valid HostOnlySecure policy, got \{show err}" false)
+    must_host_policy "__Host-sid" BrowserSession
+
+must_session_handle : Unit ->{Async; Test.AssertionFailed} Session.SessionHandle
+let rec must_session_handle () =
+  let raw_bytes =
+    List.map (fun i -> (i * 11 + 5) % 256) [
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+      26, 27, 28, 29, 30, 31,
+    ]
+  match Bytes.from_list raw_bytes with
+  | Err _ ->
+    Test.check (Test.is_true "expected valid 32-byte list" false)
+    must_session_handle ()
+  | Ok packed ->
+    match Session.parse_session_handle (Redacted.make (Bytes.encode_base64url packed)) with
+    | Ok handle -> handle
+    | Err err ->
+      Test.check (Test.is_true "expected valid SessionHandle, got \{show err}" false)
+      must_session_handle ()
+
+expect_set_token_err :
+  Cookie.CookiePolicy ->
+  String ->
+  Http.ServerResponse.ServerResponse ->
+  CookieResponseError ->{Async; Test.AssertionFailed}
+  Unit
+let expect_set_token_err policy raw base_resp expected =
+  match CookieServer.set_token policy (Redacted.make raw) base_resp with
+  | Err err ->
+    expect err |> to.equal expected
+    if raw != "" then expect (String.contains raw (show err)) |> to.equal false
+  | Ok _ -> Test.check (Test.is_true "expected Err \{show expected}, got Ok" false)
+
+suite "Void.Auth.Http.CookieServer SESS-C07 ServerRequest extraction & fail-fast auth" {
+  test "SESS-C07: extract_request_cookie rejects duplicates and unclosed quotes while ignoring unrelated cookies" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+
+    let missing_req = make_request Http.Method.GET []
+    let unrelated_req = make_request Http.Method.GET [("cookie", "theme=dark; lang=en")]
+    let valid_req =
+      make_request
+        Http.Method.GET
+        [("cookie", "theme=dark; __Host-sid=valid_handle_1; other=1")]
+    let quoted_req = make_request Http.Method.GET [("cookie", "__Host-sid=\"quoted_val\"")]
+    let dup_req =
+      make_request Http.Method.GET [("cookie", "__Host-sid=attacker; __Host-sid=victim")]
+    let unclosed_req = make_request Http.Method.GET [("cookie", "__Host-sid=\"abcX")]
+
+    match CookieServer.extract_request_cookie policy missing_req with
+    | CookieAbsent -> expect true |> to.be_true
+    | other -> Test.check (Test.is_true "expected CookieAbsent, got \{show other}" false)
+
+    match CookieServer.extract_request_cookie policy unrelated_req with
+    | CookieAbsent -> expect true |> to.be_true
+    | other -> Test.check (Test.is_true "expected CookieAbsent for unrelated, got \{show other}" false)
+
+    match CookieServer.extract_request_cookie policy valid_req with
+    | CookieAccepted cred ->
+      expect (Redacted.reveal (Cookie.cookie_credential_value cred)) |> to.equal "valid_handle_1"
+      expect (show (Cookie.cookie_credential_value cred)) |> to.equal "<redacted>"
+    | other -> Test.check (Test.is_true "expected CookieAccepted, got \{show other}" false)
+
+    match CookieServer.extract_request_cookie policy quoted_req with
+    | CookieAccepted cred ->
+      expect (Redacted.reveal (Cookie.cookie_credential_value cred)) |> to.equal "quoted_val"
+    | other -> Test.check (Test.is_true "expected CookieAccepted quoted, got \{show other}" false)
+
+    match CookieServer.extract_request_cookie policy dup_req with
+    | CookieMalformed -> expect true |> to.be_true
+    | other -> Test.check (Test.is_true "expected CookieMalformed for duplicate, got \{show other}" false)
+
+    match CookieServer.extract_request_cookie policy unclosed_req with
+    | CookieMalformed -> expect true |> to.be_true
+    | other ->
+      Test.check (Test.is_true "expected CookieMalformed for unclosed quote, got \{show other}" false)
+  }
+
+  test "SESS-C07: with_request_cookie and with_request_session_cookie compose fail-fast with Authorization on ServerRequest" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    let cookie_calls = Ref.make 0
+
+    let header_method =
+      AuthHttp.with_session_header
+        {
+          schemes = AuthHttp.token_or_bearer
+          tag = AuthHeader
+          header = fun req -> Http.Headers.get "authorization" (Http.ServerRequest.headers req)
+        }
+        (fun token -> if Redacted.reveal token == "api-jwt" then Ok 1 else Err Tampered)
+
+    let cookie_method =
+      CookieServer.with_request_session_cookie
+        { policy; tag = SessionCookie }
+        (fun token ->
+          Ref.update cookie_calls (+ 1)
+          if Redacted.reveal token == "browser-handle" then Ok 2 else Err Revoked
+        )
+
+    let methods = [header_method, cookie_method]
+
+    let bad_hdr_req =
+      make_request
+        Http.Method.POST
+        [("authorization", "Basic nope"), ("cookie", "__Host-sid=browser-handle")]
+    expect (Auth.resolve_required methods bad_hdr_req)
+      |> to.equal (Err (RejectedCredentials Malformed))
+    expect (Ref.get cookie_calls) |> to.equal 0
+
+    let browser_req =
+      make_request Http.Method.GET [("cookie", "theme=dark; __Host-sid=browser-handle")]
+    match Auth.resolve_required methods browser_req with
+    | Ok identity ->
+      expect (Auth.method identity) |> to.equal SessionCookie
+      expect (Auth.subject identity) |> to.equal 2
+    | Err err -> Test.check (Test.is_true "expected SessionCookie ok, got \{show err}" false)
+    expect (Ref.get cookie_calls) |> to.equal 1
+
+    let custom_calls = Ref.make 0
+    let custom_method =
+      CookieServer.with_request_cookie
+        { policy; tag = SessionCookie; on_malformed = CustomMalformed }
+        (fun token ->
+          Ref.update custom_calls (+ 1)
+          if Redacted.reveal token == "custom-val" then Ok 3 else Err CustomDenied
+        )
+    expect (custom_method (make_request Http.Method.GET [("cookie", "__Host-sid=\"unclosed")]))
+      |> to.equal (Rejected CustomMalformed)
+    expect (Ref.get custom_calls) |> to.equal 0
+    expect (custom_method (make_request Http.Method.GET [("cookie", "__Host-sid=custom-val")]))
+      |> to.equal (Accepted SessionCookie 3)
+    expect (Ref.get custom_calls) |> to.equal 1
+  }
+}
+
+suite "Void.Auth.Http.CookieServer SESS-C08 request_has_auth_cookie CustomScope helper" {
+  test "SESS-C08: distinguishes configured auth cookie from unrelated cookies on ServerRequest" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    let no_cookie = make_request Http.Method.POST [("authorization", "Token api-jwt")]
+    let theme_only =
+      make_request
+        Http.Method.POST
+        [("authorization", "Token api-jwt"), ("cookie", "theme=dark; locale=en")]
+    let auth_present =
+      make_request Http.Method.POST [("cookie", "theme=dark; __Host-sid=live_handle")]
+    let auth_dup =
+      make_request Http.Method.POST [("cookie", "__Host-sid=a; __Host-sid=b")]
+
+    expect (CookieServer.request_has_auth_cookie policy no_cookie) |> to.equal false
+    expect (CookieServer.request_has_auth_cookie policy theme_only) |> to.equal false
+    expect (CookieServer.request_has_auth_cookie policy auth_present) |> to.be_true
+    expect (CookieServer.request_has_auth_cookie policy auth_dup) |> to.be_true
+  }
+}
+
+suite "Void.Auth.Http.CookieServer SESS-C09 ServerResponse set and clear cookies" {
+  test "SESS-C09: to_cookie_attributes maps HostOnlySecure, SecureScoped, InsecureLocalDev, and CookieLifetime" {
+    let host_policy = must_host_policy "__Host-sid" (Persistent (must_ttl 3600.0))
+    let host_attrs = CookieServer.to_cookie_attributes host_policy
+    expect host_attrs.domain |> to.equal None
+    expect host_attrs.path |> to.equal (Some "/")
+    expect host_attrs.httpOnly |> to.be_true
+    expect host_attrs.secure |> to.be_true
+    expect host_attrs.partitioned |> to.equal false
+    expect host_attrs.sameSite |> to.equal (Some Http.Cookies.Lax)
+    match Duration.seconds 3600.0 with
+    | Ok expected_dur -> expect host_attrs.maxAge |> to.equal (Some expected_dur)
+    | Err _ -> Test.check (Test.is_true "expected valid 3600s duration" false)
+
+    match
+      (
+        Cookie.cookie_policy
+          (must_cookie_name "__Secure-sid")
+          (SecureScoped { path = "/app"; domain = Some "app.example"; same_site = NoneSecure })
+          BrowserSession,
+        Cookie.insecure_local_dev (must_cookie_name "dev_sid") LocalStrict BrowserSession,
+      )
+    with
+    | (Ok scoped_policy, Ok dev_policy) ->
+      let scoped_attrs = CookieServer.to_cookie_attributes scoped_policy
+      expect scoped_attrs.domain |> to.equal (Some "app.example")
+      expect scoped_attrs.path |> to.equal (Some "/app")
+      expect scoped_attrs.httpOnly |> to.be_true
+      expect scoped_attrs.secure |> to.be_true
+      expect scoped_attrs.maxAge |> to.equal None
+      expect scoped_attrs.sameSite |> to.equal (Some Http.Cookies.NoSameSite)
+
+      let dev_attrs = CookieServer.to_cookie_attributes dev_policy
+      expect dev_attrs.domain |> to.equal None
+      expect dev_attrs.path |> to.equal (Some "/")
+      expect dev_attrs.httpOnly |> to.be_true
+      expect dev_attrs.secure |> to.equal false
+      expect dev_attrs.maxAge |> to.equal None
+      expect dev_attrs.sameSite |> to.equal (Some Http.Cookies.Strict)
+    | _ -> Test.check (Test.is_true "expected valid policies" false)
+  }
+
+  test "SESS-C09: set_session_handle, set_token, and clear_cookie round-trip with matching attributes and redaction" {
+    let handle = must_session_handle ()
+    let handle_raw = Redacted.reveal (Session.session_handle_redacted handle)
+    let policy = must_host_policy "__Host-sid" (Persistent (must_ttl 1800.0))
+    let base_resp = Http.ServerResponse.text "ok" Http.ServerResponse.defaults
+
+    match CookieServer.set_session_handle policy handle base_resp with
+    | Err err -> Test.check (Test.is_true "expected Ok set_session_handle, got \{show err}" false)
+    | Ok resp ->
+      expect (String.contains handle_raw (show resp)) |> to.equal false
+      let headers = Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies resp)
+      expect headers
+        |> to.equal
+          ["__Host-sid=" ++ handle_raw ++ "; Max-Age=1800; Path=/; HttpOnly; Secure; SameSite=Lax"]
+
+      // Round-trip the issued cookie pair into a ServerRequest and extract it.
+      let req = make_request Http.Method.GET [("cookie", "__Host-sid=" ++ handle_raw)]
+      match CookieServer.extract_request_cookie policy req with
+      | CookieAccepted cred ->
+        match Session.parse_session_handle (Cookie.cookie_credential_value cred) with
+        | Ok parsed_handle ->
+          expect (Session.session_handle_equivalent handle parsed_handle) |> to.be_true
+        | Err err -> Test.check (Test.is_true "expected valid handle, got \{show err}" false)
+      | other -> Test.check (Test.is_true "expected CookieAccepted, got \{show other}" false)
+
+    match CookieServer.clear_cookie policy base_resp with
+    | Err err -> Test.check (Test.is_true "expected Ok clear_cookie, got \{show err}" false)
+    | Ok cleared ->
+      let headers = Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies cleared)
+      expect headers
+        |> to.equal
+          [
+            "__Host-sid=; Max-Age=0; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Lax",
+          ]
+
+    match
+      Cookie.cookie_policy
+        (must_cookie_name "__Secure-sid")
+        (SecureScoped { path = "/api"; domain = Some "app.example"; same_site = NoneSecure })
+        (Persistent (must_ttl 600.0))
+    with
+    | Err err -> Test.check (Test.is_true "expected Ok scoped policy, got \{show err}" false)
+    | Ok scoped_policy ->
+      match CookieServer.set_token scoped_policy (Redacted.make "hdr.body.sig") base_resp with
+      | Err err -> Test.check (Test.is_true "expected Ok set_token, got \{show err}" false)
+      | Ok resp ->
+        expect (String.contains "hdr.body.sig" (show resp)) |> to.equal false
+        expect (Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies resp))
+          |> to.equal
+            [
+              "__Secure-sid=hdr.body.sig; Max-Age=600; Domain=app.example; Path=/api; HttpOnly; Secure; SameSite=None",
+            ]
+
+      match CookieServer.clear_cookie scoped_policy base_resp with
+      | Err err -> Test.check (Test.is_true "expected Ok scoped clear_cookie, got \{show err}" false)
+      | Ok cleared ->
+        expect (Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies cleared))
+          |> to.equal
+            [
+              "__Secure-sid=; Max-Age=0; Domain=app.example; Path=/api; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None",
+            ]
+
+      expect_set_token_err scoped_policy "" base_resp (InvalidTokenValue EmptyCookieValue)
+      expect_set_token_err scoped_policy "bad;token" base_resp (InvalidTokenValue InvalidCookieValue)
+      expect_set_token_err
+        scoped_policy
+        (String.repeat 4097 "z")
+        base_resp
+        (InvalidTokenValue CookieValueTooLong)
+
+    match Cookie.insecure_local_dev (must_cookie_name "dev_sid") LocalStrict BrowserSession with
+    | Err err -> Test.check (Test.is_true "expected Ok dev policy, got \{show err}" false)
+    | Ok dev_policy ->
+      match CookieServer.clear_cookie dev_policy base_resp with
+      | Err err -> Test.check (Test.is_true "expected Ok dev clear_cookie, got \{show err}" false)
+      | Ok cleared ->
+        expect (Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies cleared))
+          |> to.equal
+            ["dev_sid=; Max-Age=0; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict"]
+  }
+
+  test "SESS-C09 & VOID-08: accepts 2147483647.0 Max-Age in ServerResponse and rejects 2147483648.0 with MaxAgeOverflow" {
+    let sid = must_cookie_name "__Host-sid"
+    expect (Cookie.host_only_secure sid (Persistent (must_ttl 2147483648.0)))
+      |> to.equal (Err MaxAgeOverflow)
+
+    let max_policy = must_host_policy "__Host-sid" (Persistent (must_ttl 2147483647.0))
+    let max_attrs = CookieServer.to_cookie_attributes max_policy
+    match Duration.seconds 2147483647.0 with
+    | Ok expected_dur -> expect max_attrs.maxAge |> to.equal (Some expected_dur)
+    | Err _ -> Test.check (Test.is_true "expected valid 2147483647s duration" false)
+
+    let base_resp = Http.ServerResponse.text "ok" Http.ServerResponse.defaults
+    let handle = must_session_handle ()
+    let handle_raw = Redacted.reveal (Session.session_handle_redacted handle)
+    match CookieServer.set_session_handle max_policy handle base_resp with
+    | Err err -> Test.check (Test.is_true "expected Ok max Max-Age response, got \{show err}" false)
+    | Ok resp ->
+      expect (Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies resp))
+        |> to.equal
+          [
+            "__Host-sid=" ++ handle_raw ++ "; Max-Age=2147483647; Path=/; HttpOnly; Secure; SameSite=Lax",
+          ]
+  }
+}

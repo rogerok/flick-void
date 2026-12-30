@@ -1,0 +1,665 @@
+/// Deterministic unit tests for pure `Void.Auth.Http.Cookie` (`SESS-C01`–`SESS-C06`)
+/// across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Auth.Http.CookieTest
+
+import Bytes
+import Redacted
+import Ref
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Attempt(..), AuthError(..), Viewer(..))
+import Void.Auth.Http as AuthHttp
+import Void.Auth.Http.Cookie as Cookie exposing (
+  CookieExtraction(..),
+  CookieLifetime(..),
+  CookieNameError(..),
+  CookiePolicyError(..),
+  CookieTransport(..),
+  CookieValueError(..),
+  LocalSameSite(..),
+  SameSite(..),
+)
+import Void.Auth.Session as Session exposing (SessionError(..))
+
+type MethodTag = AuthHeader | SessionCookie
+  deriving Eq, Show
+
+type CustomCookieError = CustomMalformed | CustomDenied
+  deriving Eq, Show
+
+type alias FakeRequest = {
+  authorization : Option String
+  cookie : Option String
+}
+
+must_cookie_name : String ->{Async; Test.AssertionFailed} Cookie.CookieName
+let rec must_cookie_name raw =
+  match Cookie.parse_cookie_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid CookieName \{show raw}, got \{show err}" false)
+    must_cookie_name "__Host-fallback"
+
+must_ttl : Float ->{Async; Test.AssertionFailed} Session.Ttl
+let rec must_ttl seconds =
+  match Session.ttl_seconds seconds with
+  | Ok ttl -> ttl
+  | Err err ->
+    Test.check (Test.is_true "expected valid Ttl \{show seconds}, got \{show err}" false)
+    must_ttl 60.0
+
+must_host_policy : String -> CookieLifetime ->{Async; Test.AssertionFailed} Cookie.CookiePolicy
+let rec must_host_policy raw_name lifetime =
+  let name = must_cookie_name raw_name
+  match Cookie.host_only_secure name lifetime with
+  | Ok policy -> policy
+  | Err err ->
+    Test.check (Test.is_true "expected valid HostOnlySecure policy, got \{show err}" false)
+    must_host_policy "__Host-sid" BrowserSession
+
+must_session_handle : Unit ->{Async; Test.AssertionFailed} Session.SessionHandle
+let rec must_session_handle () =
+  let raw_bytes =
+    List.map (fun i -> (i * 7 + 13) % 256) [
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+      26, 27, 28, 29, 30, 31,
+    ]
+  match Bytes.from_list raw_bytes with
+  | Err _ ->
+    Test.check (Test.is_true "expected valid 32-byte list" false)
+    must_session_handle ()
+  | Ok packed ->
+    match Session.parse_session_handle (Redacted.make (Bytes.encode_base64url packed)) with
+    | Ok handle -> handle
+    | Err err ->
+      Test.check (Test.is_true "expected valid SessionHandle, got \{show err}" false)
+      must_session_handle ()
+
+expect_cookie_absent :
+  Cookie.CookiePolicy -> String -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_cookie_absent policy label header =
+  match Cookie.extract_cookie policy header with
+  | CookieAbsent -> expect true |> to.be_true
+  | other -> Test.check (Test.is_true "expected CookieAbsent for \{label}, got \{show other}" false)
+
+expect_cookie_malformed :
+  Cookie.CookiePolicy -> String -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_cookie_malformed policy label header =
+  match Cookie.extract_cookie policy header with
+  | CookieMalformed -> expect true |> to.be_true
+  | other ->
+    Test.check (Test.is_true "expected CookieMalformed for \{label}, got \{show other}" false)
+
+expect_cookie_accepted :
+  Cookie.CookiePolicy -> String -> String -> Option String ->{Async; Test.AssertionFailed} Unit
+let expect_cookie_accepted policy label expected_value header =
+  match Cookie.extract_cookie policy header with
+  | CookieAccepted cred ->
+    expect (Cookie.cookie_credential_name cred) |> to.equal (Cookie.policy_name policy)
+    expect (show (Cookie.cookie_credential_value cred)) |> to.equal "<redacted>"
+    expect (String.contains expected_value (show cred)) |> to.equal false
+    Test.check
+      (Test.is_true
+        "expected exact extracted value for \{label}"
+        (Redacted.reveal (Cookie.cookie_credential_value cred) == expected_value))
+  | other ->
+    Test.check (Test.is_true "expected CookieAccepted for \{label}, got \{show other}" false)
+
+verify_header_token : Ref Int -> Redacted String ->{State} Result SessionError Int
+let verify_header_token calls token =
+  Ref.update calls (+ 1)
+  let raw = Redacted.reveal token
+  if raw == "live.header.jwt" then
+    Ok 10
+  else if raw == "expired.header.jwt" then
+    Err Expired
+  else
+    Err Tampered
+
+verify_cookie_token : Ref Int -> Redacted String ->{State} Result SessionError Int
+let verify_cookie_token calls token =
+  Ref.update calls (+ 1)
+  let raw = Redacted.reveal token
+  if raw == "live.cookie.handle" then
+    Ok 20
+  else if raw == "revoked.cookie.handle" then
+    Err Revoked
+  else
+    Err Tampered
+
+verify_custom_cookie : Ref Int -> Redacted String ->{State} Result CustomCookieError Int
+let verify_custom_cookie calls token =
+  Ref.update calls (+ 1)
+  if Redacted.reveal token == "custom-ok" then Ok 77 else Err CustomDenied
+
+expect_token_err :
+  Cookie.CookiePolicy -> String -> CookieValueError ->{Async; Test.AssertionFailed} Unit
+let expect_token_err policy raw expected =
+  match Cookie.format_set_cookie_token policy (Redacted.make raw) with
+  | Err err ->
+    expect err |> to.equal expected
+    if raw != "" then expect (String.contains raw (show err)) |> to.equal false
+  | Ok _ -> Test.check (Test.is_true "expected Err \{show expected}, got Ok" false)
+
+suite "Void.Auth.Http.Cookie SESS-C01 CookieName parsing" {
+  test "SESS-C01: accepts valid RFC 6265 token names and rejects empty or non-token names" {
+    let valid_names = [
+      "__Host-sid",
+      "__Secure-sid",
+      "sid",
+      "app_session-1.2",
+      "!#$%&'*+-.^_`|~",
+    ]
+    List.each
+      (fun raw ->
+        match Cookie.parse_cookie_name raw with
+        | Ok name -> expect (Cookie.cookie_name_text name) |> to.equal raw
+        | Err err ->
+          Test.check (Test.is_true "expected Ok CookieName for \{show raw}, got \{show err}" false)
+      )
+      valid_names
+
+    expect (Cookie.parse_cookie_name "") |> to.equal (Err EmptyCookieName)
+    expect (Cookie.parse_cookie_name "   ") |> to.equal (Err EmptyCookieName)
+
+    let invalid_names = [
+      " __Host-sid",
+      "__Host-sid ",
+      "my sid",
+      "sid=1",
+      "sid;1",
+      "sid,1",
+      "sid\"1",
+      "sid\\1",
+      "sid\t1",
+      "sid\n1",
+      "sid\r1",
+      "sid\u{0000}1",
+      "sid\u{007f}1",
+      "sid\u{00e9}",
+    ]
+    List.each
+      (fun raw -> expect (Cookie.parse_cookie_name raw) |> to.equal (Err InvalidCookieName))
+      invalid_names
+  }
+}
+
+suite "Void.Auth.Http.Cookie SESS-C02 CookiePolicy transport profiles & Max-Age bounds" {
+  test "SESS-C02: HostOnlySecure enforces __Host- prefix with non-empty suffix and secure defaults" {
+    let sid = must_cookie_name "__Host-sid"
+    let ttl = must_ttl 3600.0
+    match Cookie.host_only_secure sid (Persistent ttl) with
+    | Err err -> Test.check (Test.is_true "expected Ok HostOnlySecure, got \{show err}" false)
+    | Ok policy ->
+      expect (Cookie.policy_name policy) |> to.equal sid
+      expect (Cookie.policy_name_text policy) |> to.equal "__Host-sid"
+      expect (Cookie.policy_secure policy) |> to.be_true
+      expect (Cookie.policy_http_only policy) |> to.be_true
+      expect (Cookie.policy_path policy) |> to.equal "/"
+      expect (Cookie.policy_domain policy) |> to.equal None
+      expect (Cookie.policy_same_site policy) |> to.equal Lax
+      expect (Cookie.policy_max_age policy) |> to.equal (Some 3600)
+      expect (Cookie.policy_partitioned policy) |> to.equal false
+
+    match Cookie.host_only_secure_with sid Strict BrowserSession with
+    | Ok policy ->
+      expect (Cookie.policy_same_site policy) |> to.equal Strict
+      expect (Cookie.policy_max_age policy) |> to.equal None
+    | Err err -> Test.check (Test.is_true "expected Ok Strict policy, got \{show err}" false)
+
+    match Cookie.host_only_secure_with sid NoneSecure BrowserSession with
+    | Ok policy -> expect (Cookie.policy_same_site policy) |> to.equal NoneSecure
+    | Err err -> Test.check (Test.is_true "expected Ok NoneSecure policy, got \{show err}" false)
+
+    List.each
+      (fun raw ->
+        let name = must_cookie_name raw
+        expect (Cookie.host_only_secure name BrowserSession) |> to.equal (Err MissingHostPrefix)
+      )
+      ["sid", "__Secure-sid", "__host-sid", "__Host-"]
+  }
+
+  test "SESS-C02: SecureScoped validates path, domain, and __Host- scope invariants" {
+    let secure_sid = must_cookie_name "__Secure-sid"
+    let host_sid = must_cookie_name "__Host-sid"
+    let host_lower = must_cookie_name "__host-sid"
+    let host_empty = must_cookie_name "__Host-"
+
+    match
+      Cookie.cookie_policy
+        secure_sid
+        (SecureScoped { path = "/api"; domain = Some "App.Example.COM"; same_site = NoneSecure })
+        BrowserSession
+    with
+    | Err err -> Test.check (Test.is_true "expected Ok SecureScoped, got \{show err}" false)
+    | Ok policy ->
+      expect (Cookie.policy_secure policy) |> to.be_true
+      expect (Cookie.policy_http_only policy) |> to.be_true
+      expect (Cookie.policy_path policy) |> to.equal "/api"
+      expect (Cookie.policy_domain policy) |> to.equal (Some "app.example.com")
+      expect (Cookie.policy_same_site policy) |> to.equal NoneSecure
+
+    match
+      Cookie.cookie_policy
+        host_sid
+        (SecureScoped { path = "/"; domain = None; same_site = Strict })
+        BrowserSession
+    with
+    | Ok policy -> expect (Cookie.policy_same_site policy) |> to.equal Strict
+    | Err err ->
+      Test.check (Test.is_true "expected Ok SecureScoped for __Host- root, got \{show err}" false)
+
+    expect
+      (Cookie.cookie_policy
+        host_sid
+        (SecureScoped { path = "/api"; domain = None; same_site = Lax })
+        BrowserSession)
+      |> to.equal (Err InvalidHostPrefixScope)
+    expect
+      (Cookie.cookie_policy
+        host_sid
+        (SecureScoped { path = "/"; domain = Some "example.com"; same_site = Lax })
+        BrowserSession)
+      |> to.equal (Err InvalidHostPrefixScope)
+    expect
+      (Cookie.cookie_policy
+        host_lower
+        (SecureScoped { path = "/api"; domain = None; same_site = Lax })
+        BrowserSession)
+      |> to.equal (Err InvalidHostPrefixScope)
+    expect
+      (Cookie.cookie_policy
+        host_empty
+        (SecureScoped { path = "/"; domain = None; same_site = Lax })
+        BrowserSession)
+      |> to.equal (Err InvalidHostPrefixScope)
+
+    List.each
+      (fun bad_path ->
+        expect
+          (Cookie.cookie_policy
+            secure_sid
+            (SecureScoped { path = bad_path; domain = None; same_site = Lax })
+            BrowserSession)
+          |> to.equal (Err InvalidCookiePath)
+      )
+      ["", "api", "/a;b", "/a b", "/a\nb", "/\u{00e9}"]
+
+    List.each
+      (fun bad_domain ->
+        expect
+          (Cookie.cookie_policy
+            secure_sid
+            (SecureScoped { path = "/"; domain = Some bad_domain; same_site = Lax })
+            BrowserSession)
+          |> to.equal (Err InvalidCookieDomain)
+      )
+      [
+        "",
+        ".example.com",
+        "example.com.",
+        "a..b",
+        "-bad.example",
+        "bad-.example",
+        "example.com;bad",
+        "example.com:443",
+        "example .com",
+        "caf\u{00e9}.example",
+      ]
+  }
+
+  test "SESS-C02: InsecureLocalDev requires explicit opt-out, keeps HttpOnly, and forbids reserved prefixes" {
+    let dev_sid = must_cookie_name "dev_sid"
+    match Cookie.insecure_local_dev dev_sid LocalLax BrowserSession with
+    | Err err -> Test.check (Test.is_true "expected Ok InsecureLocalDev, got \{show err}" false)
+    | Ok policy ->
+      expect (Cookie.policy_secure policy) |> to.equal false
+      expect (Cookie.policy_http_only policy) |> to.be_true
+      expect (Cookie.policy_path policy) |> to.equal "/"
+      expect (Cookie.policy_domain policy) |> to.equal None
+      expect (Cookie.policy_same_site policy) |> to.equal Lax
+
+    match
+      Cookie.cookie_policy
+        dev_sid
+        (InsecureLocalDev { path = "/app"; same_site = LocalStrict })
+        BrowserSession
+    with
+    | Ok policy ->
+      expect (Cookie.policy_path policy) |> to.equal "/app"
+      expect (Cookie.policy_same_site policy) |> to.equal Strict
+    | Err err -> Test.check (Test.is_true "expected Ok custom dev path, got \{show err}" false)
+
+    List.each
+      (fun reserved ->
+        let name = must_cookie_name reserved
+        expect (Cookie.insecure_local_dev name LocalLax BrowserSession)
+          |> to.equal (Err ReservedPrefixInInsecureMode)
+      )
+      ["__Host-sid", "__Secure-sid", "__host-sid", "__secure-sid", "__Host-", "__Secure-"]
+
+    expect
+      (Cookie.cookie_policy
+        dev_sid
+        (InsecureLocalDev { path = "relative"; same_site = LocalLax })
+        BrowserSession)
+      |> to.equal (Err InvalidCookiePath)
+  }
+
+  test "SESS-C02 & VOID-08: Persistent Max-Age uses max(1, floor(ttl)) and rejects overflow above 2147483647" {
+    expect Cookie.max_cookie_max_age_seconds |> to.equal 2147483647
+    let sid = must_cookie_name "__Host-sid"
+    let valid_cases = [
+      (0.001, 1),
+      (0.5, 1),
+      (0.999, 1),
+      (1.0, 1),
+      (1.9, 1),
+      (3600.7, 3600),
+      (2147483646.0, 2147483646),
+      (2147483647.0, 2147483647),
+      (2147483647.9, 2147483647),
+    ]
+    List.each
+      (fun (raw_ttl, expected_max_age) ->
+        let ttl = must_ttl raw_ttl
+        match Cookie.host_only_secure sid (Persistent ttl) with
+        | Ok policy -> expect (Cookie.policy_max_age policy) |> to.equal (Some expected_max_age)
+        | Err err ->
+          Test.check (Test.is_true "expected Ok for TTL \{show raw_ttl}, got \{show err}" false)
+      )
+      valid_cases
+
+    let max_policy = must_host_policy "__Host-sid" (Persistent (must_ttl 2147483647.0))
+    let max_hdr = Redacted.reveal (Cookie.format_set_cookie_handle max_policy (must_session_handle ()))
+    expect (String.contains "; Max-Age=2147483647;" max_hdr) |> to.be_true
+
+    List.each
+      (fun overflow_ttl ->
+        let ttl = must_ttl overflow_ttl
+        expect (Cookie.host_only_secure sid (Persistent ttl)) |> to.equal (Err MaxAgeOverflow)
+      )
+      [2147483648.0, 9007199254740992.0, 1.0e100]
+  }
+}
+
+suite "Void.Auth.Http.Cookie SESS-C03 strict Cookie header parser" {
+  test "SESS-C03: absent, empty, unrelated, and wrong-case cookies yield CookieAbsent" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    expect_cookie_absent policy "None header" None
+    expect_cookie_absent policy "empty header" (Some "")
+    expect_cookie_absent policy "blank header" (Some "   \t  ")
+    expect_cookie_absent policy "unrelated cookies" (Some "theme=dark; lang=en")
+    expect_cookie_absent
+      policy
+      "unrelated weird bytes and unclosed quote"
+      (Some "theme=dark; weird=caf\u{00e9}; broken=\"unclosed; bare_flag")
+    expect_cookie_absent policy "wrong case name" (Some "__host-sid=valid_token")
+    expect_cookie_absent policy "non-OWS NBSP before name" (Some "\u{00a0}__Host-sid=valid_token")
+  }
+
+  test "SESS-C03: extracts single valid cookie with OWS trimming, outer quotes, no percent-decoding, and redaction" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    expect_cookie_accepted policy "plain" "abc.123_-" (Some "__Host-sid=abc.123_-")
+    expect_cookie_accepted
+      policy
+      "surrounded by unrelated cookies and OWS"
+      "live_handle_99"
+      (Some "theme=dark; weird=caf\u{00e9}; \t __Host-sid \t=live_handle_99; broken=\"unclosed")
+    expect_cookie_accepted
+      policy
+      "single outer quote pair"
+      "quoted_handle.1"
+      (Some "__Host-sid=\"quoted_handle.1\"")
+    expect_cookie_accepted
+      policy
+      "literal percent without decoding"
+      "abc%20def%2F1"
+      (Some "__Host-sid=abc%20def%2F1")
+    expect_cookie_accepted
+      policy
+      "equals inside value"
+      "part1=part2=="
+      (Some "__Host-sid=part1=part2==")
+    expect_cookie_accepted
+      policy
+      "cookie-octet boundary characters"
+      "!#$%&'()*+-./09:<=>?@AZ[]^_`az{|}~"
+      (Some "__Host-sid=!#$%&'()*+-./09:<=>?@AZ[]^_`az{|}~")
+
+    let max_val = String.repeat 4096 "a"
+    expect_cookie_accepted policy "4096B value" max_val (Some ("__Host-sid=" ++ max_val))
+    expect_cookie_accepted
+      policy
+      "quoted 4096B value"
+      max_val
+      (Some ("__Host-sid=\"" ++ max_val ++ "\""))
+  }
+
+  test "SESS-C03: fails fast with CookieMalformed on duplicates, unclosed quotes, empty, >4096B, or non-cookie-octet" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    expect_cookie_malformed
+      policy
+      "duplicate distinct"
+      (Some "__Host-sid=attacker; __Host-sid=victim")
+    expect_cookie_malformed
+      policy
+      "duplicate identical"
+      (Some "__Host-sid=same; __Host-sid=same")
+    expect_cookie_malformed
+      policy
+      "unclosed leading quote (Go flickrt regression)"
+      (Some "__Host-sid=\"abcX")
+    expect_cookie_malformed policy "stray trailing quote" (Some "__Host-sid=abc\"")
+    expect_cookie_malformed policy "single quote char" (Some "__Host-sid=\"")
+    expect_cookie_malformed policy "empty quoted" (Some "__Host-sid=\"\"")
+    expect_cookie_malformed policy "double-wrapped quotes" (Some "__Host-sid=\"\"abc\"\"")
+    expect_cookie_malformed policy "empty value" (Some "__Host-sid=")
+    expect_cookie_malformed policy "empty value before semicolon" (Some "__Host-sid=; theme=dark")
+    expect_cookie_malformed policy "leading space in value" (Some "__Host-sid= abc")
+    expect_cookie_malformed policy "trailing space in value" (Some "__Host-sid=abc ")
+    expect_cookie_malformed policy "comma in value" (Some "__Host-sid=a,b")
+    expect_cookie_malformed policy "backslash in value" (Some "__Host-sid=a\\b")
+    expect_cookie_malformed policy "inner quote in value" (Some "__Host-sid=a\"b")
+    expect_cookie_malformed policy "DEL byte 127" (Some "__Host-sid=a\u{007f}b")
+    expect_cookie_malformed policy "NUL byte 0" (Some "__Host-sid=a\u{0000}b")
+    expect_cookie_malformed policy "non-ASCII" (Some "__Host-sid=a\u{00e9}b")
+    expect_cookie_malformed policy "astral emoji" (Some "__Host-sid=a\u{1f600}b")
+
+    let too_long = String.repeat 4097 "a"
+    expect_cookie_malformed policy "4097B value" (Some ("__Host-sid=" ++ too_long))
+    expect_cookie_malformed
+      policy
+      "quoted 4097B value"
+      (Some ("__Host-sid=\"" ++ too_long ++ "\""))
+  }
+}
+
+suite "Void.Auth.Http.Cookie SESS-C04 Void.Auth & fail-fast [header, cookie] composition" {
+  test "SESS-C04: with_cookie reports custom error on malformed without invoking verifier" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    let calls = Ref.make 0
+    let method =
+      Cookie.with_cookie
+        {
+          policy
+          tag = SessionCookie
+          cookie_header = fun (req : FakeRequest) -> req.cookie
+          on_malformed = CustomMalformed
+        }
+        (verify_custom_cookie calls)
+
+    expect (method { authorization = None; cookie = None }) |> to.equal Absent
+    expect (method { authorization = None; cookie = Some "theme=dark" }) |> to.equal Absent
+    expect (method { authorization = None; cookie = Some "__Host-sid=a; __Host-sid=b" })
+      |> to.equal (Rejected CustomMalformed)
+    expect (method { authorization = None; cookie = Some "__Host-sid=\"abcX" })
+      |> to.equal (Rejected CustomMalformed)
+    expect (Ref.get calls) |> to.equal 0
+
+    expect (method { authorization = None; cookie = Some "__Host-sid=custom-ok" })
+      |> to.equal (Accepted SessionCookie 77)
+    expect (method { authorization = None; cookie = Some "__Host-sid=custom-bad" })
+      |> to.equal (Rejected CustomDenied)
+    expect (Ref.get calls) |> to.equal 2
+  }
+
+  test "SESS-C04: [header_method, cookie_method] is fail-fast on invalid header and falls back only when absent" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    let header_calls = Ref.make 0
+    let cookie_calls = Ref.make 0
+    let header_method =
+      AuthHttp.with_session_header
+        {
+          schemes = AuthHttp.token_or_bearer
+          tag = AuthHeader
+          header = fun (req : FakeRequest) -> req.authorization
+        }
+        (verify_header_token header_calls)
+    let cookie_method =
+      Cookie.with_session_cookie
+        {
+          policy
+          tag = SessionCookie
+          cookie_header = fun (req : FakeRequest) -> req.cookie
+        }
+        (verify_cookie_token cookie_calls)
+    let methods = [header_method, cookie_method]
+
+    // 1. Valid Authorization header wins without touching cookie verifier.
+    let both_valid = {
+      authorization = Some "Bearer live.header.jwt"
+      cookie = Some "__Host-sid=live.cookie.handle"
+    }
+    match Auth.resolve_required methods both_valid with
+    | Ok identity ->
+      expect (Auth.method identity) |> to.equal AuthHeader
+      expect (Auth.subject identity) |> to.equal 10
+    | Err err -> Test.check (Test.is_true "expected AuthHeader ok, got \{show err}" false)
+    expect (Ref.get header_calls) |> to.equal 1
+    expect (Ref.get cookie_calls) |> to.equal 0
+
+    // 2. Malformed Authorization header fails fast and NEVER falls back to valid cookie.
+    let bad_header = {
+      authorization = Some "Basic dXNlcjpwYXNz"
+      cookie = Some "__Host-sid=live.cookie.handle"
+    }
+    expect (Auth.resolve_required methods bad_header) |> to.equal (Err (RejectedCredentials Malformed))
+    expect (Auth.resolve_optional methods bad_header) |> to.equal (Err Malformed)
+    expect (Ref.get cookie_calls) |> to.equal 0
+
+    // 3. Expired Authorization header fails fast and NEVER falls back to valid cookie.
+    let expired_header = {
+      authorization = Some "Bearer expired.header.jwt"
+      cookie = Some "__Host-sid=live.cookie.handle"
+    }
+    expect (Auth.resolve_required methods expired_header)
+      |> to.equal (Err (RejectedCredentials Expired))
+    expect (Ref.get cookie_calls) |> to.equal 0
+
+    // 4. Absent Authorization header falls through to valid cookie.
+    let cookie_only = {
+      authorization = None
+      cookie = Some "theme=dark; __Host-sid=live.cookie.handle"
+    }
+    match Auth.resolve_required methods cookie_only with
+    | Ok identity ->
+      expect (Auth.method identity) |> to.equal SessionCookie
+      expect (Auth.subject identity) |> to.equal 20
+    | Err err -> Test.check (Test.is_true "expected SessionCookie ok, got \{show err}" false)
+    expect (Ref.get cookie_calls) |> to.equal 1
+
+    // 5. Absent header + duplicate cookie fails fast with Malformed (never downgrades to Guest).
+    let dup_cookie = { authorization = None; cookie = Some "__Host-sid=a; __Host-sid=b" }
+    expect (Auth.resolve_optional methods dup_cookie) |> to.equal (Err Malformed)
+    expect (Auth.resolve_required methods dup_cookie) |> to.equal (Err (RejectedCredentials Malformed))
+    expect (Ref.get cookie_calls) |> to.equal 1
+
+    // 6. Absent header + unrelated cookies yields Guest / MissingCredentials.
+    let unrelated = { authorization = None; cookie = Some "theme=dark; lang=en" }
+    expect (Auth.resolve_optional methods unrelated) |> to.equal (Ok Guest)
+    expect (Auth.resolve_required methods unrelated) |> to.equal (Err MissingCredentials)
+  }
+}
+
+suite "Void.Auth.Http.Cookie SESS-C05 Set-Cookie formatting & clear parity" {
+  test "SESS-C05: formats SessionHandle and clear headers with matching attributes and redaction" {
+    let handle = must_session_handle ()
+    let handle_raw = Redacted.reveal (Session.session_handle_redacted handle)
+    let policy = must_host_policy "__Host-sid" (Persistent (must_ttl 7200.0))
+
+    let set_hdr = Cookie.format_set_cookie_handle policy handle
+    expect (show set_hdr) |> to.equal "<redacted>"
+    expect (Redacted.reveal set_hdr)
+      |> to.equal
+        ("__Host-sid=" ++ handle_raw ++ "; Max-Age=7200; Path=/; HttpOnly; Secure; SameSite=Lax")
+    expect (Cookie.format_clear_cookie policy)
+      |> to.equal
+        "__Host-sid=; Max-Age=0; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Lax"
+
+    let session_policy = must_host_policy "__Host-sid" BrowserSession
+    let session_hdr = Cookie.format_set_cookie_handle session_policy handle
+    expect (Redacted.reveal session_hdr)
+      |> to.equal ("__Host-sid=" ++ handle_raw ++ "; Path=/; HttpOnly; Secure; SameSite=Lax")
+    expect (Cookie.format_clear_cookie session_policy)
+      |> to.equal
+        "__Host-sid=; Max-Age=0; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Lax"
+  }
+
+  test "SESS-C05: formats signed Redacted tokens, rejects invalid values, and preserves SecureScoped/LocalDev attributes on clear" {
+    let secure_name = must_cookie_name "__Secure-sid"
+    let dev_name = must_cookie_name "dev_sid"
+    match
+      (
+        Cookie.cookie_policy
+          secure_name
+          (SecureScoped { path = "/app"; domain = Some "Example.COM"; same_site = NoneSecure })
+          (Persistent (must_ttl 900.0)),
+        Cookie.cookie_policy
+          dev_name
+          (InsecureLocalDev { path = "/dev"; same_site = LocalStrict })
+          BrowserSession,
+      )
+    with
+    | (Ok scoped_policy, Ok dev_policy) ->
+      match Cookie.format_set_cookie_token scoped_policy (Redacted.make "hdr.payload.sig") with
+      | Ok set_hdr ->
+        expect (show set_hdr) |> to.equal "<redacted>"
+        expect (Redacted.reveal set_hdr)
+          |> to.equal
+            "__Secure-sid=hdr.payload.sig; Max-Age=900; Domain=example.com; Path=/app; HttpOnly; Secure; SameSite=None"
+      | Err err -> Test.check (Test.is_true "expected Ok token format, got \{show err}" false)
+
+      expect (Cookie.format_clear_cookie scoped_policy)
+        |> to.equal
+          "__Secure-sid=; Max-Age=0; Domain=example.com; Path=/app; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None"
+      expect (Cookie.format_clear_cookie dev_policy)
+        |> to.equal
+          "dev_sid=; Max-Age=0; Path=/dev; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict"
+
+      let max_tok = String.repeat 4096 "x"
+      match Cookie.format_set_cookie_token dev_policy (Redacted.make max_tok) with
+      | Ok _ -> expect true |> to.be_true
+      | Err err -> Test.check (Test.is_true "expected 4096B token Ok, got \{show err}" false)
+
+      expect_token_err dev_policy "" EmptyCookieValue
+      expect_token_err dev_policy (String.repeat 4097 "x") CookieValueTooLong
+      List.each
+        (expect_token_err dev_policy _ InvalidCookieValue)
+        ["a;b", "a,b", "a\"b", "a\\b", "a b", "a\r\nb", "a\u{00e9}b"]
+    | _ -> Test.check (Test.is_true "expected valid scoped and dev policies" false)
+  }
+}
+
+suite "Void.Auth.Http.Cookie SESS-C06 has_auth_cookie predicate" {
+  test "SESS-C06: matches only exact configured cookie name and ignores unrelated cookies" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+    expect (Cookie.has_auth_cookie policy None) |> to.equal false
+    expect (Cookie.has_auth_cookie policy (Some "")) |> to.equal false
+    expect (Cookie.has_auth_cookie policy (Some "theme=dark; lang=en")) |> to.equal false
+    expect (Cookie.has_auth_cookie policy (Some "__host-sid=wrong-case")) |> to.equal false
+    expect (Cookie.has_auth_cookie policy (Some "__Host-sid=valid")) |> to.be_true
+    expect (Cookie.has_auth_cookie policy (Some "theme=dark; __Host-sid=valid")) |> to.be_true
+    expect (Cookie.has_auth_cookie policy (Some "__Host-sid=a; __Host-sid=b")) |> to.be_true
+    expect (Cookie.has_auth_cookie policy (Some "__Host-sid=")) |> to.be_true
+  }
+}
