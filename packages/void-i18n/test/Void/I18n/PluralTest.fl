@@ -1,0 +1,231 @@
+module Void.I18n.PluralTest
+
+import Int64
+import Test exposing (expect, to)
+import Void.I18n.Locale as Locale exposing (Locale)
+import Void.I18n.Plural as Plural exposing (PluralCategory(..))
+
+must_locale : String -> Locale
+let rec must_locale raw =
+  match Locale.parse_locale raw with
+  | Ok loc -> loc
+  | Err _ ->
+    match Locale.parse_locale "en" with
+    | Ok fallback -> fallback
+    | Err _ -> must_locale "en"
+
+suite "Void.I18n.Plural overflow-safe magnitude (VOID-08)" {
+  test "abs_int widens Int.min_value without wraparound" {
+    expect (Plural.abs_int 0) |> to.equal 0i64
+    expect (Plural.abs_int 1) |> to.equal 1i64
+    expect (Plural.abs_int (-1)) |> to.equal 1i64
+    expect (Plural.abs_int Int.max_value) |> to.equal 2147483647i64
+    expect (Plural.abs_int Int.min_value) |> to.equal 2147483648i64
+  }
+
+  test "abs_int64 widens Int64.min_value to BigInt without wraparound" {
+    expect (Plural.abs_int64 0i64) |> to.equal 0n
+    expect (Plural.abs_int64 1i64) |> to.equal 1n
+    expect (Plural.abs_int64 (-1i64)) |> to.equal 1n
+    expect (Plural.abs_int64 Int64.max_value) |> to.equal 9223372036854775807n
+    expect (Plural.abs_int64 Int64.min_value) |> to.equal 9223372036854775808n
+  }
+}
+
+suite "Void.I18n.Plural CLDR cardinal rules" {
+  test "English, Germanic, and simple Romance locales use n == 1 -> One | Other" {
+    let locales = List.map must_locale ["en", "en-US", "de-DE", "nl", "sv", "es-419", "it", "pt-BR", "he", "bg"]
+    List.each
+      (fun loc ->
+        expect (Plural.cardinal_category loc 0) |> to.equal Other
+        expect (Plural.cardinal_category loc 1) |> to.equal One
+        expect (Plural.cardinal_category loc (-1)) |> to.equal One
+        expect (Plural.cardinal_category loc 2) |> to.equal Other
+        expect (Plural.cardinal_category loc 21) |> to.equal Other
+        expect (Plural.cardinal_category loc Int.min_value) |> to.equal Other
+        expect (Plural.cardinal_category_int64 loc Int64.min_value) |> to.equal Other
+      )
+      locales
+  }
+
+  test "French follows CLDR v44+ cardinal rule (0/1 -> One, exact millions -> Many, else Other)" {
+    let fr = must_locale "fr-CA"
+    let cases =
+      [
+        (0, One),
+        (1, One),
+        (-1, One),
+        (2, Other),
+        (5, Other),
+        (999999, Other),
+        (1000000, Many),
+        (-1000000, Many),
+        (2000000, Many),
+        (1000001, Other),
+        (Int.min_value, Other),
+      ]
+    List.each
+      (fun (n, expected) -> expect (Plural.cardinal_category fr n) |> to.equal expected)
+      cases
+    expect (Plural.cardinal_category_int64 fr 1000000000000i64) |> to.equal Many
+    expect (Plural.cardinal_category_int64 fr Int64.min_value) |> to.equal Other
+  }
+
+  test "East and South Slavic locales classify One, Few, and Many across teen exceptions and min_value" {
+    let slavic = List.map must_locale ["ru-RU", "uk", "be", "sr-Cyrl-RS", "hr", "bs"]
+    let cases =
+      [
+        (0, Many),
+        (1, One),
+        (2, Few),
+        (3, Few),
+        (4, Few),
+        (5, Many),
+        (10, Many),
+        (11, Many),
+        (12, Many),
+        (13, Many),
+        (14, Many),
+        (20, Many),
+        (21, One),
+        (22, Few),
+        (24, Few),
+        (25, Many),
+        (101, One),
+        (102, Few),
+        (111, Many),
+        (112, Many),
+        (114, Many),
+        (121, One),
+        (-1, One),
+        (-2, Few),
+        (-5, Many),
+        (-11, Many),
+        (-21, One),
+        (Int.min_value, Many),
+      ]
+    List.each
+      (fun loc ->
+        List.each
+          (fun (n, expected) -> expect (Plural.cardinal_category loc n) |> to.equal expected)
+          cases
+        expect (Plural.cardinal_category_int64 loc Int64.min_value) |> to.equal Many
+      )
+      slavic
+  }
+
+  test "Polish restricts One strictly to 1 while 21 is Many" {
+    let pl = must_locale "pl-PL"
+    let cases =
+      [
+        (0, Many),
+        (1, One),
+        (-1, One),
+        (2, Few),
+        (4, Few),
+        (5, Many),
+        (11, Many),
+        (12, Many),
+        (14, Many),
+        (21, Many),
+        (22, Few),
+        (24, Few),
+        (25, Many),
+        (101, Many),
+      ]
+    List.each
+      (fun (n, expected) -> expect (Plural.cardinal_category pl n) |> to.equal expected)
+      cases
+  }
+
+  test "Czech and Slovak classify 1 -> One, 2..4 -> Few, everything else -> Other" {
+    let locales = List.map must_locale ["cs-CZ", "sk"]
+    let cases = [(0, Other), (1, One), (-1, One), (2, Few), (3, Few), (4, Few), (5, Other), (21, Other), (22, Other)]
+    List.each
+      (fun loc ->
+        List.each
+          (fun (n, expected) -> expect (Plural.cardinal_category loc n) |> to.equal expected)
+          cases
+      )
+      locales
+  }
+
+  test "Arabic classifies all six categories including exact Int.min_value and Int64.min_value modulo" {
+    let ar = must_locale "ar-EG"
+    let cases =
+      [
+        (0, Zero),
+        (1, One),
+        (-1, One),
+        (2, Two),
+        (-2, Two),
+        (3, Few),
+        (10, Few),
+        (11, Many),
+        (99, Many),
+        (100, Other),
+        (101, Other),
+        (102, Other),
+        (103, Few),
+        (110, Few),
+        (111, Many),
+        (199, Many),
+        (200, Other),
+        // |-2147483648| % 100 = 48 -> Many (naive signed Int.abs wrap would yield -48 -> Other!)
+        (Int.min_value, Many),
+      ]
+    List.each
+      (fun (n, expected) -> expect (Plural.cardinal_category ar n) |> to.equal expected)
+      cases
+    // |-9223372036854775808| % 100 = 8 -> Few (naive signed Int64.abs wrap would yield -8 -> Other!)
+    expect (Plural.cardinal_category_int64 ar Int64.min_value) |> to.equal Few
+  }
+
+  test "East Asian, Turkic, and unlisted locales always classify as Other" {
+    let invariant = List.map must_locale ["ja-JP", "zh-Hans-CN", "ko", "vi", "th", "id", "ms", "tr", "ka", "fil", "eo"]
+    List.each
+      (fun loc ->
+        List.each
+          (fun n -> expect (Plural.cardinal_category loc n) |> to.equal Other)
+          [0, 1, 2, 3, 5, 11, 21, -1, Int.min_value]
+      )
+      invariant
+  }
+}
+
+suite "Void.I18n.Plural PluralForms & custom PluralRule" {
+  test "select_form always falls back to mandatory other when specialized forms are omitted" {
+    let forms = Plural.plural_forms "other" |> Plural.with_one "one" |> Plural.with_few "few"
+    expect (Plural.select_form Zero forms) |> to.equal "other"
+    expect (Plural.select_form One forms) |> to.equal "one"
+    expect (Plural.select_form Two forms) |> to.equal "other"
+    expect (Plural.select_form Few forms) |> to.equal "few"
+    expect (Plural.select_form Many forms) |> to.equal "other"
+    expect (Plural.select_form Other forms) |> to.equal "other"
+  }
+
+  test "custom PluralRule supports English ordinals cleanly" {
+    let en_ordinal =
+      Plural.plural_rule (fun n ->
+        let mag = Plural.abs_int64 n
+        let m10 = mag % 10n
+        let m100 = mag % 100n
+        if m10 == 1n && m100 != 11n then
+          One
+        else if m10 == 2n && m100 != 12n then
+          Two
+        else if m10 == 3n && m100 != 13n then
+          Few
+        else
+          Other
+      )
+    let suffixes =
+      Plural.plural_forms "th"
+      |> Plural.with_one "st"
+      |> Plural.with_two "nd"
+      |> Plural.with_few "rd"
+    let format_ord n = Int.to_string n ++ Plural.select_form (Plural.eval_plural_rule en_ordinal n) suffixes
+    expect (List.map format_ord [1, 2, 3, 4, 11, 12, 13, 21, 22, 23])
+    |> to.equal ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd"]
+  }
+}

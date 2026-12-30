@@ -1,0 +1,144 @@
+/// Compile-time type-safe parameterized message templates with locale-aware
+/// pluralization (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// A `Template p` is indexed by its parameter type `p`, making wrong parameter
+/// records or missing fields a compile-time type error (`FLICK-T003`) rather
+/// than a runtime placeholder mismatch.
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.I18n.Template exposing (
+  Template,
+  empty_template,
+  literal,
+  param,
+  int_param,
+  int64_param,
+  plural_param,
+  plural_with_rule,
+  plural_int64_param,
+  plural_int64_with_rule,
+  concat_templates,
+  render_template,
+)
+
+import Int64
+import Void.I18n.Locale exposing (Locale)
+import Void.I18n.Plural as Plural exposing (PluralForms, PluralRule)
+
+type Segment p =
+  | LitSeg String
+  | ParamSeg (p -> String)
+  | PluralSeg {
+    classify : Locale -> p -> Plural.PluralCategory
+    forms : PluralForms (Template p)
+  }
+
+/// Opaque type-safe message template parameterized by `p`.
+opaque type Template p = Template (List (Segment p))
+
+/// An empty template that always renders `""`.
+empty_template : Template p
+let empty_template = Template []
+
+/// A constant literal text segment.
+literal : String -> Template p
+let literal text = if text == "" then Template [] else Template [LitSeg text]
+
+/// A string parameter extracted from `p`.
+param : (p -> String) -> Template p
+let param getter = Template [ParamSeg getter]
+
+/// A 32-bit `Int` parameter formatted in decimal.
+int_param : (p -> Int) -> Template p
+let int_param getter = Template [ParamSeg (fun p -> Int.to_string (getter p))]
+
+/// A 64-bit `Int64` parameter formatted in decimal.
+int64_param : (p -> Int64) -> Template p
+let int64_param getter = Template [ParamSeg (fun p -> Int64.to_string (getter p))]
+
+/// Selects and renders a sub-template from `forms` using the rendering locale's
+/// built-in CLDR cardinal plural rule on `getter p`.
+plural_param : (p -> Int) -> PluralForms (Template p) -> Template p
+let plural_param getter forms =
+  Template [
+    PluralSeg {
+      classify = fun locale p -> Plural.cardinal_category locale (getter p)
+      forms
+    },
+  ]
+
+/// Selects and renders a sub-template from `forms` using a caller-supplied
+/// `PluralRule` (for example, an ordinal or custom rule) on `getter p`.
+plural_with_rule : PluralRule -> (p -> Int) -> PluralForms (Template p) -> Template p
+let plural_with_rule rule getter forms =
+  Template [
+    PluralSeg {
+      classify = fun _ p -> Plural.eval_plural_rule rule (getter p)
+      forms
+    },
+  ]
+
+/// Selects and renders a sub-template from `forms` using the rendering locale's
+/// built-in CLDR cardinal plural rule on an `Int64` count.
+plural_int64_param : (p -> Int64) -> PluralForms (Template p) -> Template p
+let plural_int64_param getter forms =
+  Template [
+    PluralSeg {
+      classify = fun locale p -> Plural.cardinal_category_int64 locale (getter p)
+      forms
+    },
+  ]
+
+/// Selects and renders a sub-template from `forms` using a caller-supplied
+/// `PluralRule` on an `Int64` count.
+plural_int64_with_rule : PluralRule -> (p -> Int64) -> PluralForms (Template p) -> Template p
+let plural_int64_with_rule rule getter forms =
+  Template [
+    PluralSeg {
+      classify = fun _ p -> Plural.eval_plural_rule_int64 rule (getter p)
+      forms
+    },
+  ]
+
+/// Concatenates a list of templates in order into a single `Template p`.
+concat_templates : List (Template p) -> Template p
+let concat_templates templates = Template (List.flat_map (fun (Template segs) -> segs) templates)
+
+/// Renders `template` for `locale` with strongly-typed `params`.
+///
+/// ```flick
+/// import Void.I18n.Locale as Locale
+/// import Void.I18n.Plural as Plural
+/// import Void.I18n.Template as Template
+///
+/// let rendered_ok : Bool =
+///   match Locale.parse_locale "en-US" with
+///   | Ok en ->
+///     let tmpl =
+///       Template.concat_templates [
+///         Template.param .name,
+///         Template.literal " has ",
+///         Template.int_param .count,
+///         Template.literal " ",
+///         Template.plural_param
+///           .count
+///           (Plural.plural_forms (Template.literal "invoices")
+///             |> Plural.with_one (Template.literal "invoice")),
+///       ]
+///     Template.render_template en tmpl { name = "Ada"; count = 1 } == "Ada has 1 invoice"
+///       && Template.render_template en tmpl { name = "Ada"; count = 3 } == "Ada has 3 invoices"
+///   | Err _ -> false
+/// ```
+render_template : Locale -> Template p -> p -> String
+let render_template locale template params =
+  eval : Template p -> String
+  let rec eval (Template segs) =
+    let render_seg seg =
+      match seg with
+      | LitSeg text -> text
+      | ParamSeg getter -> getter params
+      | PluralSeg spec ->
+        let category = spec.classify locale params
+        eval (Plural.select_form category spec.forms)
+    String.join "" (List.map render_seg segs)
+  eval template

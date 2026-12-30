@@ -1,0 +1,311 @@
+/// Opaque validated BCP-47 core locale tags and deterministic RFC 4647 fallback
+/// chains (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// Supports canonical BCP-47 core tags of the form
+/// `language[-Script][-REGION][-variant*]`, canonicalizing casing to
+/// `lower-Title-UPPER-lower` and rejecting private-use tags (`x-*`), singleton
+/// extensions (`-u-*`, `-t-*`), underscores, whitespace, control characters,
+/// non-ASCII characters, duplicate variants, and out-of-order subtags.
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.I18n.Locale exposing (
+  LocaleError(..),
+  Locale,
+  max_locale_bytes,
+  parse_locale,
+  locale_tag,
+  locale_language,
+  locale_script,
+  locale_region,
+  locale_variants,
+  fallback_chain,
+)
+
+import Bytes
+import NonEmpty exposing (NonEmpty)
+import Void.I18n.Ascii as Ascii
+
+/// Failure when parsing an opaque BCP-47 `Locale`.
+type LocaleError =
+  | EmptyLocale
+  | LocaleTooLong
+  | InvalidLocaleChars
+  | InvalidLanguageSubtag
+  | InvalidScriptSubtag
+  | InvalidRegionSubtag
+  | InvalidVariantSubtag
+  | DuplicateVariantSubtag
+  | UnsupportedPrivateUse
+  | MalformedLocaleSubtags
+  deriving Eq, Show
+
+/// Opaque canonicalized BCP-47 core locale (`language[-Script][-REGION][-variant*]`).
+opaque type Locale =
+  | Locale {
+    tag : String
+    language : String
+    script : Option String
+    region : Option String
+    variants : List String
+  }
+  deriving Eq, Ord, Hash, Show
+
+/// Maximum allowed UTF-8 byte length of a locale tag (`64` bytes).
+max_locale_bytes : Int
+let max_locale_bytes = 64
+
+is_locale_byte : Int -> Bool
+let is_locale_byte byte = Ascii.is_ascii_alnum_byte byte || byte == 45
+
+all_alpha : List Int -> Bool
+let all_alpha = List.all Ascii.is_ascii_alpha_byte _
+
+all_digits : List Int -> Bool
+let all_digits = List.all Ascii.is_ascii_digit_byte _
+
+all_alnum : List Int -> Bool
+let all_alnum = List.all Ascii.is_ascii_alnum_byte _
+
+is_valid_script : String -> Bool
+let is_valid_script sub =
+  let bytes = Bytes.from_string sub
+  List.length bytes == 4 && all_alpha bytes
+
+is_malformed_script_attempt : String -> Bool
+let is_malformed_script_attempt sub =
+  match Bytes.from_string sub with
+  | [first, _, _, _] -> Ascii.is_ascii_alpha_byte first && not (all_alpha (Bytes.from_string sub))
+  | _ -> false
+
+is_valid_region : String -> Bool
+let is_valid_region sub =
+  let bytes = Bytes.from_string sub
+  let len = List.length bytes
+  (len == 2 && all_alpha bytes) || (len == 3 && all_digits bytes)
+
+is_valid_variant : String -> Bool
+let is_valid_variant sub =
+  let bytes = Bytes.from_string sub
+  let len = List.length bytes
+  if len >= 5 && len <= 8 then
+    all_alnum bytes
+  else if len == 4 then
+    match bytes with
+    | [first, ...rest] -> Ascii.is_ascii_digit_byte first && all_alnum rest
+    | [] -> false
+  else
+    false
+
+is_private_use_singleton : String -> Bool
+let is_private_use_singleton sub = sub == "x" || sub == "X"
+
+check_singleton : String -> Option LocaleError
+let check_singleton sub =
+  if is_private_use_singleton sub then
+    Some UnsupportedPrivateUse
+  else if String.length sub == 1 then
+    Some MalformedLocaleSubtags
+  else
+    None
+
+parse_language : String -> Result LocaleError String
+let parse_language sub =
+  if is_private_use_singleton sub then
+    Err UnsupportedPrivateUse
+  else
+    let bytes = Bytes.from_string sub
+    let len = List.length bytes
+    if (len == 2 || len == 3) && all_alpha bytes then
+      Ok (Ascii.ascii_to_lower sub)
+    else
+      Err InvalidLanguageSubtag
+
+type ParseStage = ExpectScript | ExpectRegion | ExpectVariants
+
+type alias ParseAcc = {
+  stage : ParseStage
+  script : Option String
+  region : Option String
+  variants : List String
+}
+
+step_variant : ParseAcc -> String -> Result LocaleError ParseAcc
+let step_variant acc sub =
+  let len = String.length sub
+  if is_valid_variant sub then
+    let canon = Ascii.ascii_to_lower sub
+    if List.any (== canon) acc.variants then
+      Err DuplicateVariantSubtag
+    else
+      Ok { ...acc; stage = ExpectVariants; variants = acc.variants ++ [canon] }
+  else if is_valid_script sub || is_valid_region sub then
+    Err MalformedLocaleSubtags
+  else if len == 2 || len == 3 then
+    Err InvalidRegionSubtag
+  else
+    Err InvalidVariantSubtag
+
+step_expect_region : ParseAcc -> String -> Result LocaleError ParseAcc
+let step_expect_region acc sub =
+  let len = String.length sub
+  if is_valid_region sub then
+    Ok { ...acc; stage = ExpectVariants; region = Some (Ascii.ascii_to_upper sub) }
+  else if len == 2 || len == 3 then
+    Err InvalidRegionSubtag
+  else if is_valid_script sub then
+    Err MalformedLocaleSubtags
+  else
+    step_variant acc sub
+
+step_expect_script : ParseAcc -> String -> Result LocaleError ParseAcc
+let step_expect_script acc sub =
+  if is_valid_script sub then
+    Ok { ...acc; stage = ExpectRegion; script = Some (Ascii.ascii_to_title sub) }
+  else if is_malformed_script_attempt sub then
+    Err InvalidScriptSubtag
+  else
+    step_expect_region acc sub
+
+step_subtag : ParseAcc -> String -> Result LocaleError ParseAcc
+let step_subtag acc sub =
+  match check_singleton sub with
+  | Some err -> Err err
+  | None ->
+    match acc.stage with
+    | ExpectScript -> step_expect_script acc sub
+    | ExpectRegion -> step_expect_region acc sub
+    | ExpectVariants -> step_variant acc sub
+
+parse_rest : ParseAcc -> List String -> Result LocaleError ParseAcc
+let rec parse_rest acc rest =
+  match rest with
+  | [] -> Ok acc
+  | [sub, ...more] ->
+    match step_subtag acc sub with
+    | Err err -> Err err
+    | Ok next -> parse_rest next more
+
+build_tag : String -> Option String -> Option String -> List String -> String
+let build_tag language script region variants =
+  let with_script =
+    match script with
+    | Some s -> [language, s]
+    | None -> [language]
+  let with_region =
+    match region with
+    | Some r -> with_script ++ [r]
+    | None -> with_script
+  String.join "-" (with_region ++ variants)
+
+make_locale : String -> Option String -> Option String -> List String -> Locale
+let make_locale language script region variants =
+  Locale {
+    tag = build_tag language script region variants
+    language
+    script
+    region
+    variants
+  }
+
+/// Parses and canonicalizes an opaque BCP-47 core `Locale`.
+///
+/// Enforces the `64`-byte limit, ASCII hyphen-separated subtags, strict
+/// `language[-Script][-REGION][-variant*]` order, and rejection of private-use
+/// (`x-*`) and singleton extensions (`-u-*`, `-t-*`) as well as case-insensitive
+/// duplicate variant subtags.
+///
+/// ```flick
+/// import Void.I18n.Locale as Locale
+///
+/// let parsed : Bool =
+///   match Locale.parse_locale "sr-cyrl-rs-EKAVSK" with
+///   | Ok loc ->
+///     Locale.locale_tag loc == "sr-Cyrl-RS-ekavsk"
+///       && Locale.locale_language loc == "sr"
+///       && Locale.locale_script loc == Some "Cyrl"
+///       && Locale.locale_region loc == Some "RS"
+///       && Locale.locale_variants loc == ["ekavsk"]
+///   | Err _ -> false
+/// ```
+parse_locale : String -> Result LocaleError Locale
+let parse_locale raw =
+  if raw == "" then
+    Err EmptyLocale
+  else if Bytes.length (Bytes.encode_utf8 raw) > max_locale_bytes then
+    Err LocaleTooLong
+  else if not (List.all is_locale_byte (Bytes.from_string raw)) then
+    Err InvalidLocaleChars
+  else if String.starts_with "-" raw || String.ends_with "-" raw || String.contains "--" raw then
+    Err MalformedLocaleSubtags
+  else
+    match String.split "-" raw with
+    | [lang_raw, ...rest] ->
+      match parse_language lang_raw with
+      | Err err -> Err err
+      | Ok language ->
+        let init_acc = { stage = ExpectScript; script = None; region = None; variants = [] }
+        match parse_rest init_acc rest with
+        | Err err -> Err err
+        | Ok acc -> Ok (make_locale language acc.script acc.region acc.variants)
+    | [] -> Err EmptyLocale
+
+/// Returns the canonical BCP-47 tag string of a `Locale`.
+locale_tag : Locale -> String
+let locale_tag (Locale inner) = inner.tag
+
+/// Returns the canonical lowercase ISO 639 language subtag.
+locale_language : Locale -> String
+let locale_language (Locale inner) = inner.language
+
+/// Returns the optional canonical TitleCase ISO 15924 script subtag.
+locale_script : Locale -> Option String
+let locale_script (Locale inner) = inner.script
+
+/// Returns the optional canonical region subtag (UPPER alpha-2 or 3-digit UN M.49).
+locale_region : Locale -> Option String
+let locale_region (Locale inner) = inner.region
+
+/// Returns the canonical lowercase variant subtags in order.
+locale_variants : Locale -> List String
+let locale_variants (Locale inner) = inner.variants
+
+drop_last : List a -> List a
+let drop_last xs =
+  let len = List.length xs
+  if len <= 1 then [] else List.take (len - 1) xs
+
+parent_locale : Locale -> Option Locale
+let parent_locale (Locale inner) =
+  if not (List.is_empty inner.variants) then
+    Some (make_locale inner.language inner.script inner.region (drop_last inner.variants))
+  else
+    match inner.region with
+    | Some _ -> Some (make_locale inner.language inner.script None [])
+    | None ->
+      match inner.script with
+      | Some _ -> Some (make_locale inner.language None None [])
+      | None -> None
+
+build_tail_chain : Locale -> List Locale
+let rec build_tail_chain loc =
+  match parent_locale loc with
+  | None -> []
+  | Some parent -> [parent] ++ build_tail_chain parent
+
+/// Returns the deterministic RFC 4647 fallback chain from most specific to
+/// base language subtag (for example `sr-Cyrl-RS-ekavsk` ->
+/// `[sr-Cyrl-RS-ekavsk, sr-Cyrl-RS, sr-Cyrl, sr]`).
+///
+/// ```flick
+/// import NonEmpty
+/// import Void.I18n.Locale as Locale
+///
+/// let chain_ok : Bool =
+///   match Locale.parse_locale "zh-Hans-CN" with
+///   | Ok loc ->
+///     List.map Locale.locale_tag (NonEmpty.to_list (Locale.fallback_chain loc))
+///       == ["zh-Hans-CN", "zh-Hans", "zh"]
+///   | Err _ -> false
+/// ```
+fallback_chain : Locale -> NonEmpty Locale
+let fallback_chain loc = NonEmpty.cons loc (build_tail_chain loc)

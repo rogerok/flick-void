@@ -1,0 +1,271 @@
+module Void.I18n.NegotiateTest
+
+import NonEmpty
+import Test exposing (expect, to)
+import Void.I18n.Locale as Locale exposing (Locale, LocaleError(..))
+import Void.I18n.Negotiate as Negotiate exposing (
+  AcceptLanguageError(..),
+  NegotiationOutcome(..),
+  RangeTarget(..),
+)
+
+must_locale : String -> Locale
+let rec must_locale raw =
+  match Locale.parse_locale raw with
+  | Ok loc -> loc
+  | Err _ ->
+    match Locale.parse_locale "en" with
+    | Ok fallback -> fallback
+    | Err _ ->
+      // Unreachable: "en" is always valid.
+      must_locale "en"
+
+repeat_joined : Int -> String -> String
+let repeat_joined count item =
+  go : Int -> List String -> String
+  let rec go n acc = if n <= 0 then String.join "," acc else go (n - 1) ([item] ++ acc)
+  go count []
+
+suite "Void.I18n.Negotiate QualityWeight" {
+  test "parses exact integer milli-weights without floating-point drift" {
+    let cases =
+      [
+        ("0", 0),
+        ("0.0", 0),
+        ("0.00", 0),
+        ("0.000", 0),
+        ("0.001", 1),
+        ("0.05", 50),
+        ("0.5", 500),
+        ("0.75", 750),
+        ("0.999", 999),
+        ("1", 1000),
+        ("1.0", 1000),
+        ("1.00", 1000),
+        ("1.000", 1000),
+      ]
+    List.each
+      (fun (raw, expected) ->
+        match Negotiate.parse_quality_weight raw with
+        | Ok q -> expect (Negotiate.quality_milli q) |> to.equal expected
+        | Err err -> expect (show err) |> to.equal "expected Ok"
+      )
+      cases
+  }
+
+  test "rejects malformed and out-of-range quality weights" {
+    let bad =
+      [
+        "",
+        "1.",
+        "0.",
+        ".5",
+        ".0",
+        "1.001",
+        "1.1",
+        "1.0000",
+        "0.1234",
+        "2",
+        "-0.5",
+        "+0.5",
+        "0.5a",
+        " 0.5",
+        "0.5 ",
+        "NaN",
+      ]
+    List.each
+      (fun raw -> expect (Negotiate.parse_quality_weight raw) |> to.equal (Err InvalidQualityWeight))
+      bad
+  }
+}
+
+suite "Void.I18n.Negotiate Accept-Language parsing" {
+  test "parses valid header entries with OWS, Q= case-insensitivity, and wildcard" {
+    match Negotiate.parse_accept_language "en-US, fr-ca ; q=0.8 , de;Q=0.500, *;q=0.1" with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok ranges ->
+      let summary =
+        List.map
+          (fun r ->
+            let label =
+              match Negotiate.range_target r with
+              | Wildcard -> "*"
+              | Tag loc -> Locale.locale_tag loc
+            (label, Negotiate.quality_milli (Negotiate.range_quality r))
+          )
+          ranges
+      expect summary |> to.equal [("en-US", 1000), ("fr-CA", 800), ("de", 500), ("*", 100)]
+  }
+
+  test "enforces 2048-byte and 64-entry limits" {
+    let ok_64 = repeat_joined 64 "en"
+    let over_64 = repeat_joined 65 "en"
+    expect (Result.is_ok (Negotiate.parse_accept_language ok_64)) |> to.be_true
+    expect (Negotiate.parse_accept_language over_64) |> to.equal (Err TooManyEntries)
+
+    let pad_ok = repeat_joined 1 "en" ++ String.repeat (2048 - 2) " "
+    let pad_over = repeat_joined 1 "en" ++ String.repeat (2049 - 2) " "
+    expect (String.length pad_ok) |> to.equal 2048
+    expect (String.length pad_over) |> to.equal 2049
+    expect (Result.is_ok (Negotiate.parse_accept_language pad_ok)) |> to.be_true
+    expect (Negotiate.parse_accept_language pad_over) |> to.equal (Err HeaderTooLong)
+  }
+
+  test "rejects empty headers, control/non-ASCII chars, duplicate q, extra params, and invalid tags" {
+    expect (Negotiate.parse_accept_language "") |> to.equal (Err EmptyHeader)
+    expect (Negotiate.parse_accept_language "   \t  ") |> to.equal (Err EmptyHeader)
+
+    let bad_chars = ["en\r\nX-Evil: 1", "en\n", "en\u{0000}", "en\u{007f}", "ру-RU"]
+    List.each
+      (fun raw -> expect (Negotiate.parse_accept_language raw) |> to.equal (Err InvalidHeaderChars))
+      bad_chars
+
+    let malformed =
+      [
+        ",en",
+        "en,",
+        "en,,fr",
+        "en;",
+        "en;q=0.8;q=0.5",
+        "en;q=0.8;level=1",
+        "en;foo=bar",
+        ";q=0.8",
+      ]
+    List.each
+      (fun raw -> expect (Negotiate.parse_accept_language raw) |> to.equal (Err MalformedEntry))
+      malformed
+
+    expect (Negotiate.parse_accept_language "en;q=1.001") |> to.equal (Err InvalidQualityWeight)
+    expect (Negotiate.parse_accept_language "en;q=1.") |> to.equal (Err InvalidQualityWeight)
+    expect (Negotiate.parse_accept_language "en;q=.5") |> to.equal (Err InvalidQualityWeight)
+    expect (Negotiate.parse_accept_language "en;q= 0.5") |> to.equal (Err InvalidQualityWeight)
+
+    expect (Negotiate.parse_accept_language "en_US;q=0.8")
+    |> to.equal (Err (InvalidLocaleTag InvalidLocaleChars))
+    expect (Negotiate.parse_accept_language "x-private")
+    |> to.equal (Err (InvalidLocaleTag UnsupportedPrivateUse))
+  }
+}
+
+suite "Void.I18n.Negotiate negotiation semantics" {
+  test "orders by descending quality and preserves caller order on ties" {
+    let en = must_locale "en"
+    let fr = must_locale "fr"
+    let de = must_locale "de"
+    let supported = NonEmpty.cons en [fr, de]
+
+    match Negotiate.parse_accept_language "fr;q=0.5, de;q=0.9, en;q=0.7" with
+    | Ok ranges -> expect (Negotiate.negotiate supported en ranges) |> to.equal (MatchedExact de)
+    | Err _ -> expect false |> to.be_true
+
+    match (
+      Negotiate.parse_accept_language "de;q=0.8, fr;q=0.8",
+      Negotiate.parse_accept_language "fr;q=0.8, de;q=0.8",
+    ) with
+    | (Ok r1, Ok r2) ->
+      expect (Negotiate.negotiate supported en r1) |> to.equal (MatchedExact de)
+      expect (Negotiate.negotiate supported en r2) |> to.equal (MatchedExact fr)
+    | _ -> expect false |> to.be_true
+  }
+
+  test "exact match beats RFC 4647 fallback and wildcard at the same quality weight" {
+    let en = must_locale "en"
+    let fr = must_locale "fr"
+    let de = must_locale "de"
+    let en_gb = must_locale "en-GB"
+    let supported = NonEmpty.cons de [en, fr]
+
+    match (
+      Negotiate.parse_accept_language "en-GB;q=0.9, fr;q=0.9",
+      Negotiate.parse_accept_language "en-GB;q=0.9, fr;q=0.8",
+      Negotiate.parse_accept_language "*;q=0.9, fr;q=0.9",
+      Negotiate.parse_accept_language "*;q=0.9, en-GB;q=0.9",
+    ) with
+    | (Ok same_q, Ok higher_fb, Ok wild_exact, Ok wild_fb) ->
+      expect (Negotiate.negotiate supported en same_q) |> to.equal (MatchedExact fr)
+      expect (Negotiate.negotiate supported en higher_fb)
+      |> to.equal (MatchedFallback { requested = en_gb; matched = en })
+      expect (Negotiate.negotiate supported en wild_exact) |> to.equal (MatchedExact fr)
+      expect (Negotiate.negotiate supported en wild_fb)
+      |> to.equal (MatchedFallback { requested = en_gb; matched = en })
+    | _ -> expect false |> to.be_true
+  }
+
+  test "prefers most specific RFC 4647 ancestor and falls back to descendant prefix" {
+    let sr = must_locale "sr"
+    let sr_cyrl = must_locale "sr-Cyrl"
+    let sr_full = must_locale "sr-Cyrl-RS-ekavsk"
+    let en = must_locale "en"
+    let en_us = must_locale "en-US"
+    let en_gb = must_locale "en-GB"
+    let fr = must_locale "fr"
+
+    match Negotiate.parse_accept_language "sr-Cyrl-RS-ekavsk" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons sr [sr_cyrl]) sr ranges)
+      |> to.equal (MatchedFallback { requested = sr_full; matched = sr_cyrl })
+    | Err _ -> expect false |> to.be_true
+
+    match Negotiate.parse_accept_language "en" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons fr [en_us, en_gb]) fr ranges)
+      |> to.equal (MatchedFallback { requested = en; matched = en_us })
+    | Err _ -> expect false |> to.be_true
+  }
+
+  test "applies RFC 9110 q=0 exclusions to wildcards, prefixes, and fallbacks" {
+    let en = must_locale "en"
+    let en_us = must_locale "en-US"
+    let en_gb = must_locale "en-GB"
+    let fr = must_locale "fr"
+    let de = must_locale "de"
+
+    // en;q=0 excludes both en and en-US from wildcard *
+    match Negotiate.parse_accept_language "en;q=0, *;q=0.5" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons en [en_us, fr]) de ranges)
+      |> to.equal (MatchedWildcard fr)
+    | Err _ -> expect false |> to.be_true
+
+    // en-US;q=0 excludes en-US but leaves en eligible for wildcard *
+    match Negotiate.parse_accept_language "en-US;q=0, *;q=0.5" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons en_us [en, fr]) de ranges)
+      |> to.equal (MatchedWildcard en)
+    | Err _ -> expect false |> to.be_true
+
+    // en-US;q=0 excludes en-US when en;q=0.8 matches descendants
+    match Negotiate.parse_accept_language "en-US;q=0, en;q=0.8" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons en_us [en_gb]) de ranges)
+      |> to.equal (MatchedFallback { requested = en; matched = en_gb })
+    | Err _ -> expect false |> to.be_true
+
+    // en;q=0 prevents en-GB;q=0.8 from falling back to excluded en
+    match Negotiate.parse_accept_language "en;q=0, en-GB;q=0.8" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons en [fr]) de ranges) |> to.equal (FallbackDefault de)
+    | Err _ -> expect false |> to.be_true
+
+    // Explicit same-tag q=0 blocks duplicate positive entry and its fallback
+    match Negotiate.parse_accept_language "en-US;q=0.000, en-US;q=0.8" with
+    | Ok ranges ->
+      expect (Negotiate.negotiate (NonEmpty.cons en_us [en]) de ranges)
+      |> to.equal (FallbackDefault de)
+    | Err _ -> expect false |> to.be_true
+
+    // *;q=0 excludes wildcard only, not an explicit positive fr;q=0.5
+    match (
+      Negotiate.parse_accept_language "*;q=0",
+      Negotiate.parse_accept_language "*;q=0, fr;q=0.5",
+    ) with
+    | (Ok deny_all, Ok allow_fr) ->
+      expect (Negotiate.negotiate (NonEmpty.cons en [fr]) de deny_all)
+      |> to.equal (FallbackDefault de)
+      expect (Negotiate.negotiate (NonEmpty.cons en [fr]) de allow_fr) |> to.equal (MatchedExact fr)
+    | _ -> expect false |> to.be_true
+
+    // Empty ranges fall back to default_locale
+    expect (Negotiate.negotiate (NonEmpty.cons en [fr]) de []) |> to.equal (FallbackDefault de)
+  }
+}
