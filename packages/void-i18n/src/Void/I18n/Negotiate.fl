@@ -1,0 +1,369 @@
+/// Strict RFC 9110/7231 `Accept-Language` parser and deterministic locale
+/// negotiation (`VOID-01`, `VOID-03`, `VOID-06`, `VOID-08`).
+///
+/// Quality weights are represented as exact integer milli-weights (`0..=1000`)
+/// with zero floating-point arithmetic, preserving RFC 9110 `q = 0` exclusion
+/// semantics, descending quality order with stable tie-breaking, and exact-over-
+/// fallback precedence at equal quality weights.
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.I18n.Negotiate exposing (
+  AcceptLanguageError(..),
+  QualityWeight,
+  RangeTarget(..),
+  LanguageRange,
+  NegotiationOutcome(..),
+  max_accept_language_bytes,
+  max_accept_language_entries,
+  max_quality_weight,
+  zero_quality_weight,
+  parse_quality_weight,
+  quality_milli,
+  language_range,
+  range_target,
+  range_quality,
+  parse_accept_language,
+  negotiate,
+)
+
+import Bytes
+import NonEmpty exposing (NonEmpty)
+import Void.I18n.Ascii as Ascii
+import Void.I18n.Locale as Locale exposing (Locale, LocaleError)
+
+/// Failure when parsing an HTTP `Accept-Language` header or quality weight.
+type AcceptLanguageError =
+  | EmptyHeader
+  | HeaderTooLong
+  | InvalidHeaderChars
+  | MalformedEntry
+  | InvalidLocaleTag LocaleError
+  | InvalidQualityWeight
+  | TooManyEntries
+  deriving Eq, Show
+
+/// Opaque exact integer milli-weight (`0..=1000`) for RFC 9110 `qvalue` (`VOID-08`).
+opaque unboxed type QualityWeight = QualityWeight Int
+  deriving Eq, Ord, Hash, Show
+
+/// Target matched by an `Accept-Language` entry.
+type RangeTarget = Wildcard | Tag Locale
+  deriving Eq, Show
+
+/// Opaque validated `Accept-Language` entry pairing a `RangeTarget` and `QualityWeight`.
+opaque type LanguageRange =
+  | LanguageRange {
+    target : RangeTarget
+    quality : QualityWeight
+  }
+  deriving Eq, Show
+
+/// Explicit negotiation result (`VOID-06`).
+type NegotiationOutcome =
+  | MatchedExact Locale
+  | MatchedFallback { requested : Locale; matched : Locale }
+  | MatchedWildcard Locale
+  | FallbackDefault Locale
+  deriving Eq, Show
+
+/// Maximum allowed UTF-8 byte length of an `Accept-Language` header (`2048` bytes).
+max_accept_language_bytes : Int
+let max_accept_language_bytes = 2048
+
+/// Maximum allowed comma-separated entries in an `Accept-Language` header (`64`).
+max_accept_language_entries : Int
+let max_accept_language_entries = 64
+
+/// Maximum quality weight (`1.000` -> `1000` milli-units).
+max_quality_weight : QualityWeight
+let max_quality_weight = QualityWeight 1000
+
+/// Zero quality weight (`0.000` -> `0` milli-units, RFC 9110 exclusion).
+zero_quality_weight : QualityWeight
+let zero_quality_weight = QualityWeight 0
+
+parse_zero_fraction : List Int -> Result AcceptLanguageError QualityWeight
+let parse_zero_fraction bytes =
+  match bytes with
+  | [d1] ->
+    if Ascii.is_ascii_digit_byte d1 then
+      Ok (QualityWeight ((d1 - 48) * 100))
+    else
+      Err InvalidQualityWeight
+  | [d1, d2] ->
+    if Ascii.is_ascii_digit_byte d1 && Ascii.is_ascii_digit_byte d2 then
+      Ok (QualityWeight ((d1 - 48) * 100 + (d2 - 48) * 10))
+    else
+      Err InvalidQualityWeight
+  | [d1, d2, d3] ->
+    if Ascii.is_ascii_digit_byte d1 && Ascii.is_ascii_digit_byte d2 && Ascii.is_ascii_digit_byte d3 then
+      Ok (QualityWeight ((d1 - 48) * 100 + (d2 - 48) * 10 + (d3 - 48)))
+    else
+      Err InvalidQualityWeight
+  | _ -> Err InvalidQualityWeight
+
+parse_one_fraction : List Int -> Result AcceptLanguageError QualityWeight
+let parse_one_fraction bytes =
+  let len = List.length bytes
+  if len >= 1 && len <= 3 && List.all (== 48) bytes then
+    Ok max_quality_weight
+  else
+    Err InvalidQualityWeight
+
+/// Parses an RFC 9110 `qvalue` (`0`..`1` with up to 3 fractional digits) into
+/// an exact integer milli-weight (`0..=1000`). Rejects leading/trailing dots
+/// (`.5`, `1.`), values above `1.000`, signs, extra fractional digits, and
+/// non-digits.
+parse_quality_weight : String -> Result AcceptLanguageError QualityWeight
+let parse_quality_weight raw =
+  match Bytes.from_string raw with
+  | [48] -> Ok zero_quality_weight
+  | [49] -> Ok max_quality_weight
+  | [48, 46, ...rest] -> parse_zero_fraction rest
+  | [49, 46, ...rest] -> parse_one_fraction rest
+  | _ -> Err InvalidQualityWeight
+
+/// Extracts the exact integer milli-weight (`0..=1000`) of a `QualityWeight`.
+quality_milli : QualityWeight -> Int
+let quality_milli (QualityWeight milli) = milli
+
+/// Constructs a `LanguageRange` from a validated `RangeTarget` and `QualityWeight`.
+language_range : RangeTarget -> QualityWeight -> LanguageRange
+let language_range target quality = LanguageRange { target; quality }
+
+/// Returns the `RangeTarget` of a `LanguageRange`.
+range_target : LanguageRange -> RangeTarget
+let range_target (LanguageRange inner) = inner.target
+
+/// Returns the `QualityWeight` of a `LanguageRange`.
+range_quality : LanguageRange -> QualityWeight
+let range_quality (LanguageRange inner) = inner.quality
+
+parse_target : String -> Result AcceptLanguageError RangeTarget
+let parse_target raw_tag =
+  let tag = Ascii.trim_ascii_ows raw_tag
+  if tag == "" then
+    Err MalformedEntry
+  else if tag == "*" then
+    Ok Wildcard
+  else
+    match Locale.parse_locale tag with
+    | Ok loc -> Ok (Tag loc)
+    | Err err -> Err (InvalidLocaleTag err)
+
+parse_q_param : String -> Result AcceptLanguageError QualityWeight
+let parse_q_param raw_param =
+  let param = Ascii.trim_ascii_ows raw_param
+  if String.starts_with "q=" param || String.starts_with "Q=" param then
+    parse_quality_weight (String.slice 2 (String.length param) param)
+  else
+    Err MalformedEntry
+
+parse_entry : String -> Result AcceptLanguageError LanguageRange
+let parse_entry raw_entry =
+  let entry = Ascii.trim_ascii_ows raw_entry
+  if entry == "" then
+    Err MalformedEntry
+  else
+    match String.split ";" entry with
+    | [raw_tag] -> Result.map (language_range _ max_quality_weight) (parse_target raw_tag)
+    | [raw_tag, raw_param] ->
+      match parse_target raw_tag with
+      | Err err -> Err err
+      | Ok target -> Result.map (language_range target) (parse_q_param raw_param)
+    | _ -> Err MalformedEntry
+
+parse_entries : List String -> List LanguageRange -> Result AcceptLanguageError (List LanguageRange)
+let rec parse_entries raw_list acc =
+  match raw_list with
+  | [] -> Ok (List.reverse acc)
+  | [entry, ...rest] ->
+    match parse_entry entry with
+    | Err err -> Err err
+    | Ok parsed -> parse_entries rest ([parsed] ++ acc)
+
+/// Parses an HTTP `Accept-Language` header (`tag[;q=d[.ddd]], ...`) strictly
+/// per RFC 9110/7231.
+///
+/// Enforces the `2048`-byte length bound, `64`-entry count bound, ASCII header
+/// character restrictions, rejection of empty entries, duplicate `;q=` or
+/// unsupported parameters, invalid quality weights, and invalid BCP-47 tags.
+parse_accept_language : String -> Result AcceptLanguageError (List LanguageRange)
+let parse_accept_language raw =
+  if Bytes.length (Bytes.encode_utf8 raw) > max_accept_language_bytes then
+    Err HeaderTooLong
+  else if not (List.all Ascii.is_ascii_header_byte (Bytes.from_string raw)) then
+    Err InvalidHeaderChars
+  else
+    let trimmed = Ascii.trim_ascii_ows raw
+    if trimmed == "" then
+      Err EmptyHeader
+    else
+      let entries = String.split "," trimmed
+      if List.length entries > max_accept_language_entries then
+        Err TooManyEntries
+      else
+        parse_entries entries []
+
+locale_specificity : Locale -> Int
+let locale_specificity loc = NonEmpty.length (Locale.fallback_chain loc)
+
+is_prefix_or_equal : Locale -> Locale -> Bool
+let is_prefix_or_equal prefix loc =
+  List.any (== prefix) (NonEmpty.to_list (Locale.fallback_chain loc))
+
+exclusion_specificity : List LanguageRange -> Locale -> Int
+let exclusion_specificity excluded cand =
+  List.fold_left
+    (fun best range ->
+      let spec =
+        match range_target range with
+        | Wildcard -> 0
+        | Tag excl -> if is_prefix_or_equal excl cand then locale_specificity excl else -1
+      Int.max best spec
+    )
+    (-1)
+    excluded
+
+is_supported : List Locale -> Locale -> Bool
+let is_supported supported loc = List.any (== loc) supported
+
+try_exact_range : List Locale -> List LanguageRange -> LanguageRange -> Option NegotiationOutcome
+let try_exact_range supported excluded range =
+  match range_target range with
+  | Wildcard -> None
+  | Tag req ->
+    if is_supported supported req && exclusion_specificity excluded req < locale_specificity req then
+      Some (MatchedExact req)
+    else
+      None
+
+find_ancestor_fallback : List Locale -> List LanguageRange -> Locale -> Option Locale
+let find_ancestor_fallback supported excluded req =
+  let ancestors = NonEmpty.tail (Locale.fallback_chain req)
+  List.find
+    (fun anc ->
+      is_supported supported anc && exclusion_specificity excluded anc < locale_specificity anc
+    )
+    ancestors
+
+find_descendant_fallback : List Locale -> List LanguageRange -> Locale -> Option Locale
+let find_descendant_fallback supported excluded req =
+  let req_spec = locale_specificity req
+  List.find
+    (fun cand -> is_prefix_or_equal req cand && exclusion_specificity excluded cand < req_spec)
+    supported
+
+try_fallback_range : List Locale -> List LanguageRange -> LanguageRange -> Option NegotiationOutcome
+let try_fallback_range supported excluded range =
+  match range_target range with
+  | Wildcard -> None
+  | Tag req ->
+    if exclusion_specificity excluded req >= locale_specificity req then
+      None
+    else
+      let matched_opt =
+        match find_ancestor_fallback supported excluded req with
+        | Some anc -> Some anc
+        | None -> find_descendant_fallback supported excluded req
+      match matched_opt with
+      | Some matched -> Some (MatchedFallback { requested = req; matched })
+      | None -> None
+
+try_wildcard_group :
+  List Locale -> List LanguageRange -> List LanguageRange -> Option NegotiationOutcome
+let try_wildcard_group supported excluded group =
+  let has_wildcard =
+    List.any
+      (fun range ->
+        match range_target range with
+        | Wildcard -> true
+        | Tag _ -> false
+      )
+      group
+  if has_wildcard then
+    Option.map
+      MatchedWildcard
+      (List.find (fun cand -> exclusion_specificity excluded cand < 0) supported)
+  else
+    None
+
+first_some : (a -> Option b) -> List a -> Option b
+let rec first_some f xs =
+  match xs with
+  | [] -> None
+  | [x, ...rest] ->
+    match f x with
+    | Some y -> Some y
+    | None -> first_some f rest
+
+group_by_quality : List LanguageRange -> List (List LanguageRange)
+let group_by_quality sorted =
+  step :
+    List LanguageRange ->
+    Option (Int, List LanguageRange) ->
+    List (List LanguageRange) ->
+    List (List LanguageRange)
+  let rec step remaining current groups =
+    match remaining with
+    | [] ->
+      match current with
+      | None -> List.reverse groups
+      | Some (_, cur_items) -> List.reverse ([List.reverse cur_items] ++ groups)
+    | [item, ...rest] ->
+      let q = quality_milli (range_quality item)
+      match current with
+      | None -> step rest (Some (q, [item])) groups
+      | Some (cur_q, cur_items) ->
+        if q == cur_q then
+          step rest (Some (cur_q, [item] ++ cur_items)) groups
+        else
+          step rest (Some (q, [item])) ([List.reverse cur_items] ++ groups)
+  step sorted None []
+
+evaluate_group :
+  List Locale -> List LanguageRange -> List LanguageRange -> Option NegotiationOutcome
+let evaluate_group supported excluded group =
+  match first_some (try_exact_range supported excluded) group with
+  | Some hit -> Some hit
+  | None ->
+    match first_some (try_fallback_range supported excluded) group with
+    | Some hit -> Some hit
+    | None -> try_wildcard_group supported excluded group
+
+/// Negotiates the best supported `Locale` from parsed `Accept-Language` ranges.
+///
+/// - Orders positive ranges by descending `QualityWeight`, preserving caller
+///   order on ties.
+/// - Applies RFC 9110 `q = 0` exclusions against matching tags/prefixes for
+///   wildcard and lower-specificity/lower-priority matches.
+/// - Within the same quality weight, prefers `MatchedExact` over
+///   `MatchedFallback` (RFC 4647 ancestor lookup, then supported prefix match),
+///   and both over `MatchedWildcard`.
+/// - Returns `FallbackDefault default_locale` when no range matches.
+///
+/// ```flick
+/// import NonEmpty
+/// import Void.I18n.Locale as Locale
+/// import Void.I18n.Negotiate as Negotiate exposing (NegotiationOutcome(..))
+///
+/// let negotiated : Bool =
+///   match (Locale.parse_locale "en", Locale.parse_locale "fr", Negotiate.parse_accept_language "en;q=0, *;q=0.5")
+///   with
+///   | (Ok en, Ok fr, Ok ranges) ->
+///     Negotiate.negotiate (NonEmpty.cons en [fr]) en ranges == MatchedWildcard fr
+///   | _ -> false
+/// ```
+negotiate : NonEmpty Locale -> Locale -> List LanguageRange -> NegotiationOutcome
+let negotiate supported_ne default_locale ranges =
+  let supported = NonEmpty.to_list supported_ne
+  let excluded = List.filter (fun r -> quality_milli (range_quality r) == 0) ranges
+  let positive = List.filter (fun r -> quality_milli (range_quality r) > 0) ranges
+  let sorted =
+    List.sort_by
+      (fun a b -> compare (quality_milli (range_quality b)) (quality_milli (range_quality a)))
+      positive
+  let groups = group_by_quality sorted
+  match first_some (evaluate_group supported excluded) groups with
+  | Some outcome -> outcome
+  | None -> FallbackDefault default_locale

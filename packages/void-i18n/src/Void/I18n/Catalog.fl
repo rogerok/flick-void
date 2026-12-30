@@ -1,0 +1,180 @@
+/// Compile-time type-safe message catalog with per-message RFC 4647 locale
+/// fallback and guaranteed total default rendering (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// A `Catalog msg` is parameterized by the caller's message ADT `msg`, making
+/// wrong message types a compile-time error (`FLICK-T003`) and eliminating
+/// runtime missing-key crashes via a mandatory total fallback renderer.
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.I18n.Catalog exposing (
+  Catalog,
+  ResolutionMatch(..),
+  ResolvedTranslation,
+  make_catalog,
+  with_locale,
+  with_total_locale,
+  translate,
+  translate_resolved,
+  supported_locales,
+  fallback_locale,
+)
+
+import NonEmpty exposing (NonEmpty)
+import Void.I18n.Locale as Locale exposing (Locale)
+
+/// How a `Catalog` resolved a translation request (`VOID-06`).
+type ResolutionMatch = ExactLocale Locale | FallbackLocale Locale | DefaultFallback Locale
+  deriving Eq, Show
+
+/// Translation text paired with the `ResolutionMatch` that served it.
+type alias ResolvedTranslation = {
+  text : String
+  matched : ResolutionMatch
+}
+
+/// Opaque typed message catalog mapping messages of type `msg` to localized text.
+opaque type Catalog msg =
+  | Catalog {
+    fallback : Locale
+    fallback_renderer : Locale -> msg -> String
+    overrides : List (Locale, Locale -> msg -> Option String)
+  }
+
+/// Creates a `Catalog msg` with a mandatory total fallback renderer for
+/// `fallback`. Every message of type `msg` is guaranteed to resolve without
+/// runtime missing-key failures.
+make_catalog : Locale -> (Locale -> msg -> String) -> Catalog msg
+let make_catalog fallback fallback_renderer =
+  Catalog { fallback; fallback_renderer; overrides = [] }
+
+upsert_override :
+  Locale ->
+  (Locale -> msg -> Option String) ->
+  List (Locale, Locale -> msg -> Option String) ->
+  List (Locale, Locale -> msg -> Option String)
+let rec upsert_override locale renderer overrides =
+  match overrides with
+  | [] -> [(locale, renderer)]
+  | [(existing, existing_fn), ...rest] ->
+    if existing == locale then
+      [(locale, renderer)] ++ rest
+    else
+      [(existing, existing_fn)] ++ upsert_override locale renderer rest
+
+/// Registers or replaces a partial translation bundle for `locale`.
+///
+/// Returning `None` for an untranslated message causes resolution to continue
+/// walking the RFC 4647 `fallback_chain` for that specific message, enabling
+/// incremental regional overrides (for example overriding a single term in
+/// `en-GB` while inheriting the rest from `en`).
+with_locale : Locale -> (Locale -> msg -> Option String) -> Catalog msg -> Catalog msg
+let with_locale locale renderer (Catalog inner) =
+  Catalog { ...inner; overrides = upsert_override locale renderer inner.overrides }
+
+/// Registers or replaces a total translation bundle for `locale`.
+with_total_locale : Locale -> (Locale -> msg -> String) -> Catalog msg -> Catalog msg
+let with_total_locale locale renderer catalog =
+  with_locale locale (fun loc msg -> Some (renderer loc msg)) catalog
+
+find_override :
+  Locale -> List (Locale, Locale -> msg -> Option String) -> Option (Locale -> msg -> Option String)
+let rec find_override locale overrides =
+  match overrides with
+  | [] -> None
+  | [(entry_loc, entry_fn), ...rest] ->
+    if entry_loc == locale then Some entry_fn else find_override locale rest
+
+classify_chain_match : Locale -> Locale -> ResolutionMatch
+let classify_chain_match requested matched =
+  if requested == matched then ExactLocale matched else FallbackLocale matched
+
+resolve_chain : Catalog msg -> Locale -> msg -> List Locale -> Option ResolvedTranslation
+let rec resolve_chain (Catalog inner) requested msg candidates =
+  match candidates with
+  | [] -> None
+  | [cand, ...rest] ->
+    let override_hit =
+      match find_override cand inner.overrides with
+      | Some renderer -> renderer cand msg
+      | None -> None
+    match override_hit with
+    | Some text -> Some { text; matched = classify_chain_match requested cand }
+    | None ->
+      if cand == inner.fallback then
+        Some {
+          text = inner.fallback_renderer cand msg
+          matched = classify_chain_match requested cand
+        }
+      else
+        resolve_chain (Catalog inner) requested msg rest
+
+/// Resolves `msg` for `requested`, returning both the rendered text and which
+/// locale satisfied the request.
+///
+/// Resolution order:
+/// 1. Walks `Locale.fallback_chain requested` from most specific to base
+///    language. For each candidate `cand`, calls any registered override bundle
+///    with `cand` so pluralization matches the bundle's language.
+/// 2. If a candidate has no override returning `Some`, and `cand == fallback`,
+///    invokes `fallback_renderer cand msg` and classifies it as `ExactLocale`
+///    when `requested == fallback` or `FallbackLocale` when `fallback` is a
+///    proper ancestor in `fallback_chain requested`.
+/// 3. If no candidate in `fallback_chain requested` resolves the message,
+///    invokes `fallback_renderer fallback msg` and classifies it as
+///    `DefaultFallback fallback`.
+///
+/// ```flick
+/// import Void.I18n.Catalog as Catalog exposing (ResolutionMatch(..))
+/// import Void.I18n.Locale as Locale
+///
+/// type Greeting = Hello | Farewell
+///
+/// let ok : Bool =
+///   match (Locale.parse_locale "en", Locale.parse_locale "en-GB", Locale.parse_locale "ja") with
+///   | (Ok en, Ok en_gb, Ok ja) ->
+///     let base _ msg =
+///       match msg with
+///       | Hello -> "Hello"
+///       | Farewell -> "Goodbye"
+///     let gb_only _ msg =
+///       match msg with
+///       | Hello -> Some "Cheers"
+///       | Farewell -> None
+///     let cat = Catalog.make_catalog en base |> Catalog.with_locale en_gb gb_only
+///     Catalog.translate_resolved cat en_gb Hello == { text = "Cheers"; matched = ExactLocale en_gb }
+///       && Catalog.translate_resolved cat en_gb Farewell
+///         == { text = "Goodbye"; matched = FallbackLocale en }
+///       && Catalog.translate_resolved cat ja Hello
+///         == { text = "Hello"; matched = DefaultFallback en }
+///   | _ -> false
+/// ```
+translate_resolved : Catalog msg -> Locale -> msg -> ResolvedTranslation
+let translate_resolved catalog requested msg =
+  let fallback = fallback_locale catalog
+  let chain = NonEmpty.to_list (Locale.fallback_chain requested)
+  match resolve_chain catalog requested msg chain with
+  | Some resolved -> resolved
+  | None ->
+    let Catalog inner = catalog
+    {
+      text = inner.fallback_renderer fallback msg
+      matched = DefaultFallback fallback
+    }
+
+/// Translates `msg` for `requested`, returning the localized string.
+translate : Catalog msg -> Locale -> msg -> String
+let translate catalog requested msg = (translate_resolved catalog requested msg).text
+
+/// Returns the catalog's mandatory fallback `Locale`.
+fallback_locale : Catalog msg -> Locale
+let fallback_locale (Catalog inner) = inner.fallback
+
+/// Returns all supported locales in deterministic order: `fallback_locale`
+/// followed by all distinct registered override locales.
+supported_locales : Catalog msg -> NonEmpty Locale
+let supported_locales (Catalog inner) =
+  let extra =
+    List.filter_map
+      (fun (loc, _) -> if loc == inner.fallback then None else Some loc)
+      inner.overrides
+  NonEmpty.cons inner.fallback extra

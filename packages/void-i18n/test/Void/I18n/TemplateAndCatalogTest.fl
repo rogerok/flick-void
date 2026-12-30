@@ -1,0 +1,263 @@
+module Void.I18n.TemplateAndCatalogTest
+
+import Int64
+import NonEmpty
+import Test exposing (expect, to)
+import Void.I18n as I18n exposing (NegotiationOutcome(..), PluralCategory(..), ResolutionMatch(..))
+import Void.I18n.Catalog as Catalog
+import Void.I18n.Locale as Locale exposing (Locale)
+import Void.I18n.Plural as Plural
+import Void.I18n.Template as Template
+
+must_locale : String ->{; Test.AssertionFailed} Locale
+let rec must_locale raw =
+  match Locale.parse_locale raw with
+  | Ok loc -> loc
+  | Err err ->
+    Test.check (Test.is_true ("expected valid Locale " ++ raw ++ ", got " ++ show err) false)
+    match Locale.parse_locale "en" with
+    | Ok fallback -> fallback
+    | Err _ -> must_locale "en"
+
+type BillingMsg =
+  | InvoiceDue { customer : String; count : Int }
+  | RegionBanner
+  | ScriptBanner
+  | BaseLanguageBanner
+  | DefaultOnlyNotice
+
+render_billing_en : Locale -> BillingMsg -> String
+let render_billing_en loc msg =
+  match msg with
+  | InvoiceDue p ->
+    let tmpl =
+      Template.concat_templates [
+        Template.param .customer,
+        Template.literal ": ",
+        Template.int_param .count,
+        Template.literal " ",
+        Template.plural_param
+          .count
+          (Plural.plural_forms (Template.literal "invoices")
+            |> Plural.with_one (Template.literal "invoice")),
+      ]
+    Template.render_template loc tmpl p
+  | RegionBanner -> "EN region"
+  | ScriptBanner -> "EN script"
+  | BaseLanguageBanner -> "EN base"
+  | DefaultOnlyNotice -> "EN default only"
+
+sr_base_bundle : Locale -> BillingMsg -> Option String
+let sr_base_bundle _ msg =
+  match msg with
+  | BaseLanguageBanner -> Some "SR base"
+  | InvoiceDue _ | RegionBanner | ScriptBanner | DefaultOnlyNotice -> None
+
+sr_cyrl_bundle : Locale -> BillingMsg -> Option String
+let sr_cyrl_bundle _ msg =
+  match msg with
+  | ScriptBanner -> Some "SR-Cyrl script"
+  | InvoiceDue _ | RegionBanner | BaseLanguageBanner | DefaultOnlyNotice -> None
+
+sr_rs_bundle : Locale -> BillingMsg -> Option String
+let sr_rs_bundle _ msg =
+  match msg with
+  | RegionBanner -> Some "SR-Cyrl-RS region"
+  | InvoiceDue _ | ScriptBanner | BaseLanguageBanner | DefaultOnlyNotice -> None
+
+base_notice_bundle : Locale -> BillingMsg -> String
+let base_notice_bundle _ msg =
+  match msg with
+  | DefaultOnlyNotice -> "Base default"
+  | RegionBanner -> "Base banner"
+  | InvoiceDue _ | ScriptBanner | BaseLanguageBanner -> "Base other"
+
+en_partial_bundle : Locale -> BillingMsg -> Option String
+let en_partial_bundle _ msg =
+  match msg with
+  | RegionBanner -> Some "EN override banner"
+  | InvoiceDue _ | ScriptBanner | BaseLanguageBanner | DefaultOnlyNotice -> None
+
+gb_partial_bundle : Locale -> BillingMsg -> Option String
+let gb_partial_bundle _ msg =
+  match msg with
+  | RegionBanner -> Some "GB banner"
+  | InvoiceDue _ | ScriptBanner | BaseLanguageBanner | DefaultOnlyNotice -> None
+
+ru_total_bundle : Locale -> BillingMsg -> String
+let ru_total_bundle loc msg =
+  match msg with
+  | InvoiceDue p ->
+    let tmpl =
+      I18n.concat_templates [
+        I18n.int_param .count,
+        I18n.literal " ",
+        I18n.plural_param
+          .count
+          (I18n.plural_forms (I18n.literal "счетов")
+            |> I18n.with_one (I18n.literal "счёт")
+            |> I18n.with_few (I18n.literal "счёта")
+            |> I18n.with_many (I18n.literal "счетов")),
+      ]
+    I18n.render_template loc tmpl p
+  | RegionBanner | ScriptBanner | BaseLanguageBanner | DefaultOnlyNotice -> "RU"
+
+suite "Void.I18n.Template" {
+  test "renders empty, literal, string, Int, Int64, and plural segments including min_value" {
+    let en = must_locale "en-US"
+    let ru = must_locale "ru-RU"
+    let ar = must_locale "ar-EG"
+
+    expect (Template.render_template en Template.empty_template ()) |> to.equal ""
+
+    let min_tmpl =
+      Template.concat_templates [
+        Template.literal "i32=",
+        Template.int_param .i32,
+        Template.literal ", i64=",
+        Template.int64_param .i64,
+        Template.literal ", cat=",
+        Template.plural_int64_param
+          .i64
+          (Plural.plural_forms (Template.literal "other")
+            |> Plural.with_few (Template.literal "few")
+            |> Plural.with_many (Template.literal "many")),
+      ]
+    expect (Template.render_template ar min_tmpl { i32 = Int.min_value; i64 = Int64.min_value })
+    |> to.equal "i32=-2147483648, i64=-9223372036854775808, cat=few"
+
+    let ru_files =
+      Template.concat_templates [
+        Template.int_param .n,
+        Template.literal " ",
+        Template.plural_param
+          .n
+          (Plural.plural_forms (Template.literal "файлов")
+            |> Plural.with_one (Template.literal "файл")
+            |> Plural.with_few (Template.literal "файла")
+            |> Plural.with_many (Template.literal "файлов")),
+      ]
+    expect (Template.render_template ru ru_files { n = 1 }) |> to.equal "1 файл"
+    expect (Template.render_template ru ru_files { n = 3 }) |> to.equal "3 файла"
+    expect (Template.render_template ru ru_files { n = 11 }) |> to.equal "11 файлов"
+    expect (Template.render_template ru ru_files { n = 21 }) |> to.equal "21 файл"
+  }
+
+  test "supports custom plural_with_rule for ordinal formatting" {
+    let en = must_locale "en"
+    let en_ordinal =
+      Plural.plural_rule (fun n ->
+        let mag = Plural.abs_int64 n
+        let m10 = mag % 10n
+        let m100 = mag % 100n
+        if m10 == 1n && m100 != 11n then
+          One
+        else if m10 == 2n && m100 != 12n then
+          Two
+        else if m10 == 3n && m100 != 13n then
+          Few
+        else
+          Other
+      )
+    let place_tmpl =
+      Template.concat_templates [
+        Template.param .runner,
+        Template.literal " finished ",
+        Template.int_param .place,
+        Template.plural_with_rule
+          en_ordinal
+          .place
+          (Plural.plural_forms (Template.literal "th")
+            |> Plural.with_one (Template.literal "st")
+            |> Plural.with_two (Template.literal "nd")
+            |> Plural.with_few (Template.literal "rd")),
+      ]
+    expect (Template.render_template en place_tmpl { runner = "Ada"; place = 2 })
+    |> to.equal "Ada finished 2nd"
+    expect (Template.render_template en place_tmpl { runner = "Grace"; place = 12 })
+    |> to.equal "Grace finished 12th"
+  }
+}
+
+suite "Void.I18n.Catalog resolution & RFC 4647 fallback" {
+  test "resolves per-message partial overrides across multi-level RFC 4647 chains" {
+    let en = must_locale "en"
+    let sr = must_locale "sr"
+    let sr_cyrl = must_locale "sr-Cyrl"
+    let sr_cyrl_rs = must_locale "sr-Cyrl-RS"
+    let sr_full = must_locale "sr-Cyrl-RS-ekavsk"
+
+    let catalog =
+      Catalog.make_catalog en render_billing_en
+      |> Catalog.with_locale sr sr_base_bundle
+      |> Catalog.with_locale sr_cyrl sr_cyrl_bundle
+      |> Catalog.with_locale sr_cyrl_rs sr_rs_bundle
+
+    expect (Catalog.translate_resolved catalog sr_full RegionBanner)
+    |> to.equal { text = "SR-Cyrl-RS region"; matched = FallbackLocale sr_cyrl_rs }
+    expect (Catalog.translate_resolved catalog sr_full ScriptBanner)
+    |> to.equal { text = "SR-Cyrl script"; matched = FallbackLocale sr_cyrl }
+    expect (Catalog.translate_resolved catalog sr_full BaseLanguageBanner)
+    |> to.equal { text = "SR base"; matched = FallbackLocale sr }
+    expect (Catalog.translate_resolved catalog sr_full DefaultOnlyNotice)
+    |> to.equal { text = "EN default only"; matched = DefaultFallback en }
+
+    // Crucial i18n guarantee: falling back from Slavic `sr-Cyrl-RS-ekavsk` to English default
+    // must evaluate plurals under `en` (21 -> Other "invoices"), NOT `sr` (21 -> One "invoice")!
+    expect (Catalog.translate_resolved catalog sr_full (InvoiceDue { customer = "Mira"; count = 21 }))
+    |> to.equal { text = "Mira: 21 invoices"; matched = DefaultFallback en }
+  }
+
+  test "classifies fallback_locale exact vs ancestor vs default fallback cleanly and deduplicates supported_locales" {
+    let en = must_locale "en"
+    let en_gb = must_locale "en-GB"
+    let fr = must_locale "fr"
+
+    let cat1 = Catalog.make_catalog en base_notice_bundle |> Catalog.with_locale en_gb gb_partial_bundle
+    expect (Catalog.translate_resolved cat1 en RegionBanner)
+    |> to.equal { text = "Base banner"; matched = ExactLocale en }
+    expect (Catalog.translate_resolved cat1 en_gb RegionBanner)
+    |> to.equal { text = "GB banner"; matched = ExactLocale en_gb }
+    expect (Catalog.translate_resolved cat1 en_gb DefaultOnlyNotice)
+    |> to.equal { text = "Base default"; matched = FallbackLocale en }
+    expect (Catalog.translate_resolved cat1 fr DefaultOnlyNotice)
+    |> to.equal { text = "Base default"; matched = DefaultFallback en }
+
+    // Registering a partial override on `en` and replacing `en-GB` replaces in-place without duplicates
+    let cat2 =
+      cat1
+      |> Catalog.with_locale en en_partial_bundle
+      |> Catalog.with_total_locale fr (fun _ _ -> "FR total")
+      |> Catalog.with_locale en_gb (fun _ _ -> None)
+
+    expect (Catalog.translate_resolved cat2 en RegionBanner)
+    |> to.equal { text = "EN override banner"; matched = ExactLocale en }
+    expect (Catalog.translate_resolved cat2 en DefaultOnlyNotice)
+    |> to.equal { text = "Base default"; matched = ExactLocale en }
+    expect (Catalog.translate_resolved cat2 en_gb RegionBanner)
+    |> to.equal { text = "EN override banner"; matched = FallbackLocale en }
+    expect (Catalog.translate_resolved cat2 fr RegionBanner)
+    |> to.equal { text = "FR total"; matched = ExactLocale fr }
+
+    expect (Catalog.fallback_locale cat2) |> to.equal en
+    expect (NonEmpty.to_list (Catalog.supported_locales cat2)) |> to.equal [en, en_gb, fr]
+  }
+
+  test "top-level Void.I18n facade supports end-to-end non-Conduit caller workflow" {
+    match (
+      I18n.parse_locale "en",
+      I18n.parse_locale "ru",
+      I18n.parse_accept_language "ru-RU;q=0.9, en;q=0.5",
+    ) with
+    | (Ok en, Ok ru, Ok ranges) ->
+      let cat =
+        I18n.make_catalog en (fun _ _ -> "Fallback EN")
+        |> I18n.with_total_locale ru ru_total_bundle
+      match I18n.negotiate (I18n.supported_locales cat) en ranges with
+      | MatchedFallback { matched; requested = _ } ->
+        expect (I18n.translate cat matched (InvoiceDue { customer = "Ivan"; count = 4 }))
+        |> to.equal "4 счёта"
+      | other -> expect (show other) |> to.equal "expected MatchedFallback"
+    | _ -> expect false |> to.be_true
+  }
+}

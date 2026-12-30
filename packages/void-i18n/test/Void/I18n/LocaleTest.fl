@@ -1,0 +1,160 @@
+module Void.I18n.LocaleTest
+
+import NonEmpty
+import Test exposing (expect, to)
+import Void.I18n.Locale as Locale exposing (LocaleError(..))
+
+suite "Void.I18n.Locale parsing & canonicalization" {
+  test "parses and canonicalizes language, script, region, and variants" {
+    match Locale.parse_locale "sr-cyrl-rs-EKAVSK" with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok loc ->
+      expect (Locale.locale_tag loc) |> to.equal "sr-Cyrl-RS-ekavsk"
+      expect (Locale.locale_language loc) |> to.equal "sr"
+      expect (Locale.locale_script loc) |> to.equal (Some "Cyrl")
+      expect (Locale.locale_region loc) |> to.equal (Some "RS")
+      expect (Locale.locale_variants loc) |> to.equal ["ekavsk"]
+  }
+
+  test "supports 3-letter ISO 639 languages, UN M.49 numeric regions, and 4-char digit variants" {
+    match (
+      Locale.parse_locale "FIL-ph",
+      Locale.parse_locale "ES-419",
+      Locale.parse_locale "de-ch-1996-1901",
+      Locale.parse_locale "zh-HANS-cn",
+    ) with
+    | (Ok fil, Ok es419, Ok de_ch, Ok zh) ->
+      expect (Locale.locale_tag fil) |> to.equal "fil-PH"
+      expect (Locale.locale_language fil) |> to.equal "fil"
+      expect (Locale.locale_region fil) |> to.equal (Some "PH")
+
+      expect (Locale.locale_tag es419) |> to.equal "es-419"
+      expect (Locale.locale_script es419) |> to.equal None
+      expect (Locale.locale_region es419) |> to.equal (Some "419")
+
+      expect (Locale.locale_tag de_ch) |> to.equal "de-CH-1996-1901"
+      expect (Locale.locale_variants de_ch) |> to.equal ["1996", "1901"]
+
+      expect (Locale.locale_tag zh) |> to.equal "zh-Hans-CN"
+      expect (Locale.locale_script zh) |> to.equal (Some "Hans")
+      expect (Locale.locale_region zh) |> to.equal (Some "CN")
+    | _ -> expect false |> to.be_true
+  }
+
+  test "canonical equality, ordering, and hash agree across input casings" {
+    match (
+      Locale.parse_locale "en-us",
+      Locale.parse_locale "EN-US",
+      Locale.parse_locale "fr-CA",
+    ) with
+    | (Ok a, Ok b, Ok c) ->
+      expect (a == b) |> to.be_true
+      expect (hash a == hash b) |> to.be_true
+      expect (compare a b) |> to.equal EQ
+      expect (a == c) |> to.equal false
+      expect (compare a c) |> to.equal LT
+    | _ -> expect false |> to.be_true
+  }
+
+  test "enforces 64-byte locale cap (64 ok, 65 rejected)" {
+    // "en" (2) + "-Latn" (5) + "-US" (3) = 10 bytes, plus 6 * "-var00001" (54 bytes) = 64 bytes.
+    let exact_64 = "en-Latn-US-var00001-var00002-var00003-var00004-var00005-var00006"
+    let over_64 = "en-Latn-US-var00001-var00002-var00003-var00004-var00005-var00006x"
+    expect (String.length exact_64) |> to.equal 64
+    expect (String.length over_64) |> to.equal 65
+    expect (Result.is_ok (Locale.parse_locale exact_64)) |> to.be_true
+    expect (Locale.parse_locale over_64) |> to.equal (Err LocaleTooLong)
+    expect (Locale.parse_locale (String.repeat 65 "a")) |> to.equal (Err LocaleTooLong)
+  }
+
+  test "rejects empty input, forbidden chars, and control chars" {
+    expect (Locale.parse_locale "") |> to.equal (Err EmptyLocale)
+    let bad_chars =
+      [
+        "en_US",
+        "en US",
+        " en",
+        "en ",
+        "en\tUS",
+        "en\n",
+        "en\r\n",
+        "en\u{0000}",
+        "en\u{007f}",
+        "en/US",
+        "ру-RU",
+        "en-éé",
+      ]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err InvalidLocaleChars))
+      bad_chars
+  }
+
+  test "rejects invalid language, script, region, and variant subtags with typed errors" {
+    let bad_langs = ["e", "engl", "12", "e1", "123", "i-klingon"]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err InvalidLanguageSubtag))
+      bad_langs
+
+    expect (Locale.parse_locale "en-Lat1") |> to.equal (Err InvalidScriptSubtag)
+    expect (Locale.parse_locale "en-A1bc") |> to.equal (Err InvalidScriptSubtag)
+
+    let bad_regions = ["en-U1", "en-12", "en-41a", "en-USA", "en-Latn-U1", "en-Latn-USA"]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err InvalidRegionSubtag))
+      bad_regions
+
+    let bad_variants = ["en-toolongvar", "en-US-toolongvar", "en-US-a123", "en-Latn-US-a123"]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err InvalidVariantSubtag))
+      bad_variants
+  }
+
+  test "rejects private-use, singleton extensions, duplicates, and out-of-order subtags" {
+    let private_uses = ["x", "x-custom", "X-pig-latin", "en-x-private", "en-US-x-twain"]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err UnsupportedPrivateUse))
+      private_uses
+
+    let duplicates = ["en-1901-1901", "sr-Cyrl-RS-ekavsk-EKAVSK", "sl-rozaj-biske-ROZAJ"]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err DuplicateVariantSubtag))
+      duplicates
+
+    let malformed =
+      [
+        "-en",
+        "en-",
+        "en--US",
+        "en-u-ca-gregory",
+        "en-t-fr",
+        "en-a-ext",
+        "en-Latn-Cyrl",
+        "en-US-Latn",
+        "en-US-GB",
+        "en-1901-US",
+        "en-1901-Latn",
+      ]
+    List.each
+      (fun raw -> expect (Locale.parse_locale raw) |> to.equal (Err MalformedLocaleSubtags))
+      malformed
+  }
+}
+
+chain_tags : String -> Result LocaleError (List String)
+let chain_tags raw =
+  Result.map
+    (fun loc -> List.map Locale.locale_tag (NonEmpty.to_list (Locale.fallback_chain loc)))
+    (Locale.parse_locale raw)
+
+suite "Void.I18n.Locale RFC 4647 fallback_chain" {
+  test "strips variants, region, then script down to base language" {
+    expect (chain_tags "sr-Cyrl-RS-ekavsk")
+    |> to.equal (Ok ["sr-Cyrl-RS-ekavsk", "sr-Cyrl-RS", "sr-Cyrl", "sr"])
+    expect (chain_tags "de-CH-1996-1901")
+    |> to.equal (Ok ["de-CH-1996-1901", "de-CH-1996", "de-CH", "de"])
+    expect (chain_tags "zh-Hans-CN") |> to.equal (Ok ["zh-Hans-CN", "zh-Hans", "zh"])
+    expect (chain_tags "en-US") |> to.equal (Ok ["en-US", "en"])
+    expect (chain_tags "es-419") |> to.equal (Ok ["es-419", "es"])
+    expect (chain_tags "en") |> to.equal (Ok ["en"])
+  }
+}

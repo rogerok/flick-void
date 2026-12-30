@@ -1,0 +1,73 @@
+module Void.Proto.FieldTest
+
+import Test exposing (expect, to)
+import Void.Proto.Field as Field exposing (
+  FieldNameError(..),
+  FieldNumberError(..),
+  ReservedRangeError(..),
+)
+
+repeat_char : String -> Int -> String
+let rec repeat_char ch n = if n <= 0 then "" else ch ++ repeat_char ch (n - 1)
+
+suite "Void.Proto.Field" {
+  test "FieldNumber accepts exact legal boundaries and rejects illegal edges (VOID-08)" {
+    expect (Field.parse_field_number (-1)) |> to.equal (Err NonPositiveFieldNumber)
+    expect (Field.parse_field_number 0) |> to.equal (Err NonPositiveFieldNumber)
+    expect (Result.map Field.field_number_value (Field.parse_field_number 1)) |> to.equal (Ok 1)
+    expect (Result.map Field.field_number_value (Field.parse_field_number 2)) |> to.equal (Ok 2)
+    expect (Result.map Field.field_number_value (Field.parse_field_number 18999))
+      |> to.equal (Ok 18999)
+    expect (Field.parse_field_number 19000) |> to.equal (Err ReservedImplementationRange)
+    expect (Field.parse_field_number 19500) |> to.equal (Err ReservedImplementationRange)
+    expect (Field.parse_field_number 19999) |> to.equal (Err ReservedImplementationRange)
+    expect (Result.map Field.field_number_value (Field.parse_field_number 20000))
+      |> to.equal (Ok 20000)
+    expect (Result.map Field.field_number_value (Field.parse_field_number 536870910))
+      |> to.equal (Ok 536870910)
+    expect (Result.map Field.field_number_value (Field.parse_field_number 536870911))
+      |> to.equal (Ok 536870911)
+    expect (Field.parse_field_number 536870912) |> to.equal (Err FieldNumberTooLarge)
+  }
+
+  test "ReservedRange validates ordering, implementation gap, and inclusive membership" {
+    match (
+      Field.parse_field_number 5,
+      Field.parse_field_number 10,
+      Field.parse_field_number 18999,
+      Field.parse_field_number 20000,
+    ) with
+    | (Ok f5, Ok f10, Ok f18999, Ok f20000) ->
+      expect (Field.reserved_range f10 f5) |> to.equal (Err ReservedRangeInvalidOrder)
+      expect (Field.reserved_range f18999 f20000) |> to.equal (Err SpansImplementationRange)
+      match Field.reserved_range f5 f10 with
+      | Ok r ->
+        expect (Field.range_start r) |> to.equal f5
+        expect (Field.range_end r) |> to.equal f10
+        expect (Field.range_contains f5 r) |> to.be_true
+        expect (Field.range_contains f10 r) |> to.be_true
+        expect (Field.range_contains f18999 r) |> to.equal false
+      | Err err -> expect (show err) |> to.equal "expected Ok range"
+      let single = Field.single_reserved f10
+      expect (Field.range_contains f10 single) |> to.be_true
+      expect (Field.range_contains f5 single) |> to.equal false
+    | _ -> expect false |> to.be_true
+  }
+
+  test "FieldName enforces protobuf identifier syntax and 128-byte cap (VOID-08)" {
+    let exact_128 = repeat_char "a" 128
+    let over_129 = repeat_char "a" 129
+    expect (Field.parse_field_name "") |> to.equal (Err EmptyFieldName)
+    expect (Field.parse_field_name "1abc") |> to.equal (Err InvalidFieldNameChars)
+    expect (Field.parse_field_name "_leading") |> to.equal (Err InvalidFieldNameChars)
+    expect (Field.parse_field_name "bad-dash") |> to.equal (Err InvalidFieldNameChars)
+    expect (Field.parse_field_name "bad space") |> to.equal (Err InvalidFieldNameChars)
+    expect (Field.parse_field_name "café") |> to.equal (Err InvalidFieldNameChars)
+    expect (Field.parse_field_name over_129) |> to.equal (Err FieldNameTooLong)
+    expect (Result.map Field.field_name_text (Field.parse_field_name "user_id_2"))
+      |> to.equal (Ok "user_id_2")
+    expect (Result.map Field.field_name_text (Field.parse_field_name "A")) |> to.equal (Ok "A")
+    expect (Result.map Field.field_name_text (Field.parse_field_name exact_128))
+      |> to.equal (Ok exact_128)
+  }
+}

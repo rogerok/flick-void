@@ -1,0 +1,214 @@
+module Void.Proto.WireTest
+
+import Bytes exposing (Bytes)
+import Int64
+import Test exposing (expect, to)
+import UInt32
+import UInt64
+import Void.Proto.Field as Field exposing (FieldNumber, FieldNumberError(..))
+import Void.Proto.Schema exposing (WireType(..))
+import Void.Proto.Wire as Wire exposing (
+  LimitsError(..),
+  WireError(..),
+)
+
+mk_bytes : List Int -> Bytes
+let mk_bytes xs =
+  match Bytes.from_list xs with
+  | Ok b -> b
+  | Err _ -> Bytes.empty
+
+u32 : String -> UInt32
+let u32 s = Option.with_default UInt32.min_value (UInt32.parse s)
+
+u64 : String -> UInt64
+let u64 s = Option.with_default UInt64.min_value (UInt64.parse s)
+
+i64 : String -> Int64
+let i64 s = Option.with_default (Int64.from_int 0) (Int64.parse s)
+
+must_num : Int -> FieldNumber
+let rec must_num n =
+  match Field.parse_field_number n with
+  | Ok num -> num
+  | Err _ ->
+    match Field.parse_field_number 1 with
+    | Ok fallback -> fallback
+    | Err _ -> must_num 1
+
+suite "Void.Proto.Wire varints, ZigZag, fixed, and tags (protobuf spec oracles)" {
+  test "varint golden vectors and 10th-byte overflow boundaries (VOID-08)" {
+    expect (Bytes.to_list (Wire.encode_varint (u64 "0"))) |> to.equal [0]
+    expect (Bytes.to_list (Wire.encode_varint (u64 "1"))) |> to.equal [1]
+    // Official protobuf spec example: 150 -> 0x96 0x01
+    expect (Bytes.to_list (Wire.encode_varint (u64 "150"))) |> to.equal [150, 1]
+    expect (Wire.decode_varint_at (mk_bytes [150, 1]) 0) |> to.equal (Ok (u64 "150", 2))
+    // Max UInt64 = 10 bytes ending in 0x01
+    let max_u64_bytes = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    expect (Bytes.to_list (Wire.encode_varint UInt64.max_value)) |> to.equal max_u64_bytes
+    expect (Wire.decode_varint_at (mk_bytes max_u64_bytes) 0)
+      |> to.equal (Ok (UInt64.max_value, 10))
+    // 10th byte == 0x00 is valid (high bit 0, overlong encoding of 2^63 - 1)
+    let tenth_zero = mk_bytes [255, 255, 255, 255, 255, 255, 255, 255, 255, 0]
+    expect (Wire.decode_varint_at tenth_zero 0)
+      |> to.equal (Ok (u64 "9223372036854775807", 10))
+    // 10th byte == 0x02 overflows 64 bits
+    let tenth_two = mk_bytes [255, 255, 255, 255, 255, 255, 255, 255, 255, 2]
+    expect (Wire.decode_varint_at tenth_two 0) |> to.equal (Err VarintOverflow)
+    // 11-byte varint (10th byte has continuation bit set)
+    let eleven_bytes = mk_bytes [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0]
+    expect (Wire.decode_varint_at eleven_bytes 0) |> to.equal (Err VarintOverflow)
+    // Truncated varint & EOF
+    expect (Wire.decode_varint_at (mk_bytes [150]) 0) |> to.equal (Err UnexpectedEof)
+    expect (Wire.decode_varint_at Bytes.empty 0) |> to.equal (Err UnexpectedEof)
+  }
+
+  test "int32 sign-extended 10-byte varint and int32/uint32 range boundaries (VOID-08)" {
+    // Official protobuf spec: int32 -1 is sign-extended to 64-bit 10-byte varint
+    expect (Bytes.to_list (Wire.encode_int32_varint (-1)))
+      |> to.equal [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    expect (Bytes.to_list (Wire.encode_int32_varint Int.min_value))
+      |> to.equal [128, 128, 128, 128, 248, 255, 255, 255, 255, 1]
+    // int32 decode boundaries
+    expect (Wire.decode_int32_varint (u64 "0")) |> to.equal (Ok 0)
+    expect (Wire.decode_int32_varint (u64 "2147483647")) |> to.equal (Ok Int.max_value)
+    expect (Wire.decode_int32_varint (u64 "2147483648")) |> to.equal (Err Int32OutOfRange)
+    expect (Wire.decode_int32_varint (u64 "18446744071562067967")) |> to.equal (Err Int32OutOfRange)
+    expect (Wire.decode_int32_varint (u64 "18446744071562067968")) |> to.equal (Ok Int.min_value)
+    expect (Wire.decode_int32_varint UInt64.max_value) |> to.equal (Ok (-1))
+    // uint32 decode boundaries
+    expect (Wire.decode_uint32_varint (u64 "0")) |> to.equal (Ok (u32 "0"))
+    expect (Wire.decode_uint32_varint (u64 "4294967295")) |> to.equal (Ok UInt32.max_value)
+    expect (Wire.decode_uint32_varint (u64 "4294967296")) |> to.equal (Err UInt32OutOfRange)
+    // bool proto3 interop
+    expect (Wire.decode_bool_varint (u64 "0")) |> to.equal false
+    expect (Wire.decode_bool_varint (u64 "1")) |> to.be_true
+    expect (Wire.decode_bool_varint (u64 "42")) |> to.be_true
+  }
+
+  test "ZigZag32 and ZigZag64 match protobuf specification across full signed ranges" {
+    expect (Wire.encode_zigzag32 0) |> to.equal (u32 "0")
+    expect (Wire.encode_zigzag32 (-1)) |> to.equal (u32 "1")
+    expect (Wire.encode_zigzag32 1) |> to.equal (u32 "2")
+    expect (Wire.encode_zigzag32 (-2)) |> to.equal (u32 "3")
+    expect (Wire.encode_zigzag32 Int.max_value) |> to.equal (u32 "4294967294")
+    expect (Wire.encode_zigzag32 Int.min_value) |> to.equal (u32 "4294967295")
+    expect (Wire.decode_zigzag32 (u32 "0")) |> to.equal 0
+    expect (Wire.decode_zigzag32 (u32 "1")) |> to.equal (-1)
+    expect (Wire.decode_zigzag32 (u32 "2")) |> to.equal 1
+    expect (Wire.decode_zigzag32 (u32 "3")) |> to.equal (-2)
+    expect (Wire.decode_zigzag32 (u32 "4294967294")) |> to.equal Int.max_value
+    expect (Wire.decode_zigzag32 (u32 "4294967295")) |> to.equal Int.min_value
+    expect (Wire.encode_zigzag64 (i64 "0")) |> to.equal (u64 "0")
+    expect (Wire.encode_zigzag64 (i64 "-1")) |> to.equal (u64 "1")
+    expect (Wire.encode_zigzag64 (i64 "1")) |> to.equal (u64 "2")
+    expect (Wire.encode_zigzag64 Int64.max_value) |> to.equal (u64 "18446744073709551614")
+    expect (Wire.encode_zigzag64 Int64.min_value) |> to.equal UInt64.max_value
+    expect (Wire.decode_zigzag64 (u64 "18446744073709551614")) |> to.equal Int64.max_value
+    expect (Wire.decode_zigzag64 UInt64.max_value) |> to.equal Int64.min_value
+  }
+
+  test "fixed32 and fixed64 little-endian golden bytes and length errors" {
+    // 0x12345678 = 305419896 -> [0x78, 0x56, 0x34, 0x12]
+    let f32 = u32 "305419896"
+    expect (Bytes.to_list (Wire.encode_fixed32_le f32)) |> to.equal [120, 86, 52, 18]
+    expect (Wire.decode_fixed32_le (mk_bytes [120, 86, 52, 18])) |> to.equal (Ok f32)
+    expect (Wire.decode_fixed32_le (mk_bytes [120, 86, 52])) |> to.equal (Err UnexpectedEof)
+    expect (Wire.decode_fixed32_le (mk_bytes [120, 86, 52, 18, 0]))
+      |> to.equal (Err TrailingBytesInPackedField)
+    // 0x0102030405060708 = 72623859790382856 -> [8, 7, 6, 5, 4, 3, 2, 1]
+    let f64 = u64 "72623859790382856"
+    expect (Bytes.to_list (Wire.encode_fixed64_le f64)) |> to.equal [8, 7, 6, 5, 4, 3, 2, 1]
+    expect (Wire.decode_fixed64_le (mk_bytes [8, 7, 6, 5, 4, 3, 2, 1])) |> to.equal (Ok f64)
+    expect (Wire.decode_fixed64_le (mk_bytes [8, 7, 6, 5, 4, 3, 2])) |> to.equal (Err UnexpectedEof)
+    expect (Wire.decode_fixed64_le (mk_bytes [8, 7, 6, 5, 4, 3, 2, 1, 0]))
+      |> to.equal (Err TrailingBytesInPackedField)
+  }
+
+  test "tag encoding/decoding rejects >32-bit tags, deprecated wire types, and invalid field numbers" {
+    expect (Bytes.to_list (Wire.encode_tag (must_num 1) Varint)) |> to.equal [8]
+    expect (Bytes.to_list (Wire.encode_tag (must_num 2) LengthDelimited)) |> to.equal [18]
+    expect (Wire.decode_tag_at (mk_bytes [18]) 0) |> to.equal (Ok (must_num 2, LengthDelimited, 1))
+    // 2^32 (33-bit tag) -> InvalidTag
+    let over32 = Wire.encode_varint (u64 "4294967296")
+    expect (Wire.decode_tag_at over32 0) |> to.equal (Err InvalidTag)
+    // Deprecated SGROUP (3), EGROUP (4), unused 6 and 7
+    expect (Wire.decode_tag_at (mk_bytes [11]) 0) |> to.equal (Err (UnsupportedWireType 3))
+    expect (Wire.decode_tag_at (mk_bytes [12]) 0) |> to.equal (Err (UnsupportedWireType 4))
+    expect (Wire.decode_tag_at (mk_bytes [14]) 0) |> to.equal (Err (UnsupportedWireType 6))
+    expect (Wire.decode_tag_at (mk_bytes [15]) 0) |> to.equal (Err (UnsupportedWireType 7))
+    // Field number 0 (tag 0x00)
+    expect (Wire.decode_tag_at (mk_bytes [0]) 0)
+      |> to.equal (Err (InvalidFieldNumber NonPositiveFieldNumber))
+    // Field number 19000 (19000 << 3 = 152000)
+    expect (Wire.decode_tag_at (Wire.encode_varint (u64 "152000")) 0)
+      |> to.equal (Err (InvalidFieldNumber ReservedImplementationRange))
+  }
+
+  test "LengthDelimited rejects 0x7FFFFFFF and 0xFFFFFFFFFFFFFFFF lengths without wraparound (VOID-08)" {
+    // Field 2 (tag 0x12), length = 0x7FFFFFFF (2147483647), followed by 2 bytes
+    let len_int_max =
+      Bytes.to_list (Wire.encode_varint (u64 "2147483647"))
+    let payload_int_max = mk_bytes (List.append [18] (List.append len_int_max [65, 66]))
+    expect (Wire.decode_fields Wire.default_limits payload_int_max)
+      |> to.equal (Err LengthExceedsRemaining)
+    // Field 2 (tag 0x12), length = 0xFFFFFFFFFFFFFFFF, followed by 2 bytes
+    let len_u64_max = Bytes.to_list (Wire.encode_varint UInt64.max_value)
+    let payload_u64_max = mk_bytes (List.append [18] (List.append len_u64_max [65, 66]))
+    expect (Wire.decode_fields Wire.default_limits payload_u64_max)
+      |> to.equal (Err LengthExceedsRemaining)
+  }
+
+  test "DecodeLimits validates caps and enforces exact message bytes, depth, and fields boundaries" {
+    expect (Wire.make_limits { max_message_bytes = 0; max_depth = 1; max_fields = 1 })
+      |> to.equal (Err InvalidMaxMessageBytes)
+    expect (
+      Wire.make_limits {
+        max_message_bytes = Wire.max_message_bytes_cap + 1
+        max_depth = 1
+        max_fields = 1
+      }
+    )
+      |> to.equal (Err InvalidMaxMessageBytes)
+    expect (Wire.make_limits { max_message_bytes = 1; max_depth = 0; max_fields = 1 })
+      |> to.equal (Err InvalidMaxDepth)
+    expect (Wire.make_limits { max_message_bytes = 1; max_depth = Wire.max_depth_cap + 1; max_fields = 1 })
+      |> to.equal (Err InvalidMaxDepth)
+    expect (Wire.make_limits { max_message_bytes = 1; max_depth = 1; max_fields = 0 })
+      |> to.equal (Err InvalidMaxFields)
+    expect (Wire.make_limits { max_message_bytes = 1; max_depth = 1; max_fields = Wire.max_fields_cap + 1 })
+      |> to.equal (Err InvalidMaxFields)
+    match Wire.make_limits { max_message_bytes = 4; max_depth = 2; max_fields = 2 } with
+    | Err err -> expect (show err) |> to.equal "expected Ok limits"
+    | Ok lim ->
+      // Exact 4 bytes, 2 fields -> Ok
+      let two_fields = mk_bytes [8, 1, 16, 2]
+      expect (Result.map List.length (Wire.decode_fields lim two_fields)) |> to.equal (Ok 2)
+      // 5 bytes -> MessageTooLarge
+      let five_bytes = mk_bytes [8, 1, 16, 2, 0]
+      expect (Wire.decode_fields lim five_bytes) |> to.equal (Err MessageTooLarge)
+      // Exact depth = 2 -> Ok; depth = 3 -> MaxDepthExceeded
+      expect (Result.map List.length (Wire.decode_nested_fields lim 2 two_fields)) |> to.equal (Ok 2)
+      expect (Wire.decode_nested_fields lim 3 two_fields) |> to.equal (Err MaxDepthExceeded)
+      // 3 fields with max_fields = 2 (within max_message_bytes = 6) -> MaxFieldsExceeded
+      match Wire.make_limits { max_message_bytes = 6; max_depth = 2; max_fields = 2 } with
+      | Ok lim6 ->
+        let three_fields = mk_bytes [8, 1, 16, 2, 24, 3]
+        expect (Wire.decode_fields lim6 three_fields) |> to.equal (Err MaxFieldsExceeded)
+      | Err _ -> expect false |> to.be_true
+  }
+
+  test "packed repeated helpers round-trip and reject trailing partial bytes" {
+    let packed32 = Wire.encode_packed_fixed32 [u32 "1", u32 "2"]
+    expect (Wire.decode_packed_fixed32 packed32) |> to.equal (Ok [u32 "1", u32 "2"])
+    expect (Wire.decode_packed_fixed32 (mk_bytes [1, 2, 3]))
+      |> to.equal (Err TrailingBytesInPackedField)
+    let packed64 = Wire.encode_packed_fixed64 [u64 "10", u64 "20"]
+    expect (Wire.decode_packed_fixed64 packed64) |> to.equal (Ok [u64 "10", u64 "20"])
+    expect (Wire.decode_packed_fixed64 (mk_bytes [1, 2, 3, 4, 5, 6, 7]))
+      |> to.equal (Err TrailingBytesInPackedField)
+    let packed_sint = Wire.encode_packed_sint32 [0, -1, 1, Int.min_value, Int.max_value]
+    expect (Wire.decode_packed_sint32 packed_sint)
+      |> to.equal (Ok [0, -1, 1, Int.min_value, Int.max_value])
+  }
+}

@@ -1,0 +1,277 @@
+/// Pure CLDR cardinal pluralization rules and total `PluralForms` selection
+/// with overflow-safe magnitude handling (`VOID-01`, `VOID-06`, `VOID-08`).
+///
+/// All integer cardinal rules compute magnitude in `BigInt` (`abs_int64`) so
+/// `Int.min_value` (`-2147483648`) and `Int64.min_value`
+/// (`-9223372036854775808i64`) never wrap around on any target.
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.I18n.Plural exposing (
+  PluralCategory(..),
+  PluralForms,
+  PluralRule,
+  plural_forms,
+  with_zero,
+  with_one,
+  with_two,
+  with_few,
+  with_many,
+  select_form,
+  plural_rule,
+  eval_plural_rule,
+  eval_plural_rule_int64,
+  cardinal_rule,
+  abs_int,
+  abs_int64,
+  cardinal_category,
+  cardinal_category_int64,
+)
+
+import BigInt
+import Int64
+import Void.I18n.Locale as Locale exposing (Locale)
+
+/// CLDR plural category.
+type PluralCategory = Zero | One | Two | Few | Many | Other
+  deriving Eq, Ord, Show
+
+/// Total plural form table indexed by `PluralCategory`.
+///
+/// Requiring a mandatory `other` form guarantees total selection without
+/// runtime missing-form failures when a locale uses a category that has no
+/// specialized override.
+type alias PluralForms a = {
+  zero : Option a
+  one : Option a
+  two : Option a
+  few : Option a
+  many : Option a
+  other : a
+}
+
+/// Opaque pure pluralization rule mapping any signed 64-bit integer count to
+/// its `PluralCategory`. Allows supplying custom or ordinal rules cleanly.
+opaque type PluralRule = PluralRule (Int64 -> PluralCategory)
+
+/// Creates a `PluralForms` table with `other` as the mandatory fallback and
+/// all specialized categories initially unset.
+plural_forms : a -> PluralForms a
+let plural_forms other = { zero = None; one = None; two = None; few = None; many = None; other }
+
+/// Sets the `Zero` form on a `PluralForms` table.
+with_zero : a -> PluralForms a -> PluralForms a
+let with_zero form forms = { ...forms; zero = Some form }
+
+/// Sets the `One` form on a `PluralForms` table.
+with_one : a -> PluralForms a -> PluralForms a
+let with_one form forms = { ...forms; one = Some form }
+
+/// Sets the `Two` form on a `PluralForms` table.
+with_two : a -> PluralForms a -> PluralForms a
+let with_two form forms = { ...forms; two = Some form }
+
+/// Sets the `Few` form on a `PluralForms` table.
+with_few : a -> PluralForms a -> PluralForms a
+let with_few form forms = { ...forms; few = Some form }
+
+/// Sets the `Many` form on a `PluralForms` table.
+with_many : a -> PluralForms a -> PluralForms a
+let with_many form forms = { ...forms; many = Some form }
+
+/// Selects the matching form for `category`, falling back to `forms.other`
+/// when that category is not explicitly provided.
+select_form : PluralCategory -> PluralForms a -> a
+let select_form category forms =
+  let picked =
+    match category with
+    | Zero -> forms.zero
+    | One -> forms.one
+    | Two -> forms.two
+    | Few -> forms.few
+    | Many -> forms.many
+    | Other -> Some forms.other
+  Option.with_default forms.other picked
+
+/// Wraps a pure `Int64 -> PluralCategory` function into an opaque `PluralRule`.
+plural_rule : (Int64 -> PluralCategory) -> PluralRule
+let plural_rule rule_fn = PluralRule rule_fn
+
+/// Evaluates a `PluralRule` on a signed 64-bit integer count.
+eval_plural_rule_int64 : PluralRule -> Int64 -> PluralCategory
+let eval_plural_rule_int64 (PluralRule rule_fn) count = rule_fn count
+
+/// Evaluates a `PluralRule` on a 32-bit `Int` count by widening losslessly to `Int64`.
+eval_plural_rule : PluralRule -> Int -> PluralCategory
+let eval_plural_rule rule count = eval_plural_rule_int64 rule (Int64.from_int count)
+
+/// Exact non-negative magnitude of a 32-bit `Int` widened to `Int64`, avoiding
+/// two's-complement wraparound on `Int.min_value` (`-2147483648` -> `2147483648i64`).
+abs_int : Int -> Int64
+let abs_int n =
+  let wide = Int64.from_int n
+  if wide < 0i64 then -wide else wide
+
+/// Exact non-negative magnitude of an `Int64` widened to `BigInt`, avoiding
+/// two's-complement wraparound on `Int64.min_value`
+/// (`-9223372036854775808i64` -> `9223372036854775808n`).
+abs_int64 : Int64 -> BigInt
+let abs_int64 n = BigInt.abs (Int64.to_bigint n)
+
+one_other_rule : BigInt -> PluralCategory
+let one_other_rule n = if n == 1n then One else Other
+
+// CLDR v44+ French integer cardinal rule:
+// - `One`: i = 0, 1
+// - `Many`: e = 0, i != 0, i % 1_000_000 == 0, v = 0 (exact non-zero millions)
+// - `Other`: all other integers
+french_rule : BigInt -> PluralCategory
+let french_rule n = if n == 0n || n == 1n then One else if n % 1000000n == 0n then Many else Other
+
+// East/South Slavic integer cardinal rule (`ru`, `uk`, `be`, `sr`, `hr`, `bs`):
+// - `One`: n % 10 == 1 && n % 100 != 11
+// - `Few`: n % 10 in 2..4 && n % 100 not in 12..14
+// - `Many`: all other integers (in CLDR East Slavic, `Other` is for decimals)
+slavic_rule : BigInt -> PluralCategory
+let slavic_rule n =
+  let mod10 = n % 10n
+  let mod100 = n % 100n
+  if mod10 == 1n && mod100 != 11n then
+    One
+  else if mod10 >= 2n && mod10 <= 4n && (mod100 < 12n || mod100 > 14n) then
+    Few
+  else
+    Many
+
+// Polish integer cardinal rule (`pl`):
+// - `One`: n == 1
+// - `Few`: n % 10 in 2..4 && n % 100 not in 12..14
+// - `Many`: all other integers
+polish_rule : BigInt -> PluralCategory
+let polish_rule n =
+  let mod10 = n % 10n
+  let mod100 = n % 100n
+  if n == 1n then
+    One
+  else if mod10 >= 2n && mod10 <= 4n && (mod100 < 12n || mod100 > 14n) then
+    Few
+  else
+    Many
+
+// Czech/Slovak integer cardinal rule (`cs`, `sk`):
+// - `One`: n == 1
+// - `Few`: n in 2..4
+// - `Other`: all other integers
+czech_slovak_rule : BigInt -> PluralCategory
+let czech_slovak_rule n = if n == 1n then One else if n >= 2n && n <= 4n then Few else Other
+
+// Arabic integer cardinal rule (`ar`):
+// - `Zero`: n == 0
+// - `One`: n == 1
+// - `Two`: n == 2
+// - `Few`: n % 100 in 3..10
+// - `Many`: n % 100 in 11..99
+// - `Other`: all other integers (100, 101, 102, 200, ...)
+arabic_rule : BigInt -> PluralCategory
+let arabic_rule n =
+  let mod100 = n % 100n
+  if n == 0n then
+    Zero
+  else if n == 1n then
+    One
+  else if n == 2n then
+    Two
+  else if mod100 >= 3n && mod100 <= 10n then
+    Few
+  else if mod100 >= 11n && mod100 <= 99n then
+    Many
+  else
+    Other
+
+is_one_other_lang : String -> Bool
+let is_one_other_lang lang =
+  match lang with
+  | "en"
+    | "de"
+    | "nl"
+    | "sv"
+    | "da"
+    | "no"
+    | "nb"
+    | "nn"
+    | "es"
+    | "it"
+    | "pt"
+    | "el"
+    | "fi"
+    | "hu"
+    | "et"
+    | "bg"
+    | "he" ->
+    true
+  | _ -> false
+
+is_slavic_lang : String -> Bool
+let is_slavic_lang lang =
+  match lang with
+  | "ru" | "uk" | "be" | "sr" | "hr" | "bs" -> true
+  | _ -> false
+
+classify_language : String -> BigInt -> PluralCategory
+let classify_language lang mag =
+  if is_one_other_lang lang then
+    one_other_rule mag
+  else if lang == "fr" then
+    french_rule mag
+  else if is_slavic_lang lang then
+    slavic_rule mag
+  else if lang == "pl" then
+    polish_rule mag
+  else if lang == "cs" || lang == "sk" then
+    czech_slovak_rule mag
+  else if lang == "ar" then
+    arabic_rule mag
+  else
+    Other
+
+/// Classifies an `Int64` count into its CLDR integer cardinal `PluralCategory`
+/// for `locale` (dispatching on `Locale.locale_language locale`).
+///
+/// Built-in language families:
+/// - `en`, `de`, `nl`, `sv`, `da`, `no`, `nb`, `nn`, `es`, `it`, `pt`, `el`,
+///   `fi`, `hu`, `et`, `bg`, `he`: `n == 1 -> One | _ -> Other`
+/// - `fr` (CLDR v44+ integer cardinal): `0, 1 -> One`, exact non-zero millions
+///   (`n % 1_000_000 == 0`) -> `Many`, `_ -> Other`
+/// - `ru`, `uk`, `be`, `sr`, `hr`, `bs`: `One` (`%10 == 1`, `%100 != 11`),
+///   `Few` (`%10 in 2..4`, `%100 not in 12..14`), `Many` otherwise
+/// - `pl`: `One` (`1`), `Few` (`%10 in 2..4`, `%100 not in 12..14`), `Many` otherwise
+/// - `cs`, `sk`: `One` (`1`), `Few` (`2..4`), `Other` otherwise
+/// - `ar`: `Zero` (`0`), `One` (`1`), `Two` (`2`), `Few` (`%100 in 3..10`),
+///   `Many` (`%100 in 11..99`), `Other` otherwise
+/// - `ja`, `zh`, `ko`, `vi`, `th`, `id`, `ms`, `tr`, `ka`, and unlisted
+///   languages: always `Other`.
+///
+/// ```flick
+/// import Void.I18n.Locale as Locale
+/// import Void.I18n.Plural as Plural exposing (PluralCategory(..))
+///
+/// let ok : Bool =
+///   match Locale.parse_locale "ru-RU" with
+///   | Ok ru ->
+///     Plural.cardinal_category ru 1 == One
+///       && Plural.cardinal_category ru 2 == Few
+///       && Plural.cardinal_category ru 5 == Many
+///       && Plural.cardinal_category ru 21 == One
+///   | Err _ -> false
+/// ```
+cardinal_category_int64 : Locale -> Int64 -> PluralCategory
+let cardinal_category_int64 locale count =
+  classify_language (Locale.locale_language locale) (abs_int64 count)
+
+/// Classifies a 32-bit `Int` count into its CLDR integer cardinal `PluralCategory`
+/// for `locale` without overflow on `Int.min_value`.
+cardinal_category : Locale -> Int -> PluralCategory
+let cardinal_category locale count = cardinal_category_int64 locale (Int64.from_int count)
+
+/// Returns the built-in CLDR integer cardinal `PluralRule` for `locale`.
+cardinal_rule : Locale -> PluralRule
+let cardinal_rule locale = plural_rule (cardinal_category_int64 locale)
