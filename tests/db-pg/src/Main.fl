@@ -1,0 +1,86 @@
+/// Independent application exercising the transaction boundary on Go + PostgreSQL.
+module Main exposing (main)
+
+import App
+import Database exposing (Database)
+import Database.Migrate exposing (Migration, MigrationError(..))
+import Host
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..))
+import Void.Db.Pg as Pg exposing (TransactionError(..))
+
+sql table Entries "entries" {
+  id : integer primary key as Int
+}
+
+// A deferred constraint distinguishes a failure during COMMIT from an error
+// raised in the callback: both statements return success to the writer.
+initial : Migration
+let initial = {
+  version = 1
+  name = "entries"
+  statements = ["create table entries (id integer primary key deferrable initially deferred)"]
+}
+
+extra : Migration
+let extra = { version = 2; name = "extra"; statements = ["create table extra (id integer)"] }
+
+verify_migrations :
+  Unit ->{Async, Database; AppError, DbError, EncodeError, DecodeError, MigrationError} Unit
+let verify_migrations () =
+  if Pg.migrate [initial] != [1] then App.fail "initial migration not applied"
+  let conflict =
+    try
+      ignore (Pg.migrate [{ ...initial; name = "wrong" }, extra])
+      false
+    with
+    | MigrationError _ -> true
+  if not conflict then App.fail "migration history silently replaced"
+  if Pg.migrate [initial, extra] != [2] then App.fail "conflicting plan committed"
+  if Pg.migrate [initial, extra] != [] then App.fail "migration not idempotent"
+
+insert : Int ->{Async, Database; DbError, EncodeError} Unit
+let insert id =
+  let statement = sql {
+    insert_into Entries
+    values { id = $id }
+  }
+  ignore (Database.execute (Sql.bind statement {}))
+
+write_twice : Unit ->{Async, Database; DbError, EncodeError} Result String Unit
+let write_twice () =
+  insert 1
+  insert 1
+  Ok ()
+
+outer : Unit ->{Async, Database; DbError, EncodeError} Result String Unit
+let outer () =
+  insert 2
+  let inner =
+    Pg.transaction (fun () ->
+      insert 3
+      (Err "cancel" : Result String Unit)
+    )
+  if inner != Err (Aborted "cancel") then
+    Err "lost refusal"
+  else
+    insert 4
+    Ok ()
+
+verify : Unit ->{Async, Database; AppError} Unit
+let verify () =
+  try
+    verify_migrations ()
+    if Pg.transaction write_twice != Err (DatabaseFailure "23505") then
+      App.fail "commit failure not propagated"
+    if Pg.transaction outer != Ok () then App.fail "savepoint rollback failed"
+  with
+  | DbError _ -> App.fail "database error"
+  | EncodeError _ -> App.fail "encode error"
+  | DecodeError _ -> App.fail "decode error"
+  | MigrationError _ -> App.fail "bad migration plan"
+
+main : Unit ->{IO, Async; AppError} Unit
+let main () =
+  match Host.raw_env "DATABASE_URL" with
+  | None -> App.fail "missing DATABASE_URL"
+  | Some url -> provide (Database.pg (Database.config url)) { verify () }

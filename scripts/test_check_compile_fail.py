@@ -727,9 +727,14 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(runner.validate_fixture_registry(repo_root), [])
         names = [case.name for case in runner.CASES]
         self.assertEqual(len(names), len(set(names)), "Duplicate compile-fail case names")
-        t003_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T003"]
-        t001_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T001"]
-        e002_cases = [c for c in runner.CASES if c.expected_code == "FLICK-E002"]
+        adapters = {c.name: c.expected_code for c in runner.CASES if c.name.startswith("adapters-")}
+        self.assertEqual(adapters["adapters-raw-settlement"], "FLICK-T003")
+        self.assertEqual(adapters["adapters-raw-bucket"], "FLICK-T003")
+        self.assertEqual(adapters["adapters-private-bucket"], "FLICK-T001")
+        existing = [c for c in runner.CASES if c.name not in adapters]
+        t003_cases = [c for c in existing if c.expected_code == "FLICK-T003"]
+        t001_cases = [c for c in existing if c.expected_code == "FLICK-T001"]
+        e002_cases = [c for c in existing if c.expected_code == "FLICK-E002"]
         self.assertEqual(len(t003_cases), 118)
         self.assertEqual(len(t001_cases), 96)
         self.assertEqual(len(e002_cases), 2)

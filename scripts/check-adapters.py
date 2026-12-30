@@ -12,7 +12,7 @@ from pathlib import Path
 from lifecycle import harness
 
 ROOT = Path(__file__).resolve().parents[1]
-ADAPTERS = ("bus-pg", "jobs-pg", "auth-pg", "mail-http")
+ADAPTERS = ("db-pg", "bus-pg", "jobs-pg", "auth-pg", "mail-http")
 
 
 def run_driver(adapter: str, **environment: str) -> None:
@@ -34,7 +34,7 @@ def main() -> None:
         if adapter == "mail-http":
             run_driver(adapter)
             continue
-        image = subprocess.check_output(
+        image = os.environ.get("POSTGRES_IMAGE") or subprocess.check_output(
             ["just", "--evaluate", "POSTGRES_IMAGE"], cwd=ROOT, text=True
         ).strip()
         identity = harness.generate_run_identity(container_mode=adapter, container_prefix="void")
