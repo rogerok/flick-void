@@ -347,3 +347,33 @@ _Avoid_: Global cache, in-memory seen set, outbox table
 **Outbox Retry Policy**:
 A validated configuration governing maximum delivery attempts and bounded exponential backoff delays before an event dead-letters.
 _Avoid_: Infinite retry loop, raw delay float, static timeout
+
+## Realtime Channels & WebSockets
+
+**Upgrade Grant**:
+An opaque capability token issued exclusively after a WebSocket request passes pre-upgrade authorization, required by connection attachment so rejected handshakes cannot attach a session at compile time.
+_Avoid_: Authenticated socket flag, raw session payload, unchecked upgrade
+
+**Channel Capacity**:
+An opaque, validated positive upper bound on buffered outbound frames owned by one realtime subscriber so backpressure stays explicit and bounded per connection.
+_Avoid_: Raw buffer int, shared queue limit, unbounded channel
+
+**Max Message Bytes**:
+An opaque, validated positive upper bound on the byte size of an inbound WebSocket message so oversized text or binary frames are rejected before entering application handlers.
+_Avoid_: Raw byte limit, character count, transport max frame
+
+**Overflow Policy**:
+An explicit per-subscriber rule choosing how a full outbound buffer handles excess events — dropping oldest, dropping newest, or disconnecting only the stalled subscriber — without ever stalling publishers or healthy peers.
+_Avoid_: Blocking publish, global drop flag, shared PubSub backpressure
+
+**Access Check**:
+The explicit mid-session authorization outcome — allowed, session expired, permission revoked, or subscription expired — evaluated per client action and outbound frame to terminate invalidated connections immediately.
+_Avoid_: Boolean auth check, silent drop, stale socket session
+
+**Disconnect Reason**:
+A typed classification of why a realtime connection entered closing or closed state — orderly client close, peer transport error, invalidated session, exceeded backpressure, oversized message, or server shutdown.
+_Avoid_: Raw close code, error string, nullable failure
+
+**Topic Hub**:
+A per-resource publish-subscribe coordinator isolating every subscriber behind its own bounded queue and removing empty topics automatically when the last subscriber leaves.
+_Avoid_: Global event bus, shared ring buffer, leaky room map

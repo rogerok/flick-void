@@ -1,0 +1,82 @@
+/// Companion unit tests for `Void.Ws.Hub` atomic per-subscriber delivery
+/// outcomes (`SubscriberPhase`, `DeliveryOutcome`, `close_subscriber`) across
+/// `DropOldest`, `DropNewest`, and `DisconnectSlowClient`.
+module Void.Ws.Hub
+
+import Test exposing (expect, to)
+import Void.Ws.Core as Core exposing (ChannelCapacity, OverflowPolicy(..))
+
+must_cap : Int ->{; Test.AssertionFailed} ChannelCapacity
+let rec must_cap n =
+  match Core.parse_channel_capacity n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid ChannelCapacity \{show n}, got \{show err}" false)
+    must_cap 1
+
+suite "Void.Ws.Hub atomic delivery outcomes and close_subscriber" {
+  test "DropOldest distinguishes Delivered (not full) from DeliveredAfterEviction and returns zero after close_subscriber" {
+    let cfg = { capacity = must_cap 2; overflow = DropOldest }
+    let hub : Hub String String = make cfg
+    let sub = register_subscriber hub cfg "order:oldest"
+
+    expect (deliver_to_subscriber hub "order:oldest" "m1" sub)
+      |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+    expect (deliver_to_subscriber hub "order:oldest" "m2" sub)
+      |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+    expect (deliver_to_subscriber hub "order:oldest" "m3" sub)
+      |> to.equal { delivered = 1; dropped = 1; disconnected_slow = 0 }
+
+    close_subscriber sub
+    // Idempotent second close and post-close delivery report zero across all counters.
+    close_subscriber sub
+    expect (deliver_to_subscriber hub "order:oldest" "late" sub)
+      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (subscriber_count hub "order:oldest") |> to.equal 0
+    expect (topic_count hub) |> to.equal 0
+  }
+
+  test "DropNewest returns zero after close_subscriber without counting dropped" {
+    let cfg = { capacity = must_cap 1; overflow = DropNewest }
+    let hub : Hub String String = make cfg
+    let sub = register_subscriber hub cfg "order:newest"
+
+    expect (deliver_to_subscriber hub "order:newest" "m1" sub)
+      |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+    expect (deliver_to_subscriber hub "order:newest" "m2" sub)
+      |> to.equal { delivered = 0; dropped = 1; disconnected_slow = 0 }
+
+    close_subscriber sub
+    expect (deliver_to_subscriber hub "order:newest" "late" sub)
+      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (subscriber_count hub "order:newest") |> to.equal 0
+    expect (topic_count hub) |> to.equal 0
+  }
+
+  test "DisconnectSlowClient reports disconnected_slow = 0 after close_subscriber" {
+    let cfg = { capacity = must_cap 1; overflow = DisconnectSlowClient }
+    let hub : Hub String String = make cfg
+    let sub = register_subscriber hub cfg "order:ended"
+
+    close_subscriber sub
+    expect (deliver_to_subscriber hub "order:ended" "late-msg" sub)
+      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (subscriber_count hub "order:ended") |> to.equal 0
+    expect (topic_count hub) |> to.equal 0
+  }
+
+  test "DisconnectSlowClient counts disconnected_slow exactly once across repeated overflows on one subscriber" {
+    let cfg = { capacity = must_cap 1; overflow = DisconnectSlowClient }
+    let hub : Hub String String = make cfg
+    let sub = register_subscriber hub cfg "order:race"
+
+    expect (deliver_to_subscriber hub "order:race" "m1" sub)
+      |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+    expect (deliver_to_subscriber hub "order:race" "m2" sub)
+      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 1 }
+    expect (deliver_to_subscriber hub "order:race" "m3" sub)
+      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (subscriber_count hub "order:race") |> to.equal 0
+    expect (topic_count hub) |> to.equal 0
+  }
+}

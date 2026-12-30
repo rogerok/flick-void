@@ -1,0 +1,125 @@
+/// Pure `std`-only tests for `Void.Ws.Core` across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Ws.CoreTest
+
+import Test exposing (expect, to)
+import Void.Ws.Core as Core exposing (
+  AccessCheck(..),
+  ChannelCapacityError(..),
+  ConnectionState(..),
+  DisconnectReason(..),
+  MaxMessageBytesError(..),
+  OverflowPolicy(..),
+  UpgradeOutcome(..),
+  WsError(..),
+  WsErrorReason(..),
+)
+
+suite "Void.Ws.Core bounded configuration opaque types" {
+  test "ChannelCapacity accepts 1..65536 and rejects out-of-range values" {
+    expect (Core.parse_channel_capacity 0) |> to.equal (Err NonPositiveCapacity)
+    expect (Core.parse_channel_capacity (-1)) |> to.equal (Err NonPositiveCapacity)
+    expect (Core.parse_channel_capacity 65537) |> to.equal (Err CapacityTooLarge)
+    expect (Core.channel_capacity_int Core.default_channel_capacity) |> to.equal 64
+
+    match Core.parse_channel_capacity 1 with
+    | Ok cap -> expect (Core.channel_capacity_int cap) |> to.equal 1
+    | Err err -> Test.check (Test.is_true "expected Ok 1, got \{show err}" false)
+
+    match Core.parse_channel_capacity 65536 with
+    | Ok cap -> expect (Core.channel_capacity_int cap) |> to.equal 65536
+    | Err err -> Test.check (Test.is_true "expected Ok 65536, got \{show err}" false)
+  }
+
+  test "MaxMessageBytes accepts 1..16777216, defaults to 65536, and checks UTF-8 byte lengths" {
+    expect (Core.parse_max_message_bytes 0) |> to.equal (Err NonPositiveMaxBytes)
+    expect (Core.parse_max_message_bytes (-5)) |> to.equal (Err NonPositiveMaxBytes)
+    expect (Core.parse_max_message_bytes 16777217) |> to.equal (Err MaxBytesTooLarge)
+    expect (Core.max_message_bytes_int Core.default_max_message_bytes) |> to.equal 65536
+
+    match Core.parse_max_message_bytes 1 with
+    | Ok lim -> expect (Core.max_message_bytes_int lim) |> to.equal 1
+    | Err err -> Test.check (Test.is_true "expected Ok 1, got \{show err}" false)
+
+    match Core.parse_max_message_bytes 16777216 with
+    | Ok lim -> expect (Core.max_message_bytes_int lim) |> to.equal 16777216
+    | Err err -> Test.check (Test.is_true "expected Ok 16777216, got \{show err}" false)
+
+    match Core.parse_max_message_bytes 4 with
+    | Err err -> Test.check (Test.is_true "expected Ok 4, got \{show err}" false)
+    | Ok lim ->
+      expect (Core.check_payload_size lim 0) |> to.equal (Ok ())
+      expect (Core.check_payload_size lim 4) |> to.equal (Ok ())
+      expect (Core.check_payload_size lim 5) |> to.equal (Err MessageTooLarge)
+      expect (Core.check_payload_size lim (-1)) |> to.equal (Err MessageTooLarge)
+      // "éé" is 2 characters but 4 UTF-8 bytes; "ééa" is 3 characters but 5 UTF-8 bytes.
+      expect (Core.check_text_payload_size lim "éé") |> to.equal (Ok ())
+      expect (Core.check_text_payload_size lim "ééa") |> to.equal (Err MessageTooLarge)
+  }
+}
+
+suite "Void.Ws.Core UpgradeGrant and pre-upgrade evaluation" {
+  test "mints UpgradeGrant only when authorize succeeds and returns UpgradeRejected otherwise" {
+    let authorize raw = if raw == "valid-session" then Ok "alice" else Err "forbidden"
+
+    match Core.evaluate_upgrade authorize "anonymous" with
+    | UpgradeRejected reason -> expect reason |> to.equal "forbidden"
+    | UpgradeGranted _ -> Test.check (Test.is_true "expected UpgradeRejected for anonymous" false)
+
+    match Core.evaluate_upgrade authorize "valid-session" with
+    | UpgradeRejected reason ->
+      Test.check (Test.is_true "expected UpgradeGranted, got \{reason}" false)
+    | UpgradeGranted grant -> expect (Core.grant_session grant) |> to.equal "alice"
+  }
+}
+
+suite "Void.Ws.Core explicit ADT state machine and access checks" {
+  test "models Connecting -> Open -> Closing -> Closed monotonically without regressing" {
+    expect (Core.is_terminal Connecting) |> to.equal false
+    expect (Core.is_terminal Open) |> to.equal false
+    expect (Core.is_terminal (Closing ClientClosed)) |> to.equal false
+    expect (Core.is_terminal (Closed ClientClosed)) |> to.equal true
+
+    let s1 = Core.open_connection Connecting
+    expect s1 |> to.equal Open
+
+    let s2 = Core.begin_close BackpressureExceeded s1
+    expect s2 |> to.equal (Closing BackpressureExceeded)
+    // Subsequent open or close preserves the first disconnect reason.
+    expect (Core.open_connection s2) |> to.equal (Closing BackpressureExceeded)
+    expect (Core.begin_close ClientClosed s2) |> to.equal (Closing BackpressureExceeded)
+
+    let s3 = Core.finish_close ServerShutdown s2
+    expect s3 |> to.equal (Closed BackpressureExceeded)
+    expect (Core.open_connection s3) |> to.equal (Closed BackpressureExceeded)
+    expect (Core.begin_close ClientClosed s3) |> to.equal (Closed BackpressureExceeded)
+    expect (Core.finish_close ClientClosed s3) |> to.equal (Closed BackpressureExceeded)
+
+    // Finishing directly from Open uses the supplied reason.
+    expect (Core.finish_close ServerShutdown Open) |> to.equal (Closed ServerShutdown)
+  }
+
+  test "maps AccessCheck and WsError deterministically to DisconnectReason" {
+    expect (Core.access_is_allowed AccessAllowed) |> to.equal true
+    expect (Core.access_is_allowed SessionExpired) |> to.equal false
+    expect (Core.access_is_allowed PermissionRevoked) |> to.equal false
+    expect (Core.access_is_allowed SubscriptionExpired) |> to.equal false
+
+    expect (Core.transition_on_access_check AccessAllowed Open) |> to.equal Open
+    expect (Core.transition_on_access_check PermissionRevoked Open)
+      |> to.equal (Closing (SessionInvalidated PermissionRevoked))
+    expect (Core.transition_on_access_check SubscriptionExpired Connecting)
+      |> to.equal (Closing (SessionInvalidated SubscriptionExpired))
+
+    expect (Core.ws_error_to_disconnect_reason (WsError WsMessageTooLarge))
+      |> to.equal MessageTooLarge
+    expect (Core.ws_error_to_disconnect_reason (WsError WsBackpressureExceeded))
+      |> to.equal BackpressureExceeded
+    expect (Core.ws_error_to_disconnect_reason (WsError (WsSessionInvalidated SessionExpired)))
+      |> to.equal (SessionInvalidated SessionExpired)
+    expect (Core.ws_error_to_disconnect_reason (WsError (WsTransportError "reset")))
+      |> to.equal (PeerError "reset")
+
+    // Verify OverflowPolicy variants exist and compare cleanly.
+    expect (DropOldest != DropNewest && DropNewest != DisconnectSlowClient) |> to.be_true
+  }
+}

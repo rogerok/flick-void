@@ -1,0 +1,101 @@
+/// Standalone Go HTTP+SSR+WS perimeter server entrypoint (#384).
+///
+/// Uses explicit `Layer.merge` / `provide` / `scope` / `Http.Server.serve`
+/// (`#53`) on ephemeral loopback port `0` with explicit validated graceful
+/// shutdown timeout (`1..60000` ms, default `5000` only when unset/empty) so
+/// `scripts/http_ws/verify_perimeter.py` (reusing `scripts/lifecycle/harness.py`)
+/// can verify end-to-end perimeter guarantees and `SIGTERM` teardown ordering
+/// against a real compiled Go binary.
+module HttpWsPerimeter.Main exposing (main)
+
+import App
+import Crypto
+import Duration
+import Effect
+import FileSystem
+import Host
+import Http.Server
+import Http.ServerError
+import Int
+import Layer
+import Platform
+import PlatformError
+import String
+import HttpWsPerimeter.Routes as Routes
+import HttpWsPerimeter.State as State
+
+default_grace_ms : Int
+let default_grace_ms = 5000
+
+min_grace_ms : Int
+let min_grace_ms = 1
+
+max_grace_ms : Int
+let max_grace_ms = 60000
+
+is_ascii_digits : Int -> String -> Bool
+let rec is_ascii_digits index raw =
+  match String.char_code_at index raw with
+  | Some code -> code >= 48 && code <= 57 && is_ascii_digits (index + 1) raw
+  | None -> index > 0
+
+ms_to_duration : Int -> Result String Duration.Duration
+let ms_to_duration ms =
+  if ms < min_grace_ms || ms > max_grace_ms then
+    Err "GRACEFUL_SHUTDOWN_MS must be between \{show min_grace_ms} and \{show max_grace_ms}"
+  else
+    match Duration.millis (Int.to_float ms) with
+    | Ok dur -> Ok dur
+    | Err _ ->
+      Err "GRACEFUL_SHUTDOWN_MS must be between \{show min_grace_ms} and \{show max_grace_ms}"
+
+parse_grace_ms : Option String -> Result String Duration.Duration
+let parse_grace_ms raw_opt =
+  match raw_opt with
+  | None -> ms_to_duration default_grace_ms
+  | Some "" -> ms_to_duration default_grace_ms
+  | Some raw ->
+    if is_ascii_digits 0 raw then
+      match Int.parse raw with
+      | Some ms -> ms_to_duration ms
+      | None ->
+        Err "GRACEFUL_SHUTDOWN_MS must be between \{show min_grace_ms} and \{show max_grace_ms}"
+    else
+      Err "GRACEFUL_SHUTDOWN_MS must be an unsigned integer number of milliseconds"
+
+format_listen_url : Http.Server.Address -> String
+let format_listen_url address =
+  match address with
+  | Http.Server.TcpAddress _ port -> "http://127.0.0.1:\{port}"
+  | Http.Server.UnixAddress path -> "unix://\{path}"
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let static_dir =
+    Option.with_default "tests/http-ws-integration/static" (Host.Environment.env "STATIC_DIR")
+  let app_cfg =
+    match Routes.parse_app_config static_dir with
+    | Ok cfg -> cfg
+    | Err msg -> App.fail "configuration: \{msg}"
+  let grace =
+    match parse_grace_ms (Host.Environment.env "GRACEFUL_SHUTDOWN_MS") with
+    | Ok dur -> dur
+    | Err msg -> App.fail "configuration: \{msg}"
+  let platform = Layer.merge Http.Server.layer_services FileSystem.node
+  let services = Layer.merge State.make_layer (Layer.merge Crypto.system platform)
+  provide services {
+    try
+      let app = Routes.build_app app_cfg
+      scope {
+        let server =
+          Http.Server.serve
+            { host = "127.0.0.1"; port = 0.0; gracefulShutdownTimeout = Some grace }
+            app
+        let url = format_listen_url (Http.Server.address server)
+        Platform.stdout_line "Perimeter listens on \{url}"
+        Effect.never ()
+      }
+    with
+    | Http.ServerError.ServeError e -> App.fail "cannot serve: \{show e}"
+    | PlatformError.PlatformError e -> App.fail "cannot read static files: \{show e}"
+  }

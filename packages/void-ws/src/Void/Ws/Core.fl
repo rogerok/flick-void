@@ -1,0 +1,279 @@
+/// Pure, `std`-only WebSocket boundary types, pre-upgrade capability token
+/// (`UpgradeGrant`), backpressure policy, access checks, and explicit
+/// connection lifecycle state machine (`VOID-01`, `VOID-03`, `VOID-06`,
+/// `VOID-08`).
+///
+/// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero `Http.*`
+/// imports and zero `foreign` declarations.
+module Void.Ws.Core exposing (
+  ChannelCapacityError(..),
+  ChannelCapacity,
+  MaxMessageBytesError(..),
+  MaxMessageBytes,
+  UpgradeGrant,
+  UpgradeOutcome(..),
+  OverflowPolicy(..),
+  AccessCheck(..),
+  DisconnectReason(..),
+  WsErrorReason(..),
+  WsError(..),
+  ConnectionState(..),
+  min_channel_capacity,
+  max_channel_capacity,
+  default_channel_capacity,
+  parse_channel_capacity,
+  channel_capacity_int,
+  min_max_message_bytes,
+  max_max_message_bytes,
+  default_max_message_bytes,
+  parse_max_message_bytes,
+  max_message_bytes_int,
+  evaluate_upgrade,
+  grant_session,
+  access_is_allowed,
+  ws_error_to_disconnect_reason,
+  open_connection,
+  begin_close,
+  finish_close,
+  transition_on_access_check,
+  is_terminal,
+  check_payload_size,
+  check_text_payload_size,
+)
+
+import Bytes
+
+/// Validation error when parsing a per-subscriber channel capacity (`1..65536`).
+type ChannelCapacityError = NonPositiveCapacity | CapacityTooLarge
+  deriving Eq, Show
+
+/// Opaque validated per-subscriber outbound queue capacity (`1..65536`).
+opaque unboxed type ChannelCapacity = ChannelCapacity Int
+  deriving Eq, Show
+
+/// Validation error when parsing an inbound payload byte limit (`1..16777216`).
+type MaxMessageBytesError = NonPositiveMaxBytes | MaxBytesTooLarge
+  deriving Eq, Show
+
+/// Opaque validated inbound WebSocket message byte limit (`1..16777216`,
+/// default `65536`).
+opaque unboxed type MaxMessageBytes = MaxMessageBytes Int
+  deriving Eq, Show
+
+/// Opaque capability token proving that a WebSocket request passed caller
+/// pre-upgrade authorization before `attach` is invoked (`VOID-03`).
+///
+/// Its constructor is strictly private to `Void.Ws.Core` and minted only by
+/// `evaluate_upgrade` when `authorize` returns `Ok session`.
+opaque type UpgradeGrant session = UpgradeGrant session
+
+/// Outcome of pre-upgrade authorization (`VOID-06`).
+type UpgradeOutcome rejection grant = UpgradeRejected rejection | UpgradeGranted grant
+  deriving Eq, Show
+
+/// Per-subscriber bounded-queue overflow policy (`VOID-06`).
+///
+/// Deliberately excludes publisher-blocking `Suspend` so one slow client can
+/// never stall a topic publisher or healthy sibling subscribers.
+type OverflowPolicy = DropOldest | DropNewest | DisconnectSlowClient
+  deriving Eq, Show
+
+/// Outcome of a mid-session authorization, session, or subscription check
+/// (`VOID-06`).
+type AccessCheck = AccessAllowed | SessionExpired | PermissionRevoked | SubscriptionExpired
+  deriving Eq, Show
+
+/// Typed reason why a WebSocket connection entered closing or closed state
+/// (`VOID-06`).
+type DisconnectReason =
+  | ClientClosed
+  | PeerError String
+  | SessionInvalidated AccessCheck
+  | BackpressureExceeded
+  | MessageTooLarge
+  | ServerShutdown
+  deriving Eq, Show
+
+/// Typed failure cause carried by `WsError` (`VOID-06`).
+type WsErrorReason =
+  | WsMessageTooLarge
+  | WsBackpressureExceeded
+  | WsSessionInvalidated AccessCheck
+  | WsTransportError String
+  deriving Eq, Show
+
+/// Typed stream/runtime WebSocket error mapped deterministically to
+/// `DisconnectReason` (`VOID-06`).
+type error WsError = WsError WsErrorReason
+  deriving Eq, Show
+
+/// Explicit monotonic WebSocket connection lifecycle state machine (`VOID-06`).
+type ConnectionState = Connecting | Open | Closing DisconnectReason | Closed DisconnectReason
+  deriving Eq, Show
+
+/// Minimum accepted per-subscriber channel capacity (`1`).
+min_channel_capacity : Int
+let min_channel_capacity = 1
+
+/// Maximum accepted per-subscriber channel capacity (`65536`).
+max_channel_capacity : Int
+let max_channel_capacity = 65536
+
+/// Default per-subscriber channel capacity (`64`).
+default_channel_capacity : ChannelCapacity
+let default_channel_capacity = ChannelCapacity 64
+
+/// Parses a validated per-subscriber `ChannelCapacity` in `1..65536`.
+///
+/// ```flick
+/// import Void.Ws.Core as WsCore
+///
+/// capacity_example : Result WsCore.ChannelCapacityError Int
+/// let capacity_example =
+///   Result.map WsCore.channel_capacity_int (WsCore.parse_channel_capacity 32)
+/// ```
+parse_channel_capacity : Int -> Result ChannelCapacityError ChannelCapacity
+let parse_channel_capacity raw =
+  if raw < min_channel_capacity then
+    Err NonPositiveCapacity
+  else if raw > max_channel_capacity then
+    Err CapacityTooLarge
+  else
+    Ok (ChannelCapacity raw)
+
+/// Extracts the validated integer capacity from a `ChannelCapacity`.
+channel_capacity_int : ChannelCapacity -> Int
+let channel_capacity_int (ChannelCapacity n) = n
+
+/// Minimum accepted inbound message limit in bytes (`1`).
+min_max_message_bytes : Int
+let min_max_message_bytes = 1
+
+/// Maximum accepted inbound message limit in bytes (`16777216` = 16 MiB).
+max_max_message_bytes : Int
+let max_max_message_bytes = 16777216
+
+/// Default inbound WebSocket message limit (`65536` bytes = 64 KiB).
+default_max_message_bytes : MaxMessageBytes
+let default_max_message_bytes = MaxMessageBytes 65536
+
+/// Parses a validated `MaxMessageBytes` limit in `1..16777216`.
+///
+/// ```flick
+/// import Void.Ws.Core as WsCore
+///
+/// max_bytes_example : Result WsCore.MaxMessageBytesError Int
+/// let max_bytes_example =
+///   Result.map WsCore.max_message_bytes_int (WsCore.parse_max_message_bytes 4096)
+/// ```
+parse_max_message_bytes : Int -> Result MaxMessageBytesError MaxMessageBytes
+let parse_max_message_bytes raw =
+  if raw < min_max_message_bytes then
+    Err NonPositiveMaxBytes
+  else if raw > max_max_message_bytes then
+    Err MaxBytesTooLarge
+  else
+    Ok (MaxMessageBytes raw)
+
+/// Extracts the validated byte limit from a `MaxMessageBytes`.
+max_message_bytes_int : MaxMessageBytes -> Int
+let max_message_bytes_int (MaxMessageBytes n) = n
+
+/// Runs caller-supplied pre-upgrade authorization and mints an opaque
+/// `UpgradeGrant session` only on `Ok session`.
+///
+/// ```flick
+/// import Void.Ws.Core as WsCore exposing (UpgradeOutcome(..))
+///
+/// evaluate_example : String -> Result String String
+/// let evaluate_example token =
+///   let authorize raw = if raw == "ok" then Ok "alice" else Err "denied"
+///   match WsCore.evaluate_upgrade authorize token with
+///   | UpgradeGranted grant -> Ok (WsCore.grant_session grant)
+///   | UpgradeRejected err -> Err err
+/// ```
+evaluate_upgrade :
+  (req ->{r; e} Result rejection session)^c ->
+  req ->{r; e}
+  UpgradeOutcome rejection (UpgradeGrant session)
+let evaluate_upgrade authorize req =
+  match authorize req with
+  | Err rejection -> UpgradeRejected rejection
+  | Ok session -> UpgradeGranted (UpgradeGrant session)
+
+/// Extracts the authorized session payload from a minted `UpgradeGrant`.
+grant_session : UpgradeGrant session -> session
+let grant_session (UpgradeGrant session) = session
+
+/// Reports whether an `AccessCheck` permits continuing the WebSocket session.
+access_is_allowed : AccessCheck -> Bool
+let access_is_allowed check =
+  match check with
+  | AccessAllowed -> true
+  | SessionExpired -> false
+  | PermissionRevoked -> false
+  | SubscriptionExpired -> false
+
+/// Maps a typed `WsError` to its canonical `DisconnectReason`.
+ws_error_to_disconnect_reason : WsError -> DisconnectReason
+let ws_error_to_disconnect_reason (WsError reason) =
+  match reason with
+  | WsMessageTooLarge -> MessageTooLarge
+  | WsBackpressureExceeded -> BackpressureExceeded
+  | WsSessionInvalidated check -> SessionInvalidated check
+  | WsTransportError detail -> PeerError detail
+
+/// Transitions `Connecting` to `Open`; `Open`, `Closing`, and `Closed` states
+/// remain unchanged so closing/terminal connections never regress.
+open_connection : ConnectionState -> ConnectionState
+let open_connection state =
+  match state with
+  | Connecting -> Open
+  | Open -> Open
+  | Closing reason -> Closing reason
+  | Closed reason -> Closed reason
+
+/// Begins closing a `Connecting` or `Open` connection with `reason`; preserves
+/// the first recorded reason once already `Closing` or `Closed`.
+begin_close : DisconnectReason -> ConnectionState -> ConnectionState
+let begin_close reason state =
+  match state with
+  | Connecting -> Closing reason
+  | Open -> Closing reason
+  | Closing existing -> Closing existing
+  | Closed existing -> Closed existing
+
+/// Transitions a connection to terminal `Closed`, preserving the first recorded
+/// reason when already `Closing` or `Closed`.
+finish_close : DisconnectReason -> ConnectionState -> ConnectionState
+let finish_close reason state =
+  match state with
+  | Connecting -> Closed reason
+  | Open -> Closed reason
+  | Closing existing -> Closed existing
+  | Closed existing -> Closed existing
+
+/// Advances `state` into `Closing (SessionInvalidated check)` whenever `check`
+/// is not `AccessAllowed`.
+transition_on_access_check : AccessCheck -> ConnectionState -> ConnectionState
+let transition_on_access_check check state =
+  if access_is_allowed check then state else begin_close (SessionInvalidated check) state
+
+/// Reports whether `state` is terminal (`Closed _`).
+is_terminal : ConnectionState -> Bool
+let is_terminal state =
+  match state with
+  | Connecting -> false
+  | Open -> false
+  | Closing _ -> false
+  | Closed _ -> true
+
+/// Checks whether a byte count fits within `limit` (`0 <= byte_len <= limit`).
+check_payload_size : MaxMessageBytes -> Int -> Result DisconnectReason Unit
+let check_payload_size limit byte_len =
+  if byte_len < 0 || byte_len > max_message_bytes_int limit then Err MessageTooLarge else Ok ()
+
+/// Checks whether the UTF-8 encoded byte length of `text` fits within `limit`.
+check_text_payload_size : MaxMessageBytes -> String -> Result DisconnectReason Unit
+let check_text_payload_size limit text =
+  check_payload_size limit (Bytes.length (Bytes.encode_utf8 text))

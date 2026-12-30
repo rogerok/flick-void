@@ -1,0 +1,211 @@
+/// Tests for `Void.Ws.Hub`: per-topic routing, per-subscriber bounded queue
+/// isolation, `DropOldest` / `DropNewest` / `DisconnectSlowClient`, automatic
+/// `Scope` unsubscribe, and empty-topic cleanup.
+module Void.Ws.HubTest
+
+import Stream
+import Test exposing (expect, to)
+import Void.Ws.Core as Core exposing (
+  OverflowPolicy(..),
+  WsError(..),
+  WsErrorReason(..),
+)
+import Void.Ws.Hub as Hub
+
+must_capacity : Int ->{; Test.AssertionFailed} Core.ChannelCapacity
+let rec must_capacity n =
+  match Core.parse_channel_capacity n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid ChannelCapacity \{show n}, got \{show err}" false)
+    must_capacity 1
+
+suite "Void.Ws.Hub scoped per-subscriber isolation and topic cleanup" {
+  test "delivers messages per topic and cleans up empty topics on scope exit" {
+    let hub : Hub.Hub String String = Hub.make Hub.default_config
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+
+    // Publishing to a topic with no subscribers delivers nothing and creates no topic.
+    let empty_report = Hub.publish hub "order:1" "orphan"
+    expect empty_report |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (Hub.topic_count hub) |> to.equal 0
+
+    scope {
+      let s1 = Hub.subscribe_stream hub "order:1"
+      let s2 = Hub.subscribe_stream hub "order:1"
+      let other = Hub.subscribe_stream hub "order:2"
+
+      expect (Hub.topic_count hub) |> to.equal 2
+      expect (Hub.subscriber_count hub "order:1") |> to.equal 2
+      expect (Hub.subscriber_count hub "order:2") |> to.equal 1
+      expect (Hub.total_subscribers hub) |> to.equal 3
+
+      let r1 = Hub.publish hub "order:1" "created"
+      let r2 = Hub.publish hub "order:1" "updated"
+      let r3 = Hub.publish hub "order:2" "other-event"
+
+      expect r1 |> to.equal { delivered = 2; dropped = 0; disconnected_slow = 0 }
+      expect r2 |> to.equal { delivered = 2; dropped = 0; disconnected_slow = 0 }
+      expect r3 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+
+      let items1 = s1 |> Stream.take 2 |> Stream.run_collect
+      let items2 = s2 |> Stream.take 2 |> Stream.run_collect
+      let items_other = other |> Stream.take 1 |> Stream.run_collect
+
+      expect items1 |> to.equal ["created", "updated"]
+      expect items2 |> to.equal ["created", "updated"]
+      expect items_other |> to.equal ["other-event"]
+    }
+
+    // Exiting scope automatically unsubscribes all subscribers and removes empty topics.
+    expect (Hub.subscriber_count hub "order:1") |> to.equal 0
+    expect (Hub.subscriber_count hub "order:2") |> to.equal 0
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+  }
+
+  test "DisconnectSlowClient disconnects only the slow subscriber while healthy peers receive every message" {
+    let cap2 = must_capacity 2
+    let hub : Hub.Hub String String =
+      Hub.make { capacity = cap2; overflow = DisconnectSlowClient }
+
+    scope {
+      let slow = Hub.subscribe_stream hub "article:42"
+      let healthy = Hub.subscribe_stream hub "article:42"
+
+      expect (Hub.subscriber_count hub "article:42") |> to.equal 2
+
+      // Publish 2 messages: both fit in capacity 2.
+      let r1 = Hub.publish hub "article:42" "m1"
+      let r2 = Hub.publish hub "article:42" "m2"
+      expect r1 |> to.equal { delivered = 2; dropped = 0; disconnected_slow = 0 }
+      expect r2 |> to.equal { delivered = 2; dropped = 0; disconnected_slow = 0 }
+
+      // Healthy subscriber drains its queue; slow subscriber does NOT read.
+      let healthy_batch_1 = healthy |> Stream.take 2 |> Stream.run_collect
+      expect healthy_batch_1 |> to.equal ["m1", "m2"]
+
+      // 3rd message overflows ONLY the slow subscriber and disconnects it without blocking.
+      let r3 = Hub.publish hub "article:42" "m3"
+      expect r3 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 1 }
+      expect (Hub.subscriber_count hub "article:42") |> to.equal 1
+      expect (Hub.topic_count hub) |> to.equal 1
+
+      // 4th message continues delivering cleanly to the healthy subscriber.
+      let r4 = Hub.publish hub "article:42" "m4"
+      expect r4 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+
+      let healthy_batch_2 = healthy |> Stream.take 2 |> Stream.run_collect
+      expect healthy_batch_2 |> to.equal ["m3", "m4"]
+
+      // Slow subscriber's stream fails immediately with WsError WsBackpressureExceeded.
+      let slow_outcome =
+        try
+          let _ = Stream.run_collect slow
+          Ok ()
+        with
+        | WsError reason -> Err reason
+      expect slow_outcome |> to.equal (Err WsBackpressureExceeded)
+    }
+
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+  }
+
+  test "DropOldest keeps newest bounded messages without disconnecting" {
+    let cap2 = must_capacity 2
+    let hub : Hub.Hub String String = Hub.make { capacity = cap2; overflow = DropOldest }
+
+    scope {
+      let stream = Hub.subscribe_stream hub "feed"
+      let r1 = Hub.publish hub "feed" "a"
+      let r2 = Hub.publish hub "feed" "b"
+      let r3 = Hub.publish hub "feed" "c"
+
+      expect r1 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+      expect r2 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+      expect r3 |> to.equal { delivered = 1; dropped = 1; disconnected_slow = 0 }
+      expect (Hub.subscriber_count hub "feed") |> to.equal 1
+
+      let received = stream |> Stream.take 2 |> Stream.run_collect
+      expect received |> to.equal ["b", "c"]
+
+      // Once space is freed by consuming, next publish delivers without eviction.
+      let r4 = Hub.publish hub "feed" "d"
+      expect r4 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+      expect (stream |> Stream.take 1 |> Stream.run_collect) |> to.equal ["d"]
+    }
+
+    expect (Hub.topic_count hub) |> to.equal 0
+  }
+
+  test "DropNewest drops excess messages and preserves earliest buffered messages" {
+    let cap2 = must_capacity 2
+    let hub : Hub.Hub String String = Hub.make { capacity = cap2; overflow = DropNewest }
+
+    scope {
+      let stream = Hub.subscribe_stream hub "feed"
+      let r1 = Hub.publish hub "feed" "a"
+      let r2 = Hub.publish hub "feed" "b"
+      let r3 = Hub.publish hub "feed" "c"
+
+      expect r1 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+      expect r2 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+      expect r3 |> to.equal { delivered = 0; dropped = 1; disconnected_slow = 0 }
+      expect (Hub.subscriber_count hub "feed") |> to.equal 1
+
+      let received = stream |> Stream.take 2 |> Stream.run_collect
+      expect received |> to.equal ["a", "b"]
+    }
+
+    expect (Hub.topic_count hub) |> to.equal 0
+  }
+
+  test "partial unsubscribe keeps topic until last subscriber leaves, then prunes topic" {
+    let hub : Hub.Hub String Int = Hub.make Hub.default_config
+
+    scope {
+      let outer_s = Hub.subscribe_stream hub "room:1"
+      expect (Hub.subscriber_count hub "room:1") |> to.equal 1
+
+      scope {
+        let inner_s = Hub.subscribe_stream hub "room:1"
+        expect (Hub.subscriber_count hub "room:1") |> to.equal 2
+        let _ = Hub.publish hub "room:1" 10
+        expect (inner_s |> Stream.take 1 |> Stream.run_collect) |> to.equal [10]
+      }
+
+      // Inner subscriber left; outer still active so topic remains with 1 subscriber.
+      expect (Hub.subscriber_count hub "room:1") |> to.equal 1
+      expect (Hub.topic_count hub) |> to.equal 1
+      let _ = Hub.publish hub "room:1" 20
+      expect (outer_s |> Stream.take 2 |> Stream.run_collect) |> to.equal [10, 20]
+    }
+
+    expect (Hub.subscriber_count hub "room:1") |> to.equal 0
+    expect (Hub.topic_count hub) |> to.equal 0
+    expect (Hub.total_subscribers hub) |> to.equal 0
+  }
+
+  test "concurrent overflowing publishes count DisconnectSlowClient at most once for one slow subscriber" {
+    let cap1 = must_capacity 1
+    let hub : Hub.Hub String String =
+      Hub.make { capacity = cap1; overflow = DisconnectSlowClient }
+
+    scope {
+      let _slow = Hub.subscribe_stream hub "race:1"
+      let r1 = Hub.publish hub "race:1" "fill"
+      expect r1 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+
+      let (ra, rb) =
+        parallel (task { Hub.publish hub "race:1" "overflow-a" }) (task {
+          Hub.publish hub "race:1" "overflow-b"
+        })
+      expect (ra.delivered + rb.delivered) |> to.equal 0
+      expect (ra.disconnected_slow + rb.disconnected_slow) |> to.equal 1
+      expect (Hub.subscriber_count hub "race:1") |> to.equal 0
+      expect (Hub.topic_count hub) |> to.equal 0
+    }
+  }
+}
