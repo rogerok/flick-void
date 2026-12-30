@@ -1,0 +1,932 @@
+/// Strictly `std`-only background jobs core with per-queue `IdempotencyKey`
+/// deduplication, monotonic `LeaseToken` fencing, explicit lifecycle ADTs,
+/// and non-auto-retrying `UncertainFailure` reconciliation portable across
+/// Flick VM, Go, JS `rt`, and JS `effect` (№38, №147, `VOID-01`, `VOID-03`,
+/// `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`).
+///
+/// All timestamps are passed explicitly as finite Unix-seconds `Float` values
+/// (`now`); this pure core never calls `sleep`, declares zero `foreign`
+/// bindings, and never imports UI, HTTP, JWT, or database modules.
+module Void.Jobs exposing (
+  IdentifierError(..),
+  LeaseTokenError(..),
+  LeaseTtlError(..),
+  MaxJobsError(..),
+  RetryPolicyError(..),
+  JobError(..),
+  EnqueueOutcome(..),
+  JobState(..),
+  JobResult(..),
+  RunNextOutcome(..),
+  JobId,
+  QueueName,
+  IdempotencyKey,
+  WorkerId,
+  LeaseToken,
+  LeaseTtl,
+  MaxJobs,
+  RetryPolicyConfig,
+  RetryPolicy,
+  JobRecord,
+  ClaimedJob,
+  EnqueueRequest,
+  JobStore,
+  InMemoryJobStore,
+  RunNextRequest,
+  max_identifier_bytes,
+  max_lease_ttl_seconds,
+  max_jobs_limit,
+  max_retry_attempts_limit,
+  max_attempt_count,
+  parse_job_id,
+  job_id_text,
+  parse_queue_name,
+  queue_name_text,
+  parse_idempotency_key,
+  idempotency_key_text,
+  parse_worker_id,
+  worker_id_text,
+  initial_lease_token,
+  next_lease_token,
+  parse_lease_token,
+  lease_token_value,
+  lease_ttl_seconds,
+  lease_ttl_value,
+  max_jobs,
+  max_jobs_value,
+  retry_policy,
+  default_retry_policy,
+  retry_max_attempts,
+  retry_base_backoff_seconds,
+  retry_max_backoff_seconds,
+  compute_backoff_seconds,
+  apply_heartbeat,
+  apply_settlement,
+  apply_resolve_succeeded,
+  apply_requeue_reconciliation,
+  new_in_memory_job_store,
+  in_memory_job_store,
+  run_next,
+)
+
+import BigInt
+import Bytes
+import EqHash
+import Float
+import HashMap
+import Int
+import Ref
+
+/// Maximum byte length allowed for opaque job identifiers (`JobId`, `QueueName`,
+/// `IdempotencyKey`, `WorkerId`).
+max_identifier_bytes : Int
+let max_identifier_bytes = 256
+
+/// Maximum allowed lease TTL duration in seconds (24 hours).
+max_lease_ttl_seconds : Float
+let max_lease_ttl_seconds = 86400.0
+
+/// Maximum allowed job capacity for `MaxJobs`.
+max_jobs_limit : Int
+let max_jobs_limit = 1000000
+
+/// Maximum allowed attempt count for `RetryPolicy`.
+max_retry_attempts_limit : Int
+let max_retry_attempts_limit = 1000000
+
+/// Cross-target exact upper bound on stored attempt counters (`<= 1_000_000_000`),
+/// preventing silent saturation or binary64 rounding across VM, Go, and JS (`VOID-08`).
+max_attempt_count : Int
+let max_attempt_count = 1000000000
+
+/// Failure when parsing an opaque identifier (`JobId`, `QueueName`,
+/// `IdempotencyKey`, or `WorkerId`).
+type IdentifierError = BlankIdentifier | IdentifierTooLong | InvalidIdentifierChars
+  deriving Eq, Show
+
+/// Failure when parsing a monotonic `LeaseToken` from a `BigInt`.
+type LeaseTokenError = NonPositiveLeaseToken
+  deriving Eq, Show
+
+/// Failure when parsing a positive bounded `LeaseTtl`.
+type LeaseTtlError = NonFiniteLeaseTtl | NonPositiveLeaseTtl | LeaseTtlTooLarge
+  deriving Eq, Show
+
+/// Failure when parsing a bounded `MaxJobs` capacity.
+type MaxJobsError = NonPositiveMaxJobs | MaxJobsExceedsLimit
+  deriving Eq, Show
+
+/// Failure when constructing a validated `RetryPolicy`.
+type RetryPolicyError = NonPositiveMaxAttempts | MaxAttemptsExceedsLimit | InvalidBackoffBounds
+  deriving Eq, Show
+
+/// Closed failure ADT for `JobStore` and lifecycle transition operations.
+type JobError =
+  | InvalidTimestamp
+  | DuplicateJobId
+  | StoreFull
+  | JobNotFound
+  | StaleLease
+  | InvalidRetryDelay
+  | NotAwaitingReconciliation
+  | AttemptOverflow
+  deriving Eq, Show
+
+/// Outcome of enqueuing a job with optional per-queue `IdempotencyKey` deduplication.
+type EnqueueOutcome = Enqueued JobId | Deduplicated JobId
+  deriving Eq, Show
+
+/// Explicit job lifecycle state machine (`VOID-06`): every phase carries only
+/// the fields valid in that phase, with zero correlated `Option`/`Bool` flags.
+type JobState =
+  | Queued { available_at : Float }
+  | Leased {
+    worker : WorkerId
+    lease_token : LeaseToken
+    leased_at : Float
+    lease_expires_at : Float
+  }
+  | RetryScheduled { next_attempt_at : Float; last_reason : String }
+  | Succeeded { completed_at : Float }
+  | DeadLettered { failed_at : Float; reason : String }
+  | NeedsReconciliation { recorded_at : Float; reason : String }
+  deriving Eq, Show
+
+/// Four-way execution result returned by a worker handler (`VOID-04`, №147).
+///
+/// `UncertainFailure` always moves the job to `NeedsReconciliation` and never
+/// schedules an automatic retry.
+type JobResult =
+  | Completed
+  | RetryableFailure { reason : String; delay_seconds : Option Float }
+  | PermanentFailure { reason : String }
+  | UncertainFailure { reason : String }
+  deriving Eq, Show
+
+/// Explicit outcome of `run_next` combining claim, handler execution, and fenced settlement.
+type RunNextOutcome =
+  | NoJobAvailable
+  | Executed { job_id : JobId; state : JobState }
+  | SettledStaleLease { job_id : JobId }
+  deriving Eq, Show
+
+/// Opaque validated job identifier (non-empty trimmed, no whitespace/control chars, `<= 256` bytes).
+opaque unboxed type JobId = JobId String
+  deriving Eq, Ord, Show
+
+/// Opaque validated queue name (non-empty trimmed, no whitespace/control chars, `<= 256` bytes).
+opaque unboxed type QueueName = QueueName String
+  deriving Eq, Ord, Show
+
+/// Opaque validated idempotency key scoped per `QueueName`
+/// (non-empty trimmed, no whitespace/control chars, `<= 256` bytes).
+opaque unboxed type IdempotencyKey = IdempotencyKey String
+  deriving Eq, Ord, Show
+
+/// Opaque validated worker identifier (non-empty trimmed, no whitespace/control chars, `<= 256` bytes).
+opaque unboxed type WorkerId = WorkerId String
+  deriving Eq, Ord, Show
+
+/// Opaque monotonic `BigInt` fencing token (`>= 1n`) incremented on every claim
+/// and reclaim so stale workers cannot overwrite newer claims (`VOID-08`, `VOID-10`).
+opaque unboxed type LeaseToken = LeaseToken BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque positive finite lease duration in seconds (`0.0 < ttl <= 86400.0`).
+opaque unboxed type LeaseTtl = LeaseTtl Float
+  deriving Eq, Ord, Show
+
+/// Opaque bounded capacity (`1 <= limit <= 1000000`) for in-memory job stores.
+opaque unboxed type MaxJobs = MaxJobs Int
+  deriving Eq, Ord, Show
+
+/// Raw configuration validated by `retry_policy`.
+type alias RetryPolicyConfig = {
+  max_attempts : Int
+  base_backoff_seconds : Float
+  max_backoff_seconds : Float
+}
+
+/// Opaque validated retry configuration with bounded exponential backoff (`VOID-08`).
+opaque type RetryPolicy =
+  | RetryPolicy {
+    max_attempts : Int
+    base_backoff_seconds : Float
+    max_backoff_seconds : Float
+  }
+  deriving Eq, Show
+
+/// Immutable typed snapshot of a stored background job.
+type alias JobRecord payload = {
+  id : JobId
+  queue : QueueName
+  idempotency_key : Option IdempotencyKey
+  payload : payload
+  attempts : Int
+  retry_policy : RetryPolicy
+  created_at : Float
+  updated_at : Float
+  state : JobState
+}
+
+/// Claimed job paired with its active monotonic `LeaseToken` and expiry timestamp.
+type alias ClaimedJob payload = {
+  job : JobRecord payload
+  lease_token : LeaseToken
+  lease_expires_at : Float
+}
+
+/// Input to `JobStore.enqueue`.
+///
+/// When `id` is `None`, the store allocates a deterministic `JobId`.
+/// When `available_at` is `None`, the job is immediately eligible at `now`.
+type alias EnqueueRequest payload = {
+  id : Option JobId
+  queue : QueueName
+  idempotency_key : Option IdempotencyKey
+  payload : payload
+  retry_policy : RetryPolicy
+  available_at : Option Float
+}
+
+/// Persistence port for background job queues, suitable for `in_memory_job_store`,
+/// PostgreSQL, or other transactional adapters.
+type alias JobStore payload r = {
+  enqueue : EnqueueRequest payload -> Float ->{r} Result JobError EnqueueOutcome
+  claim_next : QueueName ->
+    WorkerId ->
+    LeaseTtl ->
+    Float ->{r}
+    Result JobError (Option (ClaimedJob payload))
+  heartbeat : JobId -> LeaseToken -> LeaseTtl -> Float ->{r} Result JobError (JobRecord payload)
+  settle : JobId -> LeaseToken -> JobResult -> Float ->{r} Result JobError (JobRecord payload)
+  resolve_as_succeeded : JobId -> Float ->{r} Result JobError (JobRecord payload)
+  requeue_after_reconciliation : JobId -> Float ->{r} Result JobError (JobRecord payload)
+  get_job : JobId ->{r} Option (JobRecord payload)
+}
+
+/// Bounded `Ref`-backed in-memory job store handle exposing the `JobStore` port
+/// alongside live cardinality and current fencing token inspection.
+type alias InMemoryJobStore payload = {
+  store : JobStore payload {State}
+  job_count : Unit ->{State} Int
+  current_lease_token : Unit ->{State} Option LeaseToken
+}
+
+/// Input to `run_next`.
+type alias RunNextRequest payload r = {
+  queue : QueueName
+  worker : WorkerId
+  lease_ttl : LeaseTtl
+  now : Float
+  handle : ClaimedJob payload ->{r} JobResult
+}
+
+// ---------------------------------------------------------------------------
+// Opaque identifier & numeric boundary constructors
+// ---------------------------------------------------------------------------
+
+is_control_byte : Int -> Bool
+let is_control_byte byte = byte < 32 || byte == 127
+
+is_disallowed_identifier_byte : Int -> Bool
+let is_disallowed_identifier_byte byte = byte <= 32 || byte == 127
+
+validate_identifier : String -> Result IdentifierError String
+let validate_identifier raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err BlankIdentifier
+  else if List.any is_control_byte (Bytes.from_string raw) then
+    Err InvalidIdentifierChars
+  else
+    let bytes = Bytes.from_string trimmed
+    if List.length bytes > max_identifier_bytes then
+      Err IdentifierTooLong
+    else if List.any is_disallowed_identifier_byte bytes then
+      Err InvalidIdentifierChars
+    else
+      Ok trimmed
+
+/// Parses a non-empty, control-free `JobId` (`<= 256` bytes after trimming).
+parse_job_id : String -> Result IdentifierError JobId
+let parse_job_id raw = Result.map JobId (validate_identifier raw)
+
+/// Extracts the validated string value of a `JobId`.
+job_id_text : JobId -> String
+let job_id_text (JobId text) = text
+
+/// Parses a non-empty, control-free `QueueName` (`<= 256` bytes after trimming).
+parse_queue_name : String -> Result IdentifierError QueueName
+let parse_queue_name raw = Result.map QueueName (validate_identifier raw)
+
+/// Extracts the validated string value of a `QueueName`.
+queue_name_text : QueueName -> String
+let queue_name_text (QueueName text) = text
+
+/// Parses a non-empty, control-free `IdempotencyKey` (`<= 256` bytes after trimming).
+parse_idempotency_key : String -> Result IdentifierError IdempotencyKey
+let parse_idempotency_key raw = Result.map IdempotencyKey (validate_identifier raw)
+
+/// Extracts the validated string value of an `IdempotencyKey`.
+idempotency_key_text : IdempotencyKey -> String
+let idempotency_key_text (IdempotencyKey text) = text
+
+/// Parses a non-empty, control-free `WorkerId` (`<= 256` bytes after trimming).
+parse_worker_id : String -> Result IdentifierError WorkerId
+let parse_worker_id raw = Result.map WorkerId (validate_identifier raw)
+
+/// Extracts the validated string value of a `WorkerId`.
+worker_id_text : WorkerId -> String
+let worker_id_text (WorkerId text) = text
+
+/// Initial monotonic `LeaseToken` (`1n`).
+initial_lease_token : LeaseToken
+let initial_lease_token = LeaseToken 1n
+
+/// Returns the strictly greater successor `LeaseToken` using arbitrary-precision `BigInt`.
+next_lease_token : LeaseToken -> LeaseToken
+let next_lease_token (LeaseToken n) = LeaseToken (n + 1n)
+
+/// Parses a strictly positive `BigInt` (`>= 1n`) into an opaque `LeaseToken`.
+parse_lease_token : BigInt -> Result LeaseTokenError LeaseToken
+let parse_lease_token n = if n >= 1n then Ok (LeaseToken n) else Err NonPositiveLeaseToken
+
+/// Extracts the exact arbitrary-precision `BigInt` value of a `LeaseToken`.
+lease_token_value : LeaseToken -> BigInt
+let lease_token_value (LeaseToken n) = n
+
+/// Validates a strictly positive finite `LeaseTtl` in seconds (`0.0 < seconds <= 86400.0`).
+lease_ttl_seconds : Float -> Result LeaseTtlError LeaseTtl
+let lease_ttl_seconds seconds =
+  if not (Float.is_finite seconds) then
+    Err NonFiniteLeaseTtl
+  else if seconds <= 0.0 then
+    Err NonPositiveLeaseTtl
+  else if seconds > max_lease_ttl_seconds then
+    Err LeaseTtlTooLarge
+  else
+    Ok (LeaseTtl seconds)
+
+/// Extracts the positive duration in seconds of a `LeaseTtl`.
+lease_ttl_value : LeaseTtl -> Float
+let lease_ttl_value (LeaseTtl seconds) = seconds
+
+/// Validates a bounded capacity `MaxJobs` (`1 <= limit <= 1000000`).
+max_jobs : Int -> Result MaxJobsError MaxJobs
+let max_jobs limit =
+  if limit < 1 then
+    Err NonPositiveMaxJobs
+  else if limit > max_jobs_limit then
+    Err MaxJobsExceedsLimit
+  else
+    Ok (MaxJobs limit)
+
+/// Extracts the integer capacity of a `MaxJobs` bound.
+max_jobs_value : MaxJobs -> Int
+let max_jobs_value (MaxJobs limit) = limit
+
+/// Validates and constructs an opaque `RetryPolicy`.
+///
+/// Requires `1 <= max_attempts <= 1000000`, finite `base_backoff_seconds > 0.0`,
+/// and finite `max_backoff_seconds >= base_backoff_seconds`.
+retry_policy : RetryPolicyConfig -> Result RetryPolicyError RetryPolicy
+let retry_policy cfg =
+  if cfg.max_attempts < 1 then
+    Err NonPositiveMaxAttempts
+  else if cfg.max_attempts > max_retry_attempts_limit then
+    Err MaxAttemptsExceedsLimit
+  else if not (Float.is_finite cfg.base_backoff_seconds)
+    || not (Float.is_finite cfg.max_backoff_seconds)
+    || cfg.base_backoff_seconds <= 0.0
+    || cfg.max_backoff_seconds < cfg.base_backoff_seconds then
+    Err InvalidBackoffBounds
+  else
+    Ok (RetryPolicy cfg)
+
+/// Default retry policy: 5 max attempts, 5.0s base backoff, 300.0s max backoff.
+default_retry_policy : RetryPolicy
+let default_retry_policy =
+  RetryPolicy {
+    max_attempts = 5
+    base_backoff_seconds = 5.0
+    max_backoff_seconds = 300.0
+  }
+
+/// Returns the maximum attempt count of a `RetryPolicy`.
+retry_max_attempts : RetryPolicy -> Int
+let retry_max_attempts (RetryPolicy cfg) = cfg.max_attempts
+
+/// Returns the initial backoff delay in seconds of a `RetryPolicy`.
+retry_base_backoff_seconds : RetryPolicy -> Float
+let retry_base_backoff_seconds (RetryPolicy cfg) = cfg.base_backoff_seconds
+
+/// Returns the maximum backoff cap in seconds of a `RetryPolicy`.
+retry_max_backoff_seconds : RetryPolicy -> Float
+let retry_max_backoff_seconds (RetryPolicy cfg) = cfg.max_backoff_seconds
+
+// ---------------------------------------------------------------------------
+// Numeric bounds, backoff & pure lifecycle transitions (VOID-04, VOID-08, VOID-10)
+// ---------------------------------------------------------------------------
+
+add_positive_seconds : Float -> Float -> Option Float
+let add_positive_seconds now delta =
+  if not (Float.is_finite now) || not (Float.is_finite delta) || delta <= 0.0 then
+    None
+  else
+    let target = now + delta
+    if Float.is_finite target && target > now then Some target else None
+
+add_non_negative_seconds : Float -> Float -> Option Float
+let add_non_negative_seconds now delta =
+  if not (Float.is_finite now) || not (Float.is_finite delta) || delta < 0.0 then
+    None
+  else if delta == 0.0 then
+    Some now
+  else
+    let target = now + delta
+    if Float.is_finite target && target > now then Some target else None
+
+scale_backoff : Float -> Float -> Int -> Float
+let rec scale_backoff current cap remaining_steps =
+  if remaining_steps <= 0 || current >= cap then
+    Float.min current cap
+  else
+    let doubled = current * 2.0
+    if not (Float.is_finite doubled) || doubled >= cap then
+      cap
+    else
+      scale_backoff doubled cap (remaining_steps - 1)
+
+/// Computes the overflow-safe, capped exponential backoff delay in seconds for
+/// the given 1-based failed `attempt` number.
+compute_backoff_seconds : RetryPolicy -> Int -> Float
+let compute_backoff_seconds (RetryPolicy cfg) attempt =
+  let steps = if attempt <= 1 then 0 else attempt - 1
+  scale_backoff cfg.base_backoff_seconds cfg.max_backoff_seconds steps
+
+checked_inc_attempts : Int -> Result JobError Int
+let checked_inc_attempts n =
+  if n < 0 || n >= max_attempt_count then Err AttemptOverflow else Ok (n + 1)
+
+/// Pure lease-extension transition enforcing monotonic `LeaseToken` fencing,
+/// active lease expiry (`now < lease_expires_at`), advancing finite timestamps,
+/// and monotonically non-decreasing `lease_expires_at` so delayed or shorter-TTL
+/// heartbeats can never shrink an already-confirmed lease (`VOID-10`).
+apply_heartbeat :
+  JobRecord payload -> LeaseToken -> LeaseTtl -> Float -> Result JobError (JobRecord payload)
+let apply_heartbeat job lease_token ttl now =
+  match add_positive_seconds now (lease_ttl_value ttl) with
+  | None -> Err InvalidTimestamp
+  | Some next_expiry ->
+    match job.state with
+    | Leased active ->
+      if active.lease_token == lease_token && now < active.lease_expires_at then
+        let preserved_expiry = Float.max active.lease_expires_at next_expiry
+        let preserved_updated_at = Float.max job.updated_at now
+        let next_state = Leased { ...active; lease_expires_at = preserved_expiry }
+        Ok { ...job; updated_at = preserved_updated_at; state = next_state }
+      else
+        Err StaleLease
+    | _ -> Err StaleLease
+
+resolve_retry_delay : RetryPolicy -> Int -> Option Float -> Result JobError Float
+let resolve_retry_delay policy attempts override_delay =
+  match override_delay with
+  | None -> Ok (compute_backoff_seconds policy attempts)
+  | Some raw_delay ->
+    if not (Float.is_finite raw_delay) || raw_delay < 0.0 then
+      Err InvalidRetryDelay
+    else
+      Ok (Float.min raw_delay (retry_max_backoff_seconds policy))
+
+settle_retryable :
+  JobRecord payload -> String -> Option Float -> Float -> Result JobError (JobRecord payload)
+let settle_retryable job reason delay_seconds now =
+  match resolve_retry_delay job.retry_policy job.attempts delay_seconds with
+  | Err err -> Err err
+  | Ok delay ->
+    if job.attempts >= retry_max_attempts job.retry_policy then
+      Ok { ...job; updated_at = now; state = DeadLettered { failed_at = now; reason } }
+    else
+      match add_non_negative_seconds now delay with
+      | None -> Err InvalidTimestamp
+      | Some next_attempt_at ->
+        let next_state = RetryScheduled { next_attempt_at; last_reason = reason }
+        Ok { ...job; updated_at = now; state = next_state }
+
+/// Pure fenced settlement transition (`VOID-04`, `VOID-10`).
+///
+/// Succeeds only when `job.state` is `Leased` and its active `LeaseToken`
+/// equals `lease_token`. `UncertainFailure` always transitions to
+/// `NeedsReconciliation` and never schedules an automatic retry.
+apply_settlement :
+  JobRecord payload -> LeaseToken -> JobResult -> Float -> Result JobError (JobRecord payload)
+let apply_settlement job lease_token result now =
+  if not (Float.is_finite now) then
+    Err InvalidTimestamp
+  else
+    match job.state with
+    | Leased active ->
+      if active.lease_token != lease_token then
+        Err StaleLease
+      else
+        match result with
+        | Completed -> Ok { ...job; updated_at = now; state = Succeeded { completed_at = now } }
+        | PermanentFailure info ->
+          Ok {
+            ...job
+            updated_at = now
+            state = DeadLettered { failed_at = now; reason = info.reason }
+          }
+        | UncertainFailure info ->
+          Ok {
+            ...job
+            updated_at = now
+            state = NeedsReconciliation { recorded_at = now; reason = info.reason }
+          }
+        | RetryableFailure info -> settle_retryable job info.reason info.delay_seconds now
+    | _ -> Err StaleLease
+
+/// Explicit operator transition resolving a `NeedsReconciliation` job as `Succeeded`.
+apply_resolve_succeeded : JobRecord payload -> Float -> Result JobError (JobRecord payload)
+let apply_resolve_succeeded job now =
+  if not (Float.is_finite now) then
+    Err InvalidTimestamp
+  else
+    match job.state with
+    | NeedsReconciliation _ ->
+      Ok { ...job; updated_at = now; state = Succeeded { completed_at = now } }
+    | _ -> Err NotAwaitingReconciliation
+
+/// Explicit operator transition returning a `NeedsReconciliation` job to
+/// `Queued { available_at = now }` for a deliberate re-run.
+apply_requeue_reconciliation : JobRecord payload -> Float -> Result JobError (JobRecord payload)
+let apply_requeue_reconciliation job now =
+  if not (Float.is_finite now) then
+    Err InvalidTimestamp
+  else
+    match job.state with
+    | NeedsReconciliation _ ->
+      Ok { ...job; updated_at = now; state = Queued { available_at = now } }
+    | _ -> Err NotAwaitingReconciliation
+
+// ---------------------------------------------------------------------------
+// Bounded in-memory reference store
+// ---------------------------------------------------------------------------
+
+type alias StoredJob payload = {
+  record : JobRecord payload
+  seq : BigInt
+}
+
+type alias ClaimCandidate payload = {
+  key : String
+  stored : StoredJob payload
+  ready_at : Float
+}
+
+idempotency_scope_key : QueueName -> IdempotencyKey -> String
+let idempotency_scope_key (QueueName queue) (IdempotencyKey key) =
+  Int.to_string (String.length queue) ++ ":" ++ queue ++ ":" ++ key
+
+next_auto_job_id :
+  Ref BigInt -> HashMap.HashMap EqHash.Canonical String (StoredJob payload) ->{State} JobId
+let rec next_auto_job_id counter jobs =
+  let n = Ref.get counter + 1n
+  Ref.set counter n
+  let candidate = "job-" ++ BigInt.to_string n
+  if HashMap.has candidate jobs then next_auto_job_id counter jobs else JobId candidate
+
+is_earlier_candidate : ClaimCandidate payload -> ClaimCandidate payload -> Bool
+let is_earlier_candidate candidate best =
+  if candidate.ready_at < best.ready_at then
+    true
+  else if candidate.ready_at > best.ready_at then
+    false
+  else if candidate.stored.seq < best.stored.seq then
+    true
+  else if candidate.stored.seq > best.stored.seq then
+    false
+  else
+    candidate.key < best.key
+
+eligible_ready_at : JobRecord payload -> Float -> Option Float
+let eligible_ready_at job now =
+  match job.state with
+  | Queued info -> if info.available_at <= now then Some info.available_at else None
+  | RetryScheduled info -> if info.next_attempt_at <= now then Some info.next_attempt_at else None
+  | Leased active ->
+    if now >= active.lease_expires_at && job.attempts < retry_max_attempts job.retry_policy then
+      Some active.lease_expires_at
+    else
+      None
+  | Succeeded _ -> None
+  | DeadLettered _ -> None
+  | NeedsReconciliation _ -> None
+
+sweep_expired_entry : QueueName -> Float -> StoredJob payload -> StoredJob payload
+let sweep_expired_entry queue now stored =
+  let job = stored.record
+  if job.queue != queue then
+    stored
+  else
+    match job.state with
+    | Leased active ->
+      if now >= active.lease_expires_at && job.attempts >= retry_max_attempts job.retry_policy then
+        let dead = DeadLettered { failed_at = now; reason = "lease expired after max attempts" }
+        { ...stored; record = { ...job; updated_at = now; state = dead } }
+      else
+        stored
+    | _ -> stored
+
+choose_earlier_candidate :
+  Option (ClaimCandidate payload) -> ClaimCandidate payload -> Option (ClaimCandidate payload)
+let choose_earlier_candidate best candidate =
+  match best with
+  | None -> Some candidate
+  | Some current -> if is_earlier_candidate candidate current then Some candidate else best
+
+pick_claim_candidate :
+  QueueName ->
+  Float ->
+  HashMap.HashMap EqHash.Canonical String (StoredJob payload) ->
+  Option (ClaimCandidate payload)
+let pick_claim_candidate queue now jobs =
+  HashMap.reduce
+    (None : Option (ClaimCandidate payload))
+    (fun best stored key ->
+      if stored.record.queue != queue then
+        best
+      else
+        match eligible_ready_at stored.record now with
+        | None -> best
+        | Some ready_at -> choose_earlier_candidate best { key; stored; ready_at }
+    )
+    jobs
+
+validate_enqueue_timestamps : EnqueueRequest payload -> Float -> Result JobError Float
+let validate_enqueue_timestamps req now =
+  if not (Float.is_finite now) then
+    Err InvalidTimestamp
+  else
+    match req.available_at with
+    | None -> Ok now
+    | Some at -> if Float.is_finite at then Ok at else Err InvalidTimestamp
+
+lookup_deduplicated :
+  EnqueueRequest payload -> HashMap.HashMap EqHash.Canonical String JobId -> Option JobId
+let lookup_deduplicated req idempotency_index =
+  match req.idempotency_key with
+  | None -> None
+  | Some key -> HashMap.get (idempotency_scope_key req.queue key) idempotency_index
+
+resolve_enqueue_job_id :
+  Option JobId ->
+  Ref BigInt ->
+  HashMap.HashMap EqHash.Canonical String (StoredJob payload) ->{State}
+  Result JobError JobId
+let resolve_enqueue_job_id explicit_id auto_id_seq jobs =
+  match explicit_id with
+  | Some jid -> if HashMap.has (job_id_text jid) jobs then Err DuplicateJobId else Ok jid
+  | None -> Ok (next_auto_job_id auto_id_seq jobs)
+
+type alias MemoryStoreState payload = {
+  limit : Int
+  jobs : Ref (HashMap.HashMap EqHash.Canonical String (StoredJob payload))
+  idempotency_index : Ref (HashMap.HashMap EqHash.Canonical String JobId)
+  enqueue_seq : Ref BigInt
+  auto_id_seq : Ref BigInt
+  lease_seq : Ref BigInt
+}
+
+record_idempotency_key :
+  MemoryStoreState payload -> QueueName -> Option IdempotencyKey -> JobId ->{State} Unit
+let record_idempotency_key state queue maybe_key job_id =
+  match maybe_key with
+  | None -> ()
+  | Some key ->
+    let scope_key = idempotency_scope_key queue key
+    let current = Ref.get state.idempotency_index
+    Ref.set state.idempotency_index (HashMap.insert scope_key job_id current)
+
+insert_new_job :
+  MemoryStoreState payload ->
+  EnqueueRequest payload ->
+  Float ->
+  Float ->{State}
+  Result JobError EnqueueOutcome
+let insert_new_job state req now available_at =
+  let current_jobs = Ref.get state.jobs
+  if HashMap.size current_jobs >= state.limit then
+    Err StoreFull
+  else
+    match resolve_enqueue_job_id req.id state.auto_id_seq current_jobs with
+    | Err err -> Err err
+    | Ok job_id ->
+      let seq = Ref.get state.enqueue_seq + 1n
+      Ref.set state.enqueue_seq seq
+      let record : JobRecord payload = {
+        id = job_id
+        queue = req.queue
+        idempotency_key = req.idempotency_key
+        payload = req.payload
+        attempts = 0
+        retry_policy = req.retry_policy
+        created_at = now
+        updated_at = now
+        state = Queued { available_at }
+      }
+      Ref.set state.jobs (HashMap.insert (job_id_text job_id) { record; seq } current_jobs)
+      record_idempotency_key state req.queue req.idempotency_key job_id
+      Ok (Enqueued job_id)
+
+enqueue_in_memory :
+  MemoryStoreState payload ->
+  EnqueueRequest payload ->
+  Float ->{State}
+  Result JobError EnqueueOutcome
+let enqueue_in_memory state req now =
+  match validate_enqueue_timestamps req now with
+  | Err err -> Err err
+  | Ok available_at ->
+    match lookup_deduplicated req (Ref.get state.idempotency_index) with
+    | Some existing_id -> Ok (Deduplicated existing_id)
+    | None -> insert_new_job state req now available_at
+
+claim_next_in_memory :
+  MemoryStoreState payload ->
+  { queue : QueueName; worker : WorkerId; ttl : LeaseTtl; now : Float } ->{State}
+  Result JobError (Option (ClaimedJob payload))
+let claim_next_in_memory state req =
+  match add_positive_seconds req.now (lease_ttl_value req.ttl) with
+  | None -> Err InvalidTimestamp
+  | Some lease_expires_at ->
+    let swept =
+      HashMap.map
+        (fun stored _ -> sweep_expired_entry req.queue req.now stored)
+        (Ref.get state.jobs)
+    Ref.set state.jobs swept
+    match pick_claim_candidate req.queue req.now swept with
+    | None -> Ok None
+    | Some picked ->
+      let prev = picked.stored.record
+      match checked_inc_attempts prev.attempts with
+      | Err err -> Err err
+      | Ok next_attempts ->
+        let next_token_num = Ref.get state.lease_seq + 1n
+        Ref.set state.lease_seq next_token_num
+        let lease_token = LeaseToken next_token_num
+        let updated : JobRecord payload = {
+          ...prev
+          attempts = next_attempts
+          updated_at = req.now
+          state =
+            Leased {
+              worker = req.worker
+              lease_token
+              leased_at = req.now
+              lease_expires_at
+            }
+        }
+        let next_stored = { ...picked.stored; record = updated }
+        Ref.set state.jobs (HashMap.insert picked.key next_stored swept)
+        Ok (Some { job = updated; lease_token; lease_expires_at })
+
+update_job_in_memory :
+  MemoryStoreState payload ->
+  JobId ->
+  (JobRecord payload -> Result JobError (JobRecord payload)) ->{State}
+  Result JobError (JobRecord payload)
+let update_job_in_memory state job_id transition =
+  let key = job_id_text job_id
+  let current = Ref.get state.jobs
+  match HashMap.get key current with
+  | None -> Err JobNotFound
+  | Some stored ->
+    match transition stored.record with
+    | Err err -> Err err
+    | Ok updated ->
+      Ref.set state.jobs (HashMap.insert key { ...stored; record = updated } current)
+      Ok updated
+
+/// Creates a bounded `Ref`-backed in-memory `InMemoryJobStore` with deterministic
+/// FIFO enqueue ordering, per-`(QueueName, IdempotencyKey)` deduplication, and
+/// monotonic `BigInt` `LeaseToken` fencing.
+new_in_memory_job_store : MaxJobs ->{Alloc} InMemoryJobStore payload
+let new_in_memory_job_store (MaxJobs limit) =
+  let state : MemoryStoreState payload = {
+    limit
+    jobs = Ref.make HashMap.empty
+    idempotency_index = Ref.make HashMap.empty
+    enqueue_seq = Ref.make 0n
+    auto_id_seq = Ref.make 0n
+    lease_seq = Ref.make 0n
+  }
+  let store : JobStore payload {State} = {
+    enqueue = enqueue_in_memory state
+    claim_next = fun queue worker ttl now -> claim_next_in_memory state { queue; worker; ttl; now }
+    heartbeat = fun job_id lease_token ttl now ->
+      match add_positive_seconds now (lease_ttl_value ttl) with
+      | None -> Err InvalidTimestamp
+      | Some _ -> update_job_in_memory state job_id (apply_heartbeat _ lease_token ttl now)
+    settle = fun job_id lease_token result now ->
+      if Float.is_finite now then
+        update_job_in_memory state job_id (apply_settlement _ lease_token result now)
+      else
+        Err InvalidTimestamp
+    resolve_as_succeeded = fun job_id now ->
+      if Float.is_finite now then
+        update_job_in_memory state job_id (apply_resolve_succeeded _ now)
+      else
+        Err InvalidTimestamp
+    requeue_after_reconciliation = fun job_id now ->
+      if Float.is_finite now then
+        update_job_in_memory state job_id (apply_requeue_reconciliation _ now)
+      else
+        Err InvalidTimestamp
+    get_job = fun job_id ->
+      Option.map .record (HashMap.get (job_id_text job_id) (Ref.get state.jobs))
+  }
+  let job_count () = HashMap.size (Ref.get state.jobs)
+  let current_lease_token () =
+    let n = Ref.get state.lease_seq
+    if n >= 1n then Some (LeaseToken n) else None
+  { store; job_count; current_lease_token }
+
+/// Convenience wrapper returning only the `JobStore payload {State}` port of
+/// `new_in_memory_job_store`.
+in_memory_job_store : MaxJobs ->{Alloc} JobStore payload {State}
+let in_memory_job_store capacity = (new_in_memory_job_store capacity).store
+
+// ---------------------------------------------------------------------------
+// Runner helper
+// ---------------------------------------------------------------------------
+
+/// Claims the next eligible job from `req.queue`, invokes `req.handle`, and
+/// settles the job with its monotonic `LeaseToken`.
+///
+/// If another worker reclaimed the job while `req.handle` was executing,
+/// settlement fails closed with `StaleLease` and `run_next` returns
+/// `Ok (SettledStaleLease { job_id })` without overwriting the newer claim.
+///
+/// ```flick
+/// import Void.Jobs as Jobs exposing (
+///   EnqueueOutcome(..),
+///   JobResult(..),
+///   JobState(..),
+///   RunNextOutcome(..),
+/// )
+///
+/// type alias EmailJob = { recipient : String; template : String }
+///
+/// run_email_once : Float ->{Alloc, State} Result Jobs.JobError RunNextOutcome
+/// let run_email_once now =
+///   match
+///     (
+///       Jobs.max_jobs 100,
+///       Jobs.parse_queue_name "emails",
+///       Jobs.parse_idempotency_key "welcome-user-42",
+///       Jobs.parse_worker_id "worker-1",
+///       Jobs.lease_ttl_seconds 30.0,
+///     )
+///   with
+///   | (Ok cap, Ok queue, Ok idem_key, Ok worker, Ok lease_ttl) ->
+///     let store = Jobs.in_memory_job_store cap
+///     match
+///       store.enqueue
+///         {
+///           id = None
+///           queue
+///           idempotency_key = Some idem_key
+///           payload = { recipient = "alice@example.com"; template = "welcome" }
+///           retry_policy = Jobs.default_retry_policy
+///           available_at = None
+///         }
+///         now
+///     with
+///     | Err err -> Err err
+///     | Ok (Enqueued _) ->
+///       Jobs.run_next
+///         store
+///         {
+///           queue
+///           worker
+///           lease_ttl
+///           now
+///           handle = fun _claimed -> Completed
+///         }
+///     | Ok (Deduplicated _) -> Ok NoJobAvailable
+///   | _ -> Err Jobs.InvalidTimestamp
+/// ```
+run_next : JobStore payload r -> RunNextRequest payload r ->{r} Result JobError RunNextOutcome
+let run_next store req =
+  match store.claim_next req.queue req.worker req.lease_ttl req.now with
+  | Err err -> Err err
+  | Ok None -> Ok NoJobAvailable
+  | Ok (Some claimed) ->
+    let result = req.handle claimed
+    match store.settle claimed.job.id claimed.lease_token result req.now with
+    | Ok updated -> Ok (Executed { job_id = updated.id; state = updated.state })
+    | Err StaleLease -> Ok (SettledStaleLease { job_id = claimed.job.id })
+    | Err err -> Err err
