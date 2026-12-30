@@ -67,16 +67,11 @@ def _make_valid_store(store_dir: Path) -> None:
         store_dir / _SAMPLE_STREAM_HASH / "packages/stream/flick.toml",
         '[package]\nname = "stream"\nversion = "0.5.0"\n',
     )
-    for name in ("void-policy", "void-auth", "void-admin", "void-grpc", "void-mcp"):
+    for manifest in runner.REQUIRED_MANIFESTS:
         _write_text(
-            store_dir / _SAMPLE_VOID_HASH / "packages" / name / "flick.toml",
-            f'[package]\nname = "{name}"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
+            store_dir / _SAMPLE_VOID_HASH / manifest,
+            (REPO_ROOT / manifest).read_text(encoding="utf-8"),
         )
-    _write_text(
-        store_dir / _SAMPLE_VOID_HASH / "packages/void-auth-http/flick.toml",
-        '[package]\nname = "void-auth-http"\nversion = "0.1.0"\n'
-        '[dependencies]\nstd = "0.5.0"\nhttp = "0.5.0"\nvoid-auth = { path = "../void-auth" }\n',
-    )
 
 
 def _sample_lock(
@@ -305,6 +300,39 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                     expected_rev=_SAMPLE_REV,
                     store_dir=store_dir,
                 )
+
+    def test_protocol_packages_require_one_snapshot_and_transitive_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            store_dir = Path(raw_tmp) / "store"
+            _make_valid_store(store_dir)
+
+            def verify(lock: str) -> None:
+                runner.verify_lockfile(
+                    lock,
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
+
+            lock = _sample_lock()
+            for package in ("void-admin", "void-grpc", "void-mcp"):
+                source = f"subdir=packages/{package}#{_SAMPLE_REV}"
+                with self.subTest(package=package, corruption="revision"):
+                    with self.assertRaisesRegex(runner.VerificationError, "source mismatch"):
+                        verify(lock.replace(source, f"subdir=packages/{package}#{'f' * 40}"))
+                with self.subTest(package=package, corruption="checksum"):
+                    entry = f'{source}"\nchecksum = "sha256:'
+                    with self.assertRaisesRegex(runner.VerificationError, "share one Git snapshot"):
+                        verify(lock.replace(entry + _SAMPLE_VOID_HASH, entry + "f" * 64))
+
+            for dep in ("core", "http", "openapi", "proto", "rest", "security"):
+                with self.subTest(missing=dep):
+                    manifest = store_dir / _SAMPLE_VOID_HASH / f"packages/void-{dep}/flick.toml"
+                    manifest.unlink()
+                    with self.assertRaisesRegex(runner.VerificationError, f"void-{dep}/flick.toml"):
+                        verify(lock)
+                    _make_valid_store(store_dir)
 
     def test_verify_lockfile_rejects_mismatched_revision_and_missing_transitive_void_auth(
         self,
@@ -559,6 +587,9 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 extra_lines=(f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}",),
             ),
         ]
+        for package in ("void-admin", "void-grpc", "void-mcp"):
+            subdir = f"subdir=packages/{package}"
+            prefix_false_positives.append(make_deps_output().replace(subdir, subdir + "-extra"))
         for bad_output in prefix_false_positives:
             with self.assertRaises(runner.VerificationError):
                 runner._verify_deps_output(

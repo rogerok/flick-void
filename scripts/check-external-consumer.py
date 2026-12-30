@@ -76,8 +76,13 @@ CONSUMER_VOID_PACKAGES: tuple[str, ...] = (
     "void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev",
     "void-admin", "void-grpc", "void-mcp",
 )
+# Path dependencies live inside the tagged tree, not in separate Git lock entries.
+TRANSITIVE_VOID_PACKAGES = (
+    "void-auth", "void-core", "void-http", "void-openapi", "void-proto", "void-rest", "void-security",
+)
 _REQUIRED_MANIFESTS = tuple(
-    Path("packages") / name / "flick.toml" for name in (*CONSUMER_VOID_PACKAGES, "void-auth")
+    Path("packages") / name / "flick.toml"
+    for name in (*CONSUMER_VOID_PACKAGES, *TRANSITIVE_VOID_PACKAGES)
 )
 _SHA256_CHECKSUM_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")

@@ -2653,6 +2653,15 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_line_substring="let reject () = Query.limit { limit = 500; offset = -1 }",
     ),
     CompileFailCase(
+        name="admin-raw-selection",
+        project_dir="tests/compile-fail/admin-raw-selection",
+        expected_path="tests/compile-fail/admin-raw-selection/src/AdminRawSelection.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Selection String String`",
+        expected_span_text='{ filters = ["internal"]; sort = Some "private"; page }',
+        expected_line_substring='let reject page = { filters = ["internal"]; sort = Some "private"; page }',
+    ),
+    CompileFailCase(
         name="admin-raw-resource",
         project_dir="tests/compile-fail/admin-raw-resource",
         expected_path="tests/compile-fail/admin-raw-resource/src/AdminRawResource.fl",
@@ -2800,7 +2809,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Grpc.Publication` is a type, not a constructor or a service",
         expected_span_text="Grpc.Publication",
-        expected_line_substring="Grpc.Publication {",
+        expected_line_substring="let reject binding = Grpc.Publication binding",
     ),
     CompileFailCase(
         name="grpc-private-registry-ctor",

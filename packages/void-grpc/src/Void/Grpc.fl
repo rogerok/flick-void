@@ -7,6 +7,8 @@ module Void.Grpc exposing (
   Publication,
   PublicationSlotTag,
   Registry,
+  ServiceName,
+  service_name,
   Call,
   publish_policy,
   publish_scoped_policy,
@@ -60,12 +62,21 @@ type alias Options input body = {
 type alias Invocation (r : ServiceRow) (e : ErrorRow) method subject =
   Viewer method subject ->{r; e} Result ConnectError Bytes
 
+/// A fully qualified service extracted from a checked Connect path.
+opaque unboxed type ServiceName = ServiceName String
+  deriving Eq, Show
+
+/// Case-sensitive routing spelling, without a leading slash.
+service_name : ServiceName -> String
+let service_name (ServiceName name) = name
+
+opaque type Procedure = Procedure ServiceName String
+
 /// A validated name and a sealed binary binding to a policy operation. The
 /// input and reply types are erased only after binding both matching codecs.
 opaque type Publication (r : ServiceRow) (e : ErrorRow) method subject =
   | Publication {
-    service_name : String
-    path : String
+    procedure : Procedure
     max_bytes : Int
     decode_body : Bytes -> Result ConnectError (Invocation r e method subject)
   }
@@ -76,7 +87,7 @@ type PublicationSlotTag = PublicationSlotTag
 /// Unique procedure index in resolved contribution order, required to mount routes.
 opaque type Registry (r : ServiceRow) (e : ErrorRow) method subject =
   | Registry {
-    services : List String
+    services : List ServiceName
     procedures : HashMap.HashMap EqHash.Canonical String (Publication r e method subject)
   }
 
@@ -89,13 +100,13 @@ let valid_identifier name = Result.is_ok (Field.parse_field_name name)
 
 // The full path is the external key. Never normalize a case-sensitive name,
 // accept a router pattern, or infer it from the operation's REST path.
-parse_service : String -> Result AssemblyError String
-let parse_service path =
+parse_procedure : String -> Result AssemblyError Procedure
+let parse_procedure path =
   match String.split "/" path with
   | ["", service_name, method] ->
     let parts = String.split "." service_name
     if List.length parts >= 2 && List.all valid_identifier parts && valid_identifier method then
-      Ok service_name
+      Ok (Procedure (ServiceName service_name) path)
     else
       Err InvalidProcedure
   | _ -> Err InvalidProcedure
@@ -134,13 +145,12 @@ let publish spec opts run =
   else if opts.access != RequirePolicy then
     Err PolicyRequired
   else
-    match parse_service opts.path with
+    match parse_procedure opts.path with
     | Err err -> Err err
-    | Ok service_name ->
+    | Ok procedure ->
       Ok
         (Publication {
-          service_name
-          path = opts.path
+          procedure
           max_bytes = Wire.limits_max_message_bytes opts.limits
           decode_body = bind_operation opts run
         })
@@ -225,25 +235,23 @@ index_publications :
   List (Publication r e method subject) ->
   HashMap.HashMap EqHash.Canonical String (Publication r e method subject) ->
   HashSet.HashSet EqHash.Canonical String ->
-  List String ->
+  List ServiceName ->
   Result AssemblyError (Registry r e method subject)
 let rec index_publications pubs procedures seen names =
   match pubs with
   | [] -> Ok (Registry { procedures; services = List.reverse names })
   | [pub, ...rest] ->
     let (Publication entry) = pub
-    if HashMap.has entry.path procedures then
-      Err (DuplicateProcedure entry.path)
+    let (Procedure name path) = entry.procedure
+    if HashMap.has path procedures then
+      Err (DuplicateProcedure path)
     else
-      let next = HashMap.insert entry.path pub procedures
-      if HashSet.member entry.service_name seen then
+      let next = HashMap.insert path pub procedures
+      let key = service_name name
+      if HashSet.member key seen then
         index_publications rest next seen names
       else
-        index_publications
-          rest
-          next
-          (HashSet.insert entry.service_name seen)
-          ([entry.service_name] ++ names)
+        index_publications rest next (HashSet.insert key seen) ([name] ++ names)
 
 /// Resolve the nominal slot and reject duplicate external paths even when
 /// contribution IDs differ. No last-writer-wins registry is exposed.
@@ -260,7 +268,7 @@ let assemble contributions =
       index_publications (Core.resolved_items resolved) HashMap.empty HashSet.empty []
 
 /// Distinct published service names in first resolved order, for scoped routing.
-services : Registry r e method subject -> List String
+services : Registry r e method subject -> List ServiceName
 let services (Registry registry) = registry.services
 
 /// Validate request metadata and resolve the exact procedure before body I/O.

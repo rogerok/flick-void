@@ -27,12 +27,12 @@
 ///     on_denied = fun NotOwner -> Problem.forbidden "Not article owner"
 ///   }
 ///   load = fun _ input ->
-///     if input.scope_key == "news" then ScopedFound { slug = "news"; owner = 7 } else ParentMissing
+///     if Admin.scope_key input == "news" then ScopedFound { slug = "news"; owner = 7 } else ParentMissing
 ///   execute = fun _ permit input ->
 ///     let slug = (Policy.permitted permit).slug
 ///     let rows = [{ article = "news"; text = "Hello"; internal_note = "private" }]
 ///     let scoped = List.filter (_.article == slug) rows
-///     let page = input.query.page
+///     let page = Query.page (Admin.selection input)
 ///     Operation.ok (List.take (Query.limit page) (List.drop (Query.offset page) scoped))
 /// }
 ///
@@ -74,6 +74,8 @@ module Void.Admin exposing (
   ReadError(..),
   Table,
   Input,
+  scope_key,
+  selection,
   Request,
   Publication,
   Tables,
@@ -135,7 +137,15 @@ type alias Table key resource row columns filter order = {
 /// Validated operation input. During execution `scope_key` comes from the Permit,
 /// not a filter or the request. The operation must apply filters and sorting
 /// before slicing the requested window.
-type alias Input key filter order = { scope_key : key; query : Query.Selection filter order }
+opaque type Input key filter order = Input key (Query.Selection filter order)
+
+/// Requested key at lookup, authorized key at execution.
+scope_key : Input key filter order -> key
+let scope_key (Input key _) = key
+
+/// Selection parsed with this publication's schema.
+selection : Input key filter order -> Query.Selection filter order
+let selection (Input _ query) = query
 
 /// Caller-selected scope and raw query string, before strict parsing.
 type alias Request key = { scope_key : key; query : String }
@@ -181,14 +191,14 @@ publish :
   ScopedPolicyOperation r e method subject resource reason (Input key filter order) (List row) ->
   Publication r e method subject key columns
 let publish table operation =
-  let execute identity permit input =
+  let execute identity permit (Input key query) =
     let authorized = table.scope_key (Policy.permitted permit)
-    if authorized != input.scope_key then
+    if authorized != key then
       Err (Problem.forbidden "Table scope mismatch")
     else
-      match operation.execute identity permit { scope_key = authorized; query = input.query } with
+      match operation.execute identity permit (Input authorized query) with
       | Err problem -> Err problem
-      | Ok reply -> project table authorized input.query.page reply.body
+      | Ok reply -> project table authorized (Query.page query) reply.body
   let scoped = {
     policy = operation.policy
     problems = operation.problems
@@ -199,9 +209,7 @@ let publish table operation =
     match Query.parse table.query request.query with
     | Err err -> Err (BadQuery err)
     | Ok query ->
-      match
-        Operation.run_require_scoped_policy scoped viewer { scope_key = request.scope_key; query }
-      with
+      match Operation.run_require_scoped_policy scoped viewer (Input request.scope_key query) with
       | Err problem -> Err (OperationFailed problem)
       | Ok reply -> Ok reply.body
   Publication { name = table.name; access = table.access; read }
