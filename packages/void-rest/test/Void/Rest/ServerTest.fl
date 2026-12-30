@@ -1,0 +1,369 @@
+/// Portable `Void.Rest.Server` tests verifying specificity sorting (№9),
+/// strict query validation before handler invocation (№107–109), JSON body
+/// decoding, `201`/`204`/`303` success rendering with validated headers,
+/// `404`/`405` + `Allow` + `HEAD` fallback, `CurrentRequestId` propagation, and
+/// custom `ProblemEncoder` compatibility across Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.Rest.ServerTest
+
+import Codec
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Int
+import Ref
+import Std.Base exposing (field)
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId exposing (RequestId)
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  BodyStatus(..),
+  HttpMethod(..),
+  SuccessKind(..),
+)
+import Void.Rest.Path as Path exposing (PathTemplate)
+import Void.Rest.Query as Query exposing (
+  QueryCardinality(..),
+  QueryPresence(..),
+  UnknownFieldPolicy(..),
+)
+import Void.Rest.Server as Server
+
+type alias CreateItemBody = { title : String; count : Int }
+  deriving Schema
+
+type alias ItemReply = { slug : String; title : String }
+  deriving Schema
+
+create_item_codec : PureCodec Json CreateItemBody
+let create_item_codec = codec CreateItemBody.schema {
+  title = field "title" String.json
+  count = field "count" Int.json
+}
+
+item_reply_codec : PureCodec Json ItemReply
+let item_reply_codec = codec ItemReply.schema {
+  slug = field "slug" String.json
+  title = field "title" String.json
+}
+
+must_path : String ->{; Test.AssertionFailed} PathTemplate
+let rec must_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid PathTemplate \{raw}, got \{show err}" false)
+    must_path "/"
+
+must_rid : String ->{; Test.AssertionFailed} RequestId
+let rec must_rid raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_rid "req-rest-fallback"
+
+must_header :
+  Result Operation.HeaderError Operation.ResponseHeader ->{; Test.AssertionFailed}
+  Operation.ResponseHeader
+let rec must_header res =
+  match res with
+  | Ok h -> h
+  | Err err ->
+    Test.check (Test.is_true "expected valid ResponseHeader, got \{show err}" false)
+    must_header (Operation.etag_header "\"fallback\"")
+
+make_req : Http.Method.Method -> String -> ServerRequest
+let make_req method path =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ServerRequest.from_client_request
+
+make_json_req : Http.Method.Method -> String -> String -> ServerRequest
+let make_json_req method path raw_body =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_body (Http.Body.text raw_body (Some "application/json"))
+  |> Http.ServerRequest.from_client_request
+
+spa_fallback : ServerRequest -> ServerResponse
+let spa_fallback _req =
+  Http.ServerResponse.text "spa-index" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+custom_problem_encoder : Server.ProblemEncoder
+let custom_problem_encoder problem =
+  let rid_text =
+    match Problem.request_id problem with
+    | Some id -> RequestId.to_string id
+    | None -> "none"
+  let body = "{\"errors\":{\"body\":[\"" ++ Problem.title problem ++ ":" ++ rid_text ++ "\"]}}"
+  Http.ServerResponse.text body {
+    ...Http.ServerResponse.defaults
+    status = Some (Problem.status_int problem)
+    contentType = Some "application/json; charset=utf-8"
+  }
+
+suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
+  test "static route outranks param route regardless of declaration order, and enforces 405 + HEAD + 404" {
+    let rid = must_rid "req-rest-01"
+    let slug_path = must_path "/articles/:slug"
+    let feed_path = must_path "/articles/feed"
+    let handler_calls = Ref.make 0
+
+    let feed_spec =
+      Operation.operation_spec Get feed_path Public
+      |> Operation.with_query_params
+        StrictUnknown
+        [
+          { name = "limit"; cardinality = Scalar; presence = OptionalParam; description = None },
+          { name = "tag"; cardinality = RepeatedList; presence = OptionalParam; description = None },
+        ]
+      |> Server.route_spec
+
+    // Intentionally declare :slug BEFORE /articles/feed to prove specificity sorting (№9)
+    let slug_route =
+      Server.route_no_body
+        (Server.simple_route_spec Get slug_path)
+        (JsonSuccess Ok200 String.json)
+        (fun input ->
+          let _ = Ref.modify handler_calls (_1, _1 + 1)
+          let slug = Option.with_default "missing" (Server.path_param_by_name "slug" input)
+          Operation.ok ("slug:" ++ slug)
+        )
+
+    let slug_post_route =
+      Server.route_no_body
+        (Server.simple_route_spec Post slug_path)
+        (JsonSuccess Ok200 String.json)
+        (fun input ->
+          let slug = Option.with_default "missing" (Server.path_param_by_name "slug" input)
+          Operation.ok ("posted:" ++ slug)
+        )
+
+    let feed_route =
+      Server.route_no_body
+        feed_spec
+        (JsonSuccess Ok200 String.json)
+        (fun input ->
+          let _ = Ref.modify handler_calls (_1, _1 + 1)
+          let limit = Option.with_default "default" (Query.scalar "limit" input.query)
+          let tags = String.join "," (Query.values "tag" input.query)
+          Operation.ok ("feed:" ++ limit ++ ":" ++ tags)
+        )
+
+    let rest =
+      Server.mount_routes "/api" Server.default_problem_encoder [slug_route, slug_post_route, feed_route]
+    let fallback = [Http.Router.route (Some Http.Method.GET) "/*" spa_fallback]
+    let app = Http.Router.router Http.Router.config (rest ++ fallback)
+
+    let (r_feed, r_feed_head, r_feed_post, r_slug, r_dup, r_unknown_q, r_bad_pct, r_404, r_spa) =
+      RequestId.with_service
+        rid
+        (task {
+          let a = app (make_req Http.Method.GET "/api/articles/feed?limit=10&tag=flick&tag=go")
+          let b = app (make_req Http.Method.HEAD "/api/articles/feed")
+          let c = app (make_req Http.Method.POST "/api/articles/feed")
+          let d = app (make_req Http.Method.GET "/api/articles/hello%20world")
+          let e = app (make_req Http.Method.GET "/api/articles/feed?limit=10&limit=20")
+          let f = app (make_req Http.Method.GET "/api/articles/feed?extra=1")
+          let g = app (make_req Http.Method.GET "/api/articles/nul%00byte")
+          let h = app (make_req Http.Method.GET "/api/missing/route?token=secret#frag")
+          let i = app (make_req Http.Method.GET "/dashboard")
+          (a, b, c, d, e, f, g, h, i)
+        })
+
+    // Only feed GET, feed HEAD, and slug GET invoke handlers (3 calls total; bad queries never reach handler)
+    expect (Ref.get handler_calls) |> to.equal 3
+
+    expect (Http.ServerResponse.status r_feed) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body r_feed))
+      |> to.equal (Some Server.json_content_type)
+    expect (Http.Body.to_text (Http.ServerResponse.body r_feed))
+      |> to.equal (Some "\"feed:10:flick,go\"")
+
+    expect (Http.ServerResponse.status r_feed_head) |> to.equal 200
+
+    // POST /api/articles/feed returns 405 on static /articles/feed rather than hitting POST /articles/:slug
+    expect (Http.ServerResponse.status r_feed_post) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers r_feed_post))
+      |> to.equal (Some "GET, HEAD")
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r_feed_post))
+      |> to.equal (Some "req-rest-01")
+
+    // Percent-decoded path parameter
+    expect (Http.ServerResponse.status r_slug) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_slug))
+      |> to.equal (Some "\"slug:hello world\"")
+
+    // Duplicate scalar query -> 400 Problem with request_id
+    expect (Http.ServerResponse.status r_dup) |> to.equal 400
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r_dup))
+      |> to.equal (Some "req-rest-01")
+    match Http.Body.to_text (Http.ServerResponse.body r_dup) with
+    | Some body -> expect (String.contains "rest.duplicate_query_param" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 400 JSON body" false)
+
+    // Unknown query param under StrictUnknown -> 400 Problem
+    expect (Http.ServerResponse.status r_unknown_q) |> to.equal 400
+    match Http.Body.to_text (Http.ServerResponse.body r_unknown_q) with
+    | Some body -> expect (String.contains "rest.unknown_query_param" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 400 JSON body" false)
+
+    // Malformed percent escape -> 400 Problem
+    expect (Http.ServerResponse.status r_bad_pct) |> to.equal 400
+    match Http.Body.to_text (Http.ServerResponse.body r_bad_pct) with
+    | Some body -> expect (String.contains "rest.malformed_path" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 400 JSON body" false)
+
+    // Unmatched path under /api -> 404 Problem with query/fragment stripped from instance (VOID-04)
+    expect (Http.ServerResponse.status r_404) |> to.equal 404
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r_404))
+      |> to.equal (Some "req-rest-01")
+    match Http.Body.to_text (Http.ServerResponse.body r_404) with
+    | Some body ->
+      expect (String.contains "\"instance\":\"/api/missing/route\"" body) |> to.be_true
+      expect (String.contains "secret" body) |> to.equal false
+      expect (String.contains "token=" body) |> to.equal false
+      expect (String.contains "#frag" body) |> to.equal false
+    | None -> Test.check (Test.is_true "expected 404 JSON body" false)
+
+    // Non-/api path falls through cleanly to spliced SPA fallback
+    expect (Http.ServerResponse.status r_spa) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_spa)) |> to.equal (Some "spa-index")
+  }
+}
+
+suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom ProblemEncoder" {
+  test "decodes JSON payloads, enforces 201+headers, 204 empty body, and 303 Location" {
+    let rid = must_rid "req-rest-02"
+    let items_path = must_path "/items"
+    let item_path = must_path "/items/:slug"
+    let redirect_path = must_path "/go"
+    let create_calls = Ref.make 0
+
+    let create_route =
+      Server.route_json_body
+        (Server.simple_route_spec Post items_path)
+        create_item_codec
+        (JsonSuccess Created201 item_reply_codec)
+        (fun input ->
+          let _ = Ref.modify create_calls (_1, _1 + 1)
+          let loc = must_header (Operation.location_header "/api/items/new-1")
+          let etag = must_header (Operation.etag_header "\"v1\"")
+          Operation.ok_with_headers { slug = "new-1"; title = input.payload.title } [loc, etag]
+        )
+
+    let delete_route =
+      Server.route_no_body
+        (Server.simple_route_spec Delete item_path)
+        NoContentSuccess
+        (fun _input ->
+          let h = must_header (Operation.parse_header "X-Deleted" "true")
+          Operation.no_content [h]
+        )
+
+    let redirect_route =
+      Server.route_no_body
+        (Server.simple_route_spec Post redirect_path)
+        SeeOtherSuccess
+        (fun _input ->
+          let h = must_header (Operation.parse_header "X-Redirect-Source" "rest")
+          Operation.see_other "/articles/new-1" [h]
+        )
+
+    let rest =
+      Server.mount_routes
+        "/api"
+        Server.default_problem_encoder
+        [create_route, delete_route, redirect_route]
+    let app = Http.Router.router Http.Router.config rest
+
+    let (r_201, r_bad_json, r_bad_schema, r_204, r_303) =
+      RequestId.with_service
+        rid
+        (task {
+          let a = app (make_json_req Http.Method.POST "/api/items" "{\"title\":\"Book\",\"count\":2}")
+          let b = app (make_json_req Http.Method.POST "/api/items" "{not-json")
+          let c = app (make_json_req Http.Method.POST "/api/items" "{\"title\":\"Book\"}")
+          let d = app (make_req Http.Method.DELETE "/api/items/new-1")
+          let e = app (make_req Http.Method.POST "/api/go")
+          (a, b, c, d, e)
+        })
+
+    // Only valid JSON payload invokes handler
+    expect (Ref.get create_calls) |> to.equal 1
+
+    expect (Http.ServerResponse.status r_201) |> to.equal 201
+    expect (Http.Headers.get "location" (Http.ServerResponse.headers r_201))
+      |> to.equal (Some "/api/items/new-1")
+    expect (Http.Headers.get "etag" (Http.ServerResponse.headers r_201))
+      |> to.equal (Some "\"v1\"")
+    match Http.Body.to_text (Http.ServerResponse.body r_201) with
+    | Some body -> expect (String.contains "\"title\":\"Book\"" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 201 JSON body" false)
+
+    expect (Http.ServerResponse.status r_bad_json) |> to.equal 400
+    match Http.Body.to_text (Http.ServerResponse.body r_bad_json) with
+    | Some body -> expect (String.contains "rest.invalid_json" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 400 invalid_json body" false)
+
+    expect (Http.ServerResponse.status r_bad_schema) |> to.equal 400
+    match Http.Body.to_text (Http.ServerResponse.body r_bad_schema) with
+    | Some body -> expect (String.contains "rest.invalid_payload" body) |> to.be_true
+    | None -> Test.check (Test.is_true "expected 400 invalid_payload body" false)
+
+    expect (Http.ServerResponse.status r_204) |> to.equal 204
+    expect (Http.Body.to_text (Http.ServerResponse.body r_204)) |> to.equal None
+    expect (Http.Headers.get "x-deleted" (Http.ServerResponse.headers r_204))
+      |> to.equal (Some "true")
+
+    expect (Http.ServerResponse.status r_303) |> to.equal 303
+    expect (Http.Headers.get "location" (Http.ServerResponse.headers r_303))
+      |> to.equal (Some "/articles/new-1")
+    expect (Http.Headers.get "x-redirect-source" (Http.ServerResponse.headers r_303))
+      |> to.equal (Some "rest")
+  }
+
+  test "renders all errors through a custom ProblemEncoder for external wire compatibility" {
+    let rid = must_rid "req-rest-custom"
+    let path = must_path "/fail"
+
+    let fail_route =
+      Server.route_no_body
+        (Server.simple_route_spec Get path)
+        (JsonSuccess Ok200 String.json)
+        (fun _input -> Err (Problem.unprocessable "Invalid title"))
+
+    let rest = Server.mount_routes "/api" custom_problem_encoder [fail_route]
+    let app = Http.Router.router Http.Router.config rest
+
+    let (r_422, r_404) =
+      RequestId.with_service
+        rid
+        (task {
+          let a = app (make_req Http.Method.GET "/api/fail")
+          let b = app (make_req Http.Method.GET "/api/nope")
+          (a, b)
+        })
+
+    expect (Http.ServerResponse.status r_422) |> to.equal 422
+    expect (Http.Body.to_text (Http.ServerResponse.body r_422))
+      |> to.equal (Some "{\"errors\":{\"body\":[\"Invalid title:req-rest-custom\"]}}")
+    expect (Http.Body.content_type (Http.ServerResponse.body r_422))
+      |> to.equal (Some "application/json; charset=utf-8")
+
+    expect (Http.ServerResponse.status r_404) |> to.equal 404
+    expect (Http.Body.to_text (Http.ServerResponse.body r_404))
+      |> to.equal (Some "{\"errors\":{\"body\":[\"Not Found:req-rest-custom\"]}}")
+    expect (Http.Body.content_type (Http.ServerResponse.body r_404))
+      |> to.equal (Some "application/json; charset=utf-8")
+    // Default encoder stays RFC 9457
+    let default_resp = Server.default_problem_encoder (Problem.not_found "Missing")
+    expect (Http.Body.content_type (Http.ServerResponse.body default_resp))
+      |> to.equal (Some ProblemResponse.content_type)
+  }
+}

@@ -1,0 +1,342 @@
+/// Pure unit tests for `Void.Rest.Operation` and `Void.Rest` facade across
+/// Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Rest.OperationTest
+
+import Codec
+import Int
+import Ref
+import Std.Base exposing (field)
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Viewer(..))
+import Void.Http.Problem as Problem
+import Void.Policy as Policy exposing (Policy, ScopedLookup(..))
+import Void.Rest as Rest
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  BodyStatus(..),
+  DomainRule(..),
+  EncodedSuccess(..),
+  HeaderError(..),
+  HttpMethod(..),
+  SuccessKind(..),
+)
+import Void.Rest.Path as Path exposing (PathTemplate)
+import Void.Rest.Query exposing (QueryCardinality(..), QueryPresence(..), UnknownFieldPolicy(..))
+
+type TestAuthMethod = BearerToken
+  deriving Eq, Show
+
+type alias User = { id : Int; name : String }
+
+type alias Article = { id : Int; author_id : Int; title : String }
+
+type PolicyReason = NotAuthor
+  deriving Eq, Show
+
+type alias CreateArticleBody = { title : String }
+  deriving Schema
+
+type alias ArticleResponse = { id : Int; title : String }
+  deriving Schema
+
+create_body_codec : PureCodec Json CreateArticleBody
+let create_body_codec = codec CreateArticleBody.schema { title = field "title" String.json }
+
+article_response_codec : PureCodec Json ArticleResponse
+let article_response_codec = codec ArticleResponse.schema {
+  id = field "id" Int.json
+  title = field "title" String.json
+}
+
+author_policy : Policy User Article PolicyReason
+let author_policy = Policy.owner .id .author_id NotAuthor
+
+make_viewer : User ->{; Test.AssertionFailed} Viewer TestAuthMethod User
+let make_viewer user =
+  let method = Auth.with_method BearerToken Some Ok
+  match Auth.resolve_optional [method] user with
+  | Ok v -> v
+  | Err _ ->
+    Test.check (Test.is_true "expected authenticated viewer" false)
+    Guest
+
+must_path : String ->{; Test.AssertionFailed} PathTemplate
+let rec must_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid path \{raw}, got \{show err}" false)
+    must_path "/"
+
+must_code : String ->{; Test.AssertionFailed} Problem.ProblemCode
+let rec must_code raw =
+  match Problem.parse_code raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ProblemCode \{raw}, got \{show err}" false)
+    must_code "rest.fallback"
+
+must_status : Int ->{; Test.AssertionFailed} Problem.ErrorStatus
+let rec must_status code =
+  match Problem.parse_status code with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ErrorStatus, got \{show err}" false)
+    must_status 400
+
+suite "Void.Rest.Operation ResponseHeader validation (№128)" {
+  test "normalizes valid header names to lowercase and rejects CR/LF/control injection" {
+    match Operation.parse_header "X-Custom-Header" "value-1" with
+    | Ok h ->
+      expect (Operation.header_pair h) |> to.equal ("x-custom-header", "value-1")
+      expect (Operation.header_name h) |> to.equal "x-custom-header"
+      expect (Operation.header_value h) |> to.equal "value-1"
+    | Err err -> Test.check (Test.is_true "expected valid header, got \{show err}" false)
+
+    let long64 = String.join "" (List.repeat 64 "a")
+    let long65 = String.join "" (List.repeat 65 "a")
+    match Operation.parse_header long64 "ok" with
+    | Ok h -> expect (Operation.header_name h) |> to.equal long64
+    | Err err -> Test.check (Test.is_true "expected 64-byte header name, got \{show err}" false)
+
+    expect (Operation.parse_header "" "val") |> to.equal (Err EmptyHeaderName)
+    expect (Operation.parse_header long65 "val") |> to.equal (Err HeaderNameTooLong)
+    expect (Operation.parse_header "Bad Name" "val") |> to.equal (Err InvalidHeaderName)
+    expect (Operation.parse_header "X-Test\r\n" "val") |> to.equal (Err InvalidHeaderName)
+    expect (Operation.parse_header "X-Test" "bad\r\nX-Injected: 1")
+      |> to.equal (Err InvalidHeaderValue)
+    expect (Operation.parse_header "X-Test" "bad\nvalue") |> to.equal (Err InvalidHeaderValue)
+    expect (Operation.parse_header "X-Test" "bad\u{0}value") |> to.equal (Err InvalidHeaderValue)
+  }
+
+  test "provides typed location_header and etag_header constructors" {
+    match Operation.location_header "/articles/hello-world" with
+    | Ok h -> expect (Operation.header_pair h) |> to.equal ("location", "/articles/hello-world")
+    | Err err -> Test.check (Test.is_true "expected valid location, got \{show err}" false)
+
+    expect (Operation.location_header "") |> to.equal (Err InvalidHeaderValue)
+    expect (Operation.location_header "/bad path") |> to.equal (Err InvalidHeaderValue)
+    expect (Operation.location_header "/bad\r\nX-Evil: 1") |> to.equal (Err InvalidHeaderValue)
+
+    match Operation.etag_header "\"v1\"" with
+    | Ok h -> expect (Operation.header_pair h) |> to.equal ("etag", "\"v1\"")
+    | Err err -> Test.check (Test.is_true "expected valid etag, got \{show err}" false)
+
+    expect (Operation.etag_header "") |> to.equal (Err InvalidHeaderValue)
+    expect (Operation.etag_header "\"v1\"\r\n") |> to.equal (Err InvalidHeaderValue)
+  }
+}
+
+suite "Void.Rest.Operation SuccessKind and OperationSpec metadata (№117–118, №122, №126)" {
+  test "encodes JsonSuccess, NoContentSuccess, and SeeOtherSuccess faithfully" {
+    let created_kind = JsonSuccess Created201 article_response_codec
+    expect (Operation.success_kind_status created_kind) |> to.equal 201
+    expect (Operation.success_kind_has_body created_kind) |> to.be_true
+    expect (Operation.body_status_int Ok200) |> to.equal 200
+    expect (Operation.body_status_int Accepted202) |> to.equal 202
+    expect (Operation.method_to_string Patch) |> to.equal "PATCH"
+
+    match Operation.encode_success created_kind (Operation.reply { id = 7; title = "Hi" } []) with
+    | Ok (EncodedJson payload) ->
+      expect payload.status |> to.equal 201
+      expect (String.contains "\"id\":7" payload.body) |> to.be_true
+      expect (String.contains "\"title\":\"Hi\"" payload.body) |> to.be_true
+    | other -> Test.check (Test.is_true "expected EncodedJson, got \{show other}" false)
+
+    expect (Operation.success_kind_status NoContentSuccess) |> to.equal 204
+    expect (Operation.success_kind_has_body NoContentSuccess) |> to.equal false
+    expect (Operation.encode_success NoContentSuccess (Operation.reply () []))
+      |> to.equal (Ok (EncodedNoContent []))
+
+    expect (Operation.success_kind_status SeeOtherSuccess) |> to.equal 303
+    expect (Operation.success_kind_has_body SeeOtherSuccess) |> to.equal false
+    expect (Operation.encode_success SeeOtherSuccess (Operation.reply "/articles/7" []))
+      |> to.equal (Ok (EncodedSeeOther { location = "/articles/7"; headers = [] }))
+
+    // Rejects CR/LF injection in SeeOtherSuccess redirect target
+    match Operation.encode_success SeeOtherSuccess (Operation.reply "/bad\r\nX-Inject: 1" []) with
+    | Err _ -> ()
+    | Ok _ -> Test.check (Test.is_true "expected invalid redirect location rejection" false)
+  }
+
+  test "builds monomorphic OperationSpec with working JSON Schema 2020-12 exporters" {
+    let path = must_path "/articles"
+    let err_spec = {
+      status = must_status 409
+      code = must_code "article.duplicate_slug"
+      description = "An article with this slug already exists"
+    }
+    let spec =
+      Rest.operation_spec Post path RequireAuth
+      |> Rest.with_query_params
+        StrictUnknown
+        [{ name = "dry_run"; cardinality = Scalar; presence = OptionalParam; description = None }]
+      |> Rest.with_payload_codec create_body_codec
+      |> Rest.with_success_kind (JsonSuccess Created201 article_response_codec)
+      |> Rest.with_response_headers ["Location", "ETag", "location"]
+      |> Rest.with_error_spec err_spec
+      |> Rest.with_domain_rule
+        (RequiredAfterWireOptional { field = "title"; description = "Required non-blank title" })
+      |> Rest.with_domain_rule (UndocumentedCustomRule { field = "slug" })
+
+    expect spec.method |> to.equal Post
+    expect spec.access |> to.equal RequireAuth
+    expect spec.success_status |> to.equal 201
+    expect spec.has_response_body |> to.be_true
+    expect spec.response_header_names |> to.equal ["location", "etag"]
+    expect (List.length spec.declared_errors) |> to.equal 1
+    expect (List.length spec.domain_rules) |> to.equal 2
+
+    match spec.payload_schema with
+    | None -> Test.check (Test.is_true "expected payload_schema exporter" false)
+    | Some export_fn ->
+      match export_fn "CreateArticleBody" with
+      | Ok schema_json -> expect (String.contains "title" schema_json) |> to.be_true
+      | Err err -> Test.check (Test.is_true "payload json_schema failed: \{show err}" false)
+
+    match spec.response_schema with
+    | None -> Test.check (Test.is_true "expected response_schema exporter" false)
+    | Some export_fn ->
+      match export_fn "ArticleResponse" with
+      | Ok schema_json -> expect (String.contains "title" schema_json) |> to.be_true
+      | Err err -> Test.check (Test.is_true "response json_schema failed: \{show err}" false)
+  }
+}
+
+suite "Void.Rest.Operation transport-independent access runners (№8, №10, Permit)" {
+  test "run_public, run_optional_auth, and run_require_auth enforce auth boundary without calling handler on Guest" {
+    let calls = Ref.make 0
+    let pub_out = Operation.run_public (fun n -> Operation.ok (n + 1)) 41
+    expect pub_out |> to.equal (Operation.ok 42)
+
+    let opt_guest =
+      Operation.run_optional_auth
+        (fun viewer _ ->
+          match Auth.viewer_subject viewer with
+          | Some u -> Operation.ok u.name
+          | None -> Operation.ok "guest"
+        )
+        Guest
+        ()
+    expect opt_guest |> to.equal (Operation.ok "guest")
+
+    let req_guest =
+      Operation.run_require_auth
+        (fun id _ ->
+          let _ = Ref.modify calls (_1, _1 + 1)
+          Operation.ok (Auth.subject id).name
+        )
+        Guest
+        ()
+    expect (Ref.get calls) |> to.equal 0
+    match req_guest with
+    | Err p -> expect (Problem.status_int p) |> to.equal 401
+    | Ok _ -> Test.check (Test.is_true "expected 401 for Guest" false)
+
+    let alice = make_viewer { id = 7; name = "alice" }
+    let req_alice =
+      Operation.run_require_auth
+        (fun id _ ->
+          let _ = Ref.modify calls (_1, _1 + 1)
+          Operation.ok (Auth.subject id).name
+        )
+        alice
+        ()
+    expect (Ref.get calls) |> to.equal 1
+    expect req_alice |> to.equal (Operation.ok "alice")
+  }
+
+  test "run_require_policy short-circuits Guest/Missing/Denied before execute and grants Permit only to owner" {
+    let load_calls = Ref.make 0
+    let exec_calls = Ref.make 0
+    let article = { id = 10; author_id = 7; title = "Draft" }
+    let make_op found = {
+      policy = author_policy
+      problems = {
+        on_missing_parent = Problem.not_found "Parent missing"
+        on_missing_resource = Problem.not_found "Article missing"
+        on_denied = fun NotAuthor -> Problem.forbidden "Not article author"
+      }
+      load = fun _id _input ->
+        let _ = Ref.modify load_calls (_1, _1 + 1)
+        found
+      execute = fun _id permit _input ->
+        let _ = Ref.modify exec_calls (_1, _1 + 1)
+        Operation.ok (Policy.permitted permit).title
+    }
+
+    // Guest: neither load nor execute runs
+    match Operation.run_require_policy (make_op (Some article)) Guest () with
+    | Err p -> expect (Problem.status_int p) |> to.equal 401
+    | Ok _ -> Test.check (Test.is_true "expected 401 for Guest" false)
+    expect (Ref.get load_calls) |> to.equal 0
+    expect (Ref.get exec_calls) |> to.equal 0
+
+    let bob = make_viewer { id = 9; name = "bob" }
+    let alice = make_viewer { id = 7; name = "alice" }
+
+    // Missing resource: load runs, execute does NOT run
+    match Operation.run_require_policy (make_op None) alice () with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 404
+      expect (Problem.title p) |> to.equal "Article missing"
+    | Ok _ -> Test.check (Test.is_true "expected 404 for missing resource" false)
+    expect (Ref.get load_calls) |> to.equal 1
+    expect (Ref.get exec_calls) |> to.equal 0
+
+    // Denied: load runs, execute does NOT run
+    match Operation.run_require_policy (make_op (Some article)) bob () with
+    | Err p ->
+      expect (Problem.status_int p) |> to.equal 403
+      expect (Problem.title p) |> to.equal "Not article author"
+    | Ok _ -> Test.check (Test.is_true "expected 403 for non-author" false)
+    expect (Ref.get load_calls) |> to.equal 2
+    expect (Ref.get exec_calls) |> to.equal 0
+
+    // Granted: load runs, execute receives Permit and succeeds
+    let granted = Operation.run_require_policy (make_op (Some article)) alice ()
+    expect granted |> to.equal (Operation.ok "Draft")
+    expect (Ref.get load_calls) |> to.equal 3
+    expect (Ref.get exec_calls) |> to.equal 1
+  }
+
+  test "run_require_scoped_policy distinguishes MissingParent vs MissingResource vs Denied vs Granted" {
+    let exec_calls = Ref.make 0
+    let article = { id = 11; author_id = 7; title = "Scoped" }
+    let parent_code = must_code "blog.missing"
+    let resource_code = must_code "article.missing"
+    let make_scoped lookup = {
+      policy = author_policy
+      problems = {
+        on_missing_parent = Problem.not_found "Blog missing" |> Problem.with_code parent_code
+        on_missing_resource = Problem.not_found "Article missing" |> Problem.with_code resource_code
+        on_denied = fun NotAuthor -> Problem.forbidden "Denied"
+      }
+      load = fun _id _input -> lookup
+      execute = fun _id permit _input ->
+        let _ = Ref.modify exec_calls (_1, _1 + 1)
+        Operation.ok (Policy.permitted permit).id
+    }
+
+    let bob = make_viewer { id = 9; name = "bob" }
+    let alice = make_viewer { id = 7; name = "alice" }
+
+    match Operation.run_require_scoped_policy (make_scoped ParentMissing) bob () with
+    | Err p -> expect (Problem.code p) |> to.equal parent_code
+    | Ok _ -> Test.check (Test.is_true "expected MissingParent problem" false)
+
+    match Operation.run_require_scoped_policy (make_scoped ResourceMissing) bob () with
+    | Err p -> expect (Problem.code p) |> to.equal resource_code
+    | Ok _ -> Test.check (Test.is_true "expected MissingResource problem" false)
+
+    match Operation.run_require_scoped_policy (make_scoped (ScopedFound article)) bob () with
+    | Err p -> expect (Problem.status_int p) |> to.equal 403
+    | Ok _ -> Test.check (Test.is_true "expected Denied problem" false)
+
+    expect (Ref.get exec_calls) |> to.equal 0
+
+    expect (Operation.run_require_scoped_policy (make_scoped (ScopedFound article)) alice ())
+      |> to.equal (Operation.ok 11)
+    expect (Ref.get exec_calls) |> to.equal 1
+  }
+}

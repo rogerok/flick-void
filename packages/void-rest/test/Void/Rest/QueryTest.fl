@@ -1,0 +1,132 @@
+/// Pure unit tests for `Void.Rest.Query` (№107–109) across Flick VM, Go, JS `rt`,
+/// and JS `effect`.
+module Void.Rest.QueryTest
+
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Rest.Query as Query exposing (
+  QueryCardinality(..),
+  QueryError(..),
+  QueryParamSpec,
+  QueryPresence(..),
+  UnknownFieldPolicy(..),
+)
+
+scalar_opt : String -> QueryParamSpec
+let scalar_opt name = { name; cardinality = Scalar; presence = OptionalParam; description = None }
+
+scalar_req : String -> QueryParamSpec
+let scalar_req name = { name; cardinality = Scalar; presence = RequiredParam; description = None }
+
+list_opt : String -> QueryParamSpec
+let list_opt name = {
+  name
+  cardinality = RepeatedList
+  presence = OptionalParam
+  description = Some "Repeated list parameter"
+}
+
+suite "Void.Rest.Query strict parsing (№107–109)" {
+  test "parses scalar and repeated list parameters preserving exact order and decoding + / %XX" {
+    let specs = [scalar_opt "limit", list_opt "tag", scalar_opt "q"]
+    match
+      Query.parse_query_string
+        StrictUnknown
+        specs
+        "?tag=flick&limit=20&tag=go&q=hello+caf%C3%A9&tag=vm"
+    with
+    | Err err -> Test.check (Test.is_true "expected Ok query, got \{show err}" false)
+    | Ok parsed ->
+      expect (Query.scalar "limit" parsed) |> to.equal (Some "20")
+      expect (Query.scalar "q" parsed) |> to.equal (Some "hello café")
+      expect (Query.values "tag" parsed) |> to.equal ["flick", "go", "vm"]
+      expect (Query.values "missing" parsed) |> to.equal []
+      expect (Query.scalar "missing" parsed) |> to.equal None
+      expect (Query.entries parsed)
+        |> to.equal [
+          ("tag", ["flick", "go", "vm"]),
+          ("limit", ["20"]),
+          ("q", ["hello café"]),
+        ]
+  }
+
+  test "accepts queries with or without leading ? and empty query strings" {
+    let specs = [scalar_opt "limit"]
+    match Query.parse_query_string StrictUnknown specs "" with
+    | Ok parsed -> expect (Query.entries parsed) |> to.equal []
+    | Err err -> Test.check (Test.is_true "expected Ok for empty query, got \{show err}" false)
+
+    match Query.parse_query_string StrictUnknown specs "?" with
+    | Ok parsed -> expect (Query.entries parsed) |> to.equal []
+    | Err err -> Test.check (Test.is_true "expected Ok for ?, got \{show err}" false)
+
+    match Query.parse_query_string StrictUnknown specs "limit=5" with
+    | Ok parsed -> expect (Query.scalar "limit" parsed) |> to.equal (Some "5")
+    | Err err -> Test.check (Test.is_true "expected Ok without ?, got \{show err}" false)
+  }
+
+  test "rejects duplicate scalar parameter instead of picking first or last (№108)" {
+    let specs = [scalar_opt "limit"]
+    expect (Query.parse_query_string StrictUnknown specs "?limit=10&limit=20")
+      |> to.equal (Err (DuplicateScalar "limit"))
+    expect (Query.parse_query_pairs StrictUnknown specs [("limit", "10"), ("limit", "20")])
+      |> to.equal (Err (DuplicateScalar "limit"))
+  }
+
+  test "enforces StrictUnknown vs IgnoreUnknown and never leaks ignored keys into ParsedQuery (№109)" {
+    let specs = [scalar_opt "limit"]
+    expect (Query.parse_query_string StrictUnknown specs "?limit=10&extra=yes")
+      |> to.equal (Err (UnknownParam "extra"))
+
+    match Query.parse_query_string IgnoreUnknown specs "?limit=10&extra=yes&another=2" with
+    | Err err -> Test.check (Test.is_true "expected IgnoreUnknown Ok, got \{show err}" false)
+    | Ok parsed ->
+      expect (Query.scalar "limit" parsed) |> to.equal (Some "10")
+      expect (Query.scalar "extra" parsed) |> to.equal None
+      expect (Query.values "extra" parsed) |> to.equal []
+      expect (Query.entries parsed) |> to.equal [("limit", ["10"])]
+  }
+
+  test "enforces RequiredParam and rejects malformed percent-encoding without echoing value" {
+    let specs = [scalar_req "q", scalar_opt "token"]
+    expect (Query.parse_query_string StrictUnknown specs "")
+      |> to.equal (Err (MissingRequiredParam "q"))
+    expect (Query.parse_query_string StrictUnknown specs "?q=search&token=secret%ZZ")
+      |> to.equal (Err (MalformedEncoding "token"))
+    expect (Query.parse_query_string StrictUnknown specs "?q=bad%2")
+      |> to.equal (Err (MalformedEncoding "q"))
+    expect (Query.parse_query_string StrictUnknown specs "?bad%FFkey=val")
+      |> to.equal (Err (MalformedEncoding "bad%FFkey"))
+  }
+
+  test "maps every QueryError to deterministic 400 Problem with stable ProblemCode and FieldIssue" {
+    let p_malformed = Query.query_error_to_problem (MalformedEncoding "q")
+    expect (Problem.status_int p_malformed) |> to.equal 400
+    expect (Problem.code_to_string (Problem.code p_malformed)) |> to.equal "rest.malformed_query"
+    expect (List.length (Problem.issues p_malformed)) |> to.equal 1
+
+    let p_dup = Query.query_error_to_problem (DuplicateScalar "limit")
+    expect (Problem.status_int p_dup) |> to.equal 400
+    expect (Problem.code_to_string (Problem.code p_dup)) |> to.equal "rest.duplicate_query_param"
+    match Problem.issues p_dup with
+    | [issue] ->
+      expect issue.field |> to.equal "limit"
+      expect (Option.map Problem.code_to_string issue.code)
+        |> to.equal (Some "rest.duplicate_query_param")
+    | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
+
+    let p_unknown = Query.query_error_to_problem (UnknownParam "debug")
+    expect (Problem.status_int p_unknown) |> to.equal 400
+    expect (Problem.code_to_string (Problem.code p_unknown)) |> to.equal "rest.unknown_query_param"
+    match Problem.issues p_unknown with
+    | [issue] -> expect issue.field |> to.equal "debug"
+    | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
+
+    let p_missing = Query.query_error_to_problem (MissingRequiredParam "q")
+    expect (Problem.status_int p_missing) |> to.equal 400
+    expect (Problem.code_to_string (Problem.code p_missing)) |> to.equal "rest.missing_query_param"
+    match Problem.issues p_missing with
+    | [issue] -> expect issue.field |> to.equal "q"
+    | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
+  }
+}

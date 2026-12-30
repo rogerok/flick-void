@@ -1,0 +1,297 @@
+/// Pure, `std`-only strict URL query string parsing (№107–109) with
+/// deterministic RFC 9457 `Void.Http.Problem` mapping.
+///
+/// Enforces:
+/// - `RepeatedList` preserves exact key order (№107);
+/// - `Scalar` rejects duplicate occurrences with `DuplicateScalar` instead of
+///   silently taking first or last (№108);
+/// - `StrictUnknown` rejects undeclared keys while `IgnoreUnknown` drops them
+///   before constructing `ParsedQuery` (№109).
+///
+/// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero `Http.*`
+/// or `foreign` dependencies.
+module Void.Rest.Query exposing (
+  QueryCardinality(..),
+  QueryPresence(..),
+  UnknownFieldPolicy(..),
+  QueryParamSpec,
+  QueryError(..),
+  ParsedQuery,
+  parse_query_string,
+  parse_query_pairs,
+  scalar,
+  values,
+  entries,
+  query_error_to_problem,
+)
+
+import Bytes
+import Void.Http.Problem as Problem exposing (FieldIssue, Problem)
+
+/// Whether a declared query parameter accepts at most one value or repeated
+/// values in order (№107–108).
+type QueryCardinality = Scalar | RepeatedList
+  deriving Eq, Show
+
+/// Whether a declared query parameter must be supplied on every request.
+type QueryPresence = RequiredParam | OptionalParam
+  deriving Eq, Show
+
+/// Handling policy for undeclared query parameters (№109).
+type UnknownFieldPolicy = StrictUnknown | IgnoreUnknown
+  deriving Eq, Show
+
+/// Declaration of one query parameter accepted by a REST operation.
+type alias QueryParamSpec = {
+  name : String
+  cardinality : QueryCardinality
+  presence : QueryPresence
+  description : Option String
+}
+
+/// Typed failure produced when parsing query parameters strictly.
+type QueryError =
+  | MalformedEncoding String
+  | DuplicateScalar String
+  | UnknownParam String
+  | MissingRequiredParam String
+  deriving Eq, Show
+
+/// Opaque validated query parameter container holding only declared parameters
+/// in deterministic order (`VOID-03`, `VOID-06`).
+opaque type ParsedQuery = ParsedQuery (List (String, List String))
+  deriving Eq, Show
+
+hex_nibble : Int -> Option Int
+let hex_nibble b =
+  if b >= 48 && b <= 57 then
+    Some (b - 48)
+  else if b >= 65 && b <= 70 then
+    Some (b - 55)
+  else if b >= 97 && b <= 102 then
+    Some (b - 87)
+  else
+    None
+
+decode_percent_pair : Int -> Int -> Option Int
+let decode_percent_pair hi lo =
+  match (hex_nibble hi, hex_nibble lo) with
+  | (Some h, Some l) -> Some (h * 16 + l)
+  | _ -> None
+
+decode_query_bytes : List Int -> List Int -> Option (List Int)
+let rec decode_query_bytes remaining acc =
+  match remaining with
+  | [] -> Some (List.reverse acc)
+  | [37, hi, lo, ...rest] ->
+    match decode_percent_pair hi lo with
+    | Some decoded -> decode_query_bytes rest ([decoded] ++ acc)
+    | None -> None
+  | [37, ..._] -> None
+  | [43, ...rest] -> decode_query_bytes rest ([32] ++ acc)
+  | [b, ...rest] -> decode_query_bytes rest ([b] ++ acc)
+
+percent_decode_query : String -> Option String
+let percent_decode_query raw =
+  match decode_query_bytes (Bytes.from_string raw) [] with
+  | None -> None
+  | Some decoded_bytes -> Bytes.to_string decoded_bytes
+
+split_key_value : String -> (String, String)
+let split_key_value part =
+  match String.index_of "=" part with
+  | Some idx -> (String.slice 0 idx part, String.slice (idx + 1) (String.length part) part)
+  | None -> (part, "")
+
+decode_query_part : String -> Result QueryError (String, String)
+let decode_query_part part =
+  let (raw_key, raw_val) = split_key_value part
+  match percent_decode_query raw_key with
+  | None -> Err (MalformedEncoding raw_key)
+  | Some key ->
+    match percent_decode_query raw_val with
+    | None -> Err (MalformedEncoding key)
+    | Some value -> Ok (key, value)
+
+decode_query_parts_acc :
+  List String -> List (String, String) -> Result QueryError (List (String, String))
+let rec decode_query_parts_acc parts acc =
+  match parts with
+  | [] -> Ok (List.reverse acc)
+  | ["", ...rest] -> decode_query_parts_acc rest acc
+  | [part, ...rest] ->
+    match decode_query_part part with
+    | Ok pair -> decode_query_parts_acc rest ([pair] ++ acc)
+    | Err err -> Err err
+
+find_spec : String -> List QueryParamSpec -> Option QueryParamSpec
+let find_spec name specs = List.find (_.name == name) specs
+
+has_key : String -> List (String, List String) -> Bool
+let has_key name acc = List.any (fun (k, _) -> k == name) acc
+
+append_value : String -> String -> List (String, List String) -> List (String, List String)
+let append_value name value acc =
+  if has_key name acc then
+    List.map (fun (k, vs) -> if k == name then (k, vs ++ [value]) else (k, vs)) acc
+  else
+    acc ++ [(name, [value])]
+
+insert_pair :
+  UnknownFieldPolicy ->
+  List QueryParamSpec ->
+  (String, String) ->
+  List (String, List String) ->
+  Result QueryError (List (String, List String))
+let insert_pair policy specs (key, value) acc =
+  match find_spec key specs with
+  | None ->
+    match policy with
+    | StrictUnknown -> Err (UnknownParam key)
+    | IgnoreUnknown -> Ok acc
+  | Some spec ->
+    match spec.cardinality with
+    | Scalar ->
+      if has_key key acc then Err (DuplicateScalar key) else Ok (append_value key value acc)
+    | RepeatedList -> Ok (append_value key value acc)
+
+fold_pairs :
+  UnknownFieldPolicy ->
+  List QueryParamSpec ->
+  List (String, String) ->
+  List (String, List String) ->
+  Result QueryError (List (String, List String))
+let rec fold_pairs policy specs remaining acc =
+  match remaining with
+  | [] -> Ok acc
+  | [pair, ...rest] ->
+    match insert_pair policy specs pair acc with
+    | Ok next -> fold_pairs policy specs rest next
+    | Err err -> Err err
+
+check_required : List QueryParamSpec -> List (String, List String) -> Result QueryError Unit
+let rec check_required specs acc =
+  match specs with
+  | [] -> Ok ()
+  | [spec, ...rest] ->
+    match spec.presence with
+    | RequiredParam ->
+      if has_key spec.name acc then
+        check_required rest acc
+      else
+        Err (MissingRequiredParam spec.name)
+    | OptionalParam -> check_required rest acc
+
+/// Parses pre-decoded `(key, value)` query pairs strictly against `specs` and
+/// `policy` (№107–109).
+parse_query_pairs :
+  UnknownFieldPolicy ->
+  List QueryParamSpec ->
+  List (String, String) ->
+  Result QueryError ParsedQuery
+let parse_query_pairs policy specs pairs =
+  match fold_pairs policy specs pairs [] with
+  | Err err -> Err err
+  | Ok collected ->
+    match check_required specs collected with
+    | Err err -> Err err
+    | Ok () -> Ok (ParsedQuery collected)
+
+/// Parses a raw URL query string (with or without a leading `?`) strictly
+/// against `specs` and `policy` (№107–109).
+///
+/// ```flick
+/// import Void.Rest.Query as Query exposing (
+///   QueryCardinality(..),
+///   QueryPresence(..),
+///   UnknownFieldPolicy(..),
+/// )
+///
+/// parsed_tags : Result Query.QueryError (List String)
+/// let parsed_tags =
+///   let specs = [
+///     { name = "tag"; cardinality = RepeatedList; presence = OptionalParam; description = None },
+///   ]
+///   match Query.parse_query_string StrictUnknown specs "?tag=flick&tag=go" with
+///   | Ok q -> Ok (Query.values "tag" q)
+///   | Err err -> Err err
+/// ```
+parse_query_string :
+  UnknownFieldPolicy -> List QueryParamSpec -> String -> Result QueryError ParsedQuery
+let parse_query_string policy specs raw =
+  let body = if String.starts_with "?" raw then String.slice 1 (String.length raw) raw else raw
+  let parts = if body == "" then [] else String.split "&" body
+  match decode_query_parts_acc parts [] with
+  | Err err -> Err err
+  | Ok pairs -> parse_query_pairs policy specs pairs
+
+/// Returns the first (or sole) value of a parsed query parameter, if present.
+scalar : String -> ParsedQuery -> Option String
+let scalar name (ParsedQuery items) =
+  match List.find (fun (k, _) -> k == name) items with
+  | Some (_, vs) -> List.head vs
+  | None -> None
+
+/// Returns all values of a parsed query parameter in exact wire order (№107).
+values : String -> ParsedQuery -> List String
+let values name (ParsedQuery items) =
+  match List.find (fun (k, _) -> k == name) items with
+  | Some (_, vs) -> vs
+  | None -> []
+
+/// Returns all declared query entries preserved in `ParsedQuery`.
+entries : ParsedQuery -> List (String, List String)
+let entries (ParsedQuery items) = items
+
+build_query_problem : String -> String -> String -> FieldIssue -> Problem
+let build_query_problem code_raw title detail issue =
+  let base = Problem.bad_request title |> Problem.with_detail detail |> Problem.with_issues [issue]
+  match Problem.parse_code code_raw with
+  | Ok parsed_code -> Problem.with_code parsed_code base
+  | Err _ -> base
+
+make_query_issue : String -> String -> String -> FieldIssue
+let make_query_issue field_name message code_raw =
+  let parsed_code =
+    match Problem.parse_code code_raw with
+    | Ok c -> Some c
+    | Err _ -> None
+  { field = field_name; message; code = parsed_code }
+
+/// Maps a `QueryError` deterministically to a `400` RFC 9457 `Problem` with
+/// stable `ProblemCode`s and `FieldIssue` entries.
+query_error_to_problem : QueryError -> Problem
+let query_error_to_problem err =
+  match err with
+  | MalformedEncoding field_name ->
+    let code_str = "rest.malformed_query"
+    let issue = make_query_issue field_name "malformed percent-encoding" code_str
+    build_query_problem
+      code_str
+      "Malformed query encoding"
+      "Query parameter encoding is invalid"
+      issue
+  | DuplicateScalar field_name ->
+    let code_str = "rest.duplicate_query_param"
+    let issue = make_query_issue field_name "duplicate scalar query parameter" code_str
+    build_query_problem
+      code_str
+      "Duplicate query parameter"
+      ("Query parameter '" ++ field_name ++ "' must not be repeated")
+      issue
+  | UnknownParam field_name ->
+    let code_str = "rest.unknown_query_param"
+    let issue = make_query_issue field_name "unknown query parameter" code_str
+    build_query_problem
+      code_str
+      "Unknown query parameter"
+      ("Unknown query parameter '" ++ field_name ++ "'")
+      issue
+  | MissingRequiredParam field_name ->
+    let code_str = "rest.missing_query_param"
+    let issue = make_query_issue field_name "missing required query parameter" code_str
+    build_query_problem
+      code_str
+      "Missing required query parameter"
+      ("Required query parameter '" ++ field_name ++ "' is missing")
+      issue
