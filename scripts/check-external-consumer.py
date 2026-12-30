@@ -72,7 +72,10 @@ OFFICIAL_PACKAGE_SOURCES: dict[str, str] = {
     "cli": CLI_SOURCE_PREFIX,
     "rpc": RPC_SOURCE_PREFIX,
 }
-CONSUMER_VOID_PACKAGES = ("void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev", "void-admin", "void-mcp")
+CONSUMER_VOID_PACKAGES: tuple[str, ...] = (
+    "void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev",
+    "void-admin", "void-grpc", "void-mcp",
+)
 _REQUIRED_MANIFESTS = tuple(
     Path("packages") / name / "flick.toml" for name in (*CONSUMER_VOID_PACKAGES, "void-auth")
 )

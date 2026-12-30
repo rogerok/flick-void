@@ -2596,6 +2596,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Admin.TableName` is a type, not a constructor or a service",
         expected_span_text="Admin.TableName",
+        expected_line_substring="let reject id = Admin.TableName id",
     ),
     CompileFailCase(
         name="admin-private-page-ctor",
@@ -2604,6 +2605,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Query.Page` is a type, not a constructor or a service",
         expected_span_text="Query.Page",
+        expected_line_substring="let reject () = Query.Page { limit = 500; offset = -1 }",
     ),
     CompileFailCase(
         name="admin-private-publication-ctor",
@@ -2612,6 +2614,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Admin.Publication` is a type, not a constructor or a service",
         expected_span_text="Admin.Publication",
+        expected_line_substring="let reject name = Admin.Publication { name; access = RequirePolicy; read = fun _ _ -> Ok [42] }",
     ),
     CompileFailCase(
         name="admin-private-schema-ctor",
@@ -2620,6 +2623,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Query.QuerySchema` is a type, not a constructor or a service",
         expected_span_text="Query.QuerySchema",
+        expected_line_substring="let reject () = Query.QuerySchema { specs = []; filters = []; sorts = [] }",
     ),
     CompileFailCase(
         name="admin-private-tables-ctor",
@@ -2628,6 +2632,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Admin.Tables` is a type, not a constructor or a service",
         expected_span_text="Admin.Tables",
+        expected_line_substring="let reject index = Admin.Tables { names = []; index }",
     ),
     CompileFailCase(
         name="admin-raw-name",
@@ -2636,6 +2641,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `TableName`, found `String`",
         expected_span_text="\"comments\"",
+        expected_line_substring="let reject tables = Admin.dispatch tables \"comments\" Guest { scope_key = \"news\"; query = \"\" }",
     ),
     CompileFailCase(
         name="admin-raw-page",
@@ -2644,6 +2650,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `Page`, found `{ limit : Int; offset : Int }`",
         expected_span_text="{ limit = 500; offset = -1 }",
+        expected_line_substring="let reject () = Query.limit { limit = 500; offset = -1 }",
     ),
     CompileFailCase(
         name="admin-raw-resource",
@@ -2681,6 +2688,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `Result ReadError (List Storage)`, found `Result ReadError (List { text : String })`",
         expected_span_text="Admin.dispatch tables name viewer { scope_key = \"news\"; query = \"\" }",
+        expected_line_substring="let reject tables name viewer = Admin.dispatch tables name viewer { scope_key = \"news\"; query = \"\" }",
     ),
     CompileFailCase(
         name="admin-wrong-slot",
@@ -2699,6 +2707,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Mcp.ToolName` is a type, not a constructor or a service",
         expected_span_text="Mcp.ToolName",
+        expected_line_substring="let reject raw = Mcp.ToolName raw",
     ),
     CompileFailCase(
         name="mcp-private-publication-ctor",
@@ -2707,6 +2716,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Mcp.Publication` is a type, not a constructor or a service",
         expected_span_text="Mcp.Publication",
+        expected_line_substring="let reject raw = Mcp.Publication raw",
     ),
     CompileFailCase(
         name="mcp-private-registry-ctor",
@@ -2715,6 +2725,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Mcp.Registry` is a type, not a constructor or a service",
         expected_span_text="Mcp.Registry",
+        expected_line_substring="let reject tools = Mcp.Registry tools",
     ),
     CompileFailCase(
         name="mcp-private-session-ctor",
@@ -2723,6 +2734,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Mcp.Session` is a type, not a constructor or a service",
         expected_span_text="Mcp.Session",
+        expected_line_substring="let reject raw = Mcp.Session raw",
     ),
     CompileFailCase(
         name="mcp-raw-name",
@@ -2731,6 +2743,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T003",
         expected_message_substring="expected `ToolName`, found `String`",
         expected_span_text="\"raw\"",
+        expected_line_substring="{ name = \"raw\"; description = \"Read\"; access = RequirePolicy; input; output = String.json }",
     ),
     CompileFailCase(
         name="mcp-unchecked-handler",
@@ -2770,6 +2783,62 @@ CASES: tuple[CompileFailCase, ...] = (
         extra_message_substrings=("found `Contribution Other (Publication r e m s)`",),
         expected_span_text="contribution",
         expected_line_substring="Mcp.resolve [contribution]",
+    ),
+    CompileFailCase(
+        name="grpc-private-call-ctor",
+        project_dir="tests/compile-fail/grpc-private-call-ctor",
+        expected_path="tests/compile-fail/grpc-private-call-ctor/src/GrpcPrivateCallCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Grpc.Call` is a type, not a constructor or a service",
+        expected_span_text="Grpc.Call",
+        expected_line_substring="let reject pub = Grpc.Call pub",
+    ),
+    CompileFailCase(
+        name="grpc-private-publication-ctor",
+        project_dir="tests/compile-fail/grpc-private-publication-ctor",
+        expected_path="tests/compile-fail/grpc-private-publication-ctor/src/GrpcPrivatePublicationCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Grpc.Publication` is a type, not a constructor or a service",
+        expected_span_text="Grpc.Publication",
+        expected_line_substring="Grpc.Publication {",
+    ),
+    CompileFailCase(
+        name="grpc-private-registry-ctor",
+        project_dir="tests/compile-fail/grpc-private-registry-ctor",
+        expected_path="tests/compile-fail/grpc-private-registry-ctor/src/GrpcPrivateRegistryCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Grpc.Registry` is a type, not a constructor or a service",
+        expected_span_text="Grpc.Registry",
+        expected_line_substring="Grpc.Registry { services = []; procedures }",
+    ),
+    CompileFailCase(
+        name="grpc-codec-mismatch",
+        project_dir="tests/compile-fail/grpc-codec-mismatch",
+        expected_path="tests/compile-fail/grpc-codec-mismatch/src/GrpcCodecMismatch.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="body : String; headers : List ResponseHeader",
+        extra_message_substrings=("found `PolicyOperation none none String Int Int String Int Int`",),
+        expected_span_text="op",
+        expected_line_substring="Grpc.publish_policy spec { ...opts; response = wrong } op",
+    ),
+    CompileFailCase(
+        name="grpc-unchecked-handler",
+        project_dir="tests/compile-fail/grpc-unchecked-handler",
+        expected_path="tests/compile-fail/grpc-unchecked-handler/src/GrpcUncheckedHandler.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Identity String Int -> Permit _ -> Int",
+        extra_message_substrings=("found `Identity String Int -> Int -> Int -> OperationOutcome Int`",),
+        expected_span_text="unchecked",
+        expected_line_substring="Grpc.publish_policy spec opts { ...op; execute = unchecked }",
+    ),
+    CompileFailCase(
+        name="grpc-unpublished-operation",
+        project_dir="tests/compile-fail/grpc-unpublished-operation",
+        expected_path="tests/compile-fail/grpc-unpublished-operation/src/GrpcUnpublishedOperation.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `Publication _ _ _ _`, found `OperationSpec`",
+        expected_span_text="spec",
+        expected_line_substring="Grpc.contribute id [] spec",
     ),
 )
 

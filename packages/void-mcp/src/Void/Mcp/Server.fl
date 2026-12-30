@@ -1,9 +1,11 @@
 /// JSON-only MCP HTTP transport. Mount alongside native routes; no SSE, server
-/// wrapper, credential store or global session. Configure a request-body limit
-/// at the listener as ServerRequest.text buffers before protocol validation.
+/// wrapper, credential store or global session. Enforce the wire budget on
+/// first read and again for bodies already cached by application middleware.
 @when "go || js"
 module Void.Mcp.Server exposing (WithSession, route)
 
+import ByteSize
+import Bytes
 import Http.Headers
 import Http.Method
 import Http.Router
@@ -57,14 +59,22 @@ let response reply =
       status = Some 200
     }
 
+read_json : ServerRequest ->{Async} Option String
+let read_json req =
+  match ByteSize.bytes (Int.to_float Wire.max_message_bytes) with
+  | None -> None
+  | Some size ->
+    try
+      let raw = Http.ServerRequest.with_max_body_size size (task { Http.ServerRequest.bytes req })
+      if List.length raw > Wire.max_message_bytes then None else Bytes.to_string raw
+    with
+    | Http.ServerError.HttpServerError _ -> None
+
 post :
   (Registry r e m s)^{} -> (WithSession r e m s)^c -> ServerRequest ->{Async | r; e} ServerResponse
 let post tools with_session req =
   let version = Http.Headers.get "mcp-protocol-version" (Http.ServerRequest.headers req)
-  let body =
-    try Some (Http.ServerRequest.text req) with
-    | Http.ServerError.HttpServerError _ -> None
-  match body with
+  match read_json req with
   | None -> empty 400
   | Some raw ->
     with_session req (fun caller session ->

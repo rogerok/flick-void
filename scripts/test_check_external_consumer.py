@@ -67,7 +67,7 @@ def _make_valid_store(store_dir: Path) -> None:
         store_dir / _SAMPLE_STREAM_HASH / "packages/stream/flick.toml",
         '[package]\nname = "stream"\nversion = "0.5.0"\n',
     )
-    for name in ("void-policy", "void-auth", "void-admin", "void-mcp"):
+    for name in ("void-policy", "void-auth", "void-admin", "void-grpc", "void-mcp"):
         _write_text(
             store_dir / _SAMPLE_VOID_HASH / "packages" / name / "flick.toml",
             f'[package]\nname = "{name}"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
@@ -138,6 +138,12 @@ checksum = "sha256:{void_policy_hash}"
 name = "void-admin"
 version = "0.1.0"
 source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-admin#{_SAMPLE_REV}"
+checksum = "sha256:{_SAMPLE_VOID_HASH}"
+
+[[package]]
+name = "void-grpc"
+version = "0.1.0"
+source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-grpc#{_SAMPLE_REV}"
 checksum = "sha256:{_SAMPLE_VOID_HASH}"
 
 [[package]]
@@ -491,6 +497,7 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                     for n in _DEVTOOLS
                 ),
                 f"  void-admin 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-admin#{_SAMPLE_REV}",
+                f"  void-grpc 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-grpc#{_SAMPLE_REV}",
                 f"  void-mcp 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-mcp#{_SAMPLE_REV}",
                 *extra_lines,
             ]

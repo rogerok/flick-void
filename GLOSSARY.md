@@ -611,3 +611,7 @@ _Avoid_: Admin UI, database table, CRUD endpoint
 **MCP Tool**:
 An operation explicitly offered to a Model Context Protocol client under a unique name and an argument schema. Discovering a tool does not authorize a later call.
 _Avoid_: Auto-exported route, permission hint, generic RPC method
+
+**Unary Connect Procedure**:
+An explicitly published service method that accepts one request message and returns one response message or a Connect error under the operation's server-side access policy.
+_Avoid_: Streaming endpoint, generic RPC handler, REST route alias

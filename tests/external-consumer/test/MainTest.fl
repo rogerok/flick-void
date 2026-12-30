@@ -2,13 +2,59 @@ module MainTest
 
 import Main exposing (DenyReason(..), Outcome(..))
 import Test exposing (expect, to)
+import Void.Admin.Query as Query
+import Void.Auth exposing (Viewer(..))
 import Void.Auth.Session exposing (SessionError(..))
+import Void.Grpc as Grpc
+import Void.Grpc.Protocol as Protocol
+import Void.Mcp as Mcp
 import Void.Policy exposing (ScopedLookup(..))
 
 sample_doc : Main.Doc
 let sample_doc = { id = 42; owner_id = 1 }
 
 suite "external consumer integration" {
+  test "an admin page cannot wrap into another window" {
+    let schema : Result Query.SchemaError (Query.QuerySchema Unit Unit) = Query.schema [] []
+    match schema with
+    | Err _ -> Test.check (Test.is_true "empty allowlist must be valid" false)
+    | Ok config ->
+      let offset raw = Result.map (fun q -> Query.offset q.page) (Query.parse config raw)
+      expect (offset "limit=2&offset=2147483645") |> to.equal (Ok 2147483645)
+      expect (offset "limit=2&offset=2147483646") |> to.equal (Err Query.InvalidOffset)
+  }
+
+  test "installed MCP dispatcher neither rounds RPC ids nor exposes tools before initialization" {
+    let caller : Mcp.Caller {} {} Unit Unit = {
+      viewer = Guest
+      access = fun _ _ -> Mcp.Hidden
+      rate = fun _ _ -> Mcp.Throttle
+    }
+    match Mcp.resolve [] with
+    | Err _ -> Test.check (Test.is_true "empty tool registry must be valid" false)
+    | Ok tools ->
+      let request = "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"tools/list\"}"
+      let response = Mcp.dispatch tools caller Mcp.start request
+      expect response.reply
+        |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"error\":{\"code\":-32002,\"message\":\"Not initialized\"}}")
+  }
+
+  test "the Connect adapter does not publish internal methods by default" {
+    let registry : Result Grpc.AssemblyError (Grpc.Registry {} {} Unit Unit) = Grpc.assemble []
+    let head = {
+      path = "/docs.v1.Documents/Read"
+      method = "POST"
+      content_type = Some "application/proto"
+      version = Some "1"
+      encoding = None
+      timeout_ms = None
+    }
+    match registry with
+    | Err _ -> Test.check (Test.is_true "empty registry must be valid" false)
+    | Ok routes ->
+      expect (Result.get_failure (Grpc.prepare routes head)) |> to.equal (Some Protocol.Unimplemented)
+  }
+
   test "grants access to the owner via Bearer and Token headers" {
     let bearer_outcome =
       Main.check_request sample_doc { authorization = Some "Bearer owner-token" }
