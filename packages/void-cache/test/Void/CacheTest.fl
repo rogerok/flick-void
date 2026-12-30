@@ -1,0 +1,444 @@
+/// Deterministic unit tests for `Void.Cache` opaque identifiers, mandatory
+/// `CacheScope` isolation, collision-free `CacheKey` serialization, strict
+/// version separation, monotonic watermarks, and numeric/clock boundaries
+/// (`VOID-03`, `VOID-06`, `VOID-08`, `VOID-10`) across Flick VM, Go, JS `rt`,
+/// and JS `effect`.
+module Void.CacheTest
+
+import Test exposing (expect, to)
+import Void.Cache as Cache exposing (
+  CacheConfigError(..),
+  CacheKeyError(..),
+  CacheNamespace,
+  CacheScope(..),
+  CacheTimeError(..),
+  CacheTtl,
+  CacheVersionError(..),
+  EntryVersion(..),
+  InvalidationWatermark(..),
+  ReadVersion,
+  ResourceKey,
+  RowVersion,
+  SchemaVersion,
+  SessionGeneration,
+  StaleReason(..),
+  TenantId,
+  ViewerKey,
+)
+
+repeat_text : String -> Int -> String
+let rec repeat_text piece count = if count <= 0 then "" else piece ++ repeat_text piece (count - 1)
+
+must_ns : String ->{; Test.AssertionFailed} CacheNamespace
+let rec must_ns raw =
+  match Cache.parse_namespace raw with
+  | Ok value -> value
+  | Err err ->
+    Test.check (Test.is_true "expected valid CacheNamespace \{raw}, got \{show err}" false)
+    must_ns "fallback-ns"
+
+must_tenant : String ->{; Test.AssertionFailed} TenantId
+let rec must_tenant raw =
+  match Cache.parse_tenant_id raw with
+  | Ok value -> value
+  | Err err ->
+    Test.check (Test.is_true "expected valid TenantId \{raw}, got \{show err}" false)
+    must_tenant "fallback-tenant"
+
+must_viewer : String ->{; Test.AssertionFailed} ViewerKey
+let rec must_viewer raw =
+  match Cache.parse_viewer_key raw with
+  | Ok value -> value
+  | Err err ->
+    Test.check (Test.is_true "expected valid ViewerKey \{raw}, got \{show err}" false)
+    must_viewer "fallback-viewer"
+
+must_resource : String ->{; Test.AssertionFailed} ResourceKey
+let rec must_resource raw =
+  match Cache.parse_resource_key raw with
+  | Ok value -> value
+  | Err err ->
+    Test.check (Test.is_true "expected valid ResourceKey \{raw}, got \{show err}" false)
+    must_resource "fallback-res"
+
+must_read_ver : BigInt ->{; Test.AssertionFailed} ReadVersion
+let must_read_ver n =
+  match Cache.parse_read_version n with
+  | Ok v -> v
+  | Err err ->
+    Test.check (Test.is_true "expected valid ReadVersion, got \{show err}" false)
+    Cache.initial_read_version
+
+must_row_ver : BigInt ->{; Test.AssertionFailed} RowVersion
+let must_row_ver n =
+  match Cache.parse_row_version n with
+  | Ok v -> v
+  | Err err ->
+    Test.check (Test.is_true "expected valid RowVersion, got \{show err}" false)
+    Cache.initial_row_version
+
+must_schema_ver : BigInt ->{; Test.AssertionFailed} SchemaVersion
+let must_schema_ver n =
+  match Cache.parse_schema_version n with
+  | Ok v -> v
+  | Err err ->
+    Test.check (Test.is_true "expected valid SchemaVersion, got \{show err}" false)
+    Cache.initial_schema_version
+
+must_gen : BigInt ->{; Test.AssertionFailed} SessionGeneration
+let must_gen n =
+  match Cache.parse_session_generation n with
+  | Ok v -> v
+  | Err err ->
+    Test.check (Test.is_true "expected valid SessionGeneration, got \{show err}" false)
+    Cache.initial_session_generation
+
+must_ttl : Float ->{; Test.AssertionFailed} CacheTtl
+let rec must_ttl seconds =
+  match Cache.cache_ttl_seconds seconds with
+  | Ok ttl -> ttl
+  | Err err ->
+    Test.check (Test.is_true "expected valid CacheTtl, got \{show err}" false)
+    must_ttl 1.0
+
+suite "opaque identifier parsing" {
+  test "trims outer spaces and preserves validated canonical text" {
+    expect (Result.map Cache.namespace_text (Cache.parse_namespace "  articles  "))
+      |> to.equal (Ok "articles")
+    expect (Result.map Cache.tenant_id_text (Cache.parse_tenant_id " org-42 "))
+      |> to.equal (Ok "org-42")
+    expect (Result.map Cache.viewer_key_text (Cache.parse_viewer_key " usr-99 "))
+      |> to.equal (Ok "usr-99")
+    expect (Result.map Cache.resource_key_text (Cache.parse_resource_key " a:b/c;d "))
+      |> to.equal (Ok "a:b/c;d")
+  }
+
+  test "rejects blank, internal whitespace, and ASCII control characters" {
+    expect (Cache.parse_namespace "") |> to.equal (Err BlankIdentifier)
+    expect (Cache.parse_namespace "   \t\n  ") |> to.equal (Err BlankIdentifier)
+    expect (Cache.parse_tenant_id "acme corp") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_viewer_key "usr\t1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_resource_key "res\n1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_namespace "ns\r1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_namespace "ns-1\n") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_tenant_id "\ttenant") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_viewer_key "usr\u{0000}1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Cache.parse_resource_key "res\u{007f}1") |> to.equal (Err InvalidIdentifierChars)
+  }
+
+  test "enforces exact 256 UTF-8 byte boundary" {
+    let ascii_256 = repeat_text "a" 256
+    let ascii_257 = repeat_text "a" 257
+    let utf8_256 = repeat_text "é" 128
+    let utf8_258 = repeat_text "é" 129
+    expect (Result.map Cache.namespace_text (Cache.parse_namespace ascii_256))
+      |> to.equal (Ok ascii_256)
+    expect (Cache.parse_namespace ascii_257) |> to.equal (Err IdentifierTooLong)
+    expect (Result.map Cache.resource_key_text (Cache.parse_resource_key utf8_256))
+      |> to.equal (Ok utf8_256)
+    expect (Cache.parse_resource_key utf8_258) |> to.equal (Err IdentifierTooLong)
+  }
+}
+
+suite "monotonic BigInt versions past 2^53 (VOID-08)" {
+  test "rejects non-positive versions and advances monotonically" {
+    expect (Cache.parse_schema_version 0n) |> to.equal (Err NonPositiveVersion)
+    expect (Cache.parse_schema_version (-1n)) |> to.equal (Err NonPositiveVersion)
+    expect (Cache.parse_session_generation 0n) |> to.equal (Err NonPositiveVersion)
+    expect (Cache.parse_read_version 0n) |> to.equal (Err NonPositiveVersion)
+    expect (Cache.parse_row_version 0n) |> to.equal (Err NonPositiveVersion)
+    expect (Cache.parse_draft_revision 0n) |> to.equal (Err NonPositiveVersion)
+
+    expect (Cache.schema_version_value (Cache.next_schema_version Cache.initial_schema_version))
+      |> to.equal 2n
+    expect
+      (Cache.session_generation_value
+        (Cache.next_session_generation Cache.initial_session_generation)
+      )
+      |> to.equal 2n
+    expect (Cache.read_version_value (Cache.next_read_version Cache.initial_read_version))
+      |> to.equal 2n
+    expect (Cache.row_version_value (Cache.next_row_version Cache.initial_row_version))
+      |> to.equal 2n
+    expect (Cache.draft_revision_value (Cache.next_draft_revision Cache.initial_draft_revision))
+      |> to.equal 2n
+  }
+
+  test "preserves exact BigInt precision beyond binary64 2^53" {
+    let base = 9007199254740992n
+    let next = 9007199254740993n
+    let r1 = must_read_ver base
+    let r2 = must_read_ver next
+    let rv1 = must_row_ver base
+    let rv2 = must_row_ver next
+    let s1 = must_schema_ver base
+    let s2 = must_schema_ver next
+    let g1 = must_gen base
+    let g2 = must_gen next
+
+    expect (r1 == r2) |> to.equal false
+    expect (r1 < r2) |> to.be_true
+    expect (Cache.next_read_version r1) |> to.equal r2
+    expect (rv1 < rv2) |> to.be_true
+    expect (Cache.next_row_version rv1) |> to.equal rv2
+    expect (s1 < s2) |> to.be_true
+    expect (g1 < g2) |> to.be_true
+    expect (Result.map Cache.draft_revision_value (Cache.parse_draft_revision next))
+      |> to.equal (Ok 9007199254740993n)
+  }
+}
+
+suite "collision-free CacheKey and scope isolation" {
+  test "round-trips accessors and isolates delimiter injection" {
+    let k1 =
+      Cache.make_cache_key {
+        namespace = must_ns "a:b"
+        cache_scope = Public
+        resource = must_resource "c"
+        schema_version = Cache.initial_schema_version
+      }
+    let k2 =
+      Cache.make_cache_key {
+        namespace = must_ns "a"
+        cache_scope = Public
+        resource = must_resource "b:c"
+        schema_version = Cache.initial_schema_version
+      }
+    expect (Cache.cache_key_namespace k1) |> to.equal (must_ns "a:b")
+    expect (Cache.cache_key_scope k1) |> to.equal Public
+    expect (Cache.cache_key_resource k1) |> to.equal (must_resource "c")
+    expect (Cache.cache_key_schema_version k1) |> to.equal Cache.initial_schema_version
+    expect (Cache.cache_key_text k1 == Cache.cache_key_text k2) |> to.equal false
+  }
+
+  test "keeps Public, Tenant, PrivateReader, and TenantReader disjoint" {
+    let ns = must_ns "feed"
+    let res = must_resource "1"
+    let sv = Cache.initial_schema_version
+    let t = must_tenant "1"
+    let v = must_viewer "1"
+    let g = Cache.initial_session_generation
+
+    let k_pub = Cache.make_cache_key { namespace = ns; cache_scope = Public; resource = res; schema_version = sv }
+    let k_ten =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = Tenant t
+        resource = res
+        schema_version = sv
+      }
+    let k_prv =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = PrivateReader { viewer = v; generation = g }
+        resource = res
+        schema_version = sv
+      }
+    let k_trd =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = TenantReader { tenant = t; viewer = v; generation = g }
+        resource = res
+        schema_version = sv
+      }
+
+    let texts = [
+      Cache.cache_key_text k_pub,
+      Cache.cache_key_text k_ten,
+      Cache.cache_key_text k_prv,
+      Cache.cache_key_text k_trd,
+    ]
+    expect (Cache.cache_key_text k_pub == Cache.cache_key_text k_ten) |> to.equal false
+    expect (Cache.cache_key_text k_pub == Cache.cache_key_text k_prv) |> to.equal false
+    expect (Cache.cache_key_text k_pub == Cache.cache_key_text k_trd) |> to.equal false
+    expect (Cache.cache_key_text k_ten == Cache.cache_key_text k_prv) |> to.equal false
+    expect (Cache.cache_key_text k_ten == Cache.cache_key_text k_trd) |> to.equal false
+    expect (Cache.cache_key_text k_prv == Cache.cache_key_text k_trd) |> to.equal false
+    expect (List.length texts) |> to.equal 4
+  }
+
+  test "isolates TenantReader delimiter injection, SessionGeneration, and SchemaVersion" {
+    let ns = must_ns "docs"
+    let res = must_resource "doc-1"
+    let sv1 = Cache.initial_schema_version
+    let sv2 = Cache.next_schema_version sv1
+    let g1 = Cache.initial_session_generation
+    let g2 = Cache.next_session_generation g1
+
+    let k_trd_a =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = TenantReader { tenant = must_tenant "a:b"; viewer = must_viewer "c"; generation = g1 }
+        resource = res
+        schema_version = sv1
+      }
+    let k_trd_b =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = TenantReader { tenant = must_tenant "a"; viewer = must_viewer "b:c"; generation = g1 }
+        resource = res
+        schema_version = sv1
+      }
+    let k_gen2 =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = TenantReader { tenant = must_tenant "a:b"; viewer = must_viewer "c"; generation = g2 }
+        resource = res
+        schema_version = sv1
+      }
+    let k_sv2 =
+      Cache.make_cache_key {
+        namespace = ns
+        cache_scope = TenantReader { tenant = must_tenant "a:b"; viewer = must_viewer "c"; generation = g1 }
+        resource = res
+        schema_version = sv2
+      }
+
+    expect (Cache.cache_key_text k_trd_a == Cache.cache_key_text k_trd_b) |> to.equal false
+    expect (Cache.cache_key_text k_trd_a == Cache.cache_key_text k_gen2) |> to.equal false
+    expect (Cache.cache_key_text k_trd_a == Cache.cache_key_text k_sv2) |> to.equal false
+  }
+}
+
+suite "watermark merging and entry freshness (VOID-10)" {
+  test "merges watermarks monotonically without rolling back" {
+    let r2 = must_read_ver 2n
+    let r5 = must_read_ver 5n
+    let row3 = must_row_ver 3n
+    let row7 = must_row_ver 7n
+
+    expect (Cache.merge_watermarks (MinReadVersion r5) (MinReadVersion r2))
+      |> to.equal (MinReadVersion r5)
+    expect (Cache.merge_watermarks (MinReadVersion r2) (MinReadVersion r5))
+      |> to.equal (MinReadVersion r5)
+    expect (Cache.merge_watermarks (MinRowVersion row7) (MinRowVersion row3))
+      |> to.equal (MinRowVersion row7)
+    expect (Cache.merge_watermarks (MinReadVersion r5) (MinRowVersion row3))
+      |> to.equal (MinVersions { read_version = r5; row_version = row3 })
+    expect
+      (Cache.merge_watermarks
+        (MinVersions { read_version = r5; row_version = row3 })
+        (MinVersions { read_version = r2; row_version = row7 })
+      )
+      |> to.equal (MinVersions { read_version = r5; row_version = row7 })
+  }
+
+  test "rejects incoming writes below or missing watermark dimensions" {
+    let r4 = must_read_ver 4n
+    let r5 = must_read_ver 5n
+    let row2 = must_row_ver 2n
+    let row3 = must_row_ver 3n
+    let wm_read = Some (MinReadVersion r5)
+    let wm_row = Some (MinRowVersion row3)
+    let wm_both = Some (MinVersions { read_version = r5; row_version = row3 })
+
+    expect (Cache.check_entry_freshness None wm_read Unversioned) |> to.equal (Err StaleReadVersion)
+    expect (Cache.check_entry_freshness None wm_read (ByRowVersion row3))
+      |> to.equal (Err StaleReadVersion)
+    expect (Cache.check_entry_freshness None wm_read (ByReadVersion r4))
+      |> to.equal (Err StaleReadVersion)
+    expect (Cache.check_entry_freshness None wm_read (ByReadVersion r5)) |> to.equal (Ok ())
+    expect (Cache.is_version_fresh None wm_read (ByReadVersion r5)) |> to.be_true
+    expect (Cache.is_version_fresh None wm_read (ByReadVersion r4)) |> to.equal false
+
+    expect (Cache.check_entry_freshness None wm_row Unversioned) |> to.equal (Err StaleRowVersion)
+    expect (Cache.check_entry_freshness None wm_row (ByReadVersion r5))
+      |> to.equal (Err StaleRowVersion)
+    expect (Cache.check_entry_freshness None wm_row (ByRowVersion row2))
+      |> to.equal (Err StaleRowVersion)
+    expect (Cache.check_entry_freshness None wm_row (ByRowVersion row3)) |> to.equal (Ok ())
+
+    expect
+      (Cache.check_entry_freshness
+        None
+        wm_both
+        (ByVersions { read_version = r5; row_version = row2 })
+      )
+      |> to.equal (Err StaleRowVersion)
+    expect
+      (Cache.check_entry_freshness
+        None
+        wm_both
+        (ByVersions { read_version = r4; row_version = row3 })
+      )
+      |> to.equal (Err StaleReadVersion)
+    expect
+      (Cache.check_entry_freshness
+        None
+        wm_both
+        (ByVersions { read_version = r5; row_version = row3 })
+      )
+      |> to.equal (Ok ())
+  }
+
+  test "rejects stale or unversioned overwrites of live versioned entries" {
+    let r2 = must_read_ver 2n
+    let r3 = must_read_ver 3n
+    let row2 = must_row_ver 2n
+    let row3 = must_row_ver 3n
+
+    expect (Cache.check_entry_freshness (Some (ByReadVersion r3)) None Unversioned)
+      |> to.equal (Err UnversionedOverVersioned)
+    expect (Cache.check_entry_freshness (Some (ByRowVersion row3)) None Unversioned)
+      |> to.equal (Err UnversionedOverVersioned)
+    expect (Cache.check_entry_freshness (Some (ByReadVersion r3)) None (ByReadVersion r2))
+      |> to.equal (Err StaleReadVersion)
+    expect (Cache.check_entry_freshness (Some (ByReadVersion r3)) None (ByRowVersion row3))
+      |> to.equal (Err StaleReadVersion)
+    expect (Cache.check_entry_freshness (Some (ByRowVersion row3)) None (ByRowVersion row2))
+      |> to.equal (Err StaleRowVersion)
+    expect (Cache.check_entry_freshness (Some (ByRowVersion row3)) None (ByReadVersion r3))
+      |> to.equal (Err StaleRowVersion)
+    expect (Cache.check_entry_freshness (Some (ByReadVersion r3)) None (ByReadVersion r3))
+      |> to.equal (Ok ())
+    expect
+      (Cache.check_entry_freshness
+        (Some (ByReadVersion r3))
+        None
+        (ByVersions { read_version = r3; row_version = row2 })
+      )
+      |> to.equal (Ok ())
+    expect (Cache.check_entry_freshness (Some Unversioned) None (ByReadVersion r2))
+      |> to.equal (Ok ())
+  }
+}
+
+suite "numeric bounds and expiry arithmetic (VOID-08)" {
+  test "validates CacheTtl boundaries" {
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    expect (Cache.cache_ttl_seconds 0.0) |> to.equal (Err NonPositiveTtl)
+    expect (Cache.cache_ttl_seconds (-1.0)) |> to.equal (Err NonPositiveTtl)
+    expect (Cache.cache_ttl_seconds nan) |> to.equal (Err NonFiniteTtl)
+    expect (Cache.cache_ttl_seconds pos_inf) |> to.equal (Err NonFiniteTtl)
+    expect (Cache.cache_ttl_seconds neg_inf) |> to.equal (Err NonFiniteTtl)
+    expect (Result.map Cache.cache_ttl_value (Cache.cache_ttl_seconds 604800.0))
+      |> to.equal (Ok 604800.0)
+    expect (Cache.cache_ttl_seconds 604800.1) |> to.equal (Err TtlExceedsLimit)
+  }
+
+  test "validates MaxEntries boundaries" {
+    expect (Cache.max_entries 0) |> to.equal (Err NonPositiveMaxEntries)
+    expect (Cache.max_entries (-5)) |> to.equal (Err NonPositiveMaxEntries)
+    expect (Result.map Cache.max_entries_value (Cache.max_entries 1)) |> to.equal (Ok 1)
+    expect (Result.map Cache.max_entries_value (Cache.max_entries 1000000)) |> to.equal (Ok 1000000)
+    expect (Cache.max_entries 1000001) |> to.equal (Err MaxEntriesExceedsLimit)
+  }
+
+  test "checks finiteness and strictly advancing expiry before storing" {
+    let ttl = must_ttl 1.0
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    expect (Cache.compute_expires_at 1000.0 ttl) |> to.equal (Ok 1001.0)
+    expect (Cache.compute_expires_at nan ttl) |> to.equal (Err NonFiniteTimestamp)
+    expect (Cache.compute_expires_at pos_inf ttl) |> to.equal (Err NonFiniteTimestamp)
+    expect (Cache.compute_expires_at neg_inf ttl) |> to.equal (Err NonFiniteTimestamp)
+    expect (Cache.compute_expires_at 1.0e20 ttl) |> to.equal (Err NonAdvancingExpiry)
+    expect (Cache.compute_expires_at 1.7976931348623157e308 (must_ttl 604800.0))
+      |> to.equal (Err NonAdvancingExpiry)
+  }
+}
