@@ -1,0 +1,89 @@
+@when "go || js"
+module Void.Cli.NativeTest
+
+import Host
+import Layer
+import Platform
+import Ref
+import Test exposing (expect, to)
+import Void.Cli as Routes exposing (UrlError(..))
+import Void.Cli.AuditPackage as Audit
+import Void.Cli.JobsPackage as Jobs
+import Void.Cli.Native as Native exposing (Failure(..))
+import Void.Cli.Slot as Slot
+import Void.Cli.Support exposing (command, must, named, spec)
+import Void.Rest.Operation as Operation exposing (HttpMethod(..))
+import Void.Rest.Query exposing (QueryCardinality(..), QueryPresence(..), UnknownFieldPolicy(..))
+
+dispatch :
+  List (Slot.Contribution (Unit ->{Host.Console} Unit)) ->
+  List String ->{Alloc, State, Async; Test.AssertionFailed}
+  (Result Failure Unit, List String)
+let dispatch commands args =
+  let lines = Ref.make []
+  let console =
+    Layer.succeed Host.Console {
+      stdout_line = fun line -> Ref.update lines (++ [line])
+      stderr_line = fun line -> Ref.update lines (++ ["stderr: " ++ line])
+      stdout_write = fun text -> Ref.update lines (++ [text])
+    }
+  let environment = Layer.succeed Host.Environment { env = fun _ -> None; vars = fun () -> [] }
+  let tags = {
+    name = "tag"
+    cardinality = RepeatedList
+    presence = OptionalParam
+    description = None
+  }
+  let article = spec Get "/articles/:slug" |> Operation.with_query_params StrictUnknown [tags]
+  let catalog =
+    must (Routes.operations [named "show" article, named "feed" (spec Get "/articles/feed")])
+  let result = provide (Layer.merge console environment) {
+    try Ok (Native.run catalog commands args) with
+    | Native.RunError err -> Err err
+  }
+  (result, Ref.get lines)
+
+exercise :
+  List String ->{Alloc, State, Async; Test.AssertionFailed} (Result Failure Unit, List String)
+let exercise args =
+  dispatch
+    [
+      Jobs.jobs (fun () -> Platform.stdout_line "queued: 4"),
+      Audit.logs (fun () -> Platform.stdout_line "events: 9"),
+    ]
+    args
+
+suite "Native Cli dispatch" {
+  test "executes just the selected package command and rejects unexpected arguments" {
+    expect (exercise ["queue"]) |> to.equal (Ok (), ["queued: 4"])
+    expect (exercise ["logs"]) |> to.equal (Ok (), ["events: 9"])
+    let (status, help) = exercise ["queue", "--help"]
+    expect status |> to.equal (Ok ())
+    expect (String.contains "void queue" (String.join "" help)) |> to.be_true
+    expect (exercise ["queue", "unexpected"]) |> to.equal (Err InvalidArguments, help)
+  }
+
+  test "rejects a collision before running either handler, and works without package contributions" {
+    let a = Jobs.jobs (fun () -> Platform.stdout_line "first")
+    let b = command "mail.queue" "queue" (fun () -> Platform.stdout_line "second")
+    expect (dispatch [a, b] ["queue"]) |> to.equal (Err DuplicateCommand, [])
+    expect (dispatch [] ["url", "feed"]) |> to.equal (Ok (), ["/articles/feed"])
+  }
+
+  test "routes and url write the complete selected output once" {
+    expect (exercise ["routes"]) |> to.equal (Ok (), ["GET /articles/feed feed\nGET /articles/:slug show"])
+    expect (exercise ["url", "show", "--path", "slug=é/%", "--query", "tag=a=b", "--query", "tag=c d"])
+      |> to.equal (Ok (), ["/articles/%C3%A9%2F%25?tag=a%3Db&tag=c%20d"])
+  }
+
+  test "invalid arguments and domain failures emit no URL and no offending values" {
+    // Native Cli prints the command's help on syntax errors; never the rejected arguments.
+    let (status, help) = exercise ["url", "--help"]
+    expect status |> to.equal (Ok ())
+    expect (String.contains "--path" (String.join "" help)) |> to.be_true
+    expect (exercise ["url", "show", "--path", "secret"]) |> to.equal (Err InvalidArguments, help)
+    expect (exercise ["url", "show", "--path", "slug=feed"]) |> to.equal (Err (UrlFailed ReservedSegment), [])
+    expect (exercise ["url", "show", "--path", "slug=x", "--path", "slug=y"]) |> to.equal (Err (UrlFailed DuplicatePathArgument), [])
+    expect (exercise ["url", "show", "--path", "slug=x", "--query", "secret=x"]) |> to.equal (Err (UrlFailed UnknownQueryParameter), [])
+  }
+}

@@ -1,0 +1,263 @@
+/// Pure route inspection and reverse routing. There is no global registry:
+/// applications supply named operations or select one explicit publication set.
+module Void.Cli exposing (
+  Route,
+  Catalog,
+  CatalogError(..),
+  RelativeUrl,
+  UrlError(..),
+  operations,
+  published,
+  routes,
+  url,
+  url_to_string,
+)
+
+import Bytes
+import Void.OpenApi.Publish as Publish exposing (OperationId, Publication, PublicationSet)
+import Void.Rest.Operation as Operation exposing (OperationSpec)
+import Void.Rest.Path as Path exposing (PathSegment(..), PathTemplate)
+import Void.Rest.Query as Query exposing (QueryError(..))
+
+/// Naming a REST operation locally does not publish it.
+type alias Route = { id : OperationId; spec : OperationSpec }
+
+/// Visible routes plus all competing templates, including unpublished ones.
+opaque type Catalog = Catalog (List Route) (List PathTemplate)
+
+/// Reject ambiguous dispatch and client-normalized paths at assembly time.
+type CatalogError = DuplicateOperation | AmbiguousRoute | UnsafeTemplate
+  deriving Eq, Show
+
+/// An origin-relative reference, assembled only from a named route and checked arguments.
+opaque unboxed type RelativeUrl = RelativeUrl String
+  deriving Eq, Show
+
+/// Failures do not echo user-supplied values, keys, or hidden operation names.
+type UrlError =
+  | UnknownOperation
+  | MissingPathArgument
+  | ExtraPathArgument
+  | DuplicatePathArgument
+  | InvalidSegment
+  | ReservedSegment
+  | UnknownQueryParameter
+  | MissingQueryParameter
+  | DuplicateScalarQuery
+  | InvalidEncoding
+  deriving Eq, Show
+
+compare_routes : Route -> Route -> Ordering
+let compare_routes left right =
+  match
+    compare
+      (Operation.method_to_string left.spec.method)
+      (Operation.method_to_string right.spec.method)
+  with
+  | EQ -> Path.compare_specificity left.spec.path right.spec.path
+  | other -> other
+
+is_dot : String -> Bool
+let is_dot text = text == "." || text == ".."
+
+unsafe_segment : PathSegment -> Bool
+let unsafe_segment segment =
+  match segment with
+  | StaticSegment text -> is_dot text
+  | ParamSegment _ -> false
+
+// Rest.Server selects a template before considering methods. Even different
+// methods cannot safely share one shape with different parameter names.
+shape : PathTemplate -> String
+let shape path =
+  let label = fun segment ->
+    match segment with
+    | StaticSegment text -> text
+    | ParamSegment _ -> ":"
+  String.join "/" (List.map label (Path.segments path))
+
+has_duplicates : List String -> Bool
+let has_duplicates items = List.length items != List.length (items |> List.sort |> List.dedupe)
+
+route_key : Route -> String
+let route_key route =
+  Operation.method_to_string route.spec.method ++ Path.to_router_pattern route.spec.path
+
+assemble : List Route -> List PathTemplate -> Result CatalogError Catalog
+let assemble visible guards =
+  let paths = List.map .spec.path visible
+  let templates = (paths ++ guards) |> List.sort_by Path.compare_specificity |> List.dedupe
+  if List.any (fun path -> List.any unsafe_segment (Path.segments path)) paths then
+    Err UnsafeTemplate
+  else if has_duplicates (List.map (Publish.operation_id_to_string _.id) visible) then
+    Err DuplicateOperation
+  else if has_duplicates (List.map route_key visible) || has_duplicates (List.map shape templates) then
+    Err AmbiguousRoute
+  else
+    Ok (Catalog (List.sort_by compare_routes visible) templates)
+
+/// Uses an application's explicitly named REST operations, without creating
+/// or discovering any OpenAPI publications.
+operations : List Route -> Result CatalogError Catalog
+let operations visible = assemble visible []
+
+/// Lists and addresses only publications in `selected`. Supply the remaining
+/// mounted operations as guards against collisions, not as visible routes.
+/// Publications in other sets also participate in collision detection.
+published : PublicationSet -> List OperationSpec -> List Publication -> Result CatalogError Catalog
+let published selected mounted publications =
+  let visible =
+    publications
+    |> List.filter (Publish.publication_in_set selected)
+    |> List.map (fun pub -> { id = Publish.publication_id pub; spec = Publish.publication_spec pub })
+  let guards =
+    List.map .path mounted ++ List.map (fun pub -> (Publish.publication_spec pub).path) publications
+  assemble visible guards
+
+/// One `METHOD /router/:pattern operationId` per line, ordered by method then
+/// REST specificity. An empty selection produces no lines.
+routes : Catalog -> String
+let routes (Catalog visible _) =
+  let render = fun route ->
+    Operation.method_to_string route.spec.method
+      ++ " "
+      ++ Path.to_router_pattern route.spec.path
+      ++ " "
+      ++ Publish.operation_id_to_string route.id
+  String.join "\n" (List.map render visible)
+
+hex : Int -> Int
+let hex n = if n < 10 then 48 + n else 55 + n
+
+escape_byte : Int -> List Int
+let escape_byte b =
+  if (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || List.any (== b) [45, 46, 95, 126] then
+    [b]
+  else
+    [37, hex (b / 16), hex (b % 16)]
+
+escape : String -> Result UrlError String
+let escape raw =
+  Bytes.from_string raw
+  |> List.flat_map escape_byte
+  |> Bytes.to_string
+  |> Result.from_option InvalidEncoding
+
+type alias Pairs = List (String, String)
+
+find_arg : Path.ParamName -> Pairs -> Option (String, String)
+let find_arg param args =
+  let name = Path.param_name_to_string param
+  List.find (fun (key, _) -> key == name) args
+
+// Path.reserved_segments groups by name across the entire table. For reverse
+// routing, check only the current prefix, comparing parameters by position:
+// /:org/items/feed also shadows /:team/items/:slug, but not /other/:slug.
+reserved : Pairs -> List PathSegment -> List PathSegment -> Bool
+let rec reserved args target other =
+  match (target, other) with
+  | ([StaticSegment a, ...xs], [StaticSegment b, ...ys]) -> a == b && reserved args xs ys
+  | ([ParamSegment _, ...xs], [ParamSegment _, ...ys]) -> reserved args xs ys
+  | ([ParamSegment name, ..._], [StaticSegment text, ..._]) ->
+    match find_arg name args with
+    | Some (_, value) -> value == text
+    | None -> false
+  | _ -> false
+
+render_segment : Pairs -> PathSegment -> Result UrlError String
+let render_segment args segment =
+  match segment with
+  | StaticSegment text -> Ok text
+  | ParamSegment name ->
+    match find_arg name args with
+    | None -> Err MissingPathArgument
+    | Some (_, value) -> if value == "" || is_dot value then Err InvalidSegment else escape value
+
+render_path : List PathTemplate -> PathTemplate -> Pairs -> Result UrlError String
+let render_path templates path args =
+  let segments = Path.segments path
+  let keys = List.map (fun (key, _) -> key) args
+  let names = List.map Path.param_name_to_string (Path.param_names path)
+  if has_duplicates keys then
+    Err DuplicatePathArgument
+  else if List.any (fun key -> not (List.any (== key) names)) keys then
+    Err ExtraPathArgument
+  else if List.length keys < List.length names then
+    Err MissingPathArgument
+  else if List.any (fun other -> reserved args segments (Path.segments other)) templates then
+    Err ReservedSegment
+  else
+    match Result.all (List.map (render_segment args) segments) with
+    | Err err -> Err err
+    | Ok parts ->
+      let raw = "/" ++ String.join "/" parts
+      match Path.match_path path raw with
+      | None -> Err InvalidSegment
+      | Some _ -> Ok raw
+
+query_failure : QueryError -> UrlError
+let query_failure err =
+  match err with
+  | UnknownParam _ -> UnknownQueryParameter
+  | MissingRequiredParam _ -> MissingQueryParameter
+  | DuplicateScalar _ -> DuplicateScalarQuery
+  | MalformedEncoding _ -> InvalidEncoding
+
+encode_pair : (String, String) -> Result UrlError String
+let encode_pair (key, value) =
+  match (escape key, escape value) with
+  | (Ok k, Ok v) -> Ok (k ++ "=" ++ v)
+  | _ -> Err InvalidEncoding
+
+render_query : OperationSpec -> Pairs -> Result UrlError String
+let render_query spec pairs =
+  match Query.parse_query_pairs spec.unknown_query_policy spec.query_params pairs with
+  | Err err -> Err (query_failure err)
+  | Ok parsed ->
+    // Query.entries groups by key. Filter the original sequence so interleaved
+    // repeated keys keep their exact order and ignored keys never hit the wire.
+    let kept = List.filter (fun (key, _) -> not (List.is_empty (Query.values key parsed))) pairs
+    match Result.all (List.map encode_pair kept) with
+    | Err err -> Err err
+    | Ok [] -> Ok ""
+    | Ok parts -> Ok ("?" ++ String.join "&" parts)
+
+/// Builds a relative URL from decoded path and query arguments. A literal `%`
+/// is data, never an escape supplied by the caller.
+///
+/// ```flick
+/// import Void.Cli as Routes
+/// import Void.OpenApi.Publish as Publish
+/// import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..))
+/// import Void.Rest.Path as Path
+///
+/// link : Result String String
+/// let link =
+///   match (Path.parse_path "/items/:id", Publish.parse_operation_id "item") with
+///   | (Ok path, Ok id) ->
+///     let spec = Operation.operation_spec Get path Public
+///     match Routes.operations [{ id; spec }] with
+///     | Err err -> Err (show err)
+///     | Ok catalog ->
+///       Routes.url catalog "item" [("id", "a/b")] []
+///       |> Result.map Routes.url_to_string
+///       |> Result.map_err show
+///   | _ -> Err "invalid route"
+/// ```
+url :
+  Catalog -> String -> List (String, String) -> List (String, String) -> Result UrlError RelativeUrl
+let url (Catalog visible templates) name args query =
+  match List.find (Publish.operation_id_to_string _.id == name) visible with
+  | None -> Err UnknownOperation
+  | Some route ->
+    match render_path templates route.spec.path args with
+    | Err err -> Err err
+    | Ok path ->
+      Result.map (fun suffix -> RelativeUrl (path ++ suffix)) (render_query route.spec query)
+
+/// Renders the checked origin-relative reference, including its optional query.
+url_to_string : RelativeUrl -> String
+let url_to_string (RelativeUrl raw) = raw

@@ -1,0 +1,117 @@
+module Void.CliTest
+
+import Test exposing (expect, to)
+import Void.Cli as Routes exposing (CatalogError(..), UrlError(..))
+import Void.Cli.Support exposing (must, named, spec)
+import Void.OpenApi.Publish as Publish exposing (PublicationAccess(..))
+import Void.Rest.Operation as Operation exposing (HttpMethod(..))
+import Void.Rest.Query as Query exposing (
+  QueryCardinality(..),
+  QueryPresence(..),
+  UnknownFieldPolicy(..),
+)
+
+publish : Publish.PublicationSet -> Routes.Route ->{; Test.AssertionFailed} Publish.Publication
+let publish set route =
+  must
+    (Publish.publish route.spec {
+      id = route.id
+      sets = [set]
+      access = PublicAccess
+      summary = None
+      description = None
+      tags = []
+      deprecated = false
+      extra_rules = []
+    })
+
+article : Query.UnknownFieldPolicy ->{; Test.AssertionFailed} Routes.Catalog
+let article policy =
+  let params = [
+    { name = "tag[]"; cardinality = RepeatedList; presence = OptionalParam; description = None },
+    { name = "page"; cardinality = Scalar; presence = RequiredParam; description = None },
+  ]
+  let read = spec Get "/articles/:slug/comments/:id" |> Operation.with_query_params policy params
+  must (Routes.operations [named "show" read])
+
+suite "Explicit operations and opt-in contracts" {
+  test "lists methods and router templates deterministically and rejects ambiguous names and patterns" {
+    let show_article = named "show" (spec Get "/articles/:slug")
+    let feed = named "feed" (spec Get "/articles/feed")
+    let create = named "post" (spec Post "/articles/feed")
+    let output = "GET /articles/feed feed\nGET /articles/:slug show\nPOST /articles/feed post"
+    expect (Result.map Routes.routes (Routes.operations [show_article, create, feed])) |> to.equal (Ok output)
+    expect (Result.map Routes.routes (Routes.operations [create, feed, show_article])) |> to.equal (Ok output)
+    expect (Result.map Routes.routes (Routes.operations [show_article, named "show" create.spec])) |> to.equal (Err DuplicateOperation)
+    expect (Result.map Routes.routes (Routes.operations [show_article, named "other" (spec Get "/articles/:id")])) |> to.equal (Err AmbiguousRoute)
+    expect (Result.map Routes.routes (Routes.operations [show_article, named "same" show_article.spec])) |> to.equal (Err AmbiguousRoute)
+    // REST chooses the path before the method: POST /articles/feed prevents GET /articles/:slug with slug=feed.
+    let cross_method = must (Routes.operations [show_article, create])
+    expect (Routes.url cross_method "show" [("slug", "feed")] []) |> to.equal (Err ReservedSegment)
+  }
+
+  test "hidden static routes guard the selected set but are never listed or addressable" {
+    let article_route = named "show" (spec Get "/articles/:slug")
+    let admin = named "admin" (spec Get "/articles/admin")
+    let mounted = spec Get "/articles/internal"
+    let pubs = [publish Publish.public_set article_route, publish Publish.admin_set admin]
+    let public = must (Routes.published Publish.public_set [mounted] pubs)
+    expect (Routes.routes public) |> to.equal "GET /articles/:slug show"
+    expect (Routes.url public "admin" [] []) |> to.equal (Err UnknownOperation)
+    expect (Routes.url public "show" [("slug", "admin")] []) |> to.equal (Err ReservedSegment)
+    expect (Routes.url public "show" [("slug", "internal")] []) |> to.equal (Err ReservedSegment)
+    expect (Result.map Routes.routes (Routes.published Publish.internal_set [mounted] pubs)) |> to.equal (Ok "")
+    expect (Result.map Routes.routes (Routes.published Publish.admin_set [mounted] pubs)) |> to.equal (Ok "GET /articles/admin admin")
+  }
+}
+
+suite "Typed relative URLs" {
+  test "encodes decoded input exactly once, including UTF-8 bytes, separators and literal percent escapes" {
+    let catalog = article StrictUnknown
+    let path = [("id", "a%2Fb"), ("slug", "café /雪?#~-._")]
+    let query = [("tag[]", "a+b &"), ("page", "1"), ("tag[]", "=/%"), ("tag[]", "")]
+    expect (Result.map Routes.url_to_string (Routes.url catalog "show" path query))
+      |> to.equal (Ok "/articles/caf%C3%A9%20%2F%E9%9B%AA%3F%23~-._/comments/a%252Fb?tag%5B%5D=a%2Bb%20%26&page=1&tag%5B%5D=%3D%2F%25&tag%5B%5D=")
+  }
+
+  test "rejects missing, extra, duplicate, empty and dot segments even in static templates" {
+    let catalog = must (Routes.operations [named "show" (spec Get "/:slug")])
+    let build = Routes.url catalog "show" _ []
+    expect (build []) |> to.equal (Err MissingPathArgument)
+    expect (build [("slug", "ok"), ("extra", "x")]) |> to.equal (Err ExtraPathArgument)
+    expect (build [("slug", "ok"), ("slug", "ok")]) |> to.equal (Err DuplicatePathArgument)
+    expect (build [("slug", "")]) |> to.equal (Err InvalidSegment)
+    expect (build [("slug", ".")]) |> to.equal (Err InvalidSegment)
+    expect (build [("slug", "..")]) |> to.equal (Err InvalidSegment)
+    expect (Result.map Routes.url_to_string (build [("slug", "%2e%2e")])) |> to.equal (Ok "/%252e%252e")
+    let unsafe = named "unsafe" (spec Get "/a/../b")
+    expect (Result.map Routes.routes (Routes.operations [unsafe])) |> to.equal (Err UnsafeTemplate)
+  }
+
+  test "reserves static siblings by position, not all equal-named parameters, including different prefix parameter names" {
+    let catalog = must (Routes.operations [
+      named "show" (spec Get "/:team/items/:slug"),
+      named "feed" (spec Get "/:org/items/feed"),
+      named "other" (spec Get "/other/:slug"),
+      named "archive" (spec Get "/other/archive"),
+    ])
+    let build = fun value -> Routes.url catalog "show" [("team", "my"), ("slug", value)] []
+    expect (build "feed") |> to.equal (Err ReservedSegment)
+    expect (Result.map Routes.url_to_string (build "archive")) |> to.equal (Ok "/my/items/archive")
+    expect (Routes.url catalog "other" [("slug", "archive")] []) |> to.equal (Err ReservedSegment)
+  }
+
+  test "checks required and scalar cardinality; ignored keys are never emitted" {
+    let strict = article StrictUnknown
+    let path = [("slug", "a"), ("id", "1")]
+    let build = Routes.url strict "show" path
+    expect (build []) |> to.equal (Err MissingQueryParameter)
+    expect (build [("page", "1"), ("page", "2")]) |> to.equal (Err DuplicateScalarQuery)
+    expect (build [("page", "1"), ("token", "secret")]) |> to.equal (Err UnknownQueryParameter)
+    let pairs = [("token", "secret"), ("page", "2")]
+    expect (Result.map Routes.url_to_string (Routes.url (article IgnoreUnknown) "show" path pairs))
+      |> to.equal (Ok "/articles/a/comments/1?page=2")
+    let root = must (Routes.operations [named "index" (spec Get "/")])
+    expect (Result.map Routes.url_to_string (Routes.url root "index" [] [])) |> to.equal (Ok "/")
+  }
+}
