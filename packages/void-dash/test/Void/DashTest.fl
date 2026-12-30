@@ -1,0 +1,149 @@
+module Void.DashTest
+
+import Redacted
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Attempt(..), Viewer(..))
+import Void.Core as Core
+import Void.Dash as Dash exposing (Error(..))
+import Void.Dash.Fixtures exposing (approved, entry, expected, local, must, published, slot)
+import Void.Http.Problem as Problem
+import Void.Obs.Http.Route as Route
+import Void.OpenApi.Publish as Publish
+import Void.Policy as Policy
+import Void.Rest.Operation as Op exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Path as Path
+
+spec : HttpMethod -> String -> AccessMode -> Op.OperationSpec
+let spec method path access = Op.operation_spec method (must (Path.parse_path path)) access
+
+type alias Action = Dash.Handler {} {} Int Int
+
+health : Action
+let health = must (Dash.public_handler published (fun _ -> Op.ok 200))
+
+viewer : Int -> Result Problem.Problem (Viewer Unit Int)
+let viewer subject = Auth.resolve_optional [(fun _ -> Accepted () subject)] ()
+
+edit : Action
+let edit =
+  let named = local "edit.note" "editNote" (spec Patch "/notes/:id" RequirePolicy)
+  let operation = {
+    policy = Policy.owner identity identity "error-secret"
+    problems = {
+      on_missing_parent = Problem.not_found "private-parent"
+      on_missing_resource = Problem.not_found "private-resource"
+      on_denied = Problem.forbidden
+    }
+    load = fun _ _ -> Some 7
+    execute = fun _ permit _ -> Op.ok (Policy.permitted permit)
+  }
+  must (Dash.policy_handler named (must (Dash.parse_policy_id "notes.owner")) viewer operation)
+
+route_slot : Action^{} -> Action^{} -> Dash.Slot
+let route_slot first last =
+  let contributions = [entry "end" "edit" last, entry "start" "status" first]
+  let (resolved, _) = must (Dash.resolve_routes Dash.info slot contributions)
+  resolved
+
+plan : Dash.AllowList -> Result Dash.Error Dash.Snapshot
+let plan = Dash.snapshot _ [route_slot health edit]
+
+public_action : String -> String -> Op.OperationSpec -> Action
+let public_action handler operation declaration =
+  must (Dash.public_handler (local handler operation declaration) (fun _ -> Op.ok 100))
+
+suite "resolved local diagnostics" {
+  test "only selected static facts survive projection, including unpublished policy operations" {
+    let snapshot = must (plan approved)
+    expect (Dash.render snapshot) |> to.equal expected
+    expect (show snapshot) |> to.equal expected
+    expect (show (Dash.info health)) |> to.equal "<redacted>"
+    expect (show (route_slot health edit)) |> to.equal "<redacted>"
+    expect (Dash.run edit 7) |> to.equal (Op.ok 7)
+    expect (Dash.run edit 8) |> to.equal (Err (Problem.forbidden "error-secret"))
+  }
+
+  test "a resolved extension projects order, never its arbitrary value or secret" {
+    let payload = { data = "customer@example.org"; token = Redacted.make "private-key" }
+    let b = entry "start" "edit" payload
+    let a = Core.contribute slot {
+      stage = must (Core.parse_stage_id "start")
+      id = must (Core.parse_contribution_id "status")
+      constraints = [Core.Before (Core.contribution_id b)]
+      value = payload
+    }
+    let hooks = must (Dash.resolve_extensions slot [b, a])
+    let snapshot = must (Dash.snapshot approved [hooks])
+    expect (show snapshot) |> to.equal "slot api stages=start,extra,end\nstart status\nstart edit"
+    expect (Dash.snapshot approved [hooks, hooks]) |> to.equal (Err DuplicateSlot)
+  }
+
+  test "unapproved static fields, including syntax-valid identifiers, fail closed without echoes" {
+    let lists = [
+      { ...approved; slots = [] },
+      { ...approved; stages = [] },
+      { ...approved; contributions = [] },
+      { ...approved; handlers = [] },
+      { ...approved; operations = [] },
+      { ...approved; policies = [] },
+      { ...approved; templates = [] },
+      { ...approved; sets = [Publish.public_set] },
+    ]
+    List.each (fun allow -> expect (plan allow) |> to.equal (Err NotAllowed)) lists
+    let unapproved = public_action "customer123" "getHealth" (spec Get "/health" Public)
+    let result = Dash.snapshot approved [route_slot unapproved edit]
+    expect result |> to.equal (Err NotAllowed)
+    expect (String.contains "customer123" (show result)) |> to.equal false
+    let bad = entry "badsecret" "personal" (Redacted.make "secret")
+    expect (Dash.resolve_extensions slot [bad] |> Result.map show) |> to.equal (Err InvalidSlot)
+  }
+
+  test "a declaration cannot upgrade an unguarded handler; bad template and name errors are closed" {
+    let locked = local "health" "getHealth" (spec Get "/health" RequirePolicy)
+    let unsafe = local "health" "getHealth" (spec Get "/a@example.org" Public)
+    let bind named = Dash.public_handler named (fun _ -> Op.ok 1) |> Result.map Dash.info
+    expect (bind locked |> Result.map show) |> to.equal (Err AccessMismatch)
+    expect (bind unsafe |> Result.map show) |> to.equal (Err InvalidTemplate)
+    expect (Dash.parse_handler_id "https://example.org/?token=key" |> Result.map (fun _ -> ()))
+      |> to.equal (Err InvalidName)
+    expect (Dash.parse_policy_id "Bearer key" |> Result.map (fun _ -> ()))
+      |> to.equal (Err InvalidName)
+  }
+
+  test "an authentication requirement uses a real identity, not a policy label" {
+    let named = local "health" "getHealth" (spec Get "/health" RequireAuth)
+    let guest _ = Ok Guest
+    let handler : Action =
+      must (Dash.authenticated_handler named guest (fun _ _ -> Op.ok 200))
+    expect (Dash.run handler 7) |> to.equal (Err (Problem.unauthorized "Authentication required"))
+    let optional = local "health" "getHealth" (spec Get "/health" OptionalAuth)
+    let who v _ = Op.ok (Option.with_default 0 (Auth.viewer_subject v))
+    let action : Action = must (Dash.optional_handler optional viewer who)
+    expect (Dash.run action 13) |> to.equal (Op.ok 13)
+  }
+}
+
+suite "ambiguity at assembly" {
+  test "duplicate handler or operation IDs are rejected independently of paths" {
+    let other = spec Patch "/notes/:id" Public
+    let duplicate_handler = public_action "health" "editNote" other
+    let duplicate_op = public_action "edit.note" "getHealth" other
+    expect (Dash.snapshot approved [route_slot health duplicate_handler])
+      |> to.equal (Err DuplicateHandler)
+    expect (Dash.snapshot approved [route_slot health duplicate_op])
+      |> to.equal (Err DuplicateOperation)
+  }
+
+  test "same path with distinct methods works; parameter aliases shadow even across methods" {
+    let allowed = {
+      ...approved
+      templates = [must (Route.parse_route_template "/notes/:slug")] ++ approved.templates
+    }
+    let other method path = public_action "health" "getHealth" (spec method path Public)
+    let result method path = Dash.snapshot allowed [route_slot (other method path) edit]
+    expect (result Patch "/notes/:id") |> to.equal (Err AmbiguousRoute)
+    expect (result Patch "/notes/:slug") |> to.equal (Err AmbiguousRoute)
+    expect (result Get "/notes/:slug") |> to.equal (Err AmbiguousRoute)
+    expect (Result.map (fun _ -> ()) (result Get "/notes/:id")) |> to.equal (Ok ())
+  }
+}

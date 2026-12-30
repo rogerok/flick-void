@@ -1,0 +1,451 @@
+/// Local inspection of typed application wiring. Only a Snapshot can be
+/// rendered; build its AllowList from reviewed constants, never discovered
+/// registrations, traffic, configuration secrets or request data. Validation
+/// alone cannot distinguish a syntactically valid name from a personal ID.
+///
+/// ```flick
+/// import Void.Core as Core
+/// import Void.Dash as Dash
+///
+/// type Hooks = Hooks
+///
+/// inspect_hooks : Core.Slot Hooks String -> Core.Contribution Hooks String -> Dash.AllowList -> Result Dash.Error String
+/// let inspect_hooks target hook allow =
+///   match Dash.resolve_extensions target [hook] with
+///   | Err err -> Err err
+///   | Ok group -> Result.map Dash.render (Dash.snapshot allow [group])
+/// ```
+module Void.Dash exposing (
+  Error(..),
+  HandlerId,
+  PolicyId,
+  parse_handler_id,
+  parse_policy_id,
+  Source(..),
+  NamedOperation,
+  Enforcement(..),
+  Visibility(..),
+  AllowList,
+  Handler,
+  Resolver,
+  public_handler,
+  optional_handler,
+  authenticated_handler,
+  policy_handler,
+  run,
+  Routing,
+  routing,
+  Info,
+  info,
+  Slot,
+  resolve_routes,
+  resolve_extensions,
+  Snapshot,
+  snapshot,
+  SlotView,
+  EntryView,
+  RouteView,
+  slots,
+  render,
+)
+
+import Redacted
+import Void.Auth exposing (Identity, Viewer)
+import Void.Core as Core exposing (Contribution, ContributionId, SlotId, StageId)
+import Void.Http.Problem exposing (Problem)
+import Void.Obs.Http.Route as Route exposing (RouteTemplate)
+import Void.Obs.Labels as Labels exposing (MetricName)
+import Void.OpenApi.Publish as Publish exposing (OperationId, Publication, PublicationSet)
+import Void.Rest.Operation as Op exposing (
+  AccessMode(..),
+  HttpMethod,
+  OperationOutcome,
+  OperationSpec,
+)
+import Void.Rest.Path as Path exposing (PathTemplate)
+import Void.Rest.Query exposing (QueryParamSpec, UnknownFieldPolicy)
+
+/// No source identifier, parser failure, policy reason or arbitrary value is echoed.
+type Error =
+  | InvalidName
+  | InvalidTemplate
+  | AccessMismatch
+  | InvalidSlot
+  | NotAllowed
+  | DuplicateSlot
+  | DuplicateHandler
+  | DuplicateOperation
+  | AmbiguousRoute
+  deriving Eq, Show
+
+/// Nominal identity of one handler in an assembly.
+opaque type HandlerId = HandlerId MetricName
+  deriving Eq
+
+/// Nominal identity attached when binding the actual Permit-issuing operation.
+opaque type PolicyId = PolicyId MetricName
+  deriving Eq
+
+instance Show HandlerId =
+  let show (HandlerId value) = show (Redacted.make value)
+
+instance Show PolicyId =
+  let show (PolicyId value) = show (Redacted.make value)
+
+/// Parse a bounded static name using the observability identifier grammar.
+parse_handler_id : String -> Result Error HandlerId
+let parse_handler_id raw =
+  match Labels.parse_metric_name raw with
+  | Ok name -> Ok (HandlerId name)
+  | Err _ -> Err InvalidName
+
+/// Parse a bounded policy name, never a rule description or denial reason.
+parse_policy_id : String -> Result Error PolicyId
+let parse_policy_id raw =
+  match Labels.parse_metric_name raw with
+  | Ok name -> Ok (PolicyId name)
+  | Err _ -> Err InvalidName
+
+/// An exported operation gets both its identity and its spec from the same
+/// actual Publication. Local operations need no OpenAPI publication at all.
+type Source = Local OperationId OperationSpec | Exported Publication
+
+/// The handler name is bound at registration, not supplied to the renderer.
+type alias NamedOperation = { handler : HandlerId; source : Source }
+
+/// Checks installed by the handler factory, distinct from declared AccessMode.
+type Enforcement = PublicHandler | OptionalViewer | RequiredIdentity | PermitCheck PolicyId
+  deriving Eq, Show
+
+/// Explicit contract publication; unrelated to whether a handler is mounted.
+type Visibility = Unpublished | Published (List PublicationSet)
+  deriving Eq, Show
+
+/// Per-field trust boundary. Include only static, non-sensitive constants.
+/// Missing entries fail assembly, even for syntactically valid identifiers.
+type alias AllowList = {
+  slots : List SlotId
+  stages : List StageId
+  contributions : List ContributionId
+  handlers : List HandlerId
+  operations : List OperationId
+  policies : List PolicyId
+  templates : List RouteTemplate
+  sets : List PublicationSet
+}
+
+/// The complete set of diagnostic fields for a route. No operation specs,
+/// publication prose, callbacks, policy reasons or request values survive.
+type alias RouteView = {
+  handler : HandlerId
+  operation : OperationId
+  method : HttpMethod
+  template : RouteTemplate
+  declared : AccessMode
+  enforced : Enforcement
+  visibility : Visibility
+}
+
+/// Pre-approval metadata is sealed and always redacted, including on failure.
+opaque type Info = Info RouteView
+
+instance Show Info =
+  let show (Info view) = show (Redacted.make view)
+
+/// Dispatch-only fields; structurally compatible with Void.Rest.Server.RouteSpec.
+type alias Routing = {
+  method : HttpMethod
+  path : PathTemplate
+  query_params : List QueryParamSpec
+  unknown_query_policy : UnknownFieldPolicy
+}
+
+/// An operation and its executable authorization path, inseparable after binding.
+opaque type Handler (r : ServiceRow) (e : ErrorRow) input body =
+  | Handler {
+    info : Info
+    routing : Routing
+    run : input ->{r; e} OperationOutcome body
+  }
+
+/// Application-owned authentication. Failure short-circuits the operation.
+type alias Resolver (r : ServiceRow) (e : ErrorRow) method subject input =
+  input ->{r; e} Result Problem (Viewer method subject)
+
+source_details : Source^{} -> (OperationId, OperationSpec, Visibility)
+let source_details source =
+  match source with
+  | Local id spec -> (id, spec, Unpublished)
+  | Exported pub -> (
+    Publish.publication_id pub,
+    Publish.publication_spec pub,
+    Published (Publish.publication_sets pub),
+  )
+
+required_mode : Enforcement -> AccessMode
+let required_mode check =
+  match check with
+  | PublicHandler -> Public
+  | OptionalViewer -> OptionalAuth
+  | RequiredIdentity -> RequireAuth
+  | PermitCheck _ -> RequirePolicy
+
+bind :
+  NamedOperation^{} ->
+  Enforcement ->
+  (input ->{r; e} OperationOutcome body) ->
+  Result Error (Handler r e input body)
+let bind named enforced execute =
+  let (operation, spec, visibility) = source_details named.source
+  if spec.access != required_mode enforced then
+    Err AccessMismatch
+  else
+    match Route.parse_route_template (Path.to_router_pattern spec.path) with
+    | Err _ -> Err InvalidTemplate
+    | Ok template ->
+      let view = {
+        handler = named.handler
+        operation
+        method = spec.method
+        template
+        declared = spec.access
+        enforced
+        visibility
+      }
+      let dispatch = {
+        method = spec.method
+        path = spec.path
+        query_params = List.map (fun p -> { ...p; description = None }) spec.query_params
+        unknown_query_policy = spec.unknown_query_policy
+      }
+      Ok (Handler { info = Info view; routing = dispatch; run = execute })
+
+/// Bind an unguarded operation. Rejects any non-public declaration.
+public_handler :
+  NamedOperation^{} ->
+  (input ->{r; e} OperationOutcome body) ->
+  Result Error (Handler r e input body)
+let public_handler named execute = bind named PublicHandler execute
+
+with_viewer :
+  Resolver r e method subject input ->
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  input ->{r; e}
+  OperationOutcome body
+let with_viewer resolve execute input =
+  match resolve input with
+  | Err problem -> Err problem
+  | Ok viewer -> execute viewer input
+
+/// Resolve optional authentication; rejected credentials do not become guests.
+optional_handler :
+  NamedOperation^{} ->
+  Resolver r e method subject input ->
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  Result Error (Handler r e input body)
+let optional_handler named resolve execute = bind named OptionalViewer (with_viewer resolve execute)
+
+/// Require an authenticated Identity before invoking the bound handler.
+authenticated_handler :
+  NamedOperation^{} ->
+  Resolver r e method subject input ->
+  (Identity method subject -> input ->{r; e} OperationOutcome body) ->
+  Result Error (Handler r e input body)
+let authenticated_handler named resolve execute =
+  bind named RequiredIdentity (with_viewer resolve (Op.run_require_auth execute))
+
+/// Bind a named policy with its loader and Permit-gated executor. No caller
+/// can attach a policy label to an arbitrary unguarded callback.
+policy_handler :
+  NamedOperation^{} ->
+  PolicyId ->
+  Resolver r e method subject input ->
+  Op.PolicyOperation r e method subject resource reason input body ->
+  Result Error (Handler r e input body)
+let policy_handler named policy resolve operation =
+  bind named (PermitCheck policy) (with_viewer resolve (Op.run_require_policy operation))
+
+/// Execute the bound checks and operation with the caller's concrete effects.
+run : (Handler r e input body)^{} -> input ->{r; e} OperationOutcome body
+let run (Handler inner) input = inner.run input
+
+/// Extract dispatch fields from the same handler used for inspection.
+routing : Handler r e input body -> Routing
+let routing (Handler inner) = inner.routing
+
+/// Extract only sealed, non-executable registration metadata.
+info : Handler r e input body -> Info
+let info (Handler inner) = inner.info
+
+/// A contribution in resolution order, optionally associated with a route.
+type alias EntryView = { stage : StageId; id : ContributionId; route : Option RouteView }
+
+/// Includes empty stages in declaration order, not just stages with contributions.
+type alias SlotView = { id : SlotId; stages : List StageId; entries : List EntryView }
+
+/// Pending inspection. Never retains the original extension values.
+opaque type Slot = Slot SlotView
+
+instance Show Slot =
+  let show (Slot view) = show (Redacted.make view)
+
+project : (item -> Option RouteView) -> Core.Slot tag item -> Core.Resolved tag item -> Slot
+let project describe target resolved =
+  let entry item = { stage = item.stage; id = item.id; route = describe item.value }
+  Slot {
+    id = Core.resolved_slot_id resolved
+    stages = Core.slot_stages target
+    entries = List.map entry (Core.resolved_entries resolved)
+  }
+
+/// Resolve once for both the inspection projection and executable registrations.
+/// HTTP callers use Void.Dash.Server.resolve_routes, which fixes the projection.
+resolve_routes :
+  (item -> Info) ->
+  Core.Slot tag item ->
+  List (Contribution tag item) ->
+  Result Error (Slot, Core.Resolved tag item)
+let resolve_routes describe target contributions =
+  match Core.resolve target contributions with
+  | Err _ -> Err InvalidSlot
+  | Ok resolved ->
+    let view item =
+      let (Info route) = describe item
+      Some route
+    Ok (project view target resolved, resolved)
+
+/// Inspect any other typed extension slot without inspecting or storing values.
+resolve_extensions : Core.Slot tag item -> List (Contribution tag item) -> Result Error Slot
+let resolve_extensions target contributions =
+  match Core.resolve target contributions with
+  | Err _ -> Err InvalidSlot
+  | Ok resolved -> Ok (project (fun _ -> None) target resolved)
+
+/// The only renderable projection. No allow-list, handler or request retained.
+opaque type Snapshot = Snapshot (List SlotView)
+  deriving Eq
+
+/// Read the typed, approved projection in assembly order.
+slots : Snapshot -> List SlotView
+let slots (Snapshot views) = views
+
+permitted_check : AllowList -> Enforcement -> Bool
+let permitted_check allow check =
+  match check with
+  | PermitCheck policy -> List.contains policy allow.policies
+  | PublicHandler -> true
+  | OptionalViewer -> true
+  | RequiredIdentity -> true
+
+permitted_visibility : AllowList -> Visibility -> Bool
+let permitted_visibility allow visibility =
+  match visibility with
+  | Unpublished -> true
+  | Published sets -> List.all (List.contains _ allow.sets) sets
+
+permitted_entry : AllowList -> EntryView -> Bool
+let permitted_entry allow entry =
+  if not (List.contains entry.id allow.contributions) then
+    false
+  else
+    match entry.route with
+    | None -> true
+    | Some route ->
+      List.contains route.handler allow.handlers
+        && List.contains route.operation allow.operations
+        && List.contains route.template allow.templates
+        && permitted_check allow route.enforced
+        && permitted_visibility allow route.visibility
+
+permitted_slot : AllowList -> SlotView -> Bool
+let permitted_slot allow view =
+  List.contains view.id allow.slots
+    && List.all (List.contains _ allow.stages) view.stages
+    && List.all (permitted_entry allow) view.entries
+
+// REST chooses the path before the method. Differently named captures with
+// identical shapes shadow one another even if the methods differ.
+shape : RouteTemplate -> List String
+let shape template =
+  Route.route_template_text template
+  |> String.split "/"
+  |> List.map (fun part -> if String.starts_with ":" part then ":" else part)
+
+validate_routes : List (RouteView, List String) -> List RouteView -> Result Error Unit
+let rec validate_routes seen remaining =
+  match remaining with
+  | [] -> Ok ()
+  | [route, ...rest] ->
+    let pattern = shape route.template
+    let shadows (other, prior) =
+      pattern == prior && (route.template != other.template || route.method == other.method)
+    if List.any (fun (other, _) -> other.handler == route.handler) seen then
+      Err DuplicateHandler
+    else if List.any (fun (other, _) -> other.operation == route.operation) seen then
+      Err DuplicateOperation
+    else if List.any shadows seen then
+      Err AmbiguousRoute
+    else
+      validate_routes ([(route, pattern)] ++ seen) rest
+
+/// Approve only static metadata. Reject collisions across *all* resolved slots.
+snapshot : AllowList -> List Slot -> Result Error Snapshot
+let snapshot allow groups =
+  let views = List.map (fun (Slot view) -> view) groups
+  let ids = List.map .id views
+  if not (List.all (permitted_slot allow) views) then
+    Err NotAllowed
+  else if List.length (List.dedupe ids) != List.length ids then
+    Err DuplicateSlot
+  else
+    let routes = List.flat_map (List.filter_map .route _.entries) views
+    match validate_routes [] routes with
+    | Err err -> Err err
+    | Ok () -> Ok (Snapshot views)
+
+render_check : Enforcement -> String
+let render_check check =
+  match check with
+  | PermitCheck (PolicyId name) -> "Permit:" ++ Labels.metric_name_text name
+  | PublicHandler -> "PublicHandler"
+  | OptionalViewer -> "OptionalViewer"
+  | RequiredIdentity -> "RequiredIdentity"
+
+render_visibility : Visibility -> String
+let render_visibility visibility =
+  match visibility with
+  | Unpublished -> "unpublished"
+  | Published sets -> "published=" ++ String.join "," (List.map Publish.set_to_string sets)
+
+render_route : RouteView -> String
+let render_route route =
+  let (HandlerId name) = route.handler
+  String.join " " [
+    "handler=" ++ Labels.metric_name_text name,
+    "operation=" ++ Publish.operation_id_to_string route.operation,
+    Op.method_to_string route.method,
+    Route.route_template_text route.template,
+    "declared=" ++ show route.declared,
+    "enforced=" ++ render_check route.enforced,
+    render_visibility route.visibility,
+  ]
+
+render_entry : EntryView -> String
+let render_entry entry =
+  let prefix = Core.stage_id_to_string entry.stage ++ " " ++ Core.contribution_id_to_string entry.id
+  match entry.route with
+  | None -> prefix
+  | Some route -> prefix ++ " " ++ render_route route
+
+render_slot : SlotView -> String
+let render_slot view =
+  let stages = String.join "," (List.map Core.stage_id_to_string view.stages)
+  let header = "slot " ++ Core.slot_id_to_string view.id ++ " stages=" ++ stages
+  String.join "\n" ([header] ++ List.map render_entry view.entries)
+
+/// Deterministic local text, without a network endpoint or a generic value renderer.
+render : Snapshot -> String
+let render (Snapshot views) = String.join "\n" (List.map render_slot views)
+
+instance Show Snapshot =
+  let show snapshot_value = render snapshot_value

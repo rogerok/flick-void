@@ -1,0 +1,98 @@
+@when "go || js"
+module Void.Dash.ServerTest
+
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse as Response
+import Ref
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Attempt(..), Viewer)
+import Void.Dash as Dash
+import Void.Dash.Fixtures exposing (approved, entry, expected, local, must, published, slot)
+import Void.Dash.Server as Server
+import Void.Http.Problem as Problem
+import Void.Http.RequestId as RequestId
+import Void.Policy as Policy exposing (Permit)
+import Void.Rest.Operation as Op exposing (
+  AccessMode(..),
+  BodyStatus(..),
+  HttpMethod(..),
+  SuccessKind(..),
+)
+import Void.Rest.Path as Path
+import Void.Rest.Server as Rest
+
+authenticate : ServerRequest -> Attempt Unit Int Problem.Problem
+let authenticate req =
+  match Http.Headers.get "authorization" (Http.ServerRequest.headers req) with
+  | Some "Bearer owner-secret" -> Accepted () 7
+  | Some "Bearer intruder-secret" -> Accepted () 8
+  | _ -> Absent
+
+viewer : Rest.RouteInput String -> Result Problem.Problem (Viewer Unit Int)
+let viewer input = Auth.resolve_optional [authenticate] input.request
+
+request : Http.Method.Method -> String -> String -> ServerRequest
+let request method path credential =
+  Http.ClientRequest.make method ("https://private.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_header "authorization" credential
+  |> Http.ClientRequest.set_body (Http.Body.text "\"private-body\"" (Some "application/json"))
+  |> Http.ServerRequest.from_client_request
+
+type alias Note = { owner : Int; id : String }
+
+write : Permit Note -> Rest.RouteInput String -> Op.OperationOutcome String
+let write permit input = Op.ok ((Policy.permitted permit).id ++ ":" ++ input.payload)
+
+suite "the assembled router and its local snapshot" {
+  test "unpublished PATCH dispatch requires the named grant; a denied or guest write never runs" {
+    let loads = Ref.make 0
+    let writes = Ref.make 0
+    let op = {
+      policy = Policy.owner identity .owner "secret-reason"
+      problems = {
+        on_missing_parent = Problem.not_found "private-parent"
+        on_missing_resource = Problem.not_found "private-resource"
+        on_denied = Problem.forbidden
+      }
+      load = fun _ input ->
+        let _ = Ref.modify loads (_1, _1 + 1)
+        Some { owner = 7; id = Option.with_default "" (Rest.path_param_by_name "id" input) }
+      execute = fun _ permit input ->
+        let _ = Ref.modify writes (_1, _1 + 1)
+        write permit input
+    }
+    let template = must (Path.parse_path "/notes/:id")
+    let named = local "edit.note" "editNote" (Op.operation_spec Patch template RequirePolicy)
+    let edit = must (Dash.policy_handler named (must (Dash.parse_policy_id "notes.owner")) viewer op)
+    let health = must (Dash.public_handler published (fun _ -> Op.ok "ready"))
+    let success = JsonSuccess Ok200 String.json
+    let group = must (Server.resolve_routes slot [
+      entry "end" "edit" (Server.json_body String.json success edit),
+      entry "start" "status" (Server.no_body success health),
+    ])
+    let assembly = must (Server.assemble approved [group] Rest.default_problem_encoder)
+    let app = Http.Router.router Http.Router.config (Server.routes assembly)
+    let rid = must (RequestId.parse "private-request-id")
+    let send method path token = RequestId.with_service rid (task { app (request method path token) })
+    let patch = send Http.Method.PATCH "/notes/personal-id"
+    let snapshot = Server.snapshot assembly
+    expect (Dash.render snapshot) |> to.equal expected
+    expect (Response.status (patch "Bearer intruder-secret")) |> to.equal 403
+    expect (Response.status (patch "")) |> to.equal 401
+    expect (Ref.get writes) |> to.equal 0
+    let allowed = patch "Bearer owner-secret"
+    expect (Response.status allowed) |> to.equal 200
+    expect (Http.Body.to_text (Response.body allowed)) |> to.equal (Some "\"personal-id:private-body\"")
+    expect (Response.status (send Http.Method.GET "/health" "")) |> to.equal 200
+    expect (Response.status (send Http.Method.GET "/notes/personal-id" "")) |> to.equal 405
+    expect (Response.status (send Http.Method.GET "/dash?token=secret" "")) |> to.equal 404
+    expect (Ref.get loads) |> to.equal 2
+    expect (Ref.get writes) |> to.equal 1
+    expect (show (Server.snapshot assembly)) |> to.equal expected
+  }
+}

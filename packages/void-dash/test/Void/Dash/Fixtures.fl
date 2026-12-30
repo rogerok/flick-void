@@ -1,0 +1,89 @@
+module Void.Dash.Fixtures exposing (
+  Routes(..),
+  must,
+  slot,
+  entry,
+  local,
+  published,
+  approved,
+  expected,
+)
+
+import Effect
+import Void.Core as Core
+import Void.Dash as Dash
+import Void.Obs.Http.Route as Route
+import Void.OpenApi.Publish as Publish
+import Void.Rest.Operation as Op exposing (AccessMode(..), DomainRule(..), HttpMethod(..))
+import Void.Rest.Path as Path
+
+/// Fixtures deliberately use non-lexical stage order and an empty stage.
+type Routes = Routes
+
+must : Result err value -> value
+let must result =
+  match result with
+  | Ok value -> value
+  | Err _ -> Effect.die "invalid test fixture"
+
+slot : Core.Slot Routes item
+let slot =
+  must
+    (Core.slot
+      (must (Core.parse_slot_id "api"))
+      (List.map (fun s -> must (Core.parse_stage_id s)) ["start", "extra", "end"]))
+
+entry : String -> String -> item -> Core.Contribution Routes item
+let entry stage name value =
+  Core.contribute slot {
+    stage = must (Core.parse_stage_id stage)
+    id = must (Core.parse_contribution_id name)
+    constraints = []
+    value
+  }
+
+local : String -> String -> Op.OperationSpec -> Dash.NamedOperation
+let local handler operation spec = {
+  handler = must (Dash.parse_handler_id handler)
+  source = Dash.Local (must (Publish.parse_operation_id operation)) spec
+}
+
+published : Dash.NamedOperation
+let published =
+  let spec =
+    Op.operation_spec Get (must (Path.parse_path "/health")) Public
+    |> Op.with_domain_rule (CustomRule { field = "private-field"; description = "private-rule" })
+    |> Op.with_response_headers ["x-personal-header"]
+  let publication =
+    must
+      (Publish.publish spec {
+        id = must (Publish.parse_operation_id "getHealth")
+        sets = [Publish.public_set, Publish.admin_set]
+        access = Publish.PublicAccess
+        summary = Some "contact@example.org"
+        description = Some "arbitrary text"
+        tags = ["tag-secret"]
+        deprecated = false
+        extra_rules = []
+      })
+  { handler = must (Dash.parse_handler_id "health"); source = Dash.Exported publication }
+
+approved : Dash.AllowList
+let approved = {
+  slots = [must (Core.parse_slot_id "api")]
+  stages = List.map (fun s -> must (Core.parse_stage_id s)) ["start", "extra", "end"]
+  contributions = List.map (fun s -> must (Core.parse_contribution_id s)) ["status", "edit"]
+  handlers = List.map (fun s -> must (Dash.parse_handler_id s)) ["health", "edit.note"]
+  operations = List.map (fun s -> must (Publish.parse_operation_id s)) ["getHealth", "editNote"]
+  policies = [must (Dash.parse_policy_id "notes.owner")]
+  templates = List.map (fun s -> must (Route.parse_route_template s)) ["/health", "/notes/:id"]
+  sets = [Publish.public_set, Publish.admin_set]
+}
+
+expected : String
+let expected =
+  String.join "\n" [
+    "slot api stages=start,extra,end",
+    "start status handler=health operation=getHealth GET /health declared=Public enforced=PublicHandler published=public,admin",
+    "end edit handler=edit.note operation=editNote PATCH /notes/:id declared=RequirePolicy enforced=Permit:notes.owner unpublished",
+  ]
