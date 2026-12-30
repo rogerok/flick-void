@@ -20,7 +20,7 @@ import Http.Status
 import Redacted
 import Ref
 import Test exposing (expect, to)
-import Void.Security exposing (SecurityRejection(..))
+import Void.Security exposing (SecurityDecision(..), SecurityRejection(..))
 import Void.Security.Csrf as Csrf exposing (CsrfConfig, CsrfToken)
 import Void.Security.Headers as Headers exposing (
   ContentTypeOptions(..),
@@ -37,7 +37,7 @@ import Void.Security.MiddlewareTestSupport exposing (
   make_request,
   ok_handler,
 )
-import Void.Security.Origin as Origin exposing (OriginPolicy)
+import Void.Security.Origin as Origin exposing (OriginPolicy, OriginScheme(..))
 
 type error ExpectedTokenStoreError = ExpectedTokenStoreError
   deriving Eq, Show
@@ -711,5 +711,168 @@ suite "Void.Security.Middleware effectful CSRF extractor ordering and typed erro
 
       expect (Ref.get custom_calls) |> to.equal 1
     | _ -> Test.check (Test.is_true "expected valid CsrfConfig and CsrfToken" false)
+  }
+}
+
+suite "Void.Security.Middleware WebSocket pre-upgrade origin verification" {
+  test "evaluate_request_upgrade_origin rejects cross-site, mismatched, and malformed GET upgrades and respects strict vs default policy" {
+    let cross_site_get =
+      make_request
+        Http.Method.GET
+        [
+          ("host", "app.example"),
+          ("sec-fetch-site", "cross-site"),
+          ("origin", "https://evil.example"),
+        ]
+    let mismatch_get =
+      make_request
+        Http.Method.GET
+        [("host", "app.example"), ("origin", "https://evil.example")]
+    let malformed_get =
+      make_request Http.Method.GET [("host", "app.example"), ("origin", "https://bad host")]
+    let headerless_get = make_request Http.Method.GET [("host", "app.example")]
+    let same_origin_get =
+      make_request
+        Http.Method.GET
+        [("host", "app.example"), ("sec-fetch-site", "same-origin")]
+    let matching_origin_get =
+      make_request
+        Http.Method.GET
+        [("host", "app.example"), ("origin", "https://app.example")]
+    let http_downgrade_get =
+      make_request Http.Method.GET [("host", "app.example"), ("origin", "http://app.example")]
+
+    let https_strict = Origin.strict_policy |> Origin.with_expected_scheme (Some Https)
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy cross_site_get)
+      |> to.equal (Rejected CrossOrigin)
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.default_policy cross_site_get)
+      |> to.equal (Rejected CrossOrigin)
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy mismatch_get)
+      |> to.equal (Rejected CrossOrigin)
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy malformed_get)
+      |> to.equal (Rejected CrossOrigin)
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy headerless_get)
+      |> to.equal (Rejected CrossOrigin)
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.default_policy headerless_get)
+      |> to.equal Allowed
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy same_origin_get)
+      |> to.equal Allowed
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin https_strict matching_origin_get)
+      |> to.equal Allowed
+    expect (SecurityMiddleware.evaluate_request_upgrade_origin https_strict http_downgrade_get)
+      |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "protect_upgrade_origin rejects cross-origin and headerless strict GET upgrades without invoking inner handler" {
+    let attach_calls = Ref.make 0
+    let protected =
+      ok_handler attach_calls
+      |> SecurityMiddleware.protect_upgrade_origin Origin.strict_policy render_typed_denial
+
+    let cross_site_resp =
+      protected
+        (make_request
+          Http.Method.GET
+          [
+            ("host", "app.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://evil.example"),
+          ])
+    let mismatch_resp =
+      protected
+        (make_request
+          Http.Method.GET
+          [("host", "app.example"), ("origin", "https://evil.example")])
+    let malformed_resp =
+      protected
+        (make_request Http.Method.GET [("host", "app.example"), ("origin", "null")])
+    let headerless_resp = protected (make_request Http.Method.GET [("host", "app.example")])
+
+    expect (Http.ServerResponse.status cross_site_resp) |> to.equal 403
+    expect (Http.Body.to_text (Http.ServerResponse.body cross_site_resp))
+      |> to.equal (Some "denied: cross-origin")
+    expect (Http.ServerResponse.status mismatch_resp) |> to.equal 403
+    expect (Http.ServerResponse.status malformed_resp) |> to.equal 403
+    expect (Http.ServerResponse.status headerless_resp) |> to.equal 403
+    expect (Ref.get attach_calls) |> to.equal 0
+  }
+
+  test "protect_upgrade_origin invokes inner handler for same-origin, matching Origin/Host, trusted origin, and headerless default_policy GET upgrades" {
+    match
+      Origin.strict_policy
+      |> Origin.with_expected_scheme (Some Https)
+      |> Origin.with_parsed_trusted_origins ["https://companion.example"]
+    with
+    | Err err -> Test.check (Test.is_true "expected trusted origin policy, got \{show err}" false)
+    | Ok strict_with_trusted ->
+      let strict_calls = Ref.make 0
+      let strict_protected =
+        ok_handler strict_calls
+        |> SecurityMiddleware.protect_upgrade_origin
+          strict_with_trusted
+          SecurityMiddleware.default_rejection_response
+
+      let same_origin_resp =
+        strict_protected
+          (make_request
+            Http.Method.GET
+            [("host", "app.example"), ("sec-fetch-site", "same-origin")])
+      let host_match_resp =
+        strict_protected
+          (make_request
+            Http.Method.GET
+            [("host", "app.example:443"), ("origin", "https://app.example")])
+      let trusted_resp =
+        strict_protected
+          (make_request
+            Http.Method.GET
+            [
+              ("host", "app.example"),
+              ("sec-fetch-site", "cross-site"),
+              ("origin", "https://companion.example"),
+            ])
+      let untrusted_resp =
+        strict_protected
+          (make_request
+            Http.Method.GET
+            [
+              ("host", "app.example"),
+              ("sec-fetch-site", "cross-site"),
+              ("origin", "https://evil.example"),
+            ])
+      let downgrade_resp =
+        strict_protected
+          (make_request
+            Http.Method.GET
+            [("host", "app.example"), ("origin", "http://app.example")])
+
+      expect
+        (SecurityMiddleware.evaluate_request_upgrade_origin
+          strict_with_trusted
+          (make_request
+            Http.Method.GET
+            [
+              ("host", "app.example"),
+              ("sec-fetch-site", "cross-site"),
+              ("origin", "https://companion.example"),
+            ]))
+        |> to.equal Allowed
+      expect (Http.ServerResponse.status same_origin_resp) |> to.equal 200
+      expect (Http.ServerResponse.status host_match_resp) |> to.equal 200
+      expect (Http.ServerResponse.status trusted_resp) |> to.equal 200
+      expect (Http.ServerResponse.status untrusted_resp) |> to.equal 403
+      expect (Http.ServerResponse.status downgrade_resp) |> to.equal 403
+      expect (Ref.get strict_calls) |> to.equal 3
+
+      let default_calls = Ref.make 0
+      let default_protected =
+        ok_handler default_calls
+        |> SecurityMiddleware.protect_upgrade_origin
+          Origin.default_policy
+          SecurityMiddleware.default_rejection_response
+      let headerless_resp =
+        default_protected (make_request Http.Method.GET [("host", "app.example")])
+      expect (Http.ServerResponse.status headerless_resp) |> to.equal 200
+      expect (Ref.get default_calls) |> to.equal 1
   }
 }

@@ -8,6 +8,7 @@ module Void.Security.Origin exposing (
   TrustedOrigin,
   OriginPolicy,
   OriginCheckInput,
+  UpgradeOriginInput,
   parse_origin,
   parse_trusted_origins,
   origin_text,
@@ -23,6 +24,7 @@ module Void.Security.Origin exposing (
   with_expected_scheme,
   policy_trusted_origins,
   evaluate_origin,
+  evaluate_upgrade_origin,
 )
 
 import Bytes
@@ -79,6 +81,17 @@ opaque type OriginPolicy =
 /// Raw transport-independent request inputs for pure origin evaluation.
 type alias OriginCheckInput = {
   method : RequestMethod
+  sec_fetch_site : Option String
+  origin : Option String
+  host : Option String
+}
+
+/// Raw transport-independent request inputs for unconditional pre-upgrade
+/// origin evaluation (such as HTTP `GET` WebSocket handshakes).
+///
+/// Unlike `OriginCheckInput`, `UpgradeOriginInput` intentionally omits `method`
+/// so `GET` upgrade requests are never short-circuited as `SafeMethod`.
+type alias UpgradeOriginInput = {
   sec_fetch_site : Option String
   origin : Option String
   host : Option String
@@ -502,12 +515,42 @@ let evaluate_with_fetch_site (OriginPolicy policy) raw_site raw_origin =
   | UnknownFetchSite _ ->
     if is_trusted_origin policy.trusted_origins raw_origin then Allowed else Rejected CrossOrigin
 
+/// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` rules
+/// unconditionally, without treating `GET` as a `SafeMethod`.
+///
+/// Use this for browser WebSocket handshakes (`GET` upgrades) before upgrading
+/// the connection. Browser WebSocket endpoints should pass `Origin.strict_policy`
+/// so requests that omit both `Sec-Fetch-Site` and `Origin` are rejected; pass a
+/// relaxed policy (such as `Origin.default_policy` or explicitly configured
+/// `Origin.with_parsed_trusted_origins`) only when non-browser clients or
+/// cross-origin callers are intentionally permitted.
+///
+/// ```flick
+/// import Void.Security exposing (SecurityDecision)
+/// import Void.Security.Origin as Origin
+///
+/// check_ws_upgrade : Option String -> Option String -> Option String -> SecurityDecision
+/// let check_ws_upgrade sec_fetch_site origin host =
+///   Origin.evaluate_upgrade_origin Origin.strict_policy {
+///     sec_fetch_site
+///     origin
+///     host
+///   }
+/// ```
+evaluate_upgrade_origin : OriginPolicy -> UpgradeOriginInput -> SecurityDecision
+let evaluate_upgrade_origin policy input =
+  match input.sec_fetch_site with
+  | Some raw_site -> evaluate_with_fetch_site policy raw_site input.origin
+  | None -> evaluate_without_fetch_site policy input.origin input.host
+
 /// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` rules for a request.
 evaluate_origin : OriginPolicy -> OriginCheckInput -> SecurityDecision
 let evaluate_origin policy input =
   match classify_method input.method with
   | SafeMethod -> Allowed
   | UnsafeMethod ->
-    match input.sec_fetch_site with
-    | Some raw_site -> evaluate_with_fetch_site policy raw_site input.origin
-    | None -> evaluate_without_fetch_site policy input.origin input.host
+    evaluate_upgrade_origin policy {
+      sec_fetch_site = input.sec_fetch_site
+      origin = input.origin
+      host = input.host
+    }

@@ -15,11 +15,19 @@ import Void.Security.Origin as Origin exposing (
   OriginCheckInput,
   OriginError(..),
   OriginScheme(..),
+  UpgradeOriginInput,
 )
 
 origin_input : RequestMethod -> Option String -> Option String -> Option String -> OriginCheckInput
 let origin_input method sec_fetch_site origin host = {
   method
+  sec_fetch_site
+  origin
+  host
+}
+
+upgrade_input : Option String -> Option String -> Option String -> UpgradeOriginInput
+let upgrade_input sec_fetch_site origin host = {
   sec_fetch_site
   origin
   host
@@ -373,5 +381,81 @@ suite "Void.Security.Origin SEC01-SEC03 evaluation" {
       |> to.equal (Rejected CrossOrigin)
     expect (Origin.evaluate_origin explicit_reject no_headers) |> to.equal (Rejected CrossOrigin)
     expect (Origin.evaluate_origin explicit_allow no_headers) |> to.equal Allowed
+  }
+}
+
+suite "Void.Security.Origin WebSocket pre-upgrade evaluation" {
+  test "rejects cross-site, same-site, unknown fetch site, untrusted Origin, malformed Origin, and port/suffix spoofing" {
+    let cross_site =
+      upgrade_input (Some "cross-site") (Some "https://evil.example") (Some "app.example")
+    let same_site =
+      upgrade_input (Some "same-site") (Some "https://sub.app.example") (Some "app.example")
+    let unknown_site =
+      upgrade_input (Some "unexpected") (Some "https://app.example") (Some "app.example")
+    let host_mismatch = upgrade_input None (Some "https://evil.example") (Some "app.example")
+    let malformed = upgrade_input None (Some "not-a-valid-origin") (Some "app.example")
+    let null_origin = upgrade_input None (Some "null") (Some "app.example")
+    let port_mismatch = upgrade_input None (Some "http://localhost:9999") (Some "localhost:8037")
+    let suffix_spoof =
+      upgrade_input None (Some "https://app.example.evil.com") (Some "app.example")
+    let missing_host = upgrade_input None (Some "https://app.example") None
+
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy cross_site)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.default_policy cross_site)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy same_site)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy unknown_site)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy host_mismatch)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy malformed)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy null_origin)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy port_mismatch)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy suffix_spoof)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy missing_host)
+      |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "allows same-origin, user-initiated, matching Origin/Host with expected_scheme, and explicitly trusted origins" {
+    match
+      Origin.strict_policy
+      |> Origin.with_expected_scheme (Some Https)
+      |> Origin.with_parsed_trusted_origins ["https://partner.example", "http://localhost:3000"]
+    with
+    | Err err -> Test.check (Test.is_true "expected trusted origin policy, got \{show err}" false)
+    | Ok policy ->
+      let same_origin = upgrade_input (Some "same-origin") None None
+      let user_nav = upgrade_input (Some "none") None None
+      let https_match = upgrade_input None (Some "https://app.example") (Some "APP.EXAMPLE:443")
+      let http_downgrade = upgrade_input None (Some "http://app.example") (Some "app.example")
+      let trusted_cross =
+        upgrade_input (Some "cross-site") (Some "https://partner.example") (Some "api.example")
+      let trusted_no_fetch =
+        upgrade_input None (Some "http://localhost:3000") (Some "api.example")
+      let untrusted_cross =
+        upgrade_input (Some "cross-site") (Some "https://evil.example") (Some "api.example")
+
+      expect (Origin.evaluate_upgrade_origin policy same_origin) |> to.equal Allowed
+      expect (Origin.evaluate_upgrade_origin policy user_nav) |> to.equal Allowed
+      expect (Origin.evaluate_upgrade_origin policy https_match) |> to.equal Allowed
+      expect (Origin.evaluate_upgrade_origin policy http_downgrade)
+        |> to.equal (Rejected CrossOrigin)
+      expect (Origin.evaluate_upgrade_origin policy trusted_cross) |> to.equal Allowed
+      expect (Origin.evaluate_upgrade_origin policy trusted_no_fetch) |> to.equal Allowed
+      expect (Origin.evaluate_upgrade_origin policy untrusted_cross)
+        |> to.equal (Rejected CrossOrigin)
+  }
+
+  test "missing both Sec-Fetch-Site and Origin is rejected under strict_policy and allowed under default_policy" {
+    let headerless = upgrade_input None None (Some "app.example")
+    expect (Origin.evaluate_upgrade_origin Origin.strict_policy headerless)
+      |> to.equal (Rejected CrossOrigin)
+    expect (Origin.evaluate_upgrade_origin Origin.default_policy headerless) |> to.equal Allowed
   }
 }
