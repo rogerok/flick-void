@@ -1,0 +1,165 @@
+/// HS256 Bearer JWT authentication and session resolution for the shopping server.
+/// Built over `Void.Auth`, `Void.Auth.Session`, `Void.Auth.Jwt`, and `Void.Auth.Http` (`bearer_only`).
+/// Collapses every missing, malformed, tampered, expired, or revoked credential into
+/// one opaque `401` response with no oracle (`SESS08`).
+module Shopping.Server.Session exposing (
+  AuthMethod(..),
+  Signed,
+  Keys,
+  Session,
+  Signing,
+  InSession,
+  Authorized,
+  session_ttl_seconds,
+  signed_user,
+  signed_user_id,
+  keys_layer,
+  stateless_strategy,
+  issue_at,
+  verify_credential_at,
+  check,
+  maybe,
+  signed_in,
+)
+
+import BigInt
+import Crypto
+import Database exposing (Database)
+import Effect
+import Host
+import HttpApi
+import Jwt
+import Redacted
+import Shopping.Contract as Contract
+import Shopping.Server.Api exposing (Credentials, Unauthorized(..))
+import Shopping.Server.Db as Db
+import Shopping.Server.Users as Users exposing (User)
+import Void.Auth as Auth exposing (Attempt(..), AuthError(..), MissingAuth(..), Viewer(..))
+import Void.Auth.Http as AuthHttp
+import Void.Auth.Jwt as AuthJwt
+import Void.Auth.Secret exposing (SigningKey)
+import Void.Auth.Session as AuthSession exposing (
+  IssueError,
+  SessionError(..),
+  StatelessStrategy,
+  Ttl,
+  TtlError(..),
+)
+
+/// Authentication method accepted by the shopping HTTP server.
+type AuthMethod = BearerHeader
+  deriving Eq, Show
+
+/// Opaque authenticated session carrying only the verified `User` (never raw tokens, `VOID-04`).
+opaque type Signed = Signed { user : User }
+  deriving Eq, Show
+
+/// Extracts the verified `User` from a `Signed` session.
+signed_user : Signed -> User
+let signed_user (Signed inner) = inner.user
+
+/// Extracts the verified `User` ID from a `Signed` session.
+signed_user_id : Signed -> BigInt
+let signed_user_id (Signed inner) = inner.user.id
+
+/// Service providing the validated opaque `SigningKey`.
+service Keys =
+  signing_key : Unit -> SigningKey
+
+/// Service providing the per-request `Viewer AuthMethod Signed`.
+service Session =
+  current : Unit -> Viewer AuthMethod Signed
+
+type alias Signing = {Async, Database, Keys, Crypto.Crypto, Host.Clock}
+
+type alias InSession = {Async, Session, Database}
+
+type alias Authorized = {...InSession; Unauthorized}
+
+/// Builds the concrete `Keys` service layer from a validated `SigningKey`.
+keys_layer : SigningKey -> Layer none none {Keys}
+let keys_layer key = Layer.succeed Keys { signing_key = fun () -> key }
+
+/// Session token lifetime in seconds (1 hour).
+session_ttl_seconds : Float
+let session_ttl_seconds = 3600.0
+
+fixed_session_ttl : Ttl
+let fixed_session_ttl =
+  match AuthSession.ttl_seconds session_ttl_seconds with
+  | Ok valid -> valid
+  | Err NonPositiveTtl -> Effect.die "invalid shopping session TTL"
+
+subject_codec : AuthSession.SubjectCodec BigInt
+let subject_codec = { encode = BigInt.to_string; decode = BigInt.from_string }
+
+/// Shared stateless HS256 JWT strategy used by both `Setup` (minting) and HTTP auth (verification).
+stateless_strategy : Unit ->{Keys} StatelessStrategy BigInt {Async, Crypto.Crypto | r}
+let stateless_strategy () =
+  AuthSession.stateless {
+    codec = AuthJwt.hs256 (Keys.signing_key ())
+    ttl = fixed_session_ttl
+    subject = subject_codec
+  }
+
+/// Issues a signed HS256 JWT for `user` at an explicit Unix-seconds timestamp `now`.
+issue_at : Float -> User ->{Async, Keys, Crypto.Crypto} Result IssueError String
+let issue_at now user =
+  let strategy = stateless_strategy ()
+  Result.map Redacted.reveal (strategy.issue now user.id)
+
+/// Single opaque 401 failure returned for all authentication errors (`SESS08`).
+refuse_unauthorized : Unit ->{; Unauthorized} a
+let refuse_unauthorized () = Fail.fail (Unauthorized (Contract.error_payload "unauthorized"))
+
+/// Verifies a redacted bearer credential at explicit timestamp `now` AND confirms
+/// that the user row exists in `users` (missing user yields `Err Revoked`).
+verify_credential_at :
+  Float -> Redacted String ->{Async, Database, Keys, Crypto.Crypto} Result SessionError Signed
+let verify_credential_at now token =
+  match (stateless_strategy ()).verify now token with
+  | Err err -> Err err
+  | Ok user_id ->
+    let found = Db.or_die "session user lookup failed" (fun () -> Users.find_by_id user_id)
+    match found with
+    | Some user -> Ok (Signed { user })
+    | None -> Err Revoked
+
+verify_credential : Redacted String ->Signing Result SessionError Signed
+let verify_credential = verify_credential_at (Jwt.now ()) _
+
+bearer_header_method :
+  HttpApi.Request p q Credentials b ->Signing Attempt AuthMethod Signed SessionError
+let bearer_header_method =
+  AuthHttp.with_session_header
+    {
+      schemes = AuthHttp.bearer_only
+      tag = BearerHeader
+      header = .headers.authorization
+    }
+    verify_credential
+
+session_impl : Viewer AuthMethod Signed -> Session.Impl
+let session_impl viewer = { current = fun () -> viewer }
+
+/// Required authentication check for `Authed` endpoints; rejects missing/invalid/expired with opaque `401`.
+check : HttpApi.Request p q Credentials b ->{...Signing; Unauthorized} Session.Impl
+let check request =
+  match Auth.resolve_required [bearer_header_method] request with
+  | Ok identity -> session_impl (Authenticated identity)
+  | Err MissingCredentials -> refuse_unauthorized ()
+  | Err (RejectedCredentials _) -> refuse_unauthorized ()
+
+/// Optional authentication check for `MaybeAuthed` endpoints; allows guests, fails fast with opaque `401` on bad tokens.
+maybe : HttpApi.Request p q Credentials b ->{...Signing; Unauthorized} Session.Impl
+let maybe request =
+  match Auth.resolve_optional [bearer_header_method] request with
+  | Ok viewer -> session_impl viewer
+  | Err _ -> refuse_unauthorized ()
+
+/// Extracts the verified `Signed` session inside an authenticated handler.
+signed_in : Unit ->{Session; Unauthorized} Signed
+let signed_in () =
+  match Auth.require (Session.current ()) with
+  | Ok identity -> Auth.subject identity
+  | Err Unauthenticated -> refuse_unauthorized ()
