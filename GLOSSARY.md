@@ -358,6 +358,10 @@ _Avoid_: Authenticated socket flag, raw session payload, unchecked upgrade
 An opaque, validated positive upper bound on buffered outbound frames owned by one realtime subscriber so backpressure stays explicit and bounded per connection.
 _Avoid_: Raw buffer int, shared queue limit, unbounded channel
 
+**Max Message Bytes**:
+An opaque, validated positive upper bound on the byte size of an inbound WebSocket message so oversized text or binary frames are rejected before entering application handlers.
+_Avoid_: Raw byte limit, character count, transport max frame
+
 **Overflow Policy**:
 An explicit per-subscriber rule choosing how a full outbound buffer handles excess events — dropping oldest, dropping newest, or disconnecting only the stalled subscriber — without ever stalling publishers or healthy peers.
 _Avoid_: Blocking publish, global drop flag, shared PubSub backpressure

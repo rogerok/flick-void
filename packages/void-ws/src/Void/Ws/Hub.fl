@@ -7,11 +7,13 @@
 ///
 /// Unlike a shared `PubSub` ring buffer where one stalled consumer can stall
 /// or drop messages for healthy peers, each subscriber owns its own bounded
-/// `Queue` (`Queue.sliding` for `DropOldest`, `Queue.dropping` for `DropNewest`
-/// and `DisconnectSlowClient`). Under `DisconnectSlowClient`, a full queue
-/// fails and removes only the stalled subscriber with
-/// `WsError WsBackpressureExceeded` while publishing stays non-blocking for
-/// healthy subscribers on the same topic.
+/// `Queue.dropping` queue serialized by a per-subscriber phase gate
+/// (`SubOpen | SubClosed`). All three `OverflowPolicy` modes (`DropOldest`,
+/// `DropNewest`, and `DisconnectSlowClient`) execute atomically per subscriber
+/// without `Queue.is_full` races or boolean flag diffing (`VOID-06`). Under
+/// `DisconnectSlowClient`, a full queue fails and removes only the stalled
+/// subscriber with `WsError WsBackpressureExceeded` while publishing stays
+/// non-blocking for healthy subscribers on the same topic.
 module Void.Ws.Hub exposing (
   HubConfig,
   PublishReport,
@@ -51,9 +53,21 @@ type alias PublishReport = {
   disconnected_slow : Int
 }
 
+type SubscriberPhase = SubOpen | SubClosed
+
+type QueueFailOutcome = QueueFailedNow | QueueAlreadyEnded
+
+type DeliveryOutcome =
+  | Delivered
+  | DeliveredAfterEviction
+  | DroppedNewest
+  | SlowClientDisconnected
+  | SubscriberAlreadyGone
+
 type alias Subscriber msg = {
   id : Int
   overflow : OverflowPolicy
+  gate : SynchronizedRef.SynchronizedRef SubscriberPhase
   queue : Queue.Queue {WsError} msg
 }
 
@@ -101,14 +115,6 @@ let make config =
   let state = SynchronizedRef.make { next_id = 1; topics = [] }
   Hub { config; state }
 
-make_subscriber_queue : HubConfig ->{Alloc} Queue.Queue {WsError} msg
-let make_subscriber_queue cfg =
-  let cap = Core.channel_capacity_int cfg.capacity
-  match cfg.overflow with
-  | DropOldest -> Queue.sliding cap
-  | DropNewest -> Queue.dropping cap
-  | DisconnectSlowClient -> Queue.dropping cap
-
 add_subscriber_to_topics :
   Eq k => k -> Subscriber msg -> List (TopicEntry k msg) -> List (TopicEntry k msg)
 let rec add_subscriber_to_topics topic sub topics =
@@ -139,26 +145,36 @@ let rec find_topic_subscribers topic topics =
   | [entry, ...rest] ->
     if entry.topic == topic then entry.subscribers else find_topic_subscribers topic rest
 
-register_subscriber :
-  Eq k => Hub k msg -> HubConfig -> k ->{Alloc, Async} (Int, Queue.Queue {WsError} msg)
+register_subscriber : Eq k => Hub k msg -> HubConfig -> k ->{Alloc, Async} Subscriber msg
 let register_subscriber (Hub inner) cfg topic =
-  let queue = make_subscriber_queue cfg
-  let sub_id =
-    SynchronizedRef.modify
-      (fun st ->
-        let id = st.next_id
-        let sub = { id; overflow = cfg.overflow; queue }
-        let topics = add_subscriber_to_topics topic sub st.topics
-        (id, { next_id = id + 1; topics })
-      )
-      inner.state
-  (sub_id, queue)
+  let queue = Queue.dropping (Core.channel_capacity_int cfg.capacity)
+  let gate = SynchronizedRef.make SubOpen
+  SynchronizedRef.modify
+    (fun st ->
+      let id = st.next_id
+      let sub = { id; overflow = cfg.overflow; gate; queue }
+      let topics = add_subscriber_to_topics topic sub st.topics
+      (sub, { next_id = id + 1; topics })
+    )
+    inner.state
 
 unregister_subscriber : Eq k => Hub k msg -> k -> Int ->{Async} Unit
 let unregister_subscriber (Hub inner) topic sub_id =
   SynchronizedRef.update
     (fun st -> { ...st; topics = remove_subscriber_from_topics topic sub_id st.topics })
     inner.state
+
+close_subscriber : Subscriber msg ->{State, Async} Unit
+let close_subscriber sub =
+  SynchronizedRef.update
+    (fun phase ->
+      match phase with
+      | SubClosed -> SubClosed
+      | SubOpen ->
+        let _ = Queue.end sub.queue
+        SubClosed
+    )
+    sub.gate
 
 /// Subscribes to `topic` using `hub`'s default `HubConfig` and returns a
 /// region-scoped native Flick `Stream`.
@@ -179,68 +195,92 @@ let subscribe_stream_with cfg hub topic =
   let acquired =
     Resource.acquire_release
       (task {
-        let (sub_id, queue) = register_subscriber hub cfg topic
-        (sub_id, queue, Stream.from_queue queue)
+        let sub = register_subscriber hub cfg topic
+        (sub, Stream.from_queue sub.queue)
       })
-      (fun (sub_id, queue, _) ->
-        unregister_subscriber hub topic sub_id
-        let _ = Queue.end queue
-        ()
+      (fun (sub, _) ->
+        // Always release `Hub.state` before taking `sub.gate` to prevent lock inversion.
+        unregister_subscriber hub topic sub.id
+        close_subscriber sub
       )
-  let (_, _, stream) = acquired
+  let (_, stream) = acquired
   stream
 
-fail_slow_subscriber : Eq k => Hub k msg -> k -> Subscriber msg ->{State, Async} Bool
-let fail_slow_subscriber hub topic sub =
-  unregister_subscriber hub topic sub.id
+fail_slow_subscriber_queue : Queue.Queue {WsError} msg ->{State} QueueFailOutcome
+let fail_slow_subscriber_queue queue =
   let _ =
     try
-      let _ = Queue.clear sub.queue
+      let _ = Queue.clear queue
       ()
     with
     | WsError _ -> ()
-  Queue.fail (WsError WsBackpressureExceeded) sub.queue
+  if Queue.fail (WsError WsBackpressureExceeded) queue then QueueFailedNow else QueueAlreadyEnded
+
+deliver_drop_oldest :
+  Send msg => msg -> Queue.Queue {WsError} msg ->{State, Async} (DeliveryOutcome, SubscriberPhase)
+let deliver_drop_oldest msg queue =
+  if Queue.offer msg queue then
+    (Delivered, SubOpen)
+  else
+    match Queue.poll queue with
+    | Some _ ->
+      if Queue.offer msg queue then
+        (DeliveredAfterEviction, SubOpen)
+      else
+        (SubscriberAlreadyGone, SubClosed)
+    | None ->
+      if Queue.offer msg queue then (Delivered, SubOpen) else (SubscriberAlreadyGone, SubClosed)
+
+deliver_drop_newest :
+  Send msg => msg -> Queue.Queue {WsError} msg ->{Async} (DeliveryOutcome, SubscriberPhase)
+let deliver_drop_newest msg queue =
+  if Queue.offer msg queue then (Delivered, SubOpen) else (DroppedNewest, SubOpen)
+
+deliver_disconnect_slow :
+  Send msg => msg -> Queue.Queue {WsError} msg ->{State, Async} (DeliveryOutcome, SubscriberPhase)
+let deliver_disconnect_slow msg queue =
+  if Queue.offer msg queue then
+    (Delivered, SubOpen)
+  else
+    match fail_slow_subscriber_queue queue with
+    | QueueFailedNow -> (SlowClientDisconnected, SubClosed)
+    | QueueAlreadyEnded -> (SubscriberAlreadyGone, SubClosed)
+
+deliver_while_open :
+  Send msg => msg -> Subscriber msg ->{State, Async} (DeliveryOutcome, SubscriberPhase)
+let deliver_while_open msg sub =
+  match sub.overflow with
+  | DropOldest -> deliver_drop_oldest msg sub.queue
+  | DropNewest -> deliver_drop_newest msg sub.queue
+  | DisconnectSlowClient -> deliver_disconnect_slow msg sub.queue
+
+report_for_outcome : DeliveryOutcome -> PublishReport
+let report_for_outcome outcome =
+  match outcome with
+  | Delivered -> { delivered = 1; dropped = 0; disconnected_slow = 0 }
+  | DeliveredAfterEviction -> { delivered = 1; dropped = 1; disconnected_slow = 0 }
+  | DroppedNewest -> { delivered = 0; dropped = 1; disconnected_slow = 0 }
+  | SlowClientDisconnected -> { delivered = 0; dropped = 0; disconnected_slow = 1 }
+  | SubscriberAlreadyGone -> { delivered = 0; dropped = 0; disconnected_slow = 0 }
 
 deliver_to_subscriber :
   (Eq k, Send msg) => Hub k msg -> k -> msg -> Subscriber msg ->{State, Async} PublishReport
 let deliver_to_subscriber hub topic msg sub =
-  match sub.overflow with
-  | DropOldest ->
-    let was_full = Queue.is_full sub.queue
-    let accepted = Queue.offer msg sub.queue
-    if accepted then {
-      delivered = 1
-      dropped = if was_full then 1 else 0
-      disconnected_slow = 0
-    } else {
-      delivered = 0
-      dropped = 0
-      disconnected_slow = 0
-    }
-  | DropNewest ->
-    let accepted = Queue.offer msg sub.queue
-    if accepted then {
-      delivered = 1
-      dropped = 0
-      disconnected_slow = 0
-    } else {
-      delivered = 0
-      dropped = 1
-      disconnected_slow = 0
-    }
-  | DisconnectSlowClient ->
-    let accepted = Queue.offer msg sub.queue
-    if accepted then {
-      delivered = 1
-      dropped = 0
-      disconnected_slow = 0
-    } else
-      let ended_here = fail_slow_subscriber hub topic sub
-      {
-        delivered = 0
-        dropped = 0
-        disconnected_slow = if ended_here then 1 else 0
-      }
+  let outcome =
+    SynchronizedRef.modify
+      (fun phase ->
+        match phase with
+        | SubClosed -> (SubscriberAlreadyGone, SubClosed)
+        | SubOpen -> deliver_while_open msg sub
+      )
+      sub.gate
+  match outcome with
+  | SlowClientDisconnected -> unregister_subscriber hub topic sub.id
+  | SubscriberAlreadyGone -> unregister_subscriber hub topic sub.id
+  | Delivered -> ()
+  | DeliveredAfterEviction -> ()
+  | DroppedNewest -> ()
+  report_for_outcome outcome
 
 add_reports : PublishReport -> PublishReport -> PublishReport
 let add_reports left right = {
