@@ -1,0 +1,75 @@
+module Shopping.Server.ServerTest
+
+import Crypto
+import Database exposing (Database)
+import Redacted
+import Shopping.Contract as Contract
+import Shopping.Server.Api exposing (Unauthorized(..))
+import Shopping.Server.Session as Session
+import Shopping.Server.Users as Users
+import Test exposing (expect, to)
+import Void.Auth
+import Void.Auth.Secret as Secret
+import Void.Auth.Session exposing (SessionError(..))
+
+with_test_signing :
+  String ->
+  (Unit ->{Async, Session.Keys, Crypto.Crypto; Test.AssertionFailed} Unit) ->{IO, Async; Test.AssertionFailed}
+  Unit
+let with_test_signing raw_secret run =
+  match Secret.from_redacted_string (Redacted.make raw_secret) with
+  | Err err -> Test.check (Test.is_true "expected valid test key, got \{show err}" false)
+  | Ok key -> provide (Layer.merge (Session.keys_layer key) Crypto.system) { run () }
+
+empty_db_layer : Layer none none {Database}
+let empty_db_layer =
+  Layer.succeed Database {
+    run_query = fun _ -> []
+    run_execute = fun _ -> 0
+  }
+
+suite "Shopping.Server.Session JWT verification" {
+  test "mints and verifies HS256 JWTs, rejecting expired, tampered, malformed, and missing users" {
+    let now = 1700000000.0
+    with_test_signing "unit-test-shopping-signing-key" (fun () ->
+      match Session.issue_at now Users.alice with
+      | Err err -> Test.check (Test.is_true "expected token issue, got \{show err}" false)
+      | Ok live_token ->
+        let strategy = Session.stateless_strategy ()
+        expect (strategy.verify now (Redacted.make live_token)) |> to.equal (Ok Users.alice.id)
+        expect (strategy.verify (now + Session.session_ttl_seconds) (Redacted.make live_token))
+        |> to.equal (Err Expired)
+        expect (strategy.verify now (Redacted.make (live_token ++ "x"))) |> to.equal (Err Tampered)
+        expect (strategy.verify now (Redacted.make "not-a-jwt")) |> to.equal (Err Malformed)
+
+        // When user row is absent from DB, valid JWT must resolve to Err Revoked.
+        let missing_result = provide empty_db_layer {
+          Session.verify_credential_at now (Redacted.make live_token)
+        }
+        expect missing_result |> to.equal (Err Revoked)
+    )
+  }
+
+  test "expired token minted at now - 7200s fails verification at now" {
+    let now = 1700000000.0
+    with_test_signing "unit-test-shopping-signing-key" (fun () ->
+      match Session.issue_at (now - 7200.0) Users.alice with
+      | Err err -> Test.check (Test.is_true "expected expired token mint, got \{show err}" false)
+      | Ok expired_token ->
+        let strategy = Session.stateless_strategy ()
+        expect (strategy.verify now (Redacted.make expired_token)) |> to.equal (Err Expired)
+    )
+  }
+
+  test "Session.signed_in rejects Guest with opaque 401 payload" {
+    let guest_layer = Layer.succeed Session.Session { current = fun () -> Void.Auth.Guest }
+    let outcome = provide guest_layer {
+      try
+        ignore (Session.signed_in ())
+        Ok ()
+      with
+      | Unauthorized payload -> Err payload
+    }
+    expect outcome |> to.equal (Err (Contract.error_payload "unauthorized"))
+  }
+}

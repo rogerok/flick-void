@@ -1,0 +1,107 @@
+/// Production entrypoint for the standalone shopping list Go server.
+/// Assembles concrete Flick layers directly (PostgreSQL pool, signing key, crypto,
+/// and HTTP platform), applies migrations, and serves `/api/items`.
+module Shopping.Server.Main exposing (
+  RunConfig,
+  parse_signing_key,
+  load_run_config,
+  format_listen_url,
+  run_with,
+  main,
+)
+
+import App
+import Config
+import Crypto
+import Database
+import Database.Migrate
+import Effect
+import Host
+import Http.Platform
+import Http.Server
+import Http.ServerError
+import Platform
+import Redacted
+import Shopping.Server.App as ServerApp
+import Shopping.Server.Schema as Schema
+import Shopping.Server.Session as Session exposing (Signing)
+import String
+import Void.Auth.Secret as Secret exposing (SecretError(..), SigningKey)
+
+type alias RunConfigFields = {
+  database : String
+  signing_key : SigningKey
+  serve_options : Http.Server.ServeOptions
+}
+
+/// Opaque runtime configuration validated at the environment boundary (`VOID-06`).
+opaque type RunConfig = RunConfig RunConfigFields
+
+run_config_fields : RunConfig -> RunConfigFields
+let run_config_fields (RunConfig fields) = fields
+
+/// Parses a redacted `JWT_SECRET` into an opaque `SigningKey`, never echoing the raw value (`VOID-04`).
+parse_signing_key : Redacted String ->{; Config.ConfigError} SigningKey
+let parse_signing_key secret =
+  match Secret.from_redacted_string secret with
+  | Ok key -> key
+  | Err EmptySecret -> Fail.fail (Config.ConfigError "JWT_SECRET cannot be blank")
+  | Err InvalidSecretBytes -> Fail.fail (Config.ConfigError "JWT_SECRET contains invalid bytes")
+
+/// Loads `DATABASE_URL` and validated `SigningKey` from `JWT_SECRET` into an opaque `RunConfig`.
+load_run_config : Http.Server.ServeOptions ->{Host.Environment; Config.ConfigError} RunConfig
+let load_run_config serve_options =
+  let database = Config.get (Config.non_empty_string "DATABASE_URL")
+  let secret = Redacted.make (Config.get (Config.non_empty_string "JWT_SECRET"))
+  let signing_key = parse_signing_key secret
+  RunConfig { database; signing_key; serve_options }
+
+/// Formats a bound `Http.Server.Address` into a printable listen URL.
+format_listen_url : String -> Http.Server.Address -> String
+let format_listen_url host address =
+  match address with
+  | Http.Server.TcpAddress _ port ->
+    let formatted_host = if String.contains ":" host then "[\{host}]" else host
+    "http://\{formatted_host}:\{port}"
+  | Http.Server.UnixAddress path -> "unix://\{path}"
+
+serve :
+  RunConfig ->{Alloc, Host.Console, ...Signing, Http.Platform.HttpPlatform; Http.ServerError.ServeError}
+  Unit
+let serve run_cfg =
+  let config = run_config_fields run_cfg
+  let applied = Effect.or_die (Database.Migrate.run Schema.migrations)
+  Platform.stdout_line "migrations applied: \{show applied}"
+  scope {
+    let server = Http.Server.serve config.serve_options (ServerApp.router ())
+    let url = format_listen_url config.serve_options.host (Http.Server.address server)
+    Platform.stdout_line "Shopping listens on \{url}"
+    Effect.never ()
+  }
+
+/// Runs migrations, concrete service layers, and the scoped HTTP listener for `RunConfig`.
+run_with : RunConfig ->{IO, Host.Console, Async, Host.Clock; AppError} Unit
+let run_with run_cfg =
+  let config = run_config_fields run_cfg
+  let database = Database.pg (Database.config config.database)
+  let keys = Session.keys_layer config.signing_key
+  let services =
+    Layer.merge database (Layer.merge keys (Layer.merge Crypto.system Http.Server.layer_services))
+  provide services {
+    try serve run_cfg with
+    | Http.ServerError.ServeError e -> App.fail "cannot serve: \{show e}"
+  }
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Host.Clock; AppError} Unit
+let main () =
+  let run_cfg =
+    try
+      let port = Config.get (Config.with_default 8000 (Config.port "PORT"))
+      load_run_config {
+        host = "0.0.0.0"
+        port
+        gracefulShutdownTimeout = None
+      }
+    with
+    | Config.ConfigError message -> App.fail "configuration: \{message}"
+  run_with run_cfg

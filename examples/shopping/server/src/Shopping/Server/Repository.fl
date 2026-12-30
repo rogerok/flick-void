@@ -1,0 +1,133 @@
+/// Shopping item persistence with typed SQL (`VOID-07`) and `Permit DeleteItem`
+/// enforcement on deletion (`VOID-03`, `VOID-06`).
+module Shopping.Server.Repository exposing (
+  DeleteItem,
+  DeleteOutcome(..),
+  delete_item_id,
+  delete_item_author_id,
+  list_items,
+  insert_item,
+  find_delete_target,
+  delete_item,
+)
+
+import BigInt
+import Database exposing (Database)
+import Shopping.Contract as Contract exposing (ItemId, ItemName, ShoppingItem)
+import Shopping.Server.Db as Db exposing (DbFailure)
+import Shopping.Server.Schema exposing (ShoppingItems, Users)
+import Shopping.Server.Users exposing (User)
+import Sql exposing (Pg)
+import Void.Policy as Policy exposing (Permit)
+
+type alias ItemRow = {
+  id : BigInt
+  name : String
+  author : String
+  created_at : String
+}
+
+type alias InsertedRow = {
+  id : BigInt
+  name : String
+  created_at : String
+}
+
+type alias DeleteTargetRow = {
+  id : BigInt
+  author_id : BigInt
+}
+
+/// Opaque deletion target constructible only from a database lookup (`VOID-03`).
+opaque type DeleteItem = DeleteItem { id : ItemId; author_id : BigInt }
+  deriving Eq, Show
+
+/// Outcome of executing an authorized delete statement.
+type DeleteOutcome = Deleted | AlreadyGone
+  deriving Eq, Show
+
+/// Extracts the validated `ItemId` of a `DeleteItem` target.
+delete_item_id : DeleteItem -> ItemId
+let delete_item_id (DeleteItem target) = target.id
+
+/// Extracts the owner user ID of a `DeleteItem` target.
+delete_item_author_id : DeleteItem -> BigInt
+let delete_item_author_id (DeleteItem target) = target.author_id
+
+to_shopping_item : ItemRow -> ShoppingItem
+let to_shopping_item row = {
+  id = BigInt.to_string row.id
+  name = row.name
+  author = row.author
+  createdAt = row.created_at
+}
+
+list_items_query : Sql.Template Pg {} ItemRow
+let list_items_query = sql {
+  from i in ShoppingItems
+  join u in Users on u.id == i.author_id
+  order_by i.id
+  select {
+    id = i.id;
+    name = i.name;
+    author = u.handle;
+    created_at = i.created_at;
+  }
+}
+
+/// Lists all shopping items ordered ascending by `id`.
+list_items : Unit ->{Async, Database; DbFailure} List ShoppingItem
+let list_items () = List.map to_shopping_item (Db.rows list_items_query)
+
+insert_item_query : BigInt -> ItemName -> Sql.Template Pg {} InsertedRow
+let insert_item_query author_id name =
+  let text = Contract.item_name_text name
+  sql {
+    insert_into ShoppingItems
+    values { name = $text; author_id = $author_id }
+    returning {
+      id = ShoppingItems.id;
+      name = ShoppingItems.name;
+      created_at = ShoppingItems.created_at;
+    }
+  }
+
+/// Persists a validated `ItemName` authored by the verified `User`.
+insert_item : User -> ItemName ->{Async, Database; DbFailure} ShoppingItem
+let insert_item author name =
+  let inserted = Db.insert_row (insert_item_query author.id name)
+  {
+    id = BigInt.to_string inserted.id
+    name = inserted.name
+    author = author.handle
+    createdAt = inserted.created_at
+  }
+
+find_delete_target_query : BigInt -> Sql.Template Pg {} DeleteTargetRow
+let find_delete_target_query raw_id = sql {
+  from i in ShoppingItems
+  where i.id == $raw_id
+  select { id = i.id; author_id = i.author_id }
+}
+
+/// Loads a `DeleteItem` authorization target by validated `ItemId`.
+find_delete_target : ItemId ->{Async, Database; DbFailure} Option DeleteItem
+let find_delete_target item_id =
+  match Db.first (find_delete_target_query (Contract.item_id_bigint item_id)) with
+  | None -> None
+  | Some row -> Some (DeleteItem { id = item_id; author_id = row.author_id })
+
+delete_item_query : BigInt -> BigInt -> Sql.Template Pg {} {}
+let delete_item_query raw_id owner_id = sql {
+  delete_from ShoppingItems
+  where ShoppingItems.id == $raw_id && ShoppingItems.author_id == $owner_id
+}
+
+/// Deletes the shopping item authorized by `Permit DeleteItem`, verifying affected row count.
+delete_item : Permit DeleteItem ->{Async, Database; DbFailure} DeleteOutcome
+let delete_item permit =
+  let target = Policy.permitted permit
+  let raw_id = Contract.item_id_bigint (delete_item_id target)
+  let owner_id = delete_item_author_id target
+  let affected = Db.execute (delete_item_query raw_id owner_id)
+  if affected > 0 then Deleted else AlreadyGone

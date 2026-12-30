@@ -1,0 +1,348 @@
+/// Pure portable domain contract for the standalone shopping list example (`#51`).
+/// Zero `foreign` declarations and zero HTTP, DB, UI, JWT, or Conduit imports (`VOID-01`),
+/// portable across Flick VM, Go, and JS.
+module Shopping.Contract exposing (
+  api_prefix,
+  max_item_name_length,
+  pg_bigint_max,
+  ItemNameError(..),
+  ItemName,
+  parse_item_name,
+  parse_optional_item_name,
+  item_name_text,
+  item_name_error_message,
+  ItemIdError(..),
+  ItemId,
+  parse_item_id,
+  item_id_from_bigint,
+  item_id_bigint,
+  item_id_text,
+  item_id_error_message,
+  ShoppingItem,
+  ItemResponse,
+  ItemListResponse,
+  CreateItemInput,
+  CreateItemWire,
+  ErrorFields,
+  ErrorPayload,
+  shopping_item_codec,
+  item_response_codec,
+  item_list_response_codec,
+  create_item_input_codec,
+  create_item_input,
+  create_item_wire_codec,
+  error_payload_codec,
+  error_payload,
+  field_error_payload,
+  name_validation_error_payload,
+  encode_create_item_json,
+  decode_item_response_json,
+  decode_item_list_response_json,
+  decode_error_payload_json,
+  ItemField(..),
+  ItemDraft,
+  parse_item_draft,
+  encode_item_name,
+  item_binding,
+  field_errors_from_payload,
+)
+
+import BigInt
+import Codec
+import Json
+import Std.Base exposing (field, ignore_extra_fields, option_as_null, optional_field)
+import Void.Submit.Contract exposing (
+  AfterSuccess(..),
+  Binding,
+  FieldError,
+  field_error,
+)
+
+/// Base path prefix for shopping list HTTP endpoints.
+api_prefix : String
+let api_prefix = "/api"
+
+/// Maximum trimmed character length allowed for a shopping item name.
+max_item_name_length : Int
+let max_item_name_length = 200
+
+/// Maximum signed 64-bit PostgreSQL `BIGINT` identifier (`2^63 - 1`, `VOID-08`).
+pg_bigint_max : BigInt
+let pg_bigint_max = 9223372036854775807n
+
+/// Typed validation errors when parsing an `ItemName`.
+type ItemNameError = BlankItemName | ItemNameTooLong { max_length : Int; actual_length : Int }
+  deriving Eq, Show
+
+/// Opaque validated shopping item name: trimmed, non-blank, length in `1..200` (`VOID-03`).
+opaque unboxed type ItemName = ItemName String
+  deriving Eq, Show
+
+/// Parses and normalizes a raw string into a validated `ItemName`.
+parse_item_name : String -> Result ItemNameError ItemName
+let parse_item_name raw =
+  let trimmed = String.trim raw
+  let len = String.length trimmed
+  if len == 0 then
+    Err BlankItemName
+  else if len > max_item_name_length then
+    Err (ItemNameTooLong { max_length = max_item_name_length; actual_length = len })
+  else
+    Ok (ItemName trimmed)
+
+/// Parses an optional raw string into a validated `ItemName`, treating `None` as blank.
+parse_optional_item_name : Option String -> Result ItemNameError ItemName
+let parse_optional_item_name raw_opt =
+  match raw_opt with
+  | None -> Err BlankItemName
+  | Some raw -> parse_item_name raw
+
+/// Extracts the normalized text from a validated `ItemName`.
+item_name_text : ItemName -> String
+let item_name_text (ItemName text) = text
+
+/// Maps an `ItemNameError` to a human-readable validation message.
+item_name_error_message : ItemNameError -> String
+let item_name_error_message err =
+  match err with
+  | BlankItemName -> "must not be blank"
+  | ItemNameTooLong info ->
+    "must be at most \{show info.max_length} characters (got \{show info.actual_length})"
+
+/// Typed boundary errors when parsing an `ItemId`.
+type ItemIdError = InvalidItemId | NonPositiveItemId | ItemIdOutOfRange
+  deriving Eq, Show
+
+/// Opaque strictly positive 64-bit PostgreSQL `BIGINT` shopping item identifier (`VOID-03`, `VOID-08`).
+opaque unboxed type ItemId = ItemId BigInt
+  deriving Eq, Ord, Show
+
+is_ascii_digits : Int -> String -> Bool
+let rec is_ascii_digits index raw =
+  match String.char_code_at index raw with
+  | Some code -> code >= 48 && code <= 57 && is_ascii_digits (index + 1) raw
+  | None -> index > 0
+
+/// Validates a `BigInt` into a strictly positive 64-bit `ItemId`.
+item_id_from_bigint : BigInt -> Result ItemIdError ItemId
+let item_id_from_bigint value =
+  if value <= 0n then
+    Err NonPositiveItemId
+  else if value > pg_bigint_max then
+    Err ItemIdOutOfRange
+  else
+    Ok (ItemId value)
+
+parse_signed_digits : String -> Result ItemIdError ItemId
+let parse_signed_digits raw =
+  if String.starts_with "-" raw then
+    let rest = String.slice 1 (String.length raw) raw
+    if is_ascii_digits 0 rest then Err NonPositiveItemId else Err InvalidItemId
+  else
+    Err InvalidItemId
+
+/// Parses a canonical decimal string into a strictly positive 64-bit `ItemId` (`VOID-08`).
+/// Rejects whitespace, signs, leading zeroes, non-digits, `0`, and values above `2^63 - 1`.
+parse_item_id : String -> Result ItemIdError ItemId
+let parse_item_id raw =
+  if not (is_ascii_digits 0 raw) then
+    parse_signed_digits raw
+  else
+    match BigInt.from_string raw with
+    | None -> Err InvalidItemId
+    | Some value ->
+      if value <= 0n then
+        Err NonPositiveItemId
+      else if value > pg_bigint_max then
+        Err ItemIdOutOfRange
+      else if BigInt.to_string value != raw then
+        Err InvalidItemId
+      else
+        Ok (ItemId value)
+
+/// Extracts the underlying `BigInt` from a validated `ItemId`.
+item_id_bigint : ItemId -> BigInt
+let item_id_bigint (ItemId value) = value
+
+/// Serializes an `ItemId` as an exact decimal string (`VOID-08` safe across Go and JS).
+item_id_text : ItemId -> String
+let item_id_text (ItemId value) = BigInt.to_string value
+
+/// Maps an `ItemIdError` to a client-safe diagnostic message.
+item_id_error_message : ItemIdError -> String
+let item_id_error_message err =
+  match err with
+  | InvalidItemId -> "item id must be a positive integer"
+  | NonPositiveItemId -> "item id must be greater than zero"
+  | ItemIdOutOfRange -> "item id exceeds 64-bit signed integer range"
+
+/// Public wire representation of a shopping item (string `id` preserves exact 64-bit IDs in JS).
+type alias ShoppingItem = {
+  id : String
+  name : String
+  author : String
+  createdAt : String
+} deriving Schema
+
+/// Response envelope for `POST /api/items`.
+type alias ItemResponse = { item : ShoppingItem }
+  deriving Schema
+
+/// Response envelope for `GET /api/items`.
+type alias ItemListResponse = { items : List ShoppingItem }
+  deriving Schema
+
+/// Raw server-boundary request payload for `POST /api/items`.
+/// `name` is optional on the wire so missing, `null`, or blank names reach boundary parsing and return `422`.
+type alias CreateItemInput = { name? : String }
+  deriving Schema
+
+/// Validated client wire payload encoded strictly from `ItemName` (`T12`, `VOID-03`).
+type alias CreateItemWire = { name : String }
+  deriving Schema
+
+/// Field-level error entries serialized as a JSON object (`{"name": ["must not be blank"]}`).
+type alias ErrorFields = List (String, List String)
+  deriving Schema
+
+/// Structured HTTP error payload returned by the shopping server (`400`/`401`/`403`/`404`/`422`).
+/// Serialized on the wire as `{"error": "...", "fields": {...}}`.
+type alias ErrorPayload = {
+  message : String
+  fields : ErrorFields
+} deriving Schema
+
+/// JSON codec for `ShoppingItem`.
+shopping_item_codec : PureCodec Json ShoppingItem
+let shopping_item_codec = Codec.json ShoppingItem.schema
+
+/// JSON codec for `ItemResponse`.
+item_response_codec : PureCodec Json ItemResponse
+let item_response_codec = Codec.json ItemResponse.schema
+
+/// JSON codec for `ItemListResponse`.
+item_list_response_codec : PureCodec Json ItemListResponse
+let item_list_response_codec = Codec.json ItemListResponse.schema
+
+type alias CreateItemInputWire = { name : Option (Option String) }
+  deriving Schema
+
+create_item_input_wire_codec : PureCodec Json CreateItemInputWire
+let create_item_input_wire_codec = ignore_extra_fields (codec CreateItemInputWire.schema {
+    name = optional_field "name" (option_as_null String.json)
+  })
+
+decode_create_item_input : CreateItemInputWire -> CreateItemInput
+let decode_create_item_input wire =
+  match wire.name with
+  | Some (Some text) -> { name = Some text }
+  | _ -> { name = None }
+
+encode_create_item_input : CreateItemInput -> CreateItemInputWire
+let encode_create_item_input input =
+  match input.name with
+  | Some text -> { name = Some (Some text) }
+  | None -> { name = None }
+
+/// JSON codec for `CreateItemInput`.
+/// Decodes omitted `"name"` (`{}`) and explicit `null` (`{"name": null}`) to `{ name = None }`,
+/// and ignores unexpected extra properties (such as client-spoofed `author` or `authorId`).
+create_item_input_codec : PureCodec Json CreateItemInput
+let create_item_input_codec =
+  Codec.transform decode_create_item_input encode_create_item_input create_item_input_wire_codec
+
+/// Canonical `deriving HttpApi` codec alias for `CreateItemInput`.
+create_item_input : PureCodec Json CreateItemInput
+let create_item_input = create_item_input_codec
+
+/// JSON codec for validated `CreateItemWire`.
+create_item_wire_codec : PureCodec Json CreateItemWire
+let create_item_wire_codec = Codec.json CreateItemWire.schema
+
+/// JSON codec for `ErrorPayload` encoding `message` as `"error"` and `fields` as a JSON object map.
+error_payload_codec : PureCodec Json ErrorPayload
+let error_payload_codec = codec ErrorPayload.schema {
+  message = field "error" String.json
+  fields = field "fields" (Codec.entries (Codec.list String.json))
+}
+
+/// Constructs an `ErrorPayload` with no field-specific errors.
+error_payload : String -> ErrorPayload
+let error_payload message = { message; fields = [] }
+
+/// Constructs an `ErrorPayload` carrying one field-specific validation error.
+field_error_payload : String -> String -> String -> ErrorPayload
+let field_error_payload summary field_name detail = {
+  message = summary
+  fields = [(field_name, [detail])]
+}
+
+/// Constructs the canonical `422` validation error payload for an `ItemNameError`.
+name_validation_error_payload : ItemNameError -> ErrorPayload
+let name_validation_error_payload err =
+  field_error_payload "validation failed" "name" (item_name_error_message err)
+
+/// Encodes a validated `ItemName` directly into a JSON string wire payload.
+encode_create_item_json : ItemName -> Result SchemaError String
+let encode_create_item_json valid =
+  match Codec.encode_result create_item_wire_codec (encode_item_name valid) with
+  | Ok json -> Ok (Json.stringify json)
+  | Err err -> Err err
+
+/// Decodes an `ItemResponse` from raw JSON text.
+decode_item_response_json : String -> Result SchemaError ItemResponse
+let decode_item_response_json text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result item_response_codec raw
+  | Err err -> Err err
+
+/// Decodes an `ItemListResponse` from raw JSON text.
+decode_item_list_response_json : String -> Result SchemaError ItemListResponse
+let decode_item_list_response_json text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result item_list_response_codec raw
+  | Err err -> Err err
+
+/// Decodes an `ErrorPayload` from raw JSON text.
+decode_error_payload_json : String -> Result SchemaError ErrorPayload
+let decode_error_payload_json text =
+  match Json.parse text with
+  | Ok raw -> Codec.decode_result error_payload_codec raw
+  | Err err -> Err err
+
+/// Field key ADT for `Void.Submit.Contract` form bindings (`#52`).
+type ItemField = ItemNameField
+  deriving Eq, Show
+
+/// Unvalidated browser form draft for adding a shopping item.
+type alias ItemDraft = { name : String }
+
+/// Parses an unvalidated `ItemDraft` into `ItemName` or typed `FieldError ItemField`.
+parse_item_draft : ItemDraft -> Result (List (FieldError ItemField)) ItemName
+let parse_item_draft draft =
+  match parse_item_name draft.name with
+  | Ok valid -> Ok valid
+  | Err err -> Err [field_error ItemNameField (item_name_error_message err)]
+
+/// Encodes a validated `ItemName` into the wire payload `{ name }`.
+encode_item_name : ItemName -> CreateItemWire
+let encode_item_name valid = { name = item_name_text valid }
+
+/// Explicit `Void.Submit.Contract.Binding` for the shopping item creation form (`#52`).
+item_binding : Binding ItemDraft ItemName CreateItemWire ItemResponse ShoppingItem ItemField
+let item_binding = {
+  initial = { name = "" }
+  validate = parse_item_draft
+  encode = encode_item_name
+  extract = .item
+  after_success = ClearIfUnchanged
+}
+
+/// Extracts typed `Void.Submit.Contract.FieldError ItemField` entries from a server `422` payload.
+field_errors_from_payload : ErrorPayload -> List (FieldError ItemField)
+let field_errors_from_payload payload =
+  List.flat_map
+    (fun (key, messages) ->
+      if key == "name" then List.map (field_error ItemNameField) messages else []
+    )
+    payload.fields

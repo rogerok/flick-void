@@ -118,5 +118,12 @@ submit-e2e-run: _require-conduit-artifacts _require-harness-artifacts
 # Build Conduit + T06 harness and run the Void.Submit T01-T11 browser E2E suite against real PostgreSQL, production SPA, and T06 harness.
 submit-e2e: conduit-build conduit-build-harness submit-e2e-run
 
+# Verify the standalone shopping list example outside the root workspace (external install, VM/Go/JS tests, offline locked reinstall, PostgreSQL 17 HTTP contract, restart persistence, pg_locks cancellation, and graceful SIGTERM drain).
+shopping-acceptance:
+    python3 -m unittest discover -s scripts/lifecycle -t scripts/lifecycle -p 'test_*.py' -v
+    python3 -m unittest discover -s scripts/shopping -t scripts/shopping -p 'test_*.py' -v
+    exec python3 scripts/shopping/verify_shopping.py \
+      --postgres-image "{{POSTGRES_IMAGE}}"
+
 # Run the full local verification and acceptance matrix (building Conduit and the T06 harness once).
-ci: install-locked verify conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run
+ci: install-locked verify conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run shopping-acceptance

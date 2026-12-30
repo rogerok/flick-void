@@ -1,0 +1,137 @@
+/// Typed HTTP API definition and error `Problem` instances for the shopping server.
+module Shopping.Server.Api exposing (
+  Credentials,
+  ItemPath,
+  BadRequest(..),
+  Unauthorized(..),
+  Forbidden(..),
+  NotFound(..),
+  Unprocessable(..),
+  credentials,
+  item_path,
+  bad_request_codec,
+  unauthorized_codec,
+  forbidden_codec,
+  not_found_codec,
+  unprocessable_codec,
+  Request,
+  Items,
+)
+
+import Codec
+import HttpApi
+import HttpApi.Derive exposing (..)
+import Shopping.Contract as Contract exposing (
+  CreateItemInput,
+  ErrorPayload,
+  ItemListResponse,
+  ItemResponse,
+)
+import Std.Base exposing (field, optional_field)
+
+/// Request header carrying an optional `Authorization: Bearer <token>` credential.
+type alias Credentials = { authorization? : String }
+  deriving Schema
+
+/// Raw path segment for `DELETE /api/items/:id` (parsed into opaque `ItemId` in the handler).
+type alias ItemPath = { id : String }
+  deriving Schema
+
+/// 400 Bad Request typed error.
+type error BadRequest = BadRequest ErrorPayload
+  deriving Eq, Show, Schema
+
+/// 401 Unauthorized typed error (single opaque shape across all auth failures).
+type error Unauthorized = Unauthorized ErrorPayload
+  deriving Eq, Show, Schema
+
+/// 403 Forbidden typed error.
+type error Forbidden = Forbidden ErrorPayload
+  deriving Eq, Show, Schema
+
+/// 404 Not Found typed error.
+type error NotFound = NotFound ErrorPayload
+  deriving Eq, Show, Schema
+
+/// 422 Unprocessable Entity typed error carrying structured `fields`.
+type error Unprocessable = Unprocessable ErrorPayload
+  deriving Eq, Show, Schema
+
+/// Header codec for `Credentials`.
+credentials : PureCodec Json Credentials
+let credentials = codec Credentials.schema {
+  authorization = optional_field "authorization" String.json
+}
+
+/// Path codec for `ItemPath`.
+item_path : PureCodec Json ItemPath
+let item_path = codec ItemPath.schema {
+  id = field "id" String.json
+}
+
+bad_request_codec : PureCodec Json BadRequest
+let bad_request_codec =
+  Codec.transform_as
+    BadRequest.schema
+    BadRequest
+    (fun (BadRequest p) -> p)
+    Contract.error_payload_codec
+
+unauthorized_codec : PureCodec Json Unauthorized
+let unauthorized_codec =
+  Codec.transform_as
+    Unauthorized.schema
+    Unauthorized
+    (fun (Unauthorized p) -> p)
+    Contract.error_payload_codec
+
+forbidden_codec : PureCodec Json Forbidden
+let forbidden_codec =
+  Codec.transform_as
+    Forbidden.schema
+    Forbidden
+    (fun (Forbidden p) -> p)
+    Contract.error_payload_codec
+
+not_found_codec : PureCodec Json NotFound
+let not_found_codec =
+  Codec.transform_as NotFound.schema NotFound (fun (NotFound p) -> p) Contract.error_payload_codec
+
+unprocessable_codec : PureCodec Json Unprocessable
+let unprocessable_codec =
+  Codec.transform_as
+    Unprocessable.schema
+    Unprocessable
+    (fun (Unprocessable p) -> p)
+    Contract.error_payload_codec
+
+instance Problem BadRequest =
+  let problem = { status = 400; body = bad_request_codec }
+
+instance Problem Unauthorized =
+  let problem = { status = 401; body = unauthorized_codec }
+
+instance Problem Forbidden =
+  let problem = { status = 403; body = forbidden_codec }
+
+instance Problem NotFound =
+  let problem = { status = 404; body = not_found_codec }
+
+instance Problem Unprocessable =
+  let problem = { status = 422; body = unprocessable_codec }
+
+/// Request shape carrying path, query, `Authorization` headers, and payload.
+type alias Request p q b = HttpApi.Request p q Credentials b
+
+/// Shopping list HTTP API endpoints mounted under `/api`.
+type alias Items = {
+  list_items : MaybeAuthed (Get "/items" {} ItemListResponse {Unauthorized})
+  create_item : Authed
+    (Post
+      "/items"
+      { payload : CreateItemInput }
+      (Created ItemResponse)
+      {Unauthorized, Unprocessable})
+  delete_item : Authed
+    (Delete "/items/:id" { path : ItemPath } Unit {Unauthorized, BadRequest, Forbidden, NotFound})
+} deriving HttpApi { headers = Credentials }

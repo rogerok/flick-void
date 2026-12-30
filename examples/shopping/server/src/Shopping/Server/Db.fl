@@ -1,0 +1,68 @@
+/// Typed PostgreSQL query execution helpers for the shopping server.
+/// Preserves structured `DbFailure` without using `Sql.unsafe_query` or `Sql.unsafe_text` (`VOID-07`).
+module Shopping.Server.Db exposing (
+  DbFailureKind(..),
+  DbFailure(..),
+  unique_violation,
+  rows,
+  first,
+  insert_row,
+  execute,
+  run_once,
+  or_die,
+)
+
+import Database exposing (Database)
+import Effect
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..), Pg)
+
+/// Structured database failure kinds for typed persistence operations.
+type DbFailureKind = DbCommandError DbError | DbEncodeFailed | DbDecodeFailed | DbUnexpectedRowCount
+  deriving Eq, Show
+
+/// Error wrapper carrying `DbFailureKind`.
+type error DbFailure = DbFailure DbFailureKind
+  deriving Eq, Show
+
+unique_violation : String
+let unique_violation = "23505"
+
+/// Executes a typed query and decodes all returned rows.
+rows : Sql.Template Pg {} a ->{Async, Database; DbFailure} List a
+let rows query =
+  try Database.query (Sql.bind query {}) with
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | EncodeError _ -> Fail.fail (DbFailure DbEncodeFailed)
+  | DecodeError _ -> Fail.fail (DbFailure DbDecodeFailed)
+
+/// Executes a typed query returning the first matching row, if any.
+first : Sql.Template Pg {} a ->{Async, Database; DbFailure} Option a
+let first query = List.head (rows query)
+
+/// Executes a single-row `INSERT ... RETURNING` query.
+insert_row : Sql.Template Pg {} a ->{Async, Database; DbFailure} a
+let insert_row query =
+  match rows query with
+  | [row] -> row
+  | _ -> Fail.fail (DbFailure DbUnexpectedRowCount)
+
+/// Executes a typed SQL command and returns the affected row count.
+execute : Sql.Template Pg {} a ->{Async, Database; DbFailure} Int
+let execute query =
+  try Database.execute (Sql.bind query {}) with
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | EncodeError _ -> Fail.fail (DbFailure DbEncodeFailed)
+
+/// Executes an idempotent `INSERT` command, ignoring PostgreSQL `23505` unique violations.
+run_once : Sql.Template Pg {} a ->{Async, Database; DbFailure} Unit
+let run_once query =
+  try ignore (execute query) with
+  | DbFailure (DbCommandError (DbError e)) ->
+    if e.code == unique_violation then () else Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | DbFailure other -> Fail.fail (DbFailure other)
+
+/// Converts an unexpected `DbFailure` into a generic defect without exposing raw SQL or driver messages.
+or_die : String -> (Unit ->{r; DbFailure} a) ->{r} a
+let or_die message action =
+  try action () with
+  | DbFailure _ -> Effect.die message

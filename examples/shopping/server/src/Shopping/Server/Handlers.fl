@@ -1,0 +1,68 @@
+/// HTTP endpoint handlers for the standalone shopping list server.
+module Shopping.Server.Handlers exposing (
+  list_items,
+  create_item,
+  delete_item,
+)
+
+import Shopping.Contract as Contract exposing (
+  CreateItemInput,
+  ItemListResponse,
+  ItemResponse,
+)
+import Shopping.Server.Api exposing (
+  BadRequest(..),
+  Forbidden(..),
+  ItemPath,
+  NotFound(..),
+  Request,
+  Unprocessable(..),
+)
+import Shopping.Server.Db as Db
+import Shopping.Server.Policy as ShoppingPolicy
+import Shopping.Server.Repository as Repository exposing (DeleteOutcome(..))
+import Shopping.Server.Session as Session exposing (Authorized, InSession)
+import Void.Policy exposing (Access(..))
+
+/// `GET /api/items` — returns all shopping items ordered by `id ASC` for guests and signed-in users.
+list_items : Request Unit Unit Unit ->InSession ItemListResponse
+let list_items _request =
+  let items = Db.or_die "shopping items list failed" (fun () -> Repository.list_items ())
+  { items }
+
+/// `POST /api/items` — validates `ItemName` (`422` on blank/invalid), derives author strictly
+/// from the verified `Signed` session, and returns `201` with the created item.
+create_item : Request Unit Unit CreateItemInput ->{...Authorized; Unprocessable} ItemResponse
+let create_item request =
+  let author = Session.signed_user (Session.signed_in ())
+  match Contract.parse_optional_item_name request.payload.name with
+  | Err err -> Fail.fail (Unprocessable (Contract.name_validation_error_payload err))
+  | Ok valid_name ->
+    let item =
+      Db.or_die "shopping item insert failed" (fun () -> Repository.insert_item author valid_name)
+    { item }
+
+/// `DELETE /api/items/:id` — enforces strict order:
+/// 1. Require valid `Signed` session (`401`).
+/// 2. Parse `:id` into opaque positive 64-bit `ItemId` (`400`).
+/// 3. Load target by `ItemId` (`404`).
+/// 4. Authorize owner via `Void.Policy` producing opaque `Permit DeleteItem` (`403`).
+/// 5. Delete via `Repository.delete_item permit` checking affected rows (`204` or `404`).
+delete_item : Request ItemPath Unit Unit ->{...Authorized; BadRequest, Forbidden, NotFound} Unit
+let delete_item request =
+  let viewer = Session.signed_user (Session.signed_in ())
+  let item_id =
+    match Contract.parse_item_id request.path.id with
+    | Ok valid_id -> valid_id
+    | Err err ->
+      Fail.fail (BadRequest (Contract.error_payload (Contract.item_id_error_message err)))
+  let maybe_target =
+    Db.or_die "shopping item lookup failed" (fun () -> Repository.find_delete_target item_id)
+  match ShoppingPolicy.authorize_delete viewer maybe_target with
+  | Missing _ -> Fail.fail (NotFound (Contract.error_payload "item not found"))
+  | Denied _ -> Fail.fail (Forbidden (Contract.error_payload "forbidden"))
+  | Granted permit ->
+    let outcome = Db.or_die "shopping item delete failed" (fun () -> Repository.delete_item permit)
+    match outcome with
+    | Deleted -> ()
+    | AlreadyGone -> Fail.fail (NotFound (Contract.error_payload "item not found"))

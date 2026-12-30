@@ -1,0 +1,93 @@
+/// Companion unit tests for `Shopping.Server.Main` configuration boundary (`VOID-04`, `VOID-06`).
+module Shopping.Server.Main
+
+import Config
+import Host
+import Http.Server
+import Redacted
+import Test exposing (expect, to)
+
+synthetic_database : String
+let synthetic_database = "postgres://synthetic-user@localhost:5432/shopping_test"
+
+synthetic_secret : String
+let synthetic_secret = "synthetic-shopping-signing-secret"
+
+default_opts : Http.Server.ServeOptions
+let default_opts = {
+  host = "0.0.0.0"
+  port = 8000.0
+  gracefulShutdownTimeout = None
+}
+
+env_layer : List (String, String) -> Layer none none {Host.Environment}
+let env_layer entries =
+  Layer.succeed Host.Environment {
+    env = fun key ->
+      match List.find (fun (k, _) -> k == key) entries with
+      | Some (_, value) -> Some value
+      | None -> None
+    vars = fun () -> entries
+  }
+
+eval_load : List (String, String) -> Result String RunConfig
+let eval_load entries = provide (env_layer entries) {
+  try Ok (load_run_config default_opts) with
+  | Config.ConfigError message -> Err message
+}
+
+eval_port : List (String, String) -> Result String Float
+let eval_port entries = provide (env_layer entries) {
+  try Ok (Config.get (Config.with_default 8000 (Config.port "PORT"))) with
+  | Config.ConfigError message -> Err message
+}
+
+suite "Shopping.Server.Main configuration" {
+  test "loads valid DATABASE_URL and JWT_SECRET into opaque RunConfig without leaking secret" {
+    match eval_load [("DATABASE_URL", synthetic_database), ("JWT_SECRET", synthetic_secret)] with
+    | Err msg -> Test.check (Test.is_true "expected Ok RunConfig, got \{msg}" false)
+    | Ok cfg ->
+      let fields = run_config_fields cfg
+      expect fields.database |> to.equal synthetic_database
+      expect (show fields.signing_key) |> to.equal "<redacted>"
+  }
+
+  test "rejects missing, empty, and whitespace-only JWT_SECRET" {
+    for entries <- [
+      [("DATABASE_URL", synthetic_database)],
+      [("DATABASE_URL", synthetic_database), ("JWT_SECRET", "")],
+      [("DATABASE_URL", synthetic_database), ("JWT_SECRET", "   \t  ")],
+    ] do
+      match eval_load entries with
+      | Ok _ -> Test.check (Test.is_true "expected ConfigError for blank/missing JWT_SECRET" false)
+      | Err msg -> Test.check (Test.is_true "expected JWT_SECRET error, got: \{msg}" (String.contains "JWT_SECRET" msg))
+  }
+
+  test "rejects missing or empty DATABASE_URL" {
+    for entries <- [
+      [("JWT_SECRET", synthetic_secret)],
+      [("DATABASE_URL", ""), ("JWT_SECRET", synthetic_secret)],
+    ] do
+      match eval_load entries with
+      | Ok _ -> Test.check (Test.is_true "expected ConfigError for missing DATABASE_URL" false)
+      | Err msg ->
+        Test.check (Test.is_true "expected DATABASE_URL error, got: \{msg}" (String.contains "DATABASE_URL" msg))
+  }
+
+  test "validates PORT boundaries and rejects 0, out-of-range, and non-numeric" {
+    expect (eval_port []) |> to.equal (Ok 8000.0)
+    expect (eval_port [("PORT", "1")]) |> to.equal (Ok 1.0)
+    expect (eval_port [("PORT", "65535")]) |> to.equal (Ok 65535.0)
+    for bad <- ["0", "-1", "65536", "99999", "notaport"] do
+      match eval_port [("PORT", bad)] with
+      | Ok p -> Test.check (Test.is_true "expected PORT=\{bad} to fail, got \{show p}" false)
+      | Err msg -> Test.check (Test.is_true "expected PORT error, got: \{msg}" (String.contains "PORT" msg))
+  }
+
+  test "formats IPv4 and IPv6 TCP listen URLs" {
+    expect (format_listen_url "127.0.0.1" (Http.Server.TcpAddress "127.0.0.1" 43210))
+    |> to.equal "http://127.0.0.1:43210"
+    expect (format_listen_url "::1" (Http.Server.TcpAddress "::1" 8080))
+    |> to.equal "http://[::1]:8080"
+  }
+}
