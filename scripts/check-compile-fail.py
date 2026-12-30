@@ -1479,6 +1479,27 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_span_text="Bus.OutboxSeq",
         expected_line_substring="Bus.OutboxSeq 0n",
     ),
+    CompileFailCase(
+        name="bus1-raw-record-planned-transition",
+        project_dir="tests/compile-fail/bus1-raw-record-planned-transition",
+        expected_path="tests/compile-fail/bus1-raw-record-planned-transition/src/Bus1RawRecordPlannedTransition.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `PlannedTransition`, found `ForgedPlan`",
+        expected_related_substrings=(
+            "`Bus.planned_next_status` takes `PlannedTransition` as its 1st argument",
+        ),
+        expected_span_text="raw_plan",
+        expected_line_substring="Bus.planned_next_status raw_plan",
+    ),
+    CompileFailCase(
+        name="bus1-private-planned-transition-ctor",
+        project_dir="tests/compile-fail/bus1-private-planned-transition-ctor",
+        expected_path="tests/compile-fail/bus1-private-planned-transition-ctor/src/Bus1PrivatePlannedTransitionCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Bus.PlannedTransition` is a type, not a constructor or a service",
+        expected_span_text="Bus.PlannedTransition",
+        expected_line_substring="Bus.PlannedTransition {",
+    ),
 )
 
 POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (

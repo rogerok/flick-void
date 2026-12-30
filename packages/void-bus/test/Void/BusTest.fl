@@ -281,17 +281,20 @@ suite "pure outbox state-machine transitions" {
     let policy =
       must_policy { max_attempts = 10; base_backoff_seconds = 1.0; max_backoff_seconds = 30.0 }
     let entry = must_pending_entry 100.0
-    expect (Bus.plan_delivery_transition
-      policy
-      entry
-      (UncertainOutcome { reason = "upstream connection reset" })
-      105.0)
-      |> to.equal
-        (Ok {
-          next_status = NeedsReconciliation { reason = "upstream connection reset" }
-          next_attempts = 1
-          updated_at = 105.0
-        })
+    match
+      Bus.plan_delivery_transition
+        policy
+        entry
+        (UncertainOutcome { reason = "upstream connection reset" })
+        105.0
+    with
+    | Err err -> Test.check (Test.is_true "expected NeedsReconciliation plan, got \{show err}" false)
+    | Ok plan ->
+      expect (Bus.planned_next_status plan)
+        |> to.equal (NeedsReconciliation { reason = "upstream connection reset" })
+      expect (Bus.planned_next_attempts plan) |> to.equal 1
+      expect (Bus.planned_updated_at plan) |> to.equal 105.0
+      expect (Bus.planned_is_reconciliation plan) |> to.equal false
   }
 
   test "NackRetry schedules backoff until max_attempts then dead-letters" {
@@ -308,15 +311,15 @@ suite "pure outbox state-machine transitions" {
     with
     | Err err -> Test.check (Test.is_true "expected retry 1, got \{show err}" false)
     | Ok plan1 ->
-      expect plan1
-        |> to.equal {
-          next_status = RetryScheduled { next_attempt_at = 105.0; last_reason = "timeout 1" }
-          next_attempts = 1
-          updated_at = 100.0
-        }
+      expect (Bus.planned_next_status plan1)
+        |> to.equal (RetryScheduled { next_attempt_at = 105.0; last_reason = "timeout 1" })
+      expect (Bus.planned_next_attempts plan1) |> to.equal 1
+      expect (Bus.planned_updated_at plan1) |> to.equal 100.0
       match Bus.apply_planned_transition entry0 plan1 with
       | Err err -> Test.check (Test.is_true "expected apply 1, got \{show err}" false)
       | Ok entry1 ->
+        // Re-applying stale plan1 against updated entry1 MUST fail closed with StaleTransition.
+        expect (Bus.apply_planned_transition entry1 plan1) |> to.equal (Err StaleTransition)
         match
           Bus.plan_delivery_transition
             policy
@@ -326,26 +329,26 @@ suite "pure outbox state-machine transitions" {
         with
         | Err err -> Test.check (Test.is_true "expected retry 2, got \{show err}" false)
         | Ok plan2 ->
-          expect plan2
-            |> to.equal {
-              next_status = RetryScheduled { next_attempt_at = 115.0; last_reason = "timeout 2" }
-              next_attempts = 2
-              updated_at = 105.0
-            }
+          expect (Bus.planned_next_status plan2)
+            |> to.equal (RetryScheduled { next_attempt_at = 115.0; last_reason = "timeout 2" })
+          expect (Bus.planned_next_attempts plan2) |> to.equal 2
+          expect (Bus.planned_updated_at plan2) |> to.equal 105.0
           match Bus.apply_planned_transition entry1 plan2 with
           | Err err -> Test.check (Test.is_true "expected apply 2, got \{show err}" false)
           | Ok entry2 ->
-            expect (Bus.plan_delivery_transition
-              policy
-              entry2
-              (NackRetry { reason = "timeout 3"; delay_seconds = None })
-              115.0)
-              |> to.equal
-                (Ok {
-                  next_status = DeadLettered { reason = "timeout 3" }
-                  next_attempts = 3
-                  updated_at = 115.0
-                })
+            match
+              Bus.plan_delivery_transition
+                policy
+                entry2
+                (NackRetry { reason = "timeout 3"; delay_seconds = None })
+                115.0
+            with
+            | Err err -> Test.check (Test.is_true "expected dead-letter plan, got \{show err}" false)
+            | Ok plan3 ->
+              expect (Bus.planned_next_status plan3)
+                |> to.equal (DeadLettered { reason = "timeout 3" })
+              expect (Bus.planned_next_attempts plan3) |> to.equal 3
+              expect (Bus.planned_updated_at plan3) |> to.equal 115.0
   }
 
   test "rejects non-advancing float retry timestamps and attempt overflow (VOID-08)" {
@@ -430,9 +433,21 @@ suite "pure outbox state-machine transitions" {
       let nan = 0.0 / 0.0
       expect (Bus.plan_reconcile_ack halted nan) |> to.equal (Err InvalidStoreTimestamp)
       expect (Bus.plan_reconcile_requeue halted nan) |> to.equal (Err InvalidStoreTimestamp)
-      expect (Bus.plan_reconcile_ack halted 30.0)
-        |> to.equal (Ok { next_status = Acknowledged; next_attempts = 2; updated_at = 30.0 })
-      expect (Bus.plan_reconcile_requeue halted 30.0)
-        |> to.equal (Ok { next_status = Pending; next_attempts = 2; updated_at = 30.0 })
+      match Bus.plan_reconcile_ack halted 30.0 with
+      | Err err -> Test.check (Test.is_true "expected reconcile ack plan, got \{show err}" false)
+      | Ok ack_plan ->
+        expect (Bus.planned_next_status ack_plan) |> to.equal Acknowledged
+        expect (Bus.planned_next_attempts ack_plan) |> to.equal 2
+        expect (Bus.planned_updated_at ack_plan) |> to.equal 30.0
+        expect (Bus.planned_is_reconciliation ack_plan) |> to.be_true
+      match Bus.plan_reconcile_requeue halted 30.0 with
+      | Err err -> Test.check (Test.is_true "expected reconcile requeue plan, got \{show err}" false)
+      | Ok req_plan ->
+        expect (Bus.planned_next_status req_plan) |> to.equal Pending
+        expect (Bus.planned_next_attempts req_plan) |> to.equal 2
+        expect (Bus.planned_updated_at req_plan) |> to.equal 30.0
+        expect (Bus.planned_is_reconciliation req_plan) |> to.be_true
+        // Applying a reconciliation plan against a different status entry fails closed.
+        expect (Bus.apply_planned_transition pending req_plan) |> to.equal (Err StaleTransition)
   }
 }

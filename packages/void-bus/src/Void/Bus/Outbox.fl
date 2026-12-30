@@ -2,8 +2,6 @@
 /// FIFO `relay_batch`, operator reconciliation helpers, and bounded in-memory
 /// reference stores (`VOID-01`, `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`, №147).
 module Void.Bus.Outbox exposing (
-  TransitionRequest,
-  ReconcileRequest,
   OutboxStore,
   ProcessedEventStore,
   InMemoryOutboxStore,
@@ -39,7 +37,6 @@ import Void.Bus as Bus exposing (
   OutboxEntry,
   OutboxSeq,
   OutboxStatus(..),
-  OutboxVersion,
   PartitionKey,
   PlannedTransition,
   RetryPolicy,
@@ -47,33 +44,16 @@ import Void.Bus as Bus exposing (
   TopicName,
 )
 
-/// Optimistically fenced outbox state transition request (`VOID-10`).
-///
-/// Store implementations must reject transitions whose `expected_version` or
-/// `expected_attempts` no longer match the persisted entry with `Err StaleTransition`.
-type alias TransitionRequest = {
-  seq : OutboxSeq
-  expected_version : OutboxVersion
-  expected_attempts : Int
-  next_status : OutboxStatus
-  next_attempts : Int
-  updated_at : Float
-}
-
-/// Optimistically fenced operator reconciliation request (`VOID-04`, `VOID-10`).
-type alias ReconcileRequest = {
-  seq : OutboxSeq
-  expected_version : OutboxVersion
-  updated_at : Float
-}
-
 /// Persistence port for durable outbox storage (in-memory, PostgreSQL, or broker-backed).
+///
+/// All state-mutating operations accept an opaque `PlannedTransition` constructed
+/// exclusively by `Void.Bus` planners (`VOID-03`, `VOID-06`, `VOID-10`).
 type alias OutboxStore payload r = {
   append : EventEnvelope payload -> Float ->{r} Result BusStoreError (OutboxEntry payload)
   list_entries : TopicName ->{r} Result BusStoreError (List (OutboxEntry payload))
-  transition : TransitionRequest ->{r} Result BusStoreError (OutboxEntry payload)
-  reconcile_ack : ReconcileRequest ->{r} Result BusStoreError (OutboxEntry payload)
-  reconcile_requeue : ReconcileRequest ->{r} Result BusStoreError (OutboxEntry payload)
+  transition : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+  reconcile_ack : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+  reconcile_requeue : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
 }
 
 /// Persistence port tracking `(SubscriberName, EventId)` pairs already applied
@@ -189,12 +169,7 @@ mark_reconciled_ack :
 let mark_reconciled_ack outbox entry now =
   match Bus.plan_reconcile_ack entry now with
   | Err err -> Err err
-  | Ok _ ->
-    outbox.reconcile_ack {
-      seq = Bus.entry_seq entry
-      expected_version = Bus.entry_version entry
-      updated_at = now
-    }
+  | Ok planned -> outbox.reconcile_ack planned
 
 /// Explicitly authorizes redelivery of a `NeedsReconciliation` outbox entry by
 /// transitioning `NeedsReconciliation -> Pending` after an operator verifies
@@ -211,12 +186,7 @@ requeue_reconciled :
 let requeue_reconciled outbox entry now =
   match Bus.plan_reconcile_requeue entry now with
   | Err err -> Err err
-  | Ok _ ->
-    outbox.reconcile_requeue {
-      seq = Bus.entry_seq entry
-      expected_version = Bus.entry_version entry
-      updated_at = now
-    }
+  | Ok planned -> outbox.reconcile_requeue planned
 
 // ---------------------------------------------------------------------------
 // Strict per-partition FIFO relay_batch
@@ -252,16 +222,6 @@ let classify_entry now entry =
       Ok BlockNotDue
     else
       Ok Deliverable
-
-build_transition_request : OutboxEntry payload -> PlannedTransition -> TransitionRequest
-let build_transition_request entry planned = {
-  seq = Bus.entry_seq entry
-  expected_version = Bus.entry_version entry
-  expected_attempts = Bus.entry_attempts entry
-  next_status = planned.next_status
-  next_attempts = planned.next_attempts
-  updated_at = planned.updated_at
-}
 
 record_stale_conflict : PartitionKey -> RelayLoopState -> RelayLoopState
 let record_stale_conflict partition state =
@@ -310,39 +270,29 @@ apply_deduplicated_ack :
   Result BusRelayError RelayLoopState
 let apply_deduplicated_ack outbox entry now state =
   let partition = Bus.envelope_partition_key (Bus.entry_envelope entry)
-  let req = {
-    seq = Bus.entry_seq entry
-    expected_version = Bus.entry_version entry
-    expected_attempts = Bus.entry_attempts entry
-    next_status = Acknowledged
-    next_attempts = Bus.entry_attempts entry
-    updated_at = now
-  }
-  match outbox.transition req with
-  | Ok _ ->
-    let rep = state.report
-    Ok {
-      ...state
-      report = { ...rep; deduplicated = rep.deduplicated + 1 }
-      acted = state.acted + 1
-    }
-  | Err StaleTransition -> Ok (record_stale_conflict partition state)
+  match Bus.plan_deduplicated_ack entry now with
   | Err err -> Err (RelayStoreError err)
+  | Ok planned ->
+    match outbox.transition planned with
+    | Ok _ ->
+      let rep = state.report
+      Ok {
+        ...state
+        report = { ...rep; deduplicated = rep.deduplicated + 1 }
+        acted = state.acted + 1
+      }
+    | Err StaleTransition -> Ok (record_stale_conflict partition state)
+    | Err err -> Err (RelayStoreError err)
 
 fence_after_processed_store_failure :
   OutboxStore payload r ->
-  { entry : OutboxEntry payload; next_attempts : Int; now : Float; err : BusStoreError } ->{r}
+  { entry : OutboxEntry payload; now : Float; err : BusStoreError } ->{r}
   Unit
 let fence_after_processed_store_failure outbox info =
   let reason = "processed store failed after handler Ack: " ++ show info.err
-  ignore (outbox.transition {
-    seq = Bus.entry_seq info.entry
-    expected_version = Bus.entry_version info.entry
-    expected_attempts = Bus.entry_attempts info.entry
-    next_status = NeedsReconciliation { reason }
-    next_attempts = info.next_attempts
-    updated_at = info.now
-  })
+  match Bus.plan_processed_store_fence info.entry reason info.now with
+  | Ok planned -> ignore (outbox.transition planned)
+  | Err _ -> ()
 
 commit_planned_delivery :
   OutboxStore payload r ->
@@ -352,8 +302,8 @@ commit_planned_delivery :
   Result BusRelayError RelayLoopState
 let commit_planned_delivery outbox entry planned state =
   let partition = Bus.envelope_partition_key (Bus.entry_envelope entry)
-  match outbox.transition (build_transition_request entry planned) with
-  | Ok _ -> Ok (record_transition_outcome partition planned.next_status state)
+  match outbox.transition planned with
+  | Ok _ -> Ok (record_transition_outcome partition (Bus.planned_next_status planned) state)
   | Err StaleTransition -> Ok (record_stale_conflict partition state)
   | Err err -> Err (RelayStoreError err)
 
@@ -375,7 +325,6 @@ let settle_handler_outcome outbox processed ctx state =
       | Err store_err ->
         fence_after_processed_store_failure outbox {
           entry = ctx.entry
-          next_attempts = planned.next_attempts
           now = ctx.req.now
           err = store_err
         }
@@ -531,52 +480,24 @@ let processed_key subscriber event_id =
   let sub_text = Bus.subscriber_name_text subscriber
   Int.to_string (String.length sub_text) ++ ":" ++ sub_text ++ ":" ++ Bus.event_id_text event_id
 
-is_transitionable_status : OutboxStatus -> Bool
-let is_transitionable_status status =
-  match status with
-  | Pending -> true
-  | RetryScheduled _ -> true
-  | Acknowledged -> false
-  | DeadLettered _ -> false
-  | NeedsReconciliation _ -> false
-
-is_delivery_target_status : OutboxStatus -> Bool
-let is_delivery_target_status status =
-  match status with
-  | Pending -> false
-  | RetryScheduled _ -> true
-  | Acknowledged -> true
-  | DeadLettered _ -> true
-  | NeedsReconciliation _ -> true
-
-validate_in_memory_transition :
-  OutboxEntry payload -> TransitionRequest -> Result BusStoreError (OutboxEntry payload)
-let validate_in_memory_transition existing req =
-  if Bus.entry_version existing != req.expected_version
-    || Bus.entry_attempts existing != req.expected_attempts then
-    Err StaleTransition
-  else if not (is_transitionable_status (Bus.entry_status existing))
-    || not (is_delivery_target_status req.next_status) then
+validate_delivery_plan :
+  PlannedTransition -> OutboxEntry payload -> Result BusStoreError (OutboxEntry payload)
+let validate_delivery_plan plan existing =
+  if Bus.planned_is_reconciliation plan then
     Err InvalidStatusTransition
   else
-    Bus.apply_planned_transition existing {
-      next_status = req.next_status
-      next_attempts = req.next_attempts
-      updated_at = req.updated_at
-    }
+    Bus.apply_planned_transition existing plan
 
-apply_in_memory_reconcile :
-  (OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition) ->
+validate_reconcile_plan :
+  OutboxStatus ->
+  PlannedTransition ->
   OutboxEntry payload ->
-  ReconcileRequest ->
   Result BusStoreError (OutboxEntry payload)
-let apply_in_memory_reconcile planner existing req =
-  if Bus.entry_version existing != req.expected_version then
-    Err StaleTransition
+let validate_reconcile_plan expected_next plan existing =
+  if not (Bus.planned_is_reconciliation plan) || Bus.planned_next_status plan != expected_next then
+    Err InvalidStatusTransition
   else
-    match planner existing req.updated_at with
-    | Err err -> Err err
-    | Ok planned -> Bus.apply_planned_transition existing planned
+    Bus.apply_planned_transition existing plan
 
 collect_topic_entries :
   TopicName ->
@@ -627,11 +548,11 @@ let new_in_memory_outbox_store capacity =
       | Ok updated ->
         Ref.set table (HashMap.insert key updated current)
         Ok updated
-  let transition req = update_entry req.seq (validate_in_memory_transition _ req)
-  let reconcile_ack req =
-    update_entry req.seq (apply_in_memory_reconcile Bus.plan_reconcile_ack _ req)
-  let reconcile_requeue req =
-    update_entry req.seq (apply_in_memory_reconcile Bus.plan_reconcile_requeue _ req)
+  let transition plan = update_entry (Bus.planned_seq plan) (validate_delivery_plan plan)
+  let reconcile_ack plan =
+    update_entry (Bus.planned_seq plan) (validate_reconcile_plan Acknowledged plan)
+  let reconcile_requeue plan =
+    update_entry (Bus.planned_seq plan) (validate_reconcile_plan Pending plan)
   let entry_count () = HashMap.size (Ref.get table)
   let get_entry seq = HashMap.get (seq_key seq) (Ref.get table)
   {

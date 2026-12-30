@@ -336,7 +336,7 @@ _Avoid_: Pending row, boolean sent flag, job bag
 The explicit four-way result reported by an event handler — confirmed acknowledgement, confirmed retryable failure, permanent dead-letter rejection, or uncertain outcome requiring reconciliation without automatic retry.
 _Avoid_: Boolean success, thrown exception, auto-retryable error
 
-**Needs Reconciliation**:
+**Outbox Reconciliation**:
 A halted outbox state entered after an uncertain delivery outcome that blocks subsequent entries in the same partition and never auto-retries until an operator explicitly settles or requeues it.
 _Avoid_: Retrying state, failed job, silent skip
 
@@ -344,6 +344,6 @@ _Avoid_: Retrying state, failed job, silent skip
 A consumer-scoped deduplication record tracking already-applied event identities per subscriber so redelivered entries settle idempotently without re-running side effects.
 _Avoid_: Global cache, in-memory seen set, outbox table
 
-**Retry Policy**:
+**Outbox Retry Policy**:
 A validated configuration governing maximum delivery attempts and bounded exponential backoff delays before an event dead-letters.
 _Avoid_: Infinite retry loop, raw delay float, static timeout

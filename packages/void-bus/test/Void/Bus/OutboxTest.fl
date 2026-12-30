@@ -576,6 +576,16 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
       | NeedsReconciliation _ -> expect true |> to.be_true
       | other -> Test.check (Test.is_true "expected NeedsReconciliation, got \{show other}" false)
     | None -> Test.check (Test.is_true "expected fenced entry" false)
+
+    // Subsequent relay_batch MUST NOT re-invoke the handler once fenced in NeedsReconciliation.
+    let redeliver_calls : Ref Int = Ref.make 0
+    expect
+      (Outbox.relay_batch mem.store proc.store { ...req; now = 30.0 } (fun _ ->
+        Ref.update redeliver_calls (+ 1)
+        Ack
+      ))
+      |> to.equal (Ok Outbox.empty_relay_report)
+    expect (Ref.get redeliver_calls) |> to.equal 0
   }
 
   test "concurrent stale transition fails closed with StaleTransition and blocks partition FIFO (VOID-10)" {
@@ -607,15 +617,15 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
       let eid = Bus.event_id_text (Bus.envelope_id env)
       Ref.update delivered (++ [eid])
       if eid == "race-1" then
-        ignore
-          (mem.store.transition {
-            seq = Bus.entry_seq e1
-            expected_version = Bus.entry_version e1
-            expected_attempts = Bus.entry_attempts e1
-            next_status = RetryScheduled { next_attempt_at = 999.0; last_reason = "winner" }
-            next_attempts = 1
-            updated_at = 11.0
-          })
+        match
+          Bus.plan_delivery_transition
+            Bus.default_retry_policy
+            e1
+            (NackRetry { reason = "winner"; delay_seconds = Some 60.0 })
+            11.0
+        with
+        | Ok winner_plan -> ignore (mem.store.transition winner_plan)
+        | Err _ -> ()
         Ack
       else
         Ack
