@@ -1,0 +1,456 @@
+/// Portable RFC 9457 `application/problem+json` error model with stable machine
+/// `ProblemCode` values (№121–122), strictly `std`-only and portable across
+/// Flick VM, Go, JS `rt` (without `@flick-lang/effect-ts`), and JS `effect`.
+///
+/// Intentionally does not wrap `HttpApi.Derive.Problem` (`#53`) and does not
+/// replace application-specific wire formats such as RealWorld `Conduit.Problem`.
+module Void.Http.Problem exposing (
+  ProblemCodeError(..),
+  ErrorStatusError(..),
+  InstanceUriError(..),
+  ProblemCode,
+  ErrorStatus,
+  InstanceUri,
+  FieldIssue,
+  Problem,
+  max_code_length,
+  min_error_status,
+  max_error_status,
+  max_instance_uri_length,
+  parse_code,
+  code_to_string,
+  parse_status,
+  status_code,
+  parse_instance,
+  instance_uri_to_string,
+  make,
+  bad_request,
+  unauthorized,
+  forbidden,
+  not_found,
+  method_not_allowed,
+  conflict,
+  unprocessable,
+  too_many_requests,
+  internal_error,
+  with_code,
+  with_detail,
+  with_instance,
+  with_request_id,
+  with_issues,
+  status,
+  status_int,
+  code,
+  title,
+  detail,
+  instance_uri,
+  request_id,
+  issues,
+  to_json,
+  to_json_string,
+  from_json,
+)
+
+import Bytes
+import Codec
+import Int
+import Json
+import Std.Base exposing (field, optional_field)
+import Void.Http.RequestId as RequestId exposing (RequestId)
+
+/// Failure when parsing a machine-readable `ProblemCode`.
+type ProblemCodeError = EmptyProblemCode | ProblemCodeTooLong | InvalidProblemCode
+  deriving Eq, Show
+
+/// Failure when parsing an HTTP error status outside `400..599`.
+type ErrorStatusError = StatusOutOfRange
+  deriving Eq, Show
+
+/// Failure when parsing an RFC 9457 `instance` URI reference.
+type InstanceUriError = EmptyInstanceUri | InstanceUriTooLong | InvalidInstanceUriChar
+  deriving Eq, Show
+
+/// Opaque validated stable machine problem code (`1..64` ASCII matching
+/// `[a-z0-9][a-z0-9._-]*`), decoupled from internal type/constructor renames (№122).
+opaque unboxed type ProblemCode = ProblemCode String
+  deriving Eq, Show
+
+/// Opaque validated HTTP error status code (`400..599`).
+opaque unboxed type ErrorStatus = ErrorStatus Int
+  deriving Eq, Ord, Show
+
+/// Opaque validated RFC 9457 `instance` URI reference (`1..2048` RFC 3986
+/// URI-reference safe ASCII bytes `33..126` excluding `<`, `>`, `"`, `{`, `}`,
+/// `|`, `\`, `^`, `` ` ``) (`VOID-03`, `VOID-06`).
+opaque unboxed type InstanceUri = InstanceUri String
+  deriving Eq, Show
+
+/// Structured per-field validation issue attached to a `Problem`.
+type alias FieldIssue = {
+  field : String
+  message : String
+  code : Option ProblemCode
+}
+
+/// Opaque RFC 9457 problem document (`VOID-03`, `VOID-06`).
+///
+/// Never place stack traces, SQL errors, or credentials in `title`, `detail`,
+/// or `issues` (`VOID-04`).
+opaque type Problem =
+  | Problem {
+    status : ErrorStatus
+    code : ProblemCode
+    title : String
+    detail : Option String
+    instance_uri : Option InstanceUri
+    request_id : Option RequestId
+    issues : List FieldIssue
+  }
+  deriving Eq, Show
+
+/// Maximum accepted `ProblemCode` length (`64` ASCII bytes).
+max_code_length : Int
+let max_code_length = 64
+
+/// Lowest valid HTTP error status (`400`).
+min_error_status : Int
+let min_error_status = 400
+
+/// Highest valid HTTP error status (`599`).
+max_error_status : Int
+let max_error_status = 599
+
+/// Maximum accepted `InstanceUri` length (`2048` ASCII bytes).
+max_instance_uri_length : Int
+let max_instance_uri_length = 2048
+
+is_forbidden_uri_byte : Int -> Bool
+let is_forbidden_uri_byte b = List.any (== b) [34, 60, 62, 92, 94, 96, 123, 124, 125]
+
+is_instance_uri_byte : Int -> Bool
+let is_instance_uri_byte b = b >= 33 && b <= 126 && not (is_forbidden_uri_byte b)
+
+/// Parses a validated RFC 9457 `InstanceUri` (`1..2048` RFC 3986 URI-reference
+/// safe ASCII bytes, rejecting spaces, control/CR/LF, non-ASCII, and `<`, `>`,
+/// `"`, `{`, `}`, `|`, `\`, `^`, `` ` ``).
+parse_instance : String -> Result InstanceUriError InstanceUri
+let parse_instance raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyInstanceUri
+  else if len > max_instance_uri_length then
+    Err InstanceUriTooLong
+  else if List.all is_instance_uri_byte bytes then
+    Ok (InstanceUri raw)
+  else
+    Err InvalidInstanceUriChar
+
+/// Extracts the validated string value of an `InstanceUri`.
+instance_uri_to_string : InstanceUri -> String
+let instance_uri_to_string (InstanceUri raw) = raw
+
+is_code_start_byte : Int -> Bool
+let is_code_start_byte b = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+
+is_code_rest_byte : Int -> Bool
+let is_code_rest_byte b = is_code_start_byte b || b == 45 || b == 46 || b == 95
+
+/// Parses a stable machine `ProblemCode` (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+///
+/// ```flick
+/// import Void.Http.Problem as Problem
+///
+/// parsed_code : Result Problem.ProblemCodeError String
+/// let parsed_code =
+///   match Problem.parse_code "order.already_cancelled" with
+///   | Ok c -> Ok (Problem.code_to_string c)
+///   | Err err -> Err err
+/// ```
+parse_code : String -> Result ProblemCodeError ProblemCode
+let parse_code raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyProblemCode
+  else if len > max_code_length then
+    Err ProblemCodeTooLong
+  else
+    match bytes with
+    | [first, ...rest] ->
+      if is_code_start_byte first && List.all is_code_rest_byte rest then
+        Ok (ProblemCode raw)
+      else
+        Err InvalidProblemCode
+    | [] -> Err EmptyProblemCode
+
+/// Extracts the string representation of a `ProblemCode`.
+code_to_string : ProblemCode -> String
+let code_to_string (ProblemCode raw) = raw
+
+/// Parses an HTTP error status code in `400..599`.
+parse_status : Int -> Result ErrorStatusError ErrorStatus
+let parse_status value =
+  if value >= min_error_status && value <= max_error_status then
+    Ok (ErrorStatus value)
+  else
+    Err StatusOutOfRange
+
+/// Extracts the numeric HTTP status code (`400..599`) from an `ErrorStatus`.
+status_code : ErrorStatus -> Int
+let status_code (ErrorStatus value) = value
+
+/// Constructs a `Problem` from a validated `ErrorStatus`, `ProblemCode`, and title.
+make : ErrorStatus -> ProblemCode -> String -> Problem
+let make err_status err_code summary =
+  Problem {
+    status = err_status
+    code = err_code
+    title = summary
+    detail = None
+    instance_uri = None
+    request_id = None
+    issues = []
+  }
+
+/// Constructs a `400 Bad Request` problem (`code = "http.bad_request"`).
+bad_request : String -> Problem
+let bad_request summary = make (ErrorStatus 400) (ProblemCode "http.bad_request") summary
+
+/// Constructs a `401 Unauthorized` problem (`code = "http.unauthorized"`).
+unauthorized : String -> Problem
+let unauthorized summary = make (ErrorStatus 401) (ProblemCode "http.unauthorized") summary
+
+/// Constructs a `403 Forbidden` problem (`code = "http.forbidden"`).
+forbidden : String -> Problem
+let forbidden summary = make (ErrorStatus 403) (ProblemCode "http.forbidden") summary
+
+/// Constructs a `404 Not Found` problem (`code = "http.not_found"`).
+not_found : String -> Problem
+let not_found summary = make (ErrorStatus 404) (ProblemCode "http.not_found") summary
+
+/// Constructs a `405 Method Not Allowed` problem (`code = "http.method_not_allowed"`).
+method_not_allowed : String -> Problem
+let method_not_allowed summary =
+  make (ErrorStatus 405) (ProblemCode "http.method_not_allowed") summary
+
+/// Constructs a `409 Conflict` problem (`code = "http.conflict"`).
+conflict : String -> Problem
+let conflict summary = make (ErrorStatus 409) (ProblemCode "http.conflict") summary
+
+/// Constructs a `422 Unprocessable Entity` problem (`code = "http.unprocessable"`).
+unprocessable : String -> Problem
+let unprocessable summary = make (ErrorStatus 422) (ProblemCode "http.unprocessable") summary
+
+/// Constructs a `429 Too Many Requests` problem (`code = "http.too_many_requests"`).
+too_many_requests : String -> Problem
+let too_many_requests summary =
+  make (ErrorStatus 429) (ProblemCode "http.too_many_requests") summary
+
+/// Constructs a `500 Internal Server Error` problem (`code = "http.internal_error"`).
+internal_error : String -> Problem
+let internal_error summary = make (ErrorStatus 500) (ProblemCode "http.internal_error") summary
+
+/// Replaces the machine `ProblemCode` (e.g. distinguishing multiple `409` or `422` causes, №122).
+with_code : ProblemCode -> Problem -> Problem
+let with_code err_code (Problem inner) = Problem { ...inner; code = err_code }
+
+/// Attaches a human-readable `detail` explanation to a `Problem`.
+with_detail : String -> Problem -> Problem
+let with_detail text (Problem inner) = Problem { ...inner; detail = Some text }
+
+/// Attaches a validated RFC 9457 `instance` URI reference (e.g. request path) to a `Problem`.
+with_instance : InstanceUri -> Problem -> Problem
+let with_instance uri (Problem inner) = Problem { ...inner; instance_uri = Some uri }
+
+/// Attaches a correlation `RequestId` to a `Problem`.
+with_request_id : RequestId -> Problem -> Problem
+let with_request_id rid (Problem inner) = Problem { ...inner; request_id = Some rid }
+
+/// Attaches structured field validation `issues` to a `Problem`.
+with_issues : List FieldIssue -> Problem -> Problem
+let with_issues list (Problem inner) = Problem { ...inner; issues = list }
+
+/// Returns the opaque `ErrorStatus` of a `Problem`.
+status : Problem -> ErrorStatus
+let status (Problem inner) = inner.status
+
+/// Returns the integer HTTP status code (`400..599`) of a `Problem`.
+status_int : Problem -> Int
+let status_int (Problem inner) = status_code inner.status
+
+/// Returns the stable machine `ProblemCode` of a `Problem`.
+code : Problem -> ProblemCode
+let code (Problem inner) = inner.code
+
+/// Returns the short summary `title` of a `Problem`.
+title : Problem -> String
+let title (Problem inner) = inner.title
+
+/// Returns the optional `detail` of a `Problem`.
+detail : Problem -> Option String
+let detail (Problem inner) = inner.detail
+
+/// Returns the optional RFC 9457 `instance` URI reference of a `Problem`.
+instance_uri : Problem -> Option InstanceUri
+let instance_uri (Problem inner) = inner.instance_uri
+
+/// Returns the optional correlation `RequestId` of a `Problem`.
+request_id : Problem -> Option RequestId
+let request_id (Problem inner) = inner.request_id
+
+/// Returns the structured `FieldIssue` list of a `Problem`.
+issues : Problem -> List FieldIssue
+let issues (Problem inner) = inner.issues
+
+type alias FieldIssueWire = {
+  field : String
+  message : String
+  code : Option String
+} deriving Schema
+
+field_issue_wire_codec : PureCodec Json FieldIssueWire
+let field_issue_wire_codec = codec FieldIssueWire.schema {
+  field = field "field" String.json
+  message = field "message" String.json
+  code = optional_field "code" String.json
+}
+
+type alias ProblemWire = {
+  status : Int
+  code : String
+  title : String
+  detail : Option String
+  instance_uri : Option String
+  request_id : Option String
+  issues : Option (List FieldIssueWire)
+} deriving Schema
+
+problem_wire_codec : PureCodec Json ProblemWire
+let problem_wire_codec = codec ProblemWire.schema {
+  status = field "status" Int.json
+  code = field "code" String.json
+  title = field "title" String.json
+  detail = optional_field "detail" String.json
+  instance_uri = optional_field "instance" String.json
+  request_id = optional_field "request_id" String.json
+  issues = optional_field "issues" (Codec.list field_issue_wire_codec)
+}
+
+issue_to_wire : FieldIssue -> FieldIssueWire
+let issue_to_wire item = {
+  field = item.field
+  message = item.message
+  code = Option.map code_to_string item.code
+}
+
+to_wire : Problem -> ProblemWire
+let to_wire (Problem inner) =
+  let wire_issues =
+    if List.is_empty inner.issues then None else Some (List.map issue_to_wire inner.issues)
+  {
+    status = status_code inner.status
+    code = code_to_string inner.code
+    title = inner.title
+    detail = inner.detail
+    instance_uri = Option.map instance_uri_to_string inner.instance_uri
+    request_id = Option.map RequestId.to_string inner.request_id
+    issues = wire_issues
+  }
+
+/// Encodes a `Problem` to an RFC 9457 `Json` value, omitting absent optional fields.
+to_json : Problem -> Result SchemaError Json
+let to_json problem = Codec.encode_result problem_wire_codec (to_wire problem)
+
+/// Encodes a `Problem` to a compact RFC 9457 JSON string.
+to_json_string : Problem -> Result SchemaError String
+let to_json_string problem = Result.map Json.stringify (to_json problem)
+
+schema_err : String -> String -> SchemaError
+let schema_err path message = SchemaError [{ path; message }]
+
+decode_optional_code : Option String -> Result SchemaError (Option ProblemCode)
+let decode_optional_code raw =
+  match raw with
+  | None -> Ok None
+  | Some text ->
+    match parse_code text with
+    | Ok parsed -> Ok (Some parsed)
+    | Err _ -> Err (schema_err "issues.code" "invalid problem code")
+
+decode_issue_wire : FieldIssueWire -> Result SchemaError FieldIssue
+let decode_issue_wire wire =
+  match decode_optional_code wire.code with
+  | Err err -> Err err
+  | Ok parsed_code -> Ok { field = wire.field; message = wire.message; code = parsed_code }
+
+decode_issues_wire : Option (List FieldIssueWire) -> Result SchemaError (List FieldIssue)
+let decode_issues_wire raw =
+  match raw with
+  | None -> Ok []
+  | Some items -> decode_issue_list items []
+
+decode_issue_list : List FieldIssueWire -> List FieldIssue -> Result SchemaError (List FieldIssue)
+let rec decode_issue_list remaining acc =
+  match remaining with
+  | [] -> Ok (List.reverse acc)
+  | [item, ...rest] ->
+    match decode_issue_wire item with
+    | Ok decoded -> decode_issue_list rest ([decoded] ++ acc)
+    | Err err -> Err err
+
+decode_optional_instance : Option String -> Result SchemaError (Option InstanceUri)
+let decode_optional_instance raw =
+  match raw with
+  | None -> Ok None
+  | Some text ->
+    match parse_instance text with
+    | Ok uri -> Ok (Some uri)
+    | Err _ -> Err (schema_err "instance" "invalid instance URI")
+
+decode_optional_request_id : Option String -> Result SchemaError (Option RequestId)
+let decode_optional_request_id raw =
+  match raw with
+  | None -> Ok None
+  | Some text ->
+    match RequestId.parse text with
+    | Ok rid -> Ok (Some rid)
+    | Err _ -> Err (schema_err "request_id" "invalid request_id")
+
+validate_problem_optionals : ProblemWire -> ErrorStatus -> ProblemCode -> Result SchemaError Problem
+let validate_problem_optionals wire err_status err_code =
+  match
+    (
+      decode_optional_instance wire.instance_uri,
+      decode_optional_request_id wire.request_id,
+      decode_issues_wire wire.issues,
+    )
+  with
+  | (Err err, _, _) -> Err err
+  | (_, Err err, _) -> Err err
+  | (_, _, Err err) -> Err err
+  | (Ok parsed_instance, Ok rid, Ok decoded_issues) ->
+    Ok
+      (Problem {
+        status = err_status
+        code = err_code
+        title = wire.title
+        detail = wire.detail
+        instance_uri = parsed_instance
+        request_id = rid
+        issues = decoded_issues
+      })
+
+validate_problem_wire : ProblemWire -> Result SchemaError Problem
+let validate_problem_wire wire =
+  match (parse_status wire.status, parse_code wire.code) with
+  | (Err _, _) -> Err (schema_err "status" "status must be between 400 and 599")
+  | (_, Err _) -> Err (schema_err "code" "invalid problem code")
+  | (Ok err_status, Ok err_code) -> validate_problem_optionals wire err_status err_code
+
+/// Decodes and validates an RFC 9457 `Problem` from parsed JSON `Unknown`.
+from_json : Unknown -> Result SchemaError Problem
+let from_json raw =
+  match Codec.decode_result problem_wire_codec raw with
+  | Ok wire -> validate_problem_wire wire
+  | Err err -> Err err

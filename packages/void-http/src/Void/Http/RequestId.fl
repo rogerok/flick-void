@@ -1,0 +1,226 @@
+/// Pure, `std`-only HTTP request correlation identifier (`RequestId`), header
+/// parsing, generation, and ambient tracing/logging propagation portable across
+/// Flick VM, Go, JS `rt`, and JS `effect` (№128, `bondiano/flick-ui#40`).
+///
+/// A `RequestId` is a non-secret operational correlation identifier (`Eq`, `Show`).
+/// **Never** embed authentication tokens, session handles, passwords, or PII in a
+/// `RequestId` (`VOID-04`).
+module Void.Http.RequestId exposing (
+  RequestIdError(..),
+  RequestIdHeaderError(..),
+  IncomingPolicy(..),
+  RequestIdOrigin(..),
+  RequestId,
+  RequestIdHeader,
+  CurrentRequestId,
+  max_length,
+  max_header_length,
+  parse,
+  to_string,
+  default_header,
+  parse_header,
+  header_name,
+  resolve,
+  crypto_generator,
+  current,
+  with_service,
+)
+
+import Bytes
+import Crypto
+import Int
+import Layer
+
+/// Failure when parsing an untrusted correlation identifier string.
+type RequestIdError = EmptyRequestId | RequestIdTooLong | InvalidRequestIdChar
+  deriving Eq, Show
+
+/// Failure when parsing an HTTP header name used to carry a `RequestId`.
+type RequestIdHeaderError = EmptyHeaderName | HeaderNameTooLong | InvalidHeaderName
+  deriving Eq, Show
+
+/// Policy governing whether valid incoming request ID headers are propagated or
+/// always replaced by a freshly generated identifier (`VOID-06`).
+type IncomingPolicy = TrustValidHeader | AlwaysGenerate
+  deriving Eq, Show
+
+/// Whether a resolved `RequestId` was propagated from an incoming header or
+/// freshly generated on this hop.
+type RequestIdOrigin = Propagated | Generated
+  deriving Eq, Show
+
+/// Opaque validated correlation identifier (`1..128` ASCII `[A-Za-z0-9._-]`).
+///
+/// Intentionally non-secret (`Show` displays the ID for diagnostics); never store
+/// tokens, credentials, or PII in a `RequestId` (`VOID-04`).
+opaque unboxed type RequestId = RequestId String
+  deriving Eq, Show
+
+/// Opaque validated lowercase HTTP header token name carrying a `RequestId`
+/// (default `"x-request-id"`).
+opaque unboxed type RequestIdHeader = RequestIdHeader String
+  deriving Eq, Show
+
+/// Flick service proving at compile time (`FLICK-E002`) that request ID
+/// middleware ran before the route handler.
+service CurrentRequestId =
+  /// Returns the current request's correlation identifier.
+  current : Unit -> RequestId
+
+/// Maximum accepted `RequestId` length in ASCII characters (`128`).
+max_length : Int
+let max_length = 128
+
+/// Maximum accepted HTTP header token name length in ASCII characters (`64`).
+max_header_length : Int
+let max_header_length = 64
+
+is_ascii_alpha : Int -> Bool
+let is_ascii_alpha code = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit code = code >= 48 && code <= 57
+
+is_request_id_byte : Int -> Bool
+let is_request_id_byte b = is_ascii_alpha b || is_ascii_digit b || b == 45 || b == 46 || b == 95
+
+is_header_tchar_extra : Int -> Bool
+let is_header_tchar_extra b =
+  List.any (== b) [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+is_header_token_byte : Int -> Bool
+let is_header_token_byte b = is_ascii_alpha b || is_ascii_digit b || is_header_tchar_extra b
+
+/// Parses a validated `RequestId` (`1..128` ASCII characters in `[A-Za-z0-9._-]`),
+/// rejecting empty, oversized, whitespace, control, or non-ASCII inputs to prevent
+/// log and header injection.
+///
+/// ```flick
+/// import Void.Http.RequestId as RequestId
+///
+/// parse_example : Result RequestId.RequestIdError String
+/// let parse_example =
+///   match RequestId.parse "req-2026_01.a" with
+///   | Ok rid -> Ok (RequestId.to_string rid)
+///   | Err err -> Err err
+/// ```
+parse : String -> Result RequestIdError RequestId
+let parse raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyRequestId
+  else if len > max_length then
+    Err RequestIdTooLong
+  else if List.all is_request_id_byte bytes then
+    Ok (RequestId raw)
+  else
+    Err InvalidRequestIdChar
+
+/// Extracts the validated string value of a `RequestId`.
+to_string : RequestId -> String
+let to_string (RequestId raw) = raw
+
+/// Canonical default request ID header (`"x-request-id"`).
+default_header : RequestIdHeader
+let default_header = RequestIdHeader "x-request-id"
+
+/// Parses and normalizes an HTTP header token name to lowercase ASCII
+/// (RFC 9110 `tchar`, `1..64` bytes).
+parse_header : String -> Result RequestIdHeaderError RequestIdHeader
+let parse_header raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyHeaderName
+  else if len > max_header_length then
+    Err HeaderNameTooLong
+  else if List.all is_header_token_byte bytes then
+    Ok (RequestIdHeader (String.to_lower raw))
+  else
+    Err InvalidHeaderName
+
+/// Extracts the normalized lowercase HTTP header name from a `RequestIdHeader`.
+header_name : RequestIdHeader -> String
+let header_name (RequestIdHeader name) = name
+
+/// Resolves a `RequestId` according to `IncomingPolicy`.
+///
+/// Under `TrustValidHeader`, a valid incoming header is preserved (`Propagated`),
+/// while absent or malformed headers silently invoke `generate` (`Generated`)
+/// without failing the request or echoing untrusted values. Under `AlwaysGenerate`,
+/// incoming headers are ignored and `generate` is always called.
+resolve :
+  IncomingPolicy -> Option String -> (Unit ->{r} RequestId) ->{r} (RequestId, RequestIdOrigin)
+let resolve policy incoming generate =
+  match policy with
+  | AlwaysGenerate -> (generate (), Generated)
+  | TrustValidHeader ->
+    match incoming with
+    | None -> (generate (), Generated)
+    | Some raw ->
+      match parse raw with
+      | Ok rid -> (rid, Propagated)
+      | Err _ -> (generate (), Generated)
+
+hex_digit : Int -> String
+let hex_digit nibble =
+  match nibble with
+  | 0 -> "0"
+  | 1 -> "1"
+  | 2 -> "2"
+  | 3 -> "3"
+  | 4 -> "4"
+  | 5 -> "5"
+  | 6 -> "6"
+  | 7 -> "7"
+  | 8 -> "8"
+  | 9 -> "9"
+  | 10 -> "a"
+  | 11 -> "b"
+  | 12 -> "c"
+  | 13 -> "d"
+  | 14 -> "e"
+  | _ -> "f"
+
+u32_to_hex : Int -> String
+let u32_to_hex value =
+  let shifts = [28, 24, 20, 16, 12, 8, 4, 0]
+  String.join
+    ""
+    (List.map (fun s -> hex_digit (Int.bit_and (Int.shift_right_unsigned value s) 15)) shifts)
+
+fallback_hex_id : Unit ->{Crypto.Crypto} RequestId
+let fallback_hex_id () =
+  let w0 = u32_to_hex (Crypto.random_int ())
+  let w1 = u32_to_hex (Crypto.random_int ())
+  let w2 = u32_to_hex (Crypto.random_int ())
+  let w3 = u32_to_hex (Crypto.random_int ())
+  RequestId (w0 ++ w1 ++ w2 ++ w3)
+
+/// Generates a `RequestId` using `Crypto.random_uuid_v4 ()`, falling back on
+/// `Crypto.CryptoError` to 128-bit lowercase hex from `4 × Crypto.random_int ()`
+/// so the error row stays empty (`{}`).
+crypto_generator : Unit ->{Crypto.Crypto} RequestId
+let crypto_generator () =
+  try
+    match parse (Crypto.random_uuid_v4 ()) with
+    | Ok rid -> rid
+    | Err _ -> fallback_hex_id ()
+  with
+  | Crypto.CryptoError _ -> fallback_hex_id ()
+
+/// Reads the current `RequestId` from the required `CurrentRequestId` service.
+current : Unit ->{CurrentRequestId} RequestId
+let current () = CurrentRequestId.current ()
+
+/// Runs `body` with `rid` bound to the compile-time `CurrentRequestId` service.
+///
+/// Portable across VM, Go, plain JS `rt` (without `@flick-lang/effect-ts`), and
+/// JS `effect`. For full ambient propagation (`Context.Reference` +
+/// `Effect.annotate_logs` + `Effect.annotate_spans`), use
+/// `Void.Http.RequestIdContext.with_context`.
+with_service : RequestId -> (Eff {CurrentRequestId | r} e a)^c ->{r; e} a
+let with_service rid body =
+  let layer = Layer.succeed CurrentRequestId { current = fun () -> rid }
+  provide layer { await body }

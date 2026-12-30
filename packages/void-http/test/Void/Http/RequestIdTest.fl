@@ -1,0 +1,168 @@
+/// Pure `std`-only tests for `Void.Http.RequestId` across VM, Go, JS `rt`, and JS `effect`.
+module Void.Http.RequestIdTest
+
+import Crypto
+import Fail
+import Int
+import Layer
+import Ref
+import Test exposing (expect, to)
+import Void.Http.RequestId as RequestId exposing (
+  IncomingPolicy(..),
+  RequestIdError(..),
+  RequestIdHeaderError(..),
+  RequestIdOrigin(..),
+)
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok rid -> rid
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "fallback-id"
+
+failing_uuid_crypto : List Int ->{Alloc} Layer {State} none {Crypto.Crypto}
+let failing_uuid_crypto ints =
+  let cursor = Ref.make ints
+  let next_int () =
+    match Ref.get cursor with
+    | [head, ...tail] ->
+      Ref.set cursor tail
+      head
+    | [] -> 0
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "disabled")
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "disabled")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = next_int
+    random_between = fun lo _ -> lo
+    random_int_between = fun lo _ -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "uuid unavailable")
+    random_uuid_v7 = fun () -> Fail.fail (Crypto.CryptoError "uuid unavailable")
+    random_ulid = fun () -> Fail.fail (Crypto.CryptoError "ulid unavailable")
+  }
+
+suite "Void.Http.RequestId parsing and header validation" {
+  test "parses valid ASCII [A-Za-z0-9._-] values including length 1 and 128 boundaries" {
+    let min_id = "a"
+    let max_id = String.join "" (List.repeat 128 "x")
+    let sample = "Req_2026-12.30-abcXYZ09"
+    match (RequestId.parse min_id, RequestId.parse max_id, RequestId.parse sample) with
+    | (Ok a, Ok b, Ok c) ->
+      expect (RequestId.to_string a) |> to.equal min_id
+      expect (RequestId.to_string b) |> to.equal max_id
+      expect (RequestId.to_string c) |> to.equal sample
+    | _ -> Test.check (Test.is_true "expected boundary request IDs to parse" false)
+  }
+
+  test "rejects empty, oversized (>128), whitespace, CRLF, and non-ASCII request IDs" {
+    let too_long = String.join "" (List.repeat 129 "a")
+    expect (RequestId.parse "") |> to.equal (Err EmptyRequestId)
+    expect (RequestId.parse too_long) |> to.equal (Err RequestIdTooLong)
+    expect (RequestId.parse "req 1") |> to.equal (Err InvalidRequestIdChar)
+    expect (RequestId.parse "req\r\ninjected") |> to.equal (Err InvalidRequestIdChar)
+    expect (RequestId.parse "req/1") |> to.equal (Err InvalidRequestIdChar)
+    expect (RequestId.parse "req:1") |> to.equal (Err InvalidRequestIdChar)
+    expect (RequestId.parse "req;evil=1") |> to.equal (Err InvalidRequestIdChar)
+    expect (RequestId.parse "привет") |> to.equal (Err InvalidRequestIdChar)
+  }
+
+  test "validates and lowercases RequestIdHeader and provides default x-request-id" {
+    expect (RequestId.header_name RequestId.default_header) |> to.equal "x-request-id"
+    match RequestId.parse_header "X-Correlation-Id" with
+    | Ok h -> expect (RequestId.header_name h) |> to.equal "x-correlation-id"
+    | Err err -> Test.check (Test.is_true "expected valid header, got \{show err}" false)
+
+    let max_hdr = String.join "" (List.repeat 64 "a")
+    let too_long_hdr = String.join "" (List.repeat 65 "a")
+    expect (Result.is_ok (RequestId.parse_header max_hdr)) |> to.be_true
+    expect (RequestId.parse_header "") |> to.equal (Err EmptyHeaderName)
+    expect (RequestId.parse_header too_long_hdr) |> to.equal (Err HeaderNameTooLong)
+    expect (RequestId.parse_header "X-Bad Header") |> to.equal (Err InvalidHeaderName)
+    expect (RequestId.parse_header "X-Bad:Header") |> to.equal (Err InvalidHeaderName)
+    expect (RequestId.parse_header "X-Bad\r\nHeader") |> to.equal (Err InvalidHeaderName)
+  }
+}
+
+suite "Void.Http.RequestId resolution and generation" {
+  test "TrustValidHeader propagates valid incoming ID without invoking generator" {
+    let calls = Ref.make 0
+    let fallback = must_request_id "generated-1"
+    let gen () =
+      let _ = Ref.modify calls (_1, _1 + 1)
+      fallback
+    let (resolved, origin) = RequestId.resolve TrustValidHeader (Some "trace-abc.1") gen
+    expect (RequestId.to_string resolved) |> to.equal "trace-abc.1"
+    expect origin |> to.equal Propagated
+    expect (Ref.get calls) |> to.equal 0
+  }
+
+  test "TrustValidHeader silently regenerates absent or malformed incoming headers" {
+    let calls = Ref.make 0
+    let fallback = must_request_id "generated-safe"
+    let gen () =
+      let _ = Ref.modify calls (_1, _1 + 1)
+      fallback
+
+    let (r_absent, o_absent) = RequestId.resolve TrustValidHeader None gen
+    expect (RequestId.to_string r_absent) |> to.equal "generated-safe"
+    expect o_absent |> to.equal Generated
+
+    let (r_bad, o_bad) = RequestId.resolve TrustValidHeader (Some "evil\r\nX-Injected: 1") gen
+    expect (RequestId.to_string r_bad) |> to.equal "generated-safe"
+    expect o_bad |> to.equal Generated
+    expect (Ref.get calls) |> to.equal 2
+  }
+
+  test "AlwaysGenerate ignores even valid incoming headers and invokes generator" {
+    let calls = Ref.make 0
+    let fresh = must_request_id "fresh-id"
+    let gen () =
+      let _ = Ref.modify calls (_1, _1 + 1)
+      fresh
+    let (resolved, origin) = RequestId.resolve AlwaysGenerate (Some "client-supplied-1") gen
+    expect (RequestId.to_string resolved) |> to.equal "fresh-id"
+    expect origin |> to.equal Generated
+    expect (Ref.get calls) |> to.equal 1
+  }
+
+  test "crypto_generator succeeds with Crypto.system and falls back cleanly on CryptoError" {
+    provide Crypto.system {
+      let generated = RequestId.crypto_generator ()
+      let raw = RequestId.to_string generated
+      expect (String.length raw > 0) |> to.be_true
+      expect (Result.is_ok (RequestId.parse raw)) |> to.be_true
+    }
+
+    // Exercise signed 32-bit boundaries: 0, -1, Int.min_value, Int.max_value (VOID-08).
+    let edge_layer = failing_uuid_crypto [0, -1, Int.min_value, Int.max_value]
+    provide edge_layer {
+      let fallback = RequestId.crypto_generator ()
+      expect (RequestId.to_string fallback) |> to.equal "00000000ffffffff800000007fffffff"
+    }
+  }
+}
+
+suite "Void.Http.RequestId service binding" {
+  test "with_service binds CurrentRequestId across nested scopes" {
+    let outer = must_request_id "req-outer-1"
+    let inner = must_request_id "req-inner-2"
+
+    let (svc_outer, svc_inner, after_nested) =
+      RequestId.with_service
+        outer
+        (task {
+          let o = RequestId.current ()
+          let i = RequestId.with_service inner (task { RequestId.current () })
+          let after = RequestId.current ()
+          (o, i, after)
+        })
+
+    expect svc_outer |> to.equal outer
+    expect svc_inner |> to.equal inner
+    expect after_nested |> to.equal outer
+  }
+}

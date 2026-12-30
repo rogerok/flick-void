@@ -1,0 +1,57 @@
+/// Ambient fiber `RequestId` propagation (`Context.Reference`,
+/// `Effect.annotate_logs "request_id"`, and `Effect.annotate_spans "request_id"`)
+/// on top of `Void.Http.RequestId.CurrentRequestId`.
+///
+/// Gated to `@when "vm || go || (js && (effect || effect-adapter))"` because in
+/// Flick `0.5.0`, `Context.reference`/`read`/`with_reference` and
+/// `Effect.annotate_logs`/`annotate_spans` require `effect || effect-adapter` on
+/// JS (`FLICK-P064`), while working natively on Flick VM, Go, and JS `effect`.
+/// Plain JS `rt` callers without `@flick-lang/effect-ts` can use
+/// `Void.Http.RequestId.with_service` directly.
+@when "vm || go || (js && (effect || effect-adapter))"
+module Void.Http.RequestIdContext exposing (
+  current_optional,
+  with_context,
+)
+
+import Context
+import Effect
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId, RequestId)
+
+ambient_ref : Context.Reference (Option RequestId)
+let ambient_ref = Context.reference "Void.Http.RequestId.current" (fun () -> None)
+
+/// Reads the current `RequestId` from the ambient fiber `Context.Reference`,
+/// returning `None` outside `with_context` (`Context.read` requires `{IO}` in
+/// Flick `0.5.0`).
+current_optional : Unit ->{IO} Option RequestId
+let current_optional () = Context.read ambient_ref
+
+/// Runs `body` with `rid` bound across:
+/// 1. the compile-time `CurrentRequestId` service (`provide`),
+/// 2. the ambient fiber `Context.Reference` (`current_optional`),
+/// 3. Flick native structured log annotations (`Effect.annotate_logs "request_id"`), and
+/// 4. Flick native trace span annotations (`Effect.annotate_spans "request_id"`).
+///
+/// ```flick
+/// import Void.Http.RequestId as RequestId
+/// import Void.Http.RequestIdContext as RequestIdContext
+///
+/// read_in_context : RequestId.RequestId -> String
+/// let read_in_context rid =
+///   RequestIdContext.with_context rid (task { RequestId.to_string (RequestId.current ()) })
+/// ```
+with_context : RequestId -> (Eff {CurrentRequestId | r} e a)^c ->{r; e} a
+let with_context rid body =
+  let raw = RequestId.to_string rid
+  Effect.annotate_logs
+    "request_id"
+    raw
+    (task {
+      Effect.annotate_spans
+        "request_id"
+        raw
+        (task {
+          Context.with_reference ambient_ref (Some rid) (task { RequestId.with_service rid body })
+        })
+    })

@@ -1,0 +1,60 @@
+/// Router 404 pre-response `RequestIdMiddleware` test (`@when "go"`).
+///
+/// Mirrors `Void.Security.HeadersMiddlewareRouterTest`: `@flick-lang/effect-ts@0.5.0`
+/// maps `Http.Router`'s `RouteNotFound` into Flick's `HttpServerError` ADT before
+/// `HttpEffect.toHandled` inspects `causeResponse`, rendering HTTP `500` instead
+/// of `404` on JS `effect`, whereas Go renders HTTP `404` with pre-response
+/// `X-Request-Id` intact.
+@when "go"
+module Void.Http.RequestIdMiddlewareRouterTest
+
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest
+import Http.ServerResponse
+import Test exposing (expect, to)
+import Void.Http.HandledTestSupport exposing (
+  HandledResult(..),
+  describe_handled_result,
+  run_handled,
+)
+import Void.Http.RequestId as RequestId exposing (IncomingPolicy(..))
+import Void.Http.RequestIdMiddleware as RequestIdMiddleware
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "req-router-404"
+
+suite "Void.Http.RequestIdMiddleware router 404 pre-response header (Go)" {
+  test "attaches resolved X-Request-Id to router 404 RouteNotFound responses" {
+    let generated = must_request_id "gen-router-404"
+    let cfg = {
+      header = RequestId.default_header
+      policy = TrustValidHeader
+      generate = fun () -> generated
+    }
+    let app =
+      Http.Router.router Http.Router.config []
+      |> RequestIdMiddleware.with_request_id cfg
+    let req =
+      Http.ClientRequest.get "http://app.example/does-not-exist"
+      |> Http.ServerRequest.from_client_request
+
+    match run_handled app req with
+    | HandledAfterFailure missing_resp ->
+      expect (Http.ServerResponse.status missing_resp) |> to.equal 404
+      expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers missing_resp))
+        |> to.equal (Some "gen-router-404")
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledAfterFailure 404, got \{describe_handled_result other}"
+          false)
+  }
+}

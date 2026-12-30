@@ -1,0 +1,68 @@
+/// Portable `Http.ServerResponse` adapter for RFC 9457 `Void.Http.Problem`
+/// (`application/problem+json; charset=utf-8`), verified across Go, JS `rt`,
+/// and JS `effect`.
+///
+/// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
+/// `flick:http/HttpServerResponse` bindings (`FLICK-P012`).
+@when "go || js"
+module Void.Http.ProblemResponse exposing (
+  content_type,
+  to_response,
+  to_response_with_header,
+)
+
+import Http.ServerResponse exposing (ServerResponse)
+import Int
+import Void.Http.Problem as Problem exposing (Problem)
+import Void.Http.RequestId as RequestId exposing (RequestIdHeader)
+
+/// Canonical RFC 9457 media type with UTF-8 charset.
+content_type : String
+let content_type = "application/problem+json; charset=utf-8"
+
+fallback_body : Problem -> String
+let fallback_body problem =
+  let st = Int.to_string (Problem.status_int problem)
+  let cd = Problem.code_to_string (Problem.code problem)
+  "{\"status\":" ++ st ++ ",\"code\":\"" ++ cd ++ "\",\"title\":\"Request Error\"}"
+
+attach_optional_request_id : RequestIdHeader -> Problem -> ServerResponse -> ServerResponse
+let attach_optional_request_id header problem resp =
+  match Problem.request_id problem with
+  | None -> resp
+  | Some rid ->
+    Http.ServerResponse.set_header (RequestId.header_name header) (RequestId.to_string rid) resp
+
+/// Converts a `Problem` into an `application/problem+json; charset=utf-8`
+/// `ServerResponse`, attaching `x-request-id` when a `RequestId` is present on
+/// the problem and falling back to a guaranteed-valid minimal JSON body if
+/// serialization ever fails.
+///
+/// ```flick
+/// import Http.ServerResponse
+/// import Void.Http.Problem as Problem
+/// import Void.Http.ProblemResponse as ProblemResponse
+///
+/// not_found_response : Unit -> Http.ServerResponse.ServerResponse
+/// let not_found_response () =
+///   Problem.not_found "Order not found"
+///   |> ProblemResponse.to_response
+/// ```
+to_response : Problem -> ServerResponse
+let to_response problem = to_response_with_header RequestId.default_header problem
+
+/// Like `to_response`, using a custom `RequestIdHeader` when attaching the
+/// optional `Problem` correlation identifier.
+to_response_with_header : RequestIdHeader -> Problem -> ServerResponse
+let to_response_with_header header problem =
+  let body =
+    match Problem.to_json_string problem with
+    | Ok raw -> raw
+    | Err _ -> fallback_body problem
+  let resp =
+    Http.ServerResponse.text body {
+      ...Http.ServerResponse.defaults
+      status = Some (Problem.status_int problem)
+      contentType = Some content_type
+    }
+  attach_optional_request_id header problem resp

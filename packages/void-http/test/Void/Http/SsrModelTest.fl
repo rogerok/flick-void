@@ -1,0 +1,113 @@
+/// Pure `std`-only tests for `Void.Http.SsrModel` across VM, Go, JS `rt`, and JS `effect`.
+module Void.Http.SsrModelTest
+
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Viewer(..))
+import Void.Http.RequestId as RequestId
+import Void.Http.SsrModel as SsrModel exposing (
+  CacheDirectiveError(..),
+  RedirectStatus(..),
+  SsrCachePolicy(..),
+)
+
+type TestMethod = SessionCookie
+  deriving Eq, Show
+
+type alias TestAccount = { id : Int; handle : String }
+
+type alias PublicOrderPage = { order_id : String; total_cents : Int }
+
+must_directive : String ->{; Test.AssertionFailed} SsrModel.CacheDirective
+let rec must_directive raw =
+  match SsrModel.parse_cache_directive raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid CacheDirective, got \{show err}" false)
+    must_directive "public, max-age=60"
+
+must_authenticated_viewer : Unit ->{; Test.AssertionFailed} Viewer TestMethod TestAccount
+let must_authenticated_viewer () =
+  let method = Auth.with_method SessionCookie Some Ok
+  match Auth.resolve_optional [method] { id = 7; handle = "alice" } with
+  | Ok viewer -> viewer
+  | Err _ ->
+    Test.check (Test.is_true "expected authenticated viewer" false)
+    Guest
+
+suite "Void.Http.SsrModel context, PublicModel, RedirectStatus, and SsrCachePolicy" {
+  test "pairs RequestId and Viewer in SsrContext and wraps/unwraps PublicModel" {
+    match RequestId.parse "ssr-req-1" with
+    | Err err -> Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    | Ok rid ->
+      let ctx : SsrModel.SsrContext TestMethod TestAccount = {
+        request_id = rid
+        viewer = Guest
+      }
+      expect ctx.request_id |> to.equal rid
+      expect ctx.viewer |> to.equal Guest
+
+      let model = SsrModel.public_model { order_id = "ord-1"; total_cents = 1500 }
+      expect (SsrModel.unwrap_public_model model)
+        |> to.equal { order_id = "ord-1"; total_cents = 1500 }
+  }
+
+  test "maps every RedirectStatus variant to its RFC 9110 numeric code" {
+    expect (SsrModel.redirect_status_code MovedPermanently) |> to.equal 301
+    expect (SsrModel.redirect_status_code Found) |> to.equal 302
+    expect (SsrModel.redirect_status_code SeeOther) |> to.equal 303
+    expect (SsrModel.redirect_status_code TemporaryRedirect) |> to.equal 307
+    expect (SsrModel.redirect_status_code PermanentRedirect) |> to.equal 308
+  }
+
+  test "parse_cache_directive trims outer ASCII spaces and rejects empty, blank, oversized, CR/LF, and non-ASCII" {
+    let max_dir = String.join "" (List.repeat 256 "a")
+    let too_long = String.join "" (List.repeat 257 "a")
+    match (
+      SsrModel.parse_cache_directive "  public, max-age=60, stale-while-revalidate=300  ",
+      SsrModel.parse_cache_directive max_dir,
+    ) with
+    | (Ok trimmed, Ok bounded) ->
+      expect (SsrModel.cache_directive_to_string trimmed)
+        |> to.equal "public, max-age=60, stale-while-revalidate=300"
+      expect (SsrModel.cache_directive_to_string bounded) |> to.equal max_dir
+    | _ -> Test.check (Test.is_true "expected valid CacheDirectives to parse" false)
+
+    expect (SsrModel.parse_cache_directive "") |> to.equal (Err EmptyCacheDirective)
+    expect (SsrModel.parse_cache_directive "   ") |> to.equal (Err EmptyCacheDirective)
+    expect (SsrModel.parse_cache_directive too_long) |> to.equal (Err CacheDirectiveTooLong)
+    expect (SsrModel.parse_cache_directive "public\r\nX-Injected: 1")
+      |> to.equal (Err InvalidCacheDirectiveChar)
+    expect (SsrModel.parse_cache_directive "\npublic") |> to.equal (Err InvalidCacheDirectiveChar)
+    expect (SsrModel.parse_cache_directive "public\r") |> to.equal (Err InvalidCacheDirectiveChar)
+    expect (SsrModel.parse_cache_directive "public\tmax-age=60")
+      |> to.equal (Err InvalidCacheDirectiveChar)
+    expect (SsrModel.parse_cache_directive "public-ü") |> to.equal (Err InvalidCacheDirectiveChar)
+  }
+
+  test "forces PrivateNoStore with Vary: Cookie, Authorization for Authenticated viewers" {
+    let authed = must_authenticated_viewer ()
+    let dir = must_directive "public, max-age=60, stale-while-revalidate=300"
+    let public_req = PublicRevalidate dir
+
+    expect (SsrModel.default_cache_policy authed) |> to.equal PrivateNoStore
+    expect (SsrModel.resolve_cache_policy authed public_req) |> to.equal PrivateNoStore
+    expect (SsrModel.cache_headers authed public_req)
+      |> to.equal [("cache-control", "private, no-store"), ("vary", "Cookie, Authorization")]
+  }
+
+  test "preserves validated PublicRevalidate CacheDirective for Guest viewers" {
+    let guest : Viewer TestMethod TestAccount = Guest
+    let dir = must_directive "  public, max-age=60, stale-while-revalidate=300  "
+    let public_req = PublicRevalidate dir
+
+    expect (SsrModel.default_cache_policy guest) |> to.equal PrivateNoStore
+    expect (SsrModel.cache_headers guest PrivateNoStore)
+      |> to.equal [("cache-control", "private, no-store"), ("vary", "Cookie, Authorization")]
+    expect (SsrModel.resolve_cache_policy guest public_req) |> to.equal (PublicRevalidate dir)
+    expect (SsrModel.cache_headers guest public_req)
+      |> to.equal [
+        ("cache-control", "public, max-age=60, stale-while-revalidate=300"),
+        ("vary", "Cookie, Authorization"),
+      ]
+  }
+}

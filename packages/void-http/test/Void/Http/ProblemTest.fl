@@ -1,0 +1,187 @@
+/// Pure `std`-only tests for `Void.Http.Problem` across VM, Go, JS `rt`, and JS `effect`.
+module Void.Http.ProblemTest
+
+import Json
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem exposing (
+  ErrorStatusError(..),
+  InstanceUriError(..),
+  ProblemCodeError(..),
+)
+import Void.Http.RequestId as RequestId
+
+must_code : String ->{; Test.AssertionFailed} Problem.ProblemCode
+let rec must_code raw =
+  match Problem.parse_code raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ProblemCode, got \{show err}" false)
+    must_code "fallback.code"
+
+must_instance : String ->{; Test.AssertionFailed} Problem.InstanceUri
+let rec must_instance raw =
+  match Problem.parse_instance raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid InstanceUri, got \{show err}" false)
+    must_instance "/fallback"
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "req-fallback"
+
+suite "Void.Http.Problem opaque ProblemCode and ErrorStatus boundaries" {
+  test "validates ProblemCode bounds and [a-z0-9][a-z0-9._-]* syntax" {
+    let max_code = String.join "" (List.repeat 64 "a")
+    let too_long = String.join "" (List.repeat 65 "a")
+    match (Problem.parse_code "a", Problem.parse_code max_code, Problem.parse_code "order.item_1-x") with
+    | (Ok c1, Ok c2, Ok c3) ->
+      expect (Problem.code_to_string c1) |> to.equal "a"
+      expect (Problem.code_to_string c2) |> to.equal max_code
+      expect (Problem.code_to_string c3) |> to.equal "order.item_1-x"
+    | _ -> Test.check (Test.is_true "expected valid problem codes to parse" false)
+
+    expect (Problem.parse_code "") |> to.equal (Err EmptyProblemCode)
+    expect (Problem.parse_code too_long) |> to.equal (Err ProblemCodeTooLong)
+    expect (Problem.parse_code "Order.Bad") |> to.equal (Err InvalidProblemCode)
+    expect (Problem.parse_code ".leading.dot") |> to.equal (Err InvalidProblemCode)
+    expect (Problem.parse_code "-leading-dash") |> to.equal (Err InvalidProblemCode)
+    expect (Problem.parse_code "_leading_underscore") |> to.equal (Err InvalidProblemCode)
+    expect (Problem.parse_code "has space") |> to.equal (Err InvalidProblemCode)
+    expect (Problem.parse_code "has/slash") |> to.equal (Err InvalidProblemCode)
+  }
+
+  test "validates ErrorStatus inclusive range 400..599" {
+    expect (Problem.parse_status 399) |> to.equal (Err StatusOutOfRange)
+    expect (Problem.parse_status 600) |> to.equal (Err StatusOutOfRange)
+    expect (Problem.parse_status 200) |> to.equal (Err StatusOutOfRange)
+    expect (Problem.parse_status (-1)) |> to.equal (Err StatusOutOfRange)
+
+    match (Problem.parse_status 400, Problem.parse_status 599) with
+    | (Ok lo, Ok hi) ->
+      expect (Problem.status_code lo) |> to.equal 400
+      expect (Problem.status_code hi) |> to.equal 599
+    | _ -> Test.check (Test.is_true "expected 400 and 599 ErrorStatus to parse" false)
+  }
+
+  test "validates InstanceUri bounds and RFC 3986 safe ASCII bytes" {
+    let max_uri = "/" ++ String.join "" (List.repeat 2047 "a")
+    let too_long = "/" ++ String.join "" (List.repeat 2048 "a")
+    match (
+      Problem.parse_instance "/orders/42",
+      Problem.parse_instance "urn:void:order:42",
+      Problem.parse_instance max_uri,
+    ) with
+    | (Ok u1, Ok u2, Ok u3) ->
+      expect (Problem.instance_uri_to_string u1) |> to.equal "/orders/42"
+      expect (Problem.instance_uri_to_string u2) |> to.equal "urn:void:order:42"
+      expect (Problem.instance_uri_to_string u3) |> to.equal max_uri
+    | _ -> Test.check (Test.is_true "expected valid InstanceUris to parse" false)
+
+    expect (Problem.parse_instance "") |> to.equal (Err EmptyInstanceUri)
+    expect (Problem.parse_instance too_long) |> to.equal (Err InstanceUriTooLong)
+    expect (Problem.parse_instance "/orders with space") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders\r\nX-Evil:1") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/<script>") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/\"quoted\"") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/{id}") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/a|b") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/a\\b") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/a^b") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/a`b") |> to.equal (Err InvalidInstanceUriChar)
+    expect (Problem.parse_instance "/orders/привет") |> to.equal (Err InvalidInstanceUriChar)
+  }
+}
+
+suite "Void.Http.Problem standard constructors, builders, and RFC 9457 JSON" {
+  test "standard constructors assign canonical statuses and stable machine codes" {
+    let cases = [
+      (Problem.bad_request "Bad Request", 400, "http.bad_request"),
+      (Problem.unauthorized "Unauthorized", 401, "http.unauthorized"),
+      (Problem.forbidden "Forbidden", 403, "http.forbidden"),
+      (Problem.not_found "Not Found", 404, "http.not_found"),
+      (Problem.method_not_allowed "Method Not Allowed", 405, "http.method_not_allowed"),
+      (Problem.conflict "Conflict", 409, "http.conflict"),
+      (Problem.unprocessable "Unprocessable Entity", 422, "http.unprocessable"),
+      (Problem.too_many_requests "Too Many Requests", 429, "http.too_many_requests"),
+      (Problem.internal_error "Internal Server Error", 500, "http.internal_error"),
+    ]
+    List.each
+      (fun (p, expected_status, expected_code) ->
+        expect (Problem.status_int p) |> to.equal expected_status
+        expect (Problem.code_to_string (Problem.code p)) |> to.equal expected_code
+      )
+      cases
+  }
+
+  test "encodes minimal Problem to exact RFC 9457 JSON omitting absent optional fields" {
+    let p = Problem.not_found "Not Found"
+    match Problem.to_json_string p with
+    | Err err -> Test.check (Test.is_true "expected Problem JSON, got \{show err}" false)
+    | Ok raw ->
+      expect raw |> to.equal "{\"status\":404,\"code\":\"http.not_found\",\"title\":\"Not Found\"}"
+  }
+
+  test "encodes full Problem with custom ProblemCode, request_id, and issues and round-trips via from_json" {
+    let order_code = must_code "order.invalid"
+    let qty_code = must_code "qty.min"
+    let rid = must_request_id "req-42"
+    let uri = must_instance "/orders"
+    let p =
+      Problem.unprocessable "Validation failed"
+      |> Problem.with_code order_code
+      |> Problem.with_detail "Check fields"
+      |> Problem.with_instance uri
+      |> Problem.with_request_id rid
+      |> Problem.with_issues [
+        { field = "qty"; message = "must be positive"; code = Some qty_code },
+        { field = "note"; message = "too long"; code = None },
+      ]
+
+    expect (Problem.status_int p) |> to.equal 422
+    expect (Problem.code p) |> to.equal order_code
+    expect (Problem.title p) |> to.equal "Validation failed"
+    expect (Problem.detail p) |> to.equal (Some "Check fields")
+    expect (Problem.instance_uri p) |> to.equal (Some uri)
+    expect (Problem.request_id p) |> to.equal (Some rid)
+    expect (List.length (Problem.issues p)) |> to.equal 2
+
+    let expected_json =
+      "{\"status\":422,\"code\":\"order.invalid\",\"title\":\"Validation failed\",\"detail\":\"Check fields\",\"instance\":\"/orders\",\"request_id\":\"req-42\",\"issues\":[{\"field\":\"qty\",\"message\":\"must be positive\",\"code\":\"qty.min\"},{\"field\":\"note\",\"message\":\"too long\"}]}"
+
+    match Problem.to_json_string p with
+    | Err err -> Test.check (Test.is_true "expected Problem JSON, got \{show err}" false)
+    | Ok raw ->
+      expect raw |> to.equal expected_json
+      match Json.parse raw with
+      | Err err -> Test.check (Test.is_true "expected valid JSON text, got \{show err}" false)
+      | Ok parsed ->
+        match Problem.from_json parsed with
+        | Ok decoded -> expect decoded |> to.equal p
+        | Err err -> Test.check (Test.is_true "expected from_json round-trip, got \{show err}" false)
+  }
+
+  test "from_json rejects out-of-range status, invalid code, invalid instance, and invalid request_id" {
+    let invalid_payloads = [
+      "{\"status\":200,\"code\":\"http.ok\",\"title\":\"OK\"}",
+      "{\"status\":400,\"code\":\"Bad.Code\",\"title\":\"Bad\"}",
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\",\"instance\":\"\"}",
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\",\"instance\":\"/bad path\"}",
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\",\"instance\":\"/bad\\r\\nline\"}",
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\",\"instance\":\"/<script>\"}",
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\",\"request_id\":\"bad id\"}",
+      "{\"status\":422,\"code\":\"http.unprocessable\",\"title\":\"Bad\",\"issues\":[{\"field\":\"a\",\"message\":\"b\",\"code\":\"INVALID\"}]}",
+    ]
+    List.each
+      (fun raw ->
+        match Json.parse raw with
+        | Err _ -> Test.check (Test.is_true "fixture JSON should parse" false)
+        | Ok parsed -> expect (Result.is_err (Problem.from_json parsed)) |> to.be_true
+      )
+      invalid_payloads
+  }
+}

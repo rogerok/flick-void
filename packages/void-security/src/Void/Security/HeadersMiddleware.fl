@@ -25,17 +25,27 @@ import Void.Security.Headers as Headers exposing (SecurityHeadersPolicy)
 
 apply_header_pairs : List (String, String) -> ServerResponse -> ServerResponse
 let apply_header_pairs pairs response =
-  match pairs with
-  | [] -> response
-  | _ ->
-    let existing = Http.ServerResponse.headers response
-    let missing = List.filter (fun (name, _) -> not (Http.Headers.has name existing)) pairs
-    match missing with
+  // Pass `101 Switching Protocols` responses through unmodified (`bondiano/flick-lang#2859`):
+  // in Flick 0.5.0 Go (`runtime-go/flickrt/http_response.go`), `set_header` / `set_headers`
+  // rebuilds `ServerResponse` via `(*ServerResponse).changed`, which drops `r.upgrade` and
+  // silently breaks WebSocket upgrades.
+  if Http.ServerResponse.status response == 101 then
+    response
+  else
+    match pairs with
     | [] -> response
-    | _ -> Http.ServerResponse.set_headers missing response
+    | _ ->
+      let existing = Http.ServerResponse.headers response
+      let missing = List.filter (fun (name, _) -> not (Http.Headers.has name existing)) pairs
+      match missing with
+      | [] -> response
+      | _ -> Http.ServerResponse.set_headers missing response
 
 /// Middleware attaching configured baseline security response headers without overwriting
 /// route-specific headers or interfering with CORS / error responses.
+///
+/// Responses with status `101 Switching Protocols` are returned unmodified so WebSocket
+/// upgrades are never disrupted (`bondiano/flick-lang#2859`).
 ///
 /// Precomputes immutable `(name, value)` header pairs from `policy` once when constructing
 /// the middleware wrapper, retaining them only within the returned handler closure while

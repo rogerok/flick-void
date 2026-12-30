@@ -1,0 +1,58 @@
+/// Pre-response HTTP middleware for `RequestId` propagation and response header
+/// attachment (`Http.Middleware.with_pre_response_handler`).
+///
+/// Binds `Void.Http.RequestIdContext.with_context` (`CurrentRequestId` service,
+/// ambient `Context.Reference`, `Effect.annotate_logs "request_id"`, and
+/// `Effect.annotate_spans "request_id"`) before the handler executes, and
+/// attaches the resolved `RequestId` header to both normal responses and
+/// framework-rendered error responses (`404`, `500`) without altering the
+/// handler's error row `e`.
+///
+/// Responses with status `101 Switching Protocols` are returned unmodified so
+/// WebSocket upgrades are never disrupted (`bondiano/flick-lang#2859`).
+///
+/// Gated to `@when "go || (js && (effect || effect-adapter))"` because Flick
+/// `0.5.0` VM lacks `flick:http/HttpMiddleware.flickWithPreResponseHandler`
+/// (`FLICK-P012`) and plain JS `rt` lacks `with_pre_response_handler`,
+/// `Context.with_reference`, and `Effect.annotate_*` (`FLICK-P064`; use
+/// `Void.Http.RequestIdHandler.with_request_id` on plain JS `rt`).
+@when "go || (js && (effect || effect-adapter))"
+module Void.Http.RequestIdMiddleware exposing (with_request_id)
+
+import Http.Middleware exposing (Handler)
+import Void.Http.RequestId exposing (CurrentRequestId)
+import Void.Http.RequestIdContext as RequestIdContext
+import Void.Http.RequestIdHandler as RequestIdHandler exposing (RequestIdConfig)
+
+/// Pre-response `RequestId` middleware attaching the resolved correlation ID to
+/// `200`/`404`/`500` responses (skipping `101`) and binding `CurrentRequestId`,
+/// ambient `Context.Reference`, log annotations, and span annotations before
+/// `handler` runs.
+///
+/// ```flick
+/// import Crypto
+/// import Http.Middleware exposing (Handler)
+/// import Http.ServerResponse
+/// import Void.Http.RequestId as RequestId
+/// import Void.Http.RequestIdHandler as RequestIdHandler
+/// import Void.Http.RequestIdMiddleware as RequestIdMiddleware
+///
+/// status_handler : Handler {RequestId.CurrentRequestId} {}
+/// let status_handler _req =
+///   Http.ServerResponse.text (RequestId.to_string (RequestId.current ())) Http.ServerResponse.defaults
+///
+/// app : Handler {Crypto.Crypto} {}
+/// let app =
+///   status_handler
+///   |> RequestIdMiddleware.with_request_id RequestIdHandler.default_config
+/// ```
+with_request_id : RequestIdConfig r1 -> Handler {CurrentRequestId | r2} e -> Handler (r1 + r2) e
+let with_request_id config handler req =
+  let (rid, _origin) = RequestIdHandler.resolve_request_id config req
+  let attach _r resp = RequestIdHandler.attach_response_header config.header rid resp
+  RequestIdContext.with_context
+    rid
+    (task {
+      let wrapped = Http.Middleware.with_pre_response_handler attach (fun r -> attach r (handler r))
+      wrapped req
+    })
