@@ -884,6 +884,44 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
         ws_healthy.close()
 
 
+def verify_sigterm_cleanup_ordering(
+    stdout_text: str,
+    *,
+    expected_ws_disconnects: int | None = None,
+) -> None:
+    """Assert every attached WS connection (incl. pre-SIGTERM) cleaned up before outer teardown.
+
+    Per Flick 0.5.0 `Http.WebSocket` docs, server shutdown both closes the socket
+    with `1000` (ending `receive` with `None` -> `ClientClosed`) and interrupts the
+    handler fiber (`ServerShutdown`). Either disconnect reason is valid here as
+    long as every attached connection emits `WS_DISCONNECT:` and the final line
+    before `OUTER_LAYER_TEARDOWN` logs `topics=0:subs=0`.
+    """
+    layer_marker = "OUTER_LAYER_TEARDOWN"
+    if layer_marker not in stdout_text:
+        raise harness.LifecycleError(
+            f"missing outer layer teardown marker {layer_marker!r} in stdout:\n{stdout_text}"
+        )
+    layer_idx = stdout_text.index(layer_marker)
+    lines_before = [line.strip() for line in stdout_text[:layer_idx].splitlines() if line.strip()]
+    ws_lines = [line for line in lines_before if line.startswith("WS_DISCONNECT:")]
+    if expected_ws_disconnects is not None and len(ws_lines) != expected_ws_disconnects:
+        raise harness.LifecycleError(
+            f"expected {expected_ws_disconnects} WS_DISCONNECT markers before {layer_marker!r}, "
+            f"got {len(ws_lines)} ({ws_lines!r})\nfull stdout:\n{stdout_text}"
+        )
+    valid_shutdown_markers = {
+        "WS_DISCONNECT:header:ServerShutdown:topics=0:subs=0",
+        "WS_DISCONNECT:header:ClientClosed:topics=0:subs=0",
+    }
+    if not ws_lines or ws_lines[-1] not in valid_shutdown_markers:
+        raise harness.LifecycleError(
+            "expected final pre-teardown WS_DISCONNECT to be one of "
+            f"{sorted(valid_shutdown_markers)!r} strictly before {layer_marker!r}, "
+            f"got ws_lines={ws_lines!r}\nfull stdout:\n{stdout_text}"
+        )
+
+
 def verify_sigterm_graceful_drain(
     server: harness.ManagedServer,
     *,
@@ -908,6 +946,7 @@ def verify_sigterm_graceful_drain(
             description="pre-SIGTERM active WS subscriber",
         )
 
+        expected_ws_disconnects = int(_metrics(server)["attach_count"])
         server.proc.send_signal(signal.SIGTERM)
         wait_limit = (graceful_shutdown_ms / 1000.0) + harness.DEFAULT_SHUTDOWN_SLACK
         try:
@@ -933,23 +972,34 @@ def verify_sigterm_graceful_drain(
         if not harness.tcp_port_refuses_connection(server.host, server.port, timeout_s=1.0):
             raise harness.LifecycleError("TCP port still accepts connections after SIGTERM exit")
 
-        ws_marker = "WS_DISCONNECT:header:ServerShutdown:topics=0:subs=0"
-        layer_marker = "OUTER_LAYER_TEARDOWN"
-        if ws_marker not in stdout_text:
-            raise harness.LifecycleError(
-                f"missing WS shutdown cleanup marker {ws_marker!r} in stdout:\n{stdout_text}"
-            )
-        if layer_marker not in stdout_text:
-            raise harness.LifecycleError(
-                f"missing outer layer teardown marker {layer_marker!r} in stdout:\n{stdout_text}"
-            )
-        if stdout_text.rindex(ws_marker) >= stdout_text.index(layer_marker):
-            raise harness.LifecycleError(
-                "WS subscription cleanup must complete BEFORE outer provide layer teardown:\n"
-                + stdout_text
-            )
+        verify_sigterm_cleanup_ordering(
+            stdout_text,
+            expected_ws_disconnects=expected_ws_disconnects,
+        )
     finally:
         ws.close()
+
+
+def verify_negative_grace_period_startups(
+    *,
+    binary: Path,
+    static_dir: Path,
+) -> None:
+    """Verify malformed and out-of-range GRACEFUL_SHUTDOWN_MS values fail fast at startup."""
+    base_env = dict(os.environ)
+    base_env["STATIC_DIR"] = str(static_dir.resolve())
+    for bad_value in ("0", "60001", "notanumber", "-10", " 500 "):
+        env = dict(base_env)
+        env["GRACEFUL_SHUTDOWN_MS"] = bad_value
+        harness.assert_negative_start(
+            [str(binary.resolve())],
+            env,
+            label=f"negative-startup:bad-grace({bad_value!r})",
+            timeout_s=harness.DEFAULT_STARTUP_FAIL_TIMEOUT,
+            forbidden_secrets=(),
+            readiness_marker=_LISTEN_PREFIX,
+            expected_stderr_substring="configuration:",
+        )
 
 
 def run_perimeter_suite(
@@ -962,6 +1012,8 @@ def run_perimeter_suite(
         raise harness.LifecycleError(f"missing compiled Go perimeter binary: {binary}")
     if not static_dir.is_dir():
         raise harness.LifecycleError(f"missing static directory: {static_dir}")
+
+    verify_negative_grace_period_startups(binary=binary, static_dir=static_dir)
 
     env = dict(os.environ)
     env["STATIC_DIR"] = str(static_dir.resolve())

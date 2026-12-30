@@ -1,0 +1,53 @@
+/// Companion unit tests for `Void.Ws.Hub` internal disconnect accounting:
+/// proves `fail_slow_subscriber` / `deliver_to_subscriber` never double-count
+/// `disconnected_slow` when a queue was already ended cleanly (`Queue.end`) or
+/// already failed by a concurrent publisher (`Queue.fail`).
+module Void.Ws.Hub
+
+import Queue
+import Test exposing (expect, to)
+import Void.Ws.Core as Core exposing (ChannelCapacity, OverflowPolicy(..))
+
+must_cap : Int ->{; Test.AssertionFailed} ChannelCapacity
+let rec must_cap n =
+  match Core.parse_channel_capacity n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid ChannelCapacity \{show n}, got \{show err}" false)
+    must_cap 1
+
+suite "Void.Ws.Hub disconnect accounting internals" {
+  test "deliver_to_subscriber reports disconnected_slow = 0 if subscriber queue already ended cleanly" {
+    let cfg = { capacity = must_cap 1; overflow = DisconnectSlowClient }
+    let hub : Hub String String = make cfg
+    let (sub_id, queue) = register_subscriber hub cfg "order:ended"
+    let sub = { id = sub_id; overflow = DisconnectSlowClient; queue }
+
+    // Simulate subscriber closing cleanly via Queue.end right before a concurrent publish offers.
+    let _ = Queue.end queue
+    let report = deliver_to_subscriber hub "order:ended" "late-msg" sub
+    expect report |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (subscriber_count hub "order:ended") |> to.equal 0
+    expect (topic_count hub) |> to.equal 0
+  }
+
+  test "deliver_to_subscriber counts disconnected_slow exactly once across repeated overflows on one subscriber" {
+    let cfg = { capacity = must_cap 1; overflow = DisconnectSlowClient }
+    let hub : Hub String String = make cfg
+    let (sub_id, queue) = register_subscriber hub cfg "order:race"
+    let sub = { id = sub_id; overflow = DisconnectSlowClient; queue }
+
+    // Fill capacity = 1.
+    let r1 = deliver_to_subscriber hub "order:race" "m1" sub
+    expect r1 |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
+
+    // Two publishers that snapshotted `sub` concurrently both attempt to deliver on a full queue:
+    // only the first transition via `Queue.fail` reports disconnected_slow = 1; the second reports 0.
+    let r2 = deliver_to_subscriber hub "order:race" "m2" sub
+    let r3 = deliver_to_subscriber hub "order:race" "m3" sub
+    expect r2 |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 1 }
+    expect r3 |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    expect (subscriber_count hub "order:race") |> to.equal 0
+    expect (topic_count hub) |> to.equal 0
+  }
+}

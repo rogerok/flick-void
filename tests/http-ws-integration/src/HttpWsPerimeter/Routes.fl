@@ -57,12 +57,15 @@ import HttpWsPerimeter.State as State exposing (
 type error BoomError = BoomError String
   deriving Eq, Show
 
-/// Validated startup configuration for the perimeter routes.
-type alias AppConfig = {
+type alias AppConfigFields = {
   static_dir : String
   cookie_policy : CookiePolicy
   public_cache : SsrModel.CacheDirective
 }
+
+/// Opaque validated startup configuration for the perimeter routes (`VOID-06`),
+/// constructible only by `parse_app_config`.
+opaque type AppConfig = AppConfig AppConfigFields
 
 type alias WsSession = {
   principal : Principal
@@ -84,18 +87,22 @@ type alias RouteErrors = {HttpServerError, BoomError}
 type alias AppRoute = Http.Router.Route RouteServices RouteErrors
 
 /// Parses the local HTTP dev cookie policy and public SSR cache directive once
-/// at startup (no panics or `let assert`).
+/// at startup into an opaque `AppConfig` (no panics or `let assert`).
 parse_app_config : String -> Result String AppConfig
 let parse_app_config static_dir =
-  match
-    (Cookie.parse_cookie_name "void_sid", SsrModel.parse_cache_directive "public, max-age=60")
-  with
-  | (Ok name, Ok public_cache) ->
-    match Cookie.insecure_local_dev name LocalLax BrowserSession with
-    | Ok cookie_policy -> Ok { static_dir; cookie_policy; public_cache }
-    | Err err -> Err ("cookie policy error: " ++ show err)
-  | (Err err, _) -> Err ("cookie name error: " ++ show err)
-  | (_, Err err) -> Err ("cache directive error: " ++ show err)
+  let trimmed_dir = String.trim static_dir
+  if trimmed_dir == "" then
+    Err "STATIC_DIR cannot be blank"
+  else
+    match
+      (Cookie.parse_cookie_name "void_sid", SsrModel.parse_cache_directive "public, max-age=60")
+    with
+    | (Ok name, Ok public_cache) ->
+      match Cookie.insecure_local_dev name LocalLax BrowserSession with
+      | Ok cookie_policy -> Ok (AppConfig { static_dir = trimmed_dir; cookie_policy; public_cache })
+      | Err err -> Err ("cookie policy error: " ++ show err)
+    | (Err err, _) -> Err ("cookie name error: " ++ show err)
+    | (_, Err err) -> Err ("cache directive error: " ++ show err)
 
 matches_token : String -> Redacted String -> Bool
 let matches_token expected candidate = Redacted.equivalent (==) (Redacted.make expected) candidate
@@ -219,7 +226,7 @@ let control_handler req =
   json_ok reply
 
 orders_index_handler :
-  AppConfig ->
+  AppConfigFields ->
   ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
   ServerResponse
 let orders_index_handler cfg req =
@@ -249,7 +256,7 @@ let orders_index_handler cfg req =
   Ssr.handle page req
 
 orders_forbidden_handler :
-  AppConfig ->
+  AppConfigFields ->
   ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
   ServerResponse
 let orders_forbidden_handler cfg req =
@@ -263,7 +270,7 @@ let orders_forbidden_handler cfg req =
   Ssr.handle page req
 
 orders_boom_handler :
-  AppConfig ->
+  AppConfigFields ->
   ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
   ServerResponse
 let orders_boom_handler cfg req =
@@ -277,7 +284,7 @@ let orders_boom_handler cfg req =
   Ssr.handle page req
 
 orders_stream_handler :
-  AppConfig ->
+  AppConfigFields ->
   ServerRequest ->{Http.Router.RouteContext, ...RouteServices; ...RouteErrors}
   ServerResponse
 let orders_stream_handler cfg req =
@@ -412,7 +419,7 @@ build_app :
   Handler
     {PerimeterEnv, Crypto.Crypto, Host.Console, Http.Platform.HttpPlatform, FileSystem.FileSystem, Alloc, State, Async, IO}
     RouteErrors
-let build_app cfg =
+let build_app (AppConfig cfg) =
   let api : List AppRoute = [
     Http.Router.route (Some Http.Method.GET) "/api/health" health_handler,
     Http.Router.route (Some Http.Method.GET) "/api/metrics" metrics_handler,

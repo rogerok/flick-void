@@ -79,6 +79,43 @@ class Rfc6455CodecTests(unittest.TestCase):
     def test_parse_http_response_head_returns_none_when_incomplete(self) -> None:
         self.assertIsNone(vp.parse_http_response_head(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"))
 
+    def test_sigterm_cleanup_ordering_accepts_server_shutdown_and_client_closed(self) -> None:
+        for final_line in (
+            "WS_DISCONNECT:header:ServerShutdown:topics=0:subs=0",
+            "WS_DISCONNECT:header:ClientClosed:topics=0:subs=0",
+        ):
+            stdout = (
+                "Perimeter listens on http://127.0.0.1:44497\n"
+                "WS_DISCONNECT:header:PeerError \"reset\":topics=0:subs=0\n"
+                f"{final_line}\n"
+                "OUTER_LAYER_TEARDOWN\n"
+            )
+            vp.verify_sigterm_cleanup_ordering(stdout, expected_ws_disconnects=2)
+
+    def test_sigterm_cleanup_ordering_rejects_missing_late_or_leaked_disconnect(self) -> None:
+        late_stdout = (
+            "OUTER_LAYER_TEARDOWN\n"
+            "WS_DISCONNECT:header:ServerShutdown:topics=0:subs=0\n"
+        )
+        with self.assertRaises(vp.harness.LifecycleError):
+            vp.verify_sigterm_cleanup_ordering(late_stdout, expected_ws_disconnects=1)
+
+        leaked_subs_stdout = (
+            "WS_DISCONNECT:header:ServerShutdown:topics=1:subs=1\n"
+            "OUTER_LAYER_TEARDOWN\n"
+        )
+        with self.assertRaises(vp.harness.LifecycleError):
+            vp.verify_sigterm_cleanup_ordering(leaked_subs_stdout, expected_ws_disconnects=1)
+
+        missing_final_disconnect_stdout = (
+            "WS_DISCONNECT:header:ClientClosed:topics=0:subs=0\n"
+            "OUTER_LAYER_TEARDOWN\n"
+        )
+        with self.assertRaises(vp.harness.LifecycleError):
+            vp.verify_sigterm_cleanup_ordering(
+                missing_final_disconnect_stdout, expected_ws_disconnects=2
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
