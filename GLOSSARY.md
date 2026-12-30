@@ -305,3 +305,45 @@ _Avoid_: Unbounded retries, static sleep, retry flag
 **Needs Reconciliation**:
 The terminal-until-resolved lifecycle phase entered unconditionally after an uncertain job failure, preventing automatic retries until an operator explicitly resolves the job as succeeded or requeues it.
 _Avoid_: Retryable failure, pending retry, failed job
+
+## Events & Bus
+
+**Event Envelope**:
+An immutable domain message pairing a validated event identity, topic, partition key, finite occurrence timestamp, delivery attempt number, and typed domain payload.
+_Avoid_: Raw map, untyped JSON blob, pubsub message
+
+**Topic Name**:
+A validated logical stream name grouping related domain events for subscribers.
+_Avoid_: Channel string, queue name, raw topic
+
+**Partition Key**:
+A broker-agnostic ordering key ensuring strict FIFO delivery for events sharing the same key while allowing independent partitions to progress concurrently.
+_Avoid_: Shard string, global sequence, thread scope
+
+**Subscriber Name**:
+A validated logical consumer identity scoping idempotent event deduplication across redeliveries.
+_Avoid_: Worker ID, callback tag, consumer string
+
+**Outbox Sequence**:
+A monotonically increasing exact sequence assigned to each persisted outbox entry to establish deterministic total and per-partition delivery order.
+_Avoid_: Draft revision, read version, floating-point counter
+
+**Outbox Entry**:
+A persisted domain event together with its explicit delivery lifecycle state, completed attempt count, and optimistic concurrency version.
+_Avoid_: Pending row, boolean sent flag, job bag
+
+**Delivery Outcome**:
+The explicit four-way result reported by an event handler — confirmed acknowledgement, confirmed retryable failure, permanent dead-letter rejection, or uncertain outcome requiring reconciliation without automatic retry.
+_Avoid_: Boolean success, thrown exception, auto-retryable error
+
+**Needs Reconciliation**:
+A halted outbox state entered after an uncertain delivery outcome that blocks subsequent entries in the same partition and never auto-retries until an operator explicitly settles or requeues it.
+_Avoid_: Retrying state, failed job, silent skip
+
+**Processed Event Store**:
+A consumer-scoped deduplication record tracking already-applied event identities per subscriber so redelivered entries settle idempotently without re-running side effects.
+_Avoid_: Global cache, in-memory seen set, outbox table
+
+**Retry Policy**:
+A validated configuration governing maximum delivery attempts and bounded exponential backoff delays before an event dead-letters.
+_Avoid_: Infinite retry loop, raw delay float, static timeout
