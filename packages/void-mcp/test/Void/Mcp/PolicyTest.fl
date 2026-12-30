@@ -1,0 +1,61 @@
+module Void.Mcp.PolicyTest
+
+import Ref
+import Std.Base exposing (field)
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Mcp as Mcp exposing (Access(..), AssemblyError(..), Rate(..))
+import Void.Mcp.Comments exposing (caller, contribute, handshake, must)
+import Void.Policy as Policy
+import Void.Rest.Operation as Op exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Path as Path
+
+type alias Article = { slug : String }
+  deriving Schema
+
+suite "unscoped read" {
+  test "metadata cannot grant access; real resource lookup and Permit are required" {
+    let loads = Ref.make []
+    let executions = Ref.make []
+    let trace = Ref.make []
+    let spec = Op.operation_spec Get (must (Path.parse_path "/articles/:slug")) RequirePolicy
+    let def = {
+      name = must (Mcp.parse_name "article")
+      description = "Read article"
+      access = RequirePolicy
+      input = codec Article.schema { slug = field "slug" String.json }
+      output = Int.json
+    }
+    let operation = {
+      policy = Policy.owner identity identity "denied"
+      problems = {
+        on_missing_parent = Problem.not_found "missing parent"
+        on_missing_resource = Problem.not_found "missing resource"
+        on_denied = Problem.forbidden
+      }
+      load = fun _ query ->
+        let _ = Ref.modify loads (_1, _1 ++ [query.slug])
+        Some 7
+      execute = fun _ permit _ ->
+        let owner = Policy.permitted permit
+        let _ = Ref.modify executions (_1, _1 ++ [owner])
+        Op.ok owner
+    }
+    let ungated = Mcp.publish { ...spec; access = Public } def operation
+    expect (Result.map (fun _ -> ()) ungated) |> to.equal (Err PolicyRequired)
+    let scalar = Mcp.publish spec { ...def; input = String.json } { ...operation; load = fun _ _ -> Some 7; execute = fun _ permit _ -> Op.ok (Policy.permitted permit) }
+    expect (Result.map (fun _ -> ()) scalar) |> to.equal (Err InvalidInputSchema)
+    let publication = must (Mcp.publish spec def operation)
+    let tools = must (Mcp.resolve [contribute "article" publication])
+    let owner = caller trace 7 Visible Admit
+    let ready = handshake tools owner
+    let raw = "{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"tools/call\",\"params\":{\"name\":\"article\",\"arguments\":{\"slug\":\"news\"}}}"
+    let denied = Mcp.dispatch tools (caller trace 8 Visible Admit) ready raw
+    expect denied.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Tool execution failed\"}],\"isError\":true}}")
+    expect (Ref.get executions) |> to.equal []
+    let allowed = Mcp.dispatch tools owner ready raw
+    expect allowed.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"7\"}],\"isError\":false}}")
+    expect (Ref.get loads) |> to.equal ["news", "news"]
+    expect (Ref.get executions) |> to.equal [7]
+  }
+}

@@ -1,0 +1,291 @@
+/// JSON-RPC syntax and MCP tools wire shapes. No authority, session state or
+/// executable operations. Use Void.Mcp.dispatch at the transport boundary.
+module Void.Mcp.Wire exposing (
+  RequestId,
+  id_key,
+  Action(..),
+  Message(..),
+  parse,
+  version,
+  server_info,
+  input_schema,
+  decode,
+  tool_error,
+  tool_success,
+  result,
+  failure,
+)
+
+import Bytes
+import Codec
+import Json
+import Void.OpenApi.JsonDoc as Doc exposing (JValue(..))
+
+/// The exact string or integer token; never narrow through a host number.
+opaque type RequestId = RequestId JValue
+
+/// Type-sensitive request identity; -0 and 0 are the same integer.
+id_key : RequestId -> String
+let id_key (RequestId value) =
+  match value with
+  | JNumber num ->
+    let raw = Doc.number_to_string num
+    if raw == "-0" then "0" else raw
+  | _ -> Doc.stringify value
+
+/// A protocol action, not an authorization or a decoded domain input.
+type Action = Initialize | Ping | ListTools | CallTool String JValue | UnknownMethod | BadParams
+
+/// Only an ID-bearing request can invoke a tool. Other notifications are silent.
+type Message = ParseFailure | InvalidRequest | Initialized | Ignore | Request RequestId Action
+
+type alias Fields = List (String, JValue)
+
+get : String -> Fields -> Option JValue
+let get key fields =
+  match List.find (fun (k, _) -> k == key) fields with
+  | None -> None
+  | Some (_, value) -> Some value
+
+only : List String -> Fields -> Bool
+let only keys fields = List.all (fun (k, _) -> List.any (== k) keys) fields
+
+// Limit recursion and collection width BEFORE entering the shared JSON parser.
+// A quoted bracket, comma or escaped quote must not affect those limits.
+type Scan = Outside | Quoted | Escape
+
+type alias Budget = { mode : Scan; depth : Int; commas : Int }
+
+step : Budget -> Int -> Budget
+let step state byte =
+  match (state.mode, byte) with
+  | (Escape, _) -> { ...state; mode = Quoted }
+  | (Quoted, 92) -> { ...state; mode = Escape }
+  | (Quoted, 34) -> { ...state; mode = Outside }
+  | (Outside, 34) -> { ...state; mode = Quoted }
+  | (Outside, 44) -> { ...state; commas = state.commas + 1 }
+  | (Outside, 91) -> { ...state; depth = state.depth + 1 }
+  | (Outside, 123) -> { ...state; depth = state.depth + 1 }
+  | (Outside, 93) -> { ...state; depth = state.depth - 1 }
+  | (Outside, 125) -> { ...state; depth = state.depth - 1 }
+  | _ -> state
+
+bounded : Budget -> List Int -> Bool
+let rec bounded state bytes =
+  if state.depth > 16 || state.depth < 0 || state.commas > 256 then
+    false
+  else
+    match bytes with
+    | [] -> true
+    | [b, ...rest] -> bounded (step state b) rest
+
+unique : JValue -> Bool
+let rec unique value =
+  match value with
+  | JObject fields ->
+    let keys = List.map (fun (k, _) -> k) fields
+    List.length (List.dedupe keys) == List.length keys && List.all (fun (_, v) -> unique v) fields
+  | JArray items -> List.all unique items
+  | _ -> true
+
+integer : String -> Bool
+let integer raw =
+  not (String.contains "." raw || String.contains "e" raw || String.contains "E" raw)
+
+request_id : JValue -> Option RequestId
+let request_id value =
+  match value with
+  | JString text ->
+    if Bytes.length (Bytes.encode_utf8 text) <= 128 then Some (RequestId value) else None
+  | JNumber num ->
+    let token = Doc.number_to_string num
+    if String.length token <= 128 && integer token then Some (RequestId value) else None
+  | _ -> None
+
+valid_client : Fields -> Bool
+let valid_client fields =
+  match (get "name" fields, get "version" fields) with
+  | (Some (JString _), Some (JString _)) -> true
+  | _ -> false
+
+initialize : Fields -> Action
+let initialize params =
+  let fields = ["protocolVersion", "clientInfo", "capabilities"]
+  match (get "protocolVersion" params, get "clientInfo" params, get "capabilities" params) with
+  | (Some (JString proposed), Some (JObject info), Some (JObject _)) ->
+    if proposed != "" && valid_client info && only fields params then Initialize else BadParams
+  | _ -> BadParams
+
+call : Fields -> Action
+let call params =
+  if not (only ["name", "arguments"] params) then
+    BadParams
+  else
+    match (get "name" params, get "arguments" params) with
+    | (Some (JString name), Some (JObject args)) -> CallTool name (JObject args)
+    | (Some (JString name), None) -> CallTool name (JObject [])
+    | _ -> BadParams
+
+// _meta is transport metadata only. Never pass it to the operation or gates.
+parameters : Fields -> Option Fields
+let parameters fields =
+  match get "params" fields with
+  | None -> Some []
+  | Some (JObject params) ->
+    match get "_meta" params with
+    | None -> Some params
+    | Some (JObject _) -> Some (List.filter (fun (k, _) -> k != "_meta") params)
+    | _ -> None
+  | _ -> None
+
+action : String -> Option Fields -> Action
+let action method params =
+  match (method, params) with
+  | (_, None) -> BadParams
+  | ("initialize", Some args) -> initialize args
+  | ("tools/call", Some args) -> call args
+  | ("tools/list", Some args) -> if List.is_empty args then ListTools else BadParams
+  | ("ping", Some args) -> if List.is_empty args then Ping else BadParams
+  | _ -> UnknownMethod
+
+envelope : Fields -> Message
+let envelope fields =
+  if not (only ["jsonrpc", "method", "id", "params"] fields) then
+    InvalidRequest
+  else
+    match (get "jsonrpc" fields, get "method" fields) with
+    | (Some (JString "2.0"), Some (JString method)) ->
+      match get "id" fields with
+      | None ->
+        if method == "notifications/initialized" && parameters fields == Some [] then
+          Initialized
+        else
+          Ignore
+      | Some raw ->
+        match request_id raw with
+        | None -> InvalidRequest
+        | Some id -> Request id (action method (parameters fields))
+    | _ -> InvalidRequest
+
+/// Parse a single message: 8192 UTF-8 bytes, 16 levels and 256 commas outside
+/// strings. Check duplicate decoded keys at every level before field lookup.
+parse : String -> Message
+let parse raw =
+  if String.length raw > 8192 then
+    InvalidRequest
+  else
+    let bytes = Bytes.from_string raw
+    if List.length bytes > 8192 || not (bounded { mode = Outside; depth = 0; commas = 0 } bytes) then
+      InvalidRequest
+    else
+      match Doc.parse raw with
+      | Err _ -> ParseFailure
+      | Ok (JObject fields) -> if unique (JObject fields) then envelope fields else InvalidRequest
+      | Ok _ -> InvalidRequest
+
+/// Single supported version, also offered when the client proposes another.
+version : String
+let version = "2025-11-25"
+
+/// No list-change stream, prompts, resources, tasks or other capabilities.
+server_info : JValue
+let server_info =
+  JObject [
+    ("protocolVersion", JString version),
+    ("capabilities", JObject [("tools", JObject [])]),
+    ("serverInfo", JObject [("name", JString "void-mcp"), ("version", JString "0.1.0")]),
+  ]
+
+object_schema : Fields -> Option JValue
+let object_schema fields =
+  match (get "type" fields, get "properties" fields) with
+  | (Some (JString "object"), Some (JObject props)) ->
+    let rest =
+      List.filter
+        (fun (key, _) ->
+          not (List.any (== key) ["title", "$schema", "type", "properties", "additionalProperties"])
+        )
+        fields
+    Some
+      (JObject
+        ([("type", JString "object"), ("properties", JObject props)]
+          ++ rest
+          ++ [("additionalProperties", JBool false)]))
+  | _ -> None
+
+/// Export the actual input codec; fail closed for non-record roots or failed
+/// exports. MCP defaults to draft 2020-12; reject unknown input properties.
+input_schema : PureCodec Json input -> Option JValue
+let input_schema wire_codec =
+  match Codec.json_schema "Arguments" wire_codec with
+  | Err _ -> None
+  | Ok raw ->
+    match Doc.parse raw with
+    | Ok (JObject fields) -> object_schema fields
+    | _ -> None
+
+// Codec integer decoding goes through host JSON. Keep exact integer bounds
+// before narrowing. Re-encoding below also rejects lossy decimal conversions.
+safe_number : String -> Bool
+let safe_number token =
+  let digits =
+    if String.starts_with "-" token then String.slice 1 (String.length token) token else token
+  let width = String.length digits
+  not (integer token) || width < 16 || (width == 16 && digits <= "9007199254740991")
+
+safe_numbers : JValue -> Bool
+let rec safe_numbers value =
+  match value with
+  | JNumber n -> safe_number (Doc.number_to_string n)
+  | JArray items -> List.all safe_numbers items
+  | JObject fields -> List.all (fun (_, v) -> safe_numbers v) fields
+  | _ -> true
+
+exact_input : PureCodec Json input -> input -> JValue -> Option input
+let exact_input wire_codec decoded original =
+  match Codec.encode_result wire_codec decoded with
+  | Err _ -> None
+  | Ok encoded ->
+    match Doc.parse (Json.stringify encoded) with
+    | Ok value -> if Doc.canonicalize original == Doc.canonicalize value then Some decoded else None
+    | Err _ -> None
+
+/// Require a lossless codec projection, including nested fields. This profile
+/// rejects ignored fields, coercions and non-canonical numeric spellings.
+decode : PureCodec Json input -> JValue -> Option input
+let decode wire_codec args =
+  if not (safe_numbers args) then
+    None
+  else
+    match Json.parse (Doc.stringify args) with
+    | Err _ -> None
+    | Ok value ->
+      match Codec.decode_result wire_codec value with
+      | Err _ -> None
+      | Ok decoded -> exact_input wire_codec decoded args
+
+content : String -> JValue
+let content text = JArray [JObject [("type", JString "text"), ("text", JString text)]]
+
+/// Text content carrying the JSON-encoded public output DTO.
+tool_success : String -> JValue
+let tool_success text = JObject [("content", content text), ("isError", JBool false)]
+
+/// Tool-level error, distinct from a malformed RPC message.
+tool_error : String -> JValue
+let tool_error message = JObject [("content", content message), ("isError", JBool true)]
+
+/// Render a successful JSON-RPC envelope without narrowing the request ID.
+result : RequestId -> JValue -> String
+let result (RequestId id) value =
+  Doc.stringify (JObject [("jsonrpc", JString "2.0"), ("id", id), ("result", value)])
+
+/// Protocol error; use a null ID when the request cannot be identified.
+failure : Option RequestId -> Int -> String -> String
+let failure request code message =
+  let id =
+    match request with
+    | Some (RequestId value) -> value
+    | None -> JNull
+  let detail = JObject [("code", JNumber (Doc.int_number code)), ("message", JString message)]
+  Doc.stringify (JObject [("jsonrpc", JString "2.0"), ("id", id), ("error", detail)])

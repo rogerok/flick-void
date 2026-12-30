@@ -1,0 +1,137 @@
+module Void.Mcp.Comments exposing (
+  must,
+  registry,
+  caller,
+  publish,
+  contribute,
+  initialize,
+  initialized,
+  listing,
+  call,
+  success,
+  handshake,
+)
+
+import Ref
+import Std.Base exposing (field)
+import Test
+import Void.Auth as Auth exposing (Viewer(..))
+import Void.Core as Core
+import Void.Http.Problem as Problem
+import Void.Mcp as Mcp exposing (Access(..), Rate(..))
+import Void.Policy as Policy exposing (ScopedLookup(..))
+import Void.Rest.Operation as Op exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Path as Path
+
+must : Show err => Result err value ->{; Test.AssertionFailed} value
+let rec must res =
+  match res with
+  | Ok value -> value
+  | Err err ->
+    Test.check (Test.is_true (show err) false)
+    must res
+
+type alias Query = { article : Int }
+  deriving Schema
+
+query : PureCodec Json Query
+let query = codec Query.schema { article = field "article" Int.json }
+
+record : Ref (List String) -> String ->{State} Unit
+let record trace step =
+  let _ = Ref.modify trace (_1, _1 ++ [step])
+  ()
+
+publish :
+  Ref (List String) ->
+  HttpMethod ->
+  AccessMode ->{; Test.AssertionFailed}
+  Result Mcp.AssemblyError (Mcp.Publication {State} {} String Int)
+let publish trace method access =
+  let spec =
+    Op.operation_spec method (must (Path.parse_path "/articles/:article/comments")) RequirePolicy
+  let options = {
+    name = must (Mcp.parse_name "comments.read")
+    description = "Read comments"
+    access
+    input = query
+    output = String.json
+  }
+  let operation = {
+    policy = Policy.owner identity .owner "secret reason"
+    problems = {
+      on_missing_parent = Problem.not_found "internal parent"
+      on_missing_resource = Problem.not_found "internal comment"
+      on_denied = Problem.forbidden
+    }
+    load = fun _ args ->
+      record trace "load"
+      match args.article with
+      | 0 -> ParentMissing
+      | 1 -> ResourceMissing
+      | id -> ScopedFound { owner = id; text = "Hello" }
+    execute = fun _ permit args ->
+      record trace "execute"
+      if args.article == 9 then
+        Err (Problem.internal_error "private failure")
+      else
+        Op.ok (Policy.permitted permit).text
+  }
+  Mcp.publish_scoped spec options operation
+
+contribute :
+  String ->
+  (Mcp.Publication r e m s)^{} ->{; Test.AssertionFailed}
+  Core.Contribution Mcp.ToolSlot (Mcp.Publication r e m s)
+let contribute id publication =
+  Core.contribute Mcp.publication_slot {
+    id = must (Core.parse_contribution_id id)
+    stage = Mcp.tools_stage
+    constraints = []
+    value = publication
+  }
+
+registry : Ref (List String) ->{; Test.AssertionFailed} Mcp.Registry {State} {} String Int
+let registry trace =
+  let published = must (publish trace Get RequirePolicy)
+  must (Mcp.resolve [contribute "comments" published])
+
+caller : Ref (List String) -> Int -> Access -> Rate -> Mcp.Caller {State} {} String Int
+let caller trace user access rate =
+  let method = Auth.with_method "token" Some Ok
+  let viewer =
+    match Auth.resolve_optional [method] user with
+    | Ok value -> value
+    | Err _ -> Guest
+  {
+    viewer
+    access = fun _ _ -> access
+    rate = fun _ _ ->
+      record trace "rate"
+      rate
+  }
+
+initialize : String
+let initialize =
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"client\",\"version\":\"1\"}}}"
+
+initialized : String
+let initialized = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+listing : String
+let listing = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+
+call : String -> String
+let call args =
+  "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"comments.read\",\"arguments\":"
+    ++ args
+    ++ "}}"
+
+success : String
+let success =
+  "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\\\"Hello\\\"\"}],\"isError\":false}}"
+
+handshake : Mcp.Registry r e m s -> Mcp.Caller r e m s ->{r; e} Mcp.Session
+let handshake tools context =
+  let first = Mcp.dispatch tools context Mcp.start initialize
+  (Mcp.dispatch tools context first.session initialized).session

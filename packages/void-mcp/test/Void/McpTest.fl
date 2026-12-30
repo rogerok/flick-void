@@ -1,0 +1,192 @@
+module Void.McpTest
+
+import Ref
+import Test exposing (expect, to)
+import Void.Auth exposing (Viewer(..))
+import Void.Mcp as Mcp exposing (Access(..), AssemblyError(..), Rate(..))
+import Void.Mcp.Comments exposing (
+  call,
+  caller,
+  contribute,
+  handshake,
+  initialize,
+  initialized,
+  listing,
+  must,
+  publish,
+  registry,
+  success,
+)
+import Void.Rest.Operation exposing (AccessMode(..), HttpMethod(..))
+
+let invalid =
+  Some
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}"
+let parse_error =
+  Some "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+let hidden =
+  Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}}"
+let failed =
+  Some
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Tool execution failed\"}],\"isError\":true}}"
+let empty_list = Some "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}"
+let ping = "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"ping\"}"
+let read_comments = call "{\"article\":7}"
+
+suite "MCP opt-in assembly" {
+  test "duplicate external name even with distinct contribution IDs" {
+    let trace = Ref.make []
+    let pub = must (publish trace Get RequirePolicy)
+    let conflict = Mcp.resolve [contribute "a" pub, contribute "b" pub]
+    expect (Result.map (fun _ -> ()) conflict) |> to.equal (Err (DuplicateTool (must (Mcp.parse_name "comments.read"))))
+    expect (Result.map (fun _ -> ()) (publish trace Post RequirePolicy)) |> to.equal (Err ReadOnlyRequired)
+    expect (Result.map (fun _ -> ()) (publish trace Get RequireAuth)) |> to.equal (Err AccessWideningNotAllowed)
+    expect (Ref.get trace) |> to.equal []
+  }
+
+  test "case-sensitive ASCII tool names are bounded" {
+    expect (Result.map Mcp.name_text (Mcp.parse_name (String.repeat 128 "Z"))) |> to.equal (Ok (String.repeat 128 "Z"))
+    expect (Mcp.parse_name (String.repeat 129 "a")) |> to.equal (Err InvalidName)
+    expect (Mcp.parse_name "a/b") |> to.equal (Err InvalidName)
+    expect (Mcp.parse_name "") |> to.equal (Err InvalidName)
+  }
+}
+
+suite "MCP lifecycle and wire" {
+  test "reject invalid initialization parameters and negotiate the sole supported version" {
+    let trace = Ref.make []
+    let send = Mcp.dispatch (registry trace) (caller trace 7 Visible Admit)
+    let bad = send Mcp.start "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}"
+    expect bad.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+    expect (Mcp.started bad.session) |> to.equal false
+    let other = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{\"name\":\"cli\",\"version\":\"2\"},\"capabilities\":{}}}"
+    let negotiated = send bad.session other
+    expect negotiated.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"void-mcp\",\"version\":\"0.1.0\"}}}")
+    expect (send negotiated.session initialize).reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"Already initialized\"}}")
+    let wrong = send negotiated.session "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{\"viewer\":\"admin\"}}"
+    expect wrong.reply |> to.equal None
+    expect (send wrong.session read_comments).reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32002,\"message\":\"Not initialized\"}}")
+    expect (Ref.get trace) |> to.equal []
+  }
+
+  test "string and numeric ID spaces differ, escapes cannot bypass replay checks and zero is unique" {
+    let trace = Ref.make []
+    let send = Mcp.dispatch (registry trace) (caller trace 7 Visible Admit)
+    let request id = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":" ++ id ++ "}"
+    let first = send Mcp.start (request "-0")
+    expect first.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":-0,\"result\":{}}")
+    expect (send first.session (request "0")).reply |> to.equal invalid
+    let next = send first.session (request "\"0\"")
+    expect next.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"result\":{}}")
+    expect (send next.session (request "\"\\u0030\"")).reply |> to.equal invalid
+    let at_limit = String.repeat 128 "9"
+    expect (send next.session (request at_limit)).reply |> to.equal (Some ("{\"jsonrpc\":\"2.0\",\"id\":" ++ at_limit ++ ",\"result\":{}}"))
+    expect (send next.session (request (at_limit ++ "9"))).reply |> to.equal invalid
+    let padded = String.repeat (8192 - String.length ping) " " ++ ping
+    expect (send Mcp.start padded).reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":{}}")
+    expect (send Mcp.start (" " ++ padded)).reply |> to.equal invalid
+    expect (Ref.get trace) |> to.equal []
+  }
+
+  test "only handshake in order unlocks tools; notifications never execute calls" {
+    let trace = Ref.make []
+    let tools = registry trace
+    let send = Mcp.dispatch tools (caller trace 7 Visible Admit)
+    let early = send Mcp.start initialized
+    expect early.reply |> to.equal None
+    let before = send early.session read_comments
+    expect before.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32002,\"message\":\"Not initialized\"}}")
+    let first = send Mcp.start initialize
+    expect first.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"void-mcp\",\"version\":\"0.1.0\"}}}")
+    expect (send first.session read_comments).reply |> to.equal before.reply
+    let ready = send first.session initialized
+    expect ready.reply |> to.equal None
+    expect (send ready.session "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"comments.read\",\"arguments\":{\"article\":7}}}").reply |> to.equal None
+    expect (send ready.session "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"prompts/list\"}").reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    expect (send ready.session ping).reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":{}}")
+    expect (Ref.get trace) |> to.equal []
+  }
+
+  test "malformed JSON, batches, duplicate decoded keys, invalid IDs, complexity limits" {
+    let trace = Ref.make []
+    let tools = registry trace
+    let context = caller trace 7 Visible Admit
+    let send = Mcp.dispatch tools context (handshake tools context)
+    expect (send "{").reply |> to.equal parse_error
+    expect (send "[]").reply |> to.equal invalid
+    expect (send "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1,\"\\u0069d\":2}").reply |> to.equal invalid
+    expect (send (call "{\"article\":8,\"article\":7}")).reply |> to.equal invalid
+    expect (send (String.repeat 8193 " ")).reply |> to.equal invalid
+    expect (send (String.repeat 17 "[" ++ String.repeat 17 "]")).reply |> to.equal invalid
+    let ids = ["null", "1.5", "1e0", "true", "[]", "{}"]
+    let check_id id = (send ("{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":" ++ id ++ "}")).reply
+    expect (List.map check_id ids) |> to.equal (List.repeat 6 invalid)
+    expect (Ref.get trace) |> to.equal []
+  }
+}
+
+suite "MCP comments read" {
+  test "opt-in discovery, recheck after revocation, direct hidden calls and caller identity" {
+    let trace = Ref.make []
+    let tools = registry trace
+    let reader = caller trace 7 Visible Admit
+    let guest = { ...reader; viewer = Guest }
+    let revoked = caller trace 7 Hidden Admit
+    let ready = handshake tools reader
+    let listed = Mcp.dispatch tools reader ready listing
+    // Int.json is a signed 32-bit wire integer, not an unconstrained JSON number.
+    expect listed.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"comments.read\",\"description\":\"Read comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"article\":{\"type\":\"integer\",\"minimum\":-2147483648,\"maximum\":2147483647}},\"required\":[\"article\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}]}}")
+    expect (Mcp.dispatch tools revoked ready listing).reply |> to.equal empty_list
+    expect (Mcp.dispatch tools guest ready listing).reply |> to.equal empty_list
+    expect (Mcp.dispatch tools revoked listed.session read_comments).reply |> to.equal hidden
+    expect (Mcp.dispatch tools guest ready read_comments).reply |> to.equal hidden
+    let empty = must (Mcp.resolve [])
+    expect (Mcp.dispatch empty reader ready read_comments).reply |> to.equal hidden
+    expect (Ref.get trace) |> to.equal []
+    let result = Mcp.dispatch tools reader listed.session read_comments
+    expect result.reply |> to.equal (Some success)
+    expect (Mcp.dispatch tools reader result.session read_comments).reply |> to.equal invalid
+    expect (Ref.get trace) |> to.equal ["rate", "load", "execute"]
+  }
+
+  test "rate, missing targets and policy denial stop before execute and sanitize errors" {
+    let trace = Ref.make []
+    let tools = registry trace
+    let reader = caller trace 7 Visible Admit
+    let ready = handshake tools reader
+    let send = Mcp.dispatch tools _ ready
+    expect (send (caller trace 7 Visible Throttle) read_comments).reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32001,\"message\":\"Rate limit exceeded\"}}")
+    expect (send reader (call "{\"article\":0}")).reply |> to.equal failed
+    expect (send reader (call "{\"article\":1}")).reply |> to.equal failed
+    expect (send (caller trace 8 Visible Admit) read_comments).reply |> to.equal failed
+    expect (Ref.get trace) |> to.equal ["rate", "rate", "load", "rate", "load", "rate", "load"]
+    expect (send (caller trace 9 Visible Admit) (call "{\"article\":9}")).reply |> to.equal failed
+  }
+
+  test "signed Int.json boundary and adjacent values cannot alias another article" {
+    let trace = Ref.make []
+    let tools = registry trace
+    let reader = caller trace 2147483647 Visible Admit
+    let send = Mcp.dispatch tools reader (handshake tools reader)
+    let rejected = Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Invalid tool arguments\"}],\"isError\":true}}"
+    expect (send (call "{\"article\":2147483647}")).reply |> to.equal (Some success)
+    expect (send (call "{\"article\":2147483648}")).reply |> to.equal rejected
+    expect (send (call "{\"article\":-2147483649}")).reply |> to.equal rejected
+    expect (send (call "{\"article\":-2147483648}")).reply |> to.equal failed
+    expect (Ref.get trace) |> to.equal ["rate", "load", "execute", "rate", "rate", "rate", "load"]
+  }
+
+  test "strict arguments and no identity or annotation smuggling" {
+    let trace = Ref.make []
+    let tools = registry trace
+    let reader = caller trace 7 Visible Admit
+    let send = Mcp.dispatch tools reader (handshake tools reader)
+    let bad = ["{}", "{\"article\":\"7\"}", "{\"article\":7,\"viewer\":7}", "{\"article\":9007199254740993}", "{\"article\":7.0000000000000001}"]
+    let rejected = Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Invalid tool arguments\"}],\"isError\":true}}"
+    expect (List.map (fun args -> (send (call args)).reply) bad) |> to.equal (List.repeat 5 rejected)
+    let malformed = Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"
+    expect (send (call "[]")).reply |> to.equal malformed
+    expect (send "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"comments.read\",\"readOnlyHint\":true}}").reply |> to.equal malformed
+    expect (Ref.get trace) |> to.equal (List.repeat 5 "rate")
+  }
+}
