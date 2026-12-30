@@ -600,4 +600,43 @@ suite "Void.OpenApi.JsonDoc opaque JsonNumber boundary (VOID-06)" {
     let doc = JObject [("b", JNumber (JsonDoc.int_number 404)), ("a", JNumber (JsonDoc.int_number (-7)))]
     expect (JsonDoc.canonical_stringify doc) |> to.equal "{\"a\":-7,\"b\":404}"
   }
+
+  test "hoist_schema renames dependent defs when a referenced sibling def is renamed in the same batch" {
+    let schema1 =
+      must_parse_doc
+        "{\"$defs\":{\"Inner\":{\"type\":\"string\"},\"Outer\":{\"type\":\"object\",\"properties\":{\"x\":{\"$ref\":\"#/$defs/Inner\"}}}},\"$ref\":\"#/$defs/Outer\"}"
+    let schema2 =
+      must_parse_doc
+        "{\"$defs\":{\"Inner\":{\"type\":\"integer\"},\"Outer\":{\"type\":\"object\",\"properties\":{\"x\":{\"$ref\":\"#/$defs/Inner\"}}}},\"$ref\":\"#/$defs/Outer\"}"
+
+    let (hoisted1, defs1) = JsonDoc.hoist_schema "op1_res" schema1 []
+    let (hoisted2, defs2) = JsonDoc.hoist_schema "op2_res" schema2 defs1
+
+    expect hoisted1 |> to.equal (JObject [("$ref", JString "#/components/schemas/Outer")])
+    expect hoisted2 |> to.equal (JObject [("$ref", JString "#/components/schemas/op2_res_Outer")])
+    expect (j_path ["Outer", "properties", "x", "$ref"] (JObject defs2))
+      |> to.equal (Some (JString "#/components/schemas/Inner"))
+    expect (j_path ["op2_res_Outer", "properties", "x", "$ref"] (JObject defs2))
+      |> to.equal (Some (JString "#/components/schemas/op2_res_Inner"))
+    expect (j_path ["Inner", "type"] (JObject defs2)) |> to.equal (Some (JString "string"))
+    expect (j_path ["op2_res_Inner", "type"] (JObject defs2)) |> to.equal (Some (JString "integer"))
+  }
+
+  test "hoist_schema avoids intra-batch collisions when a sibling def already occupies the prefixed name" {
+    let schema1 = must_parse_doc "{\"$defs\":{\"A\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/A\"}"
+    let schema2 =
+      must_parse_doc
+        "{\"$defs\":{\"A\":{\"type\":\"integer\"},\"op2_A\":{\"type\":\"boolean\"}},\"properties\":{\"a\":{\"$ref\":\"#/$defs/A\"},\"b\":{\"$ref\":\"#/$defs/op2_A\"}}}"
+
+    let (_, defs1) = JsonDoc.hoist_schema "op1" schema1 []
+    let (hoisted2, defs2) = JsonDoc.hoist_schema "op2" schema2 defs1
+
+    expect (j_path ["properties", "a", "$ref"] hoisted2)
+      |> to.equal (Some (JString "#/components/schemas/op2_A_1"))
+    expect (j_path ["properties", "b", "$ref"] hoisted2)
+      |> to.equal (Some (JString "#/components/schemas/op2_A"))
+    expect (j_path ["A", "type"] (JObject defs2)) |> to.equal (Some (JString "string"))
+    expect (j_path ["op2_A", "type"] (JObject defs2)) |> to.equal (Some (JString "boolean"))
+    expect (j_path ["op2_A_1", "type"] (JObject defs2)) |> to.equal (Some (JString "integer"))
+  }
 }

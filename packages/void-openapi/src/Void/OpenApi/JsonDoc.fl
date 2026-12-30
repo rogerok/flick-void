@@ -288,29 +288,17 @@ let lookup_def name defs =
   | Some (_, v) -> Some v
   | None -> None
 
-choose_unique_def_name : String -> String -> List (String, JValue) -> String
-let choose_unique_def_name prefix base_name existing =
-  let candidate = prefix ++ "_" ++ base_name
-  match lookup_def candidate existing with
-  | None -> candidate
-  | Some _ -> candidate ++ "_" ++ Int.to_string (List.length existing)
+choose_unique_def_name_loop : String -> Int -> List String -> String
+let rec choose_unique_def_name_loop base suffix used_names =
+  let candidate = if suffix == 0 then base else base ++ "_" ++ Int.to_string suffix
+  if List.any (== candidate) used_names then
+    choose_unique_def_name_loop base (suffix + 1) used_names
+  else
+    candidate
 
-plan_def_mapping : String -> List (String, JValue) -> List (String, JValue) -> List (String, String)
-let plan_def_mapping prefix new_defs existing =
-  List.map
-    (fun (name, raw_schema) ->
-      let preliminary = rewrite_refs [] raw_schema
-      let target_name =
-        match lookup_def name existing with
-        | None -> name
-        | Some prev ->
-          if canonical_stringify prev == canonical_stringify preliminary then
-            name
-          else
-            choose_unique_def_name prefix name existing
-      ("#/$defs/" ++ name, "#/components/schemas/" ++ target_name)
-    )
-    new_defs
+choose_unique_def_name : String -> String -> List String -> String
+let choose_unique_def_name prefix base_name used_names =
+  choose_unique_def_name_loop (prefix ++ "_" ++ base_name) 0 used_names
 
 extract_target_name : String -> String
 let extract_target_name ref_path =
@@ -318,6 +306,70 @@ let extract_target_name ref_path =
     String.slice 21 (String.length ref_path) ref_path
   else
     ref_path
+
+type alias HoistContext = {
+  prefix : String
+  new_defs : List (String, JValue)
+  existing : List (String, JValue)
+}
+
+initial_def_mapping : HoistContext -> (List (String, String), List String)
+let initial_def_mapping ctx =
+  let seed_names =
+    List.map (fun (k, _) -> k) ctx.existing ++ List.map (fun (k, _) -> k) ctx.new_defs
+  List.fold_left
+    (fun (acc_map, used) (name, raw_schema) ->
+      let preliminary = rewrite_refs [] raw_schema
+      match lookup_def name ctx.existing with
+      | None -> (acc_map ++ [("#/$defs/" ++ name, "#/components/schemas/" ++ name)], used)
+      | Some prev ->
+        if canonical_stringify prev == canonical_stringify preliminary then
+          (acc_map ++ [("#/$defs/" ++ name, "#/components/schemas/" ++ name)], used)
+        else
+          let fresh = choose_unique_def_name ctx.prefix name used
+          (acc_map ++ [("#/$defs/" ++ name, "#/components/schemas/" ++ fresh)], used ++ [fresh])
+    )
+    ([], seed_names)
+    ctx.new_defs
+
+refine_def_mapping_once :
+  HoistContext -> List (String, String) -> List String -> (List (String, String), List String, Bool)
+let refine_def_mapping_once ctx ref_map used_names =
+  List.fold_left
+    (fun (acc_map, used, changed) (name, raw_schema) ->
+      let from_ref = "#/$defs/" ++ name
+      let current_ref = rewrite_ref_string ref_map from_ref
+      let current_name = extract_target_name current_ref
+      if current_name != name then
+        (acc_map ++ [(from_ref, current_ref)], used, changed)
+      else
+        match lookup_def name ctx.existing with
+        | None -> (acc_map ++ [(from_ref, current_ref)], used, changed)
+        | Some prev ->
+          let rewritten = rewrite_refs ref_map raw_schema
+          if canonical_stringify prev == canonical_stringify rewritten then
+            (acc_map ++ [(from_ref, current_ref)], used, changed)
+          else
+            let fresh = choose_unique_def_name ctx.prefix name used
+            (acc_map ++ [(from_ref, "#/components/schemas/" ++ fresh)], used ++ [fresh], true)
+    )
+    ([], used_names, false)
+    ctx.new_defs
+
+stabilize_def_mapping :
+  Int -> HoistContext -> List (String, String) -> List String -> List (String, String)
+let rec stabilize_def_mapping remaining ctx ref_map used_names =
+  if remaining <= 0 then
+    ref_map
+  else
+    let (next_map, next_used, changed) = refine_def_mapping_once ctx ref_map used_names
+    if changed then stabilize_def_mapping (remaining - 1) ctx next_map next_used else next_map
+
+plan_def_mapping : String -> List (String, JValue) -> List (String, JValue) -> List (String, String)
+let plan_def_mapping prefix new_defs existing =
+  let ctx = { prefix; new_defs; existing }
+  let (init_map, used_names) = initial_def_mapping ctx
+  stabilize_def_mapping (List.length new_defs) ctx init_map used_names
 
 merge_hoisted_defs :
   List (String, String) -> List (String, JValue) -> List (String, JValue) -> List (String, JValue)
