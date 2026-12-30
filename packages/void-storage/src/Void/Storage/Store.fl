@@ -243,10 +243,7 @@ let step_failure_mode mode =
     (outcome, next_mode)
 
 consume_injected_failure : Ref FailureMode ->{State} Option StorageError
-let consume_injected_failure mode_ref =
-  let (injected, next_mode) = step_failure_mode (Ref.get mode_ref)
-  Ref.set mode_ref next_mode
-  injected
+let consume_injected_failure = Ref.modify _ step_failure_mode
 
 check_write_condition : WriteCondition -> Option StoredObject -> Result StorageError Unit
 let check_write_condition condition existing =
@@ -432,6 +429,29 @@ let run_with_failure_mode mode_ref action =
   | Some err -> Err err
   | None -> action ()
 
+put_in_state :
+  StoragePolicy ->
+  PutObjectRequest ->
+  Float ->
+  StoreState ->
+  (Result StorageError StoredObjectMeta, StoreState)
+let put_in_state policy req now current =
+  match apply_put policy current req now with
+  | Err err -> (Err err, current)
+  | Ok (next_state, meta) -> (Ok meta, next_state)
+
+delete_in_state : String -> StoreState -> (Result StorageError DeleteOutcome, StoreState)
+let delete_in_state map_key current =
+  match HashMap.get map_key current.entries with
+  | None -> (Ok NotFound, current)
+  | Some existing ->
+    let freed = int_to_bigint (stored_object_meta existing).size_bytes
+    let next_state = {
+      entries = HashMap.remove map_key current.entries
+      used_bytes = current.used_bytes - freed
+    }
+    (Ok Deleted, next_state)
+
 /// Creates a bounded, deterministic `Ref`-backed `InMemoryObjectStore` enforcing
 /// MIME allow-lists, per-object byte limits, `WriteCondition` fencing, `MaxObjects`
 /// capacity (allowing in-place overwrites at capacity), exact `BigInt` quota deltas,
@@ -441,13 +461,7 @@ let new_in_memory_object_store policy =
   let state_ref : Ref StoreState = Ref.make { entries = HashMap.empty; used_bytes = 0n }
   let mode_ref : Ref FailureMode = Ref.make AlwaysSucceed
   let put req now =
-    run_with_failure_mode mode_ref (fun () ->
-      match apply_put policy (Ref.get state_ref) req now with
-      | Err err -> Err err
-      | Ok (next_state, meta) ->
-        Ref.set state_ref next_state
-        Ok meta
-    )
+    run_with_failure_mode mode_ref (fun () -> Ref.modify state_ref (put_in_state policy req now))
   let get storage_scope key =
     run_with_failure_mode mode_ref (fun () ->
       Ok (HashMap.get (store_key storage_scope key) (Ref.get state_ref).entries)
@@ -461,17 +475,7 @@ let new_in_memory_object_store policy =
     )
   let delete storage_scope key =
     run_with_failure_mode mode_ref (fun () ->
-      let current = Ref.get state_ref
-      let map_key = store_key storage_scope key
-      match HashMap.get map_key current.entries with
-      | None -> Ok NotFound
-      | Some existing ->
-        let freed = int_to_bigint (stored_object_meta existing).size_bytes
-        Ref.set state_ref {
-          entries = HashMap.remove map_key current.entries
-          used_bytes = current.used_bytes - freed
-        }
-        Ok Deleted
+      Ref.modify state_ref (delete_in_state (store_key storage_scope key) _)
     )
   let list_prefix storage_scope prefix_opt limit =
     run_with_failure_mode mode_ref (fun () ->

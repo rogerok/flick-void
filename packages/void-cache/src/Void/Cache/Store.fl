@@ -200,13 +200,17 @@ type alias WatermarkEvictCandidate = {
   seq : BigInt
 }
 
+type alias CacheTable value = {
+  entries : HashMap.HashMap EqHash.Canonical String (StoredEntry value)
+  watermarks : HashMap.HashMap EqHash.Canonical String StoredWatermark
+  access_seq : BigInt
+  watermark_seq : BigInt
+}
+
 type alias MemoryStoreState value = {
   limit : Int
   policy : EvictionPolicy
-  entries : Ref (HashMap.HashMap EqHash.Canonical String (StoredEntry value))
-  watermarks : Ref (HashMap.HashMap EqHash.Canonical String StoredWatermark)
-  access_seq : Ref BigInt
-  watermark_seq : Ref BigInt
+  table : Ref (CacheTable value)
 }
 
 is_older_entry : StoredEntry value -> String -> EntryEvictCandidate -> Bool
@@ -322,31 +326,35 @@ let prepare_watermark_capacity limit policy current =
       | Some victim -> Ok (HashMap.remove victim current)
       | None -> Ok current
 
-next_counter : Ref BigInt ->{State} BigInt
-let next_counter counter =
-  let next = Ref.get counter + 1n
-  Ref.set counter next
-  next
+get_from_table :
+  String -> Float -> CacheTable value -> (Result CacheError (CacheLookup value), CacheTable value)
+let get_from_table key_str now tbl =
+  match HashMap.get key_str tbl.entries with
+  | None -> (Ok CacheMiss, tbl)
+  | Some stored ->
+    if is_entry_expired now stored.entry then
+      (Ok CacheMiss, { ...tbl; entries = HashMap.remove key_str tbl.entries })
+    else
+      let seq = tbl.access_seq + 1n
+      let touched = {
+        ...stored
+        last_accessed_at = Float.max stored.last_accessed_at now
+        access_seq = seq
+      }
+      let next_tbl = {
+        ...tbl
+        entries = HashMap.insert key_str touched tbl.entries
+        access_seq = seq
+      }
+      (Ok (CacheHit stored.entry), next_tbl)
 
 get_in_memory :
   MemoryStoreState value -> CacheKey -> Float ->{State} Result CacheError (CacheLookup value)
 let get_in_memory state key now =
-  if not (Float.is_finite now) then
-    Err InvalidTimestamp
+  if Float.is_finite now then
+    Ref.modify state.table (get_from_table (Cache.cache_key_text key) now)
   else
-    let key_str = Cache.cache_key_text key
-    let current = Ref.get state.entries
-    match HashMap.get key_str current with
-    | None -> Ok CacheMiss
-    | Some stored ->
-      if is_entry_expired now stored.entry then
-        Ref.set state.entries (HashMap.remove key_str current)
-        Ok CacheMiss
-      else
-        let seq = next_counter state.access_seq
-        let touched = { ...stored; last_accessed_at = now; access_seq = seq }
-        Ref.set state.entries (HashMap.insert key_str touched current)
-        Ok (CacheHit stored.entry)
+    Err InvalidTimestamp
 
 live_existing_version : Option (StoredEntry value) -> Float -> Option EntryVersion
 let live_existing_version maybe_stored now =
@@ -355,26 +363,49 @@ let live_existing_version maybe_stored now =
   | Some stored ->
     if is_entry_expired now stored.entry then None else Some (entry_version stored.entry)
 
-store_fresh_entry :
+type alias InsertContext value = {
+  key_str : String
+  new_entry : CachedEntry value
+  now : Float
+}
+
+type alias InvalidateContext = {
+  key_str : String
+  watermark : InvalidationWatermark
+  now : Float
+}
+
+insert_fresh_into_table :
   MemoryStoreState value ->
-  String ->
-  CachedEntry value ->
-  Float ->{State}
-  Result CacheError (PutOutcome value)
-let store_fresh_entry state key_str new_entry now =
-  let current = Ref.get state.entries
+  InsertContext value ->
+  CacheTable value ->
+  (Result CacheError (PutOutcome value), CacheTable value)
+let insert_fresh_into_table state ctx tbl =
   let base_result =
-    if HashMap.has key_str current then
-      Ok current
+    if HashMap.has ctx.key_str tbl.entries then
+      Ok tbl.entries
     else
-      prepare_entry_capacity state.limit state.policy now current
+      prepare_entry_capacity state.limit state.policy ctx.now tbl.entries
   match base_result with
-  | Err err -> Err err
+  | Err err -> (Err err, tbl)
   | Ok base ->
-    let seq = next_counter state.access_seq
-    let stored = { entry = new_entry; last_accessed_at = now; access_seq = seq }
-    Ref.set state.entries (HashMap.insert key_str stored base)
-    Ok (Stored new_entry)
+    let seq = tbl.access_seq + 1n
+    let stored = { entry = ctx.new_entry; last_accessed_at = ctx.now; access_seq = seq }
+    let next_tbl = { ...tbl; entries = HashMap.insert ctx.key_str stored base; access_seq = seq }
+    (Ok (Stored ctx.new_entry), next_tbl)
+
+put_into_table :
+  MemoryStoreState value ->
+  InsertContext value ->
+  EntryVersion ->
+  CacheTable value ->
+  (Result CacheError (PutOutcome value), CacheTable value)
+let put_into_table state ctx version tbl =
+  let existing = live_existing_version (HashMap.get ctx.key_str tbl.entries) ctx.now
+  let watermark = Option.map .watermark (HashMap.get ctx.key_str tbl.watermarks)
+  match Cache.check_entry_freshness existing watermark version with
+  | Err reason -> (Ok (RejectedStale reason), tbl)
+  | Ok () -> insert_fresh_into_table state ctx tbl
 
 put_in_memory :
   MemoryStoreState value ->
@@ -385,23 +416,53 @@ let put_in_memory state req now =
   match make_cached_entry req now with
   | Err err -> Err err
   | Ok new_entry ->
-    let key_str = Cache.cache_key_text req.key
-    let existing = live_existing_version (HashMap.get key_str (Ref.get state.entries)) now
-    let watermark = Option.map .watermark (HashMap.get key_str (Ref.get state.watermarks))
-    match Cache.check_entry_freshness existing watermark req.version with
-    | Err reason -> Ok (RejectedStale reason)
-    | Ok () -> store_fresh_entry state key_str new_entry now
+    let ctx = { key_str = Cache.cache_key_text req.key; new_entry; now }
+    Ref.modify state.table (put_into_table state ctx req.version)
 
 drop_entry_below_watermark :
-  MemoryStoreState value -> String -> InvalidationWatermark ->{State} Unit
-let drop_entry_below_watermark state key_str watermark =
-  let current = Ref.get state.entries
-  match HashMap.get key_str current with
-  | None -> ()
+  String ->
+  InvalidationWatermark ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value) ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry value)
+let drop_entry_below_watermark key_str watermark entries =
+  match HashMap.get key_str entries with
+  | None -> entries
   | Some stored ->
     match Cache.check_watermark_freshness watermark (entry_version stored.entry) with
-    | Ok () -> ()
-    | Err _ -> Ref.set state.entries (HashMap.remove key_str current)
+    | Ok () -> entries
+    | Err _ -> HashMap.remove key_str entries
+
+invalidate_in_table :
+  MemoryStoreState value ->
+  InvalidateContext ->
+  CacheTable value ->
+  (Result CacheError Unit, CacheTable value)
+let invalidate_in_table state ctx tbl =
+  match HashMap.get ctx.key_str tbl.watermarks with
+  | Some prev ->
+    let merged = Cache.merge_watermarks prev.watermark ctx.watermark
+    let seq = tbl.watermark_seq + 1n
+    let updated = { watermark = merged; updated_at = Float.max prev.updated_at ctx.now; seq }
+    let next_tbl = {
+      ...tbl
+      entries = drop_entry_below_watermark ctx.key_str merged tbl.entries
+      watermarks = HashMap.insert ctx.key_str updated tbl.watermarks
+      watermark_seq = seq
+    }
+    (Ok (), next_tbl)
+  | None ->
+    match prepare_watermark_capacity state.limit state.policy tbl.watermarks with
+    | Err err -> (Err err, tbl)
+    | Ok base ->
+      let seq = tbl.watermark_seq + 1n
+      let inserted = { watermark = ctx.watermark; updated_at = ctx.now; seq }
+      let next_tbl = {
+        ...tbl
+        entries = drop_entry_below_watermark ctx.key_str ctx.watermark tbl.entries
+        watermarks = HashMap.insert ctx.key_str inserted base
+        watermark_seq = seq
+      }
+      (Ok (), next_tbl)
 
 invalidate_below_in_memory :
   MemoryStoreState value ->
@@ -410,39 +471,22 @@ invalidate_below_in_memory :
   Float ->{State}
   Result CacheError Unit
 let invalidate_below_in_memory state key watermark now =
-  if not (Float.is_finite now) then
-    Err InvalidTimestamp
+  if Float.is_finite now then
+    let ctx = { key_str = Cache.cache_key_text key; watermark; now }
+    Ref.modify state.table (invalidate_in_table state ctx)
   else
-    let key_str = Cache.cache_key_text key
-    let current_wms = Ref.get state.watermarks
-    match HashMap.get key_str current_wms with
-    | Some prev ->
-      let merged = Cache.merge_watermarks prev.watermark watermark
-      let seq = next_counter state.watermark_seq
-      let updated = { watermark = merged; updated_at = now; seq }
-      Ref.set state.watermarks (HashMap.insert key_str updated current_wms)
-      drop_entry_below_watermark state key_str merged
-      Ok ()
-    | None ->
-      match prepare_watermark_capacity state.limit state.policy current_wms with
-      | Err err -> Err err
-      | Ok base ->
-        let seq = next_counter state.watermark_seq
-        let inserted = { watermark; updated_at = now; seq }
-        Ref.set state.watermarks (HashMap.insert key_str inserted base)
-        drop_entry_below_watermark state key_str watermark
-        Ok ()
+    Err InvalidTimestamp
 
 purge_expired_in_memory : MemoryStoreState value -> Float ->{State} Result CacheError Int
 let purge_expired_in_memory state now =
-  if not (Float.is_finite now) then
-    Err InvalidTimestamp
+  if Float.is_finite now then
+    Ref.modify state.table (fun tbl ->
+      let after = filter_live_entries now tbl.entries
+      let removed = HashMap.size tbl.entries - HashMap.size after
+      (Ok removed, { ...tbl; entries = after })
+    )
   else
-    let before = Ref.get state.entries
-    let after = filter_live_entries now before
-    let removed = HashMap.size before - HashMap.size after
-    Ref.set state.entries after
-    Ok removed
+    Err InvalidTimestamp
 
 /// Creates a bounded `Ref`-backed in-memory `CacheStore` enforcing `MaxEntries`
 /// across both live entries and invalidation watermarks under `policy`.
@@ -456,23 +500,27 @@ let purge_expired_in_memory state now =
 ///   drops any cached entry below the merged watermark.
 new_in_memory_cache_store : MaxEntries -> EvictionPolicy ->{Alloc} InMemoryCacheStore value
 let new_in_memory_cache_store capacity policy =
+  let empty_table : CacheTable value = {
+    entries = HashMap.empty
+    watermarks = HashMap.empty
+    access_seq = 0n
+    watermark_seq = 0n
+  }
   let state : MemoryStoreState value = {
     limit = Cache.max_entries_value capacity
     policy
-    entries = Ref.make HashMap.empty
-    watermarks = Ref.make HashMap.empty
-    access_seq = Ref.make 0n
-    watermark_seq = Ref.make 0n
+    table = Ref.make empty_table
   }
   let get = get_in_memory state
   let put = put_in_memory state
   let delete key =
-    Ref.update state.entries (HashMap.remove (Cache.cache_key_text key) _)
+    let key_str = Cache.cache_key_text key
+    Ref.update state.table (fun tbl -> { ...tbl; entries = HashMap.remove key_str tbl.entries })
     Ok ()
   let invalidate_below = invalidate_below_in_memory state
   let purge_expired = purge_expired_in_memory state
-  let entry_count () = HashMap.size (Ref.get state.entries)
-  let watermark_count () = HashMap.size (Ref.get state.watermarks)
+  let entry_count () = HashMap.size (Ref.get state.table).entries
+  let watermark_count () = HashMap.size (Ref.get state.table).watermarks
   { store = { get; put; delete; invalidate_below; purge_expired }; entry_count; watermark_count }
 
 /// Convenience wrapper returning only the `CacheStore value {State}` port of
