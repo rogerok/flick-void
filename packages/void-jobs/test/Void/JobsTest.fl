@@ -1,0 +1,795 @@
+/// Deterministic unit tests for `Void.Jobs` across Flick VM, Go, JS `rt`,
+/// and JS `effect`.
+module Void.JobsTest
+
+import Float
+import Int
+import Test exposing (expect, to)
+import Void.Jobs as Jobs exposing (
+  ClaimedJob,
+  EnqueueOutcome(..),
+  EnqueueRequest,
+  IdempotencyKey,
+  IdentifierError(..),
+  JobError(..),
+  JobId,
+  JobRecord,
+  JobResult(..),
+  JobState(..),
+  LeaseTokenError(..),
+  LeaseTtl,
+  LeaseTtlError(..),
+  MaxJobs,
+  MaxJobsError(..),
+  QueueName,
+  RetryPolicy,
+  RetryPolicyError(..),
+  RunNextOutcome(..),
+  WorkerId,
+)
+
+repeat_char : String -> Int -> String
+let rec repeat_char ch count = if count <= 0 then "" else ch ++ repeat_char ch (count - 1)
+
+must_job_id : String ->{; Test.AssertionFailed} JobId
+let rec must_job_id raw =
+  match Jobs.parse_job_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid JobId \{raw}, got \{show err}" false)
+    must_job_id "fallback-job"
+
+must_queue : String ->{; Test.AssertionFailed} QueueName
+let rec must_queue raw =
+  match Jobs.parse_queue_name raw with
+  | Ok q -> q
+  | Err err ->
+    Test.check (Test.is_true "expected valid QueueName \{raw}, got \{show err}" false)
+    must_queue "fallback-queue"
+
+must_idem_key : String ->{; Test.AssertionFailed} IdempotencyKey
+let rec must_idem_key raw =
+  match Jobs.parse_idempotency_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid IdempotencyKey \{raw}, got \{show err}" false)
+    must_idem_key "fallback-key"
+
+must_worker : String ->{; Test.AssertionFailed} WorkerId
+let rec must_worker raw =
+  match Jobs.parse_worker_id raw with
+  | Ok w -> w
+  | Err err ->
+    Test.check (Test.is_true "expected valid WorkerId \{raw}, got \{show err}" false)
+    must_worker "fallback-worker"
+
+must_ttl : Float ->{; Test.AssertionFailed} LeaseTtl
+let rec must_ttl secs =
+  match Jobs.lease_ttl_seconds secs with
+  | Ok ttl -> ttl
+  | Err err ->
+    Test.check (Test.is_true "expected valid LeaseTtl, got \{show err}" false)
+    must_ttl 30.0
+
+must_max_jobs : Int ->{; Test.AssertionFailed} MaxJobs
+let rec must_max_jobs limit =
+  match Jobs.max_jobs limit with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxJobs, got \{show err}" false)
+    must_max_jobs 1
+
+must_retry_policy : Jobs.RetryPolicyConfig ->{; Test.AssertionFailed} RetryPolicy
+let must_retry_policy cfg =
+  match Jobs.retry_policy cfg with
+  | Ok policy -> policy
+  | Err err ->
+    Test.check (Test.is_true "expected valid RetryPolicy, got \{show err}" false)
+    Jobs.default_retry_policy
+
+must_enqueued : Result JobError EnqueueOutcome ->{; Test.AssertionFailed} JobId
+let must_enqueued res =
+  match res with
+  | Ok (Enqueued id) -> id
+  | other ->
+    Test.check (Test.is_true "expected Ok (Enqueued _), got \{show other}" false)
+    must_job_id "fallback-enqueued"
+
+must_claimed :
+  Show a => Result JobError (Option (ClaimedJob a)) ->{; Test.AssertionFailed} ClaimedJob a
+let rec must_claimed res =
+  match res with
+  | Ok (Some claimed) -> claimed
+  | other ->
+    Test.check (Test.is_true "expected Ok (Some claimed), got \{show other}" false)
+    must_claimed res
+
+must_record : Show a => Result JobError (JobRecord a) ->{; Test.AssertionFailed} JobRecord a
+let rec must_record res =
+  match res with
+  | Ok rec_ -> rec_
+  | other ->
+    Test.check (Test.is_true "expected Ok record, got \{show other}" false)
+    must_record res
+
+simple_req : QueueName -> a -> EnqueueRequest a
+let simple_req queue payload = {
+  id = None
+  queue
+  idempotency_key = None
+  payload
+  retry_policy = Jobs.default_retry_policy
+  available_at = None
+}
+
+suite "opaque domain types and numeric boundaries" {
+  test "validates JobId, QueueName, IdempotencyKey, and WorkerId bounds and characters" {
+    expect (Jobs.parse_job_id "") |> to.equal (Err BlankIdentifier)
+    expect (Jobs.parse_job_id "   \t\n  ") |> to.equal (Err BlankIdentifier)
+    expect (Jobs.parse_job_id "job 1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_job_id "job\t1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_job_id "job-1\n") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_job_id "job-1\r\n") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_job_id "job\u{0000}1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_job_id "job\u{007f}1") |> to.equal (Err InvalidIdentifierChars)
+
+    let trimmed_id = must_job_id "  job-42  "
+    expect (Jobs.job_id_text trimmed_id) |> to.equal "job-42"
+
+    let exact_max = repeat_char "a" Jobs.max_identifier_bytes
+    let too_long = exact_max ++ "b"
+    expect (Result.map Jobs.job_id_text (Jobs.parse_job_id exact_max)) |> to.equal (Ok exact_max)
+    expect (Jobs.parse_job_id too_long) |> to.equal (Err IdentifierTooLong)
+
+    expect (Jobs.parse_queue_name "   ") |> to.equal (Err BlankIdentifier)
+    expect (Jobs.parse_queue_name "bad queue") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_queue_name too_long) |> to.equal (Err IdentifierTooLong)
+    expect (Jobs.queue_name_text (must_queue "  emails  ")) |> to.equal "emails"
+
+    expect (Jobs.parse_idempotency_key "") |> to.equal (Err BlankIdentifier)
+    expect (Jobs.parse_idempotency_key "key\n1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_idempotency_key too_long) |> to.equal (Err IdentifierTooLong)
+    expect (Jobs.idempotency_key_text (must_idem_key "  ord:42  ")) |> to.equal "ord:42"
+
+    expect (Jobs.parse_worker_id "") |> to.equal (Err BlankIdentifier)
+    expect (Jobs.parse_worker_id "worker 1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Jobs.parse_worker_id too_long) |> to.equal (Err IdentifierTooLong)
+    expect (Jobs.worker_id_text (must_worker "  worker-a  ")) |> to.equal "worker-a"
+  }
+
+  test "LeaseToken enforces >= 1n and preserves exact BigInt precision beyond 2^53" {
+    expect (Jobs.lease_token_value Jobs.initial_lease_token) |> to.equal 1n
+    expect (Jobs.lease_token_value (Jobs.next_lease_token Jobs.initial_lease_token)) |> to.equal 2n
+    expect (Jobs.parse_lease_token 0n) |> to.equal (Err NonPositiveLeaseToken)
+    expect (Jobs.parse_lease_token (-5n)) |> to.equal (Err NonPositiveLeaseToken)
+
+    match (Jobs.parse_lease_token 9007199254740992n, Jobs.parse_lease_token 9007199254740993n) with
+    | (Ok t_even, Ok t_odd) ->
+      expect (t_even == t_odd) |> to.equal false
+      expect (Jobs.next_lease_token t_even) |> to.equal t_odd
+      expect (Jobs.lease_token_value (Jobs.next_lease_token t_odd))
+        |> to.equal 9007199254740994n
+    | other ->
+      Test.check (Test.is_true "expected valid large LeaseTokens, got \{show other}" false)
+  }
+
+  test "LeaseTtl and MaxJobs enforce finite and exact min/max boundaries" {
+    expect (Jobs.lease_ttl_seconds Float.nan) |> to.equal (Err NonFiniteLeaseTtl)
+    expect (Jobs.lease_ttl_seconds Float.infinity) |> to.equal (Err NonFiniteLeaseTtl)
+    expect (Jobs.lease_ttl_seconds (-Float.infinity)) |> to.equal (Err NonFiniteLeaseTtl)
+    expect (Jobs.lease_ttl_seconds 0.0) |> to.equal (Err NonPositiveLeaseTtl)
+    expect (Jobs.lease_ttl_seconds (-1.0)) |> to.equal (Err NonPositiveLeaseTtl)
+    expect (Jobs.lease_ttl_seconds 86400.001) |> to.equal (Err LeaseTtlTooLarge)
+    expect (Jobs.lease_ttl_value (must_ttl 86400.0)) |> to.equal 86400.0
+    expect (Jobs.lease_ttl_value (must_ttl 0.25)) |> to.equal 0.25
+
+    expect (Jobs.max_jobs 0) |> to.equal (Err NonPositiveMaxJobs)
+    expect (Jobs.max_jobs (-10)) |> to.equal (Err NonPositiveMaxJobs)
+    expect (Jobs.max_jobs (Jobs.max_jobs_limit + 1)) |> to.equal (Err MaxJobsExceedsLimit)
+    expect (Jobs.max_jobs_value (must_max_jobs 1)) |> to.equal 1
+    expect (Jobs.max_jobs_value (must_max_jobs Jobs.max_jobs_limit))
+      |> to.equal Jobs.max_jobs_limit
+  }
+
+  test "RetryPolicy validates bounds and computes overflow-safe exponential backoff" {
+    expect
+      (Jobs.retry_policy {
+        max_attempts = 0
+        base_backoff_seconds = 1.0
+        max_backoff_seconds = 10.0
+      })
+      |> to.equal (Err NonPositiveMaxAttempts)
+
+    expect
+      (Jobs.retry_policy {
+        max_attempts = Jobs.max_retry_attempts_limit + 1
+        base_backoff_seconds = 1.0
+        max_backoff_seconds = 10.0
+      })
+      |> to.equal (Err MaxAttemptsExceedsLimit)
+
+    expect
+      (Jobs.retry_policy {
+        max_attempts = 3
+        base_backoff_seconds = 0.0
+        max_backoff_seconds = 10.0
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+
+    expect
+      (Jobs.retry_policy {
+        max_attempts = 3
+        base_backoff_seconds = Float.nan
+        max_backoff_seconds = 10.0
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+
+    expect
+      (Jobs.retry_policy {
+        max_attempts = 3
+        base_backoff_seconds = 15.0
+        max_backoff_seconds = 10.0
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+
+    let policy =
+      must_retry_policy {
+        max_attempts = 10
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 30.0
+      }
+    expect (Jobs.compute_backoff_seconds policy 1) |> to.equal 5.0
+    expect (Jobs.compute_backoff_seconds policy 2) |> to.equal 10.0
+    expect (Jobs.compute_backoff_seconds policy 3) |> to.equal 20.0
+    expect (Jobs.compute_backoff_seconds policy 4) |> to.equal 30.0
+    expect (Jobs.compute_backoff_seconds policy 500) |> to.equal 30.0
+    expect (Jobs.compute_backoff_seconds policy Int.max_value) |> to.equal 30.0
+  }
+}
+
+suite "per-queue idempotency and bounded store capacity" {
+  test "deduplicates strictly per (QueueName, IdempotencyKey) without mutating existing job" {
+    let mem = Jobs.new_in_memory_job_store (must_max_jobs 2)
+    let store = mem.store
+    let emails = must_queue "emails"
+    let billing = must_queue "billing"
+    let key = must_idem_key "order-42"
+
+    let first_id =
+      must_enqueued
+        (store.enqueue
+          {
+            ...(simple_req emails "send-v1")
+            idempotency_key = Some key
+          }
+          100.0)
+
+    // Same queue + same idempotency key deduplicates without mutating payload or updated_at.
+    let dup_res =
+      store.enqueue
+        {
+          ...(simple_req emails "send-v2-ignored")
+          id = Some (must_job_id "different-id-ignored")
+          idempotency_key = Some key
+        }
+        150.0
+    expect dup_res |> to.equal (Ok (Deduplicated first_id))
+    expect (mem.job_count ()) |> to.equal 1
+
+    match store.get_job first_id with
+    | Some job ->
+      expect job.payload |> to.equal "send-v1"
+      expect job.created_at |> to.equal 100.0
+      expect job.updated_at |> to.equal 100.0
+    | None -> Test.check (Test.is_true "expected stored job" false)
+
+    // Same idempotency key on a DIFFERENT queue creates an independent job.
+    let second_id =
+      must_enqueued
+        (store.enqueue
+          {
+            ...(simple_req billing "charge-v1")
+            idempotency_key = Some key
+          }
+          160.0)
+    expect (second_id == first_id) |> to.equal false
+    expect (mem.job_count ()) |> to.equal 2
+
+    // Even when store is at MaxJobs capacity, deduplication still succeeds!
+    expect
+      (store.enqueue
+        {
+          ...(simple_req emails "send-v3-when-full")
+          idempotency_key = Some key
+        }
+        170.0)
+      |> to.equal (Ok (Deduplicated first_id))
+
+    // A brand-new job fails closed with StoreFull without mutating store.
+    expect (store.enqueue (simple_req emails "overflow") 170.0) |> to.equal (Err StoreFull)
+    expect (mem.job_count ()) |> to.equal 2
+  }
+
+  test "scope keys avoid delimiter collisions and explicit JobId rejects duplicates" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q1 = must_queue "a:b"
+    let k1 = must_idem_key "c"
+    let q2 = must_queue "a"
+    let k2 = must_idem_key "b:c"
+
+    let id1 =
+      must_enqueued
+        (store.enqueue
+          {
+            ...(simple_req q1 "one")
+            id = Some (must_job_id "job-1")
+            idempotency_key = Some k1
+          }
+          10.0)
+    let id2 =
+      must_enqueued
+        (store.enqueue
+          {
+            ...(simple_req q2 "two")
+            idempotency_key = Some k2
+          }
+          10.0)
+    expect (id1 == id2) |> to.equal false
+    // Auto-generated ID skipped colliding "job-1" and picked "job-2".
+    expect (Jobs.job_id_text id2) |> to.equal "job-2"
+
+    // Explicit duplicate JobId without matching idempotency key fails closed.
+    expect
+      (store.enqueue
+        {
+          ...(simple_req q2 "dup-id")
+          id = Some (must_job_id "job-1")
+        }
+        11.0)
+      |> to.equal (Err DuplicateJobId)
+  }
+}
+
+suite "ordering, monotonic LeaseToken fencing, heartbeat, and reclaim" {
+  test "claims earliest eligible job per queue in deterministic FIFO order" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q_main = must_queue "main"
+    let q_other = must_queue "other"
+    let worker = must_worker "w1"
+    let ttl = must_ttl 30.0
+
+    let delayed_id =
+      must_enqueued
+        (store.enqueue { ...(simple_req q_main "delayed"); available_at = Some 200.0 } 100.0)
+    let first_id = must_enqueued (store.enqueue (simple_req q_main "first") 100.0)
+    let second_id = must_enqueued (store.enqueue (simple_req q_main "second") 100.0)
+    let other_id = must_enqueued (store.enqueue (simple_req q_other "other-queue") 50.0)
+
+    // At t=100, delayed_id is not eligible and other_id is in a different queue.
+    let c1 = must_claimed (store.claim_next q_main worker ttl 100.0)
+    expect c1.job.id |> to.equal first_id
+    expect (Jobs.lease_token_value c1.lease_token) |> to.equal 1n
+    expect c1.job.attempts |> to.equal 1
+    expect c1.lease_expires_at |> to.equal 130.0
+
+    let c2 = must_claimed (store.claim_next q_main worker ttl 100.0)
+    expect c2.job.id |> to.equal second_id
+    expect (Jobs.lease_token_value c2.lease_token) |> to.equal 2n
+
+    // Nothing else eligible in q_main at t=100 (delayed_id waits until t=200).
+    expect (store.claim_next q_main worker ttl 100.0) |> to.equal (Ok None)
+
+    // Settle c1 and c2 before advancing to t=200 so their leases do not expire first.
+    ignore (must_record (store.settle first_id c1.lease_token Completed 105.0))
+    ignore (must_record (store.settle second_id c2.lease_token Completed 105.0))
+
+    // At t=200, delayed_id becomes eligible.
+    let c3 = must_claimed (store.claim_next q_main worker ttl 200.0)
+    expect c3.job.id |> to.equal delayed_id
+    expect (Jobs.lease_token_value c3.lease_token) |> to.equal 3n
+
+    // Other queue remained completely isolated.
+    let c_other = must_claimed (store.claim_next q_other worker ttl 200.0)
+    expect c_other.job.id |> to.equal other_id
+  }
+
+  test "heartbeat extends active lease and rejects expired or mismatched tokens" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "work"
+    let w1 = must_worker "worker-1"
+    let w2 = must_worker "worker-2"
+    let ttl = must_ttl 30.0
+
+    let job_id = must_enqueued (store.enqueue (simple_req q "task") 100.0)
+    let c1 = must_claimed (store.claim_next q w1 ttl 100.0)
+    expect c1.lease_expires_at |> to.equal 130.0
+
+    // Valid heartbeat at t=120 (< 130) extends expiry to 150 while keeping token 1n.
+    let hb = must_record (store.heartbeat job_id c1.lease_token ttl 120.0)
+    expect hb.state
+      |> to.equal
+        (Leased {
+          worker = w1
+          lease_token = c1.lease_token
+          leased_at = 100.0
+          lease_expires_at = 150.0
+        })
+
+    // Cannot be reclaimed at t=149 while extended lease is active.
+    expect (store.claim_next q w2 ttl 149.0) |> to.equal (Ok None)
+
+    // Heartbeat at exact expiry boundary t=150 fails closed with StaleLease.
+    expect (store.heartbeat job_id c1.lease_token ttl 150.0) |> to.equal (Err StaleLease)
+
+    // Missing job returns JobNotFound.
+    expect (store.heartbeat (must_job_id "missing") c1.lease_token ttl 120.0)
+      |> to.equal (Err JobNotFound)
+
+    // Worker 2 reclaims at t=150 with strictly greater LeaseToken (2n) and attempts=2.
+    let c2 = must_claimed (store.claim_next q w2 ttl 150.0)
+    expect c2.job.id |> to.equal job_id
+    expect c2.job.attempts |> to.equal 2
+    expect (Jobs.lease_token_value c2.lease_token) |> to.equal 2n
+    expect (c2.lease_token > c1.lease_token) |> to.equal true
+
+    // Stale worker 1 cannot heartbeat or settle with ANY JobResult variant (VOID-10).
+    expect (store.heartbeat job_id c1.lease_token ttl 155.0) |> to.equal (Err StaleLease)
+    expect (store.settle job_id c1.lease_token Completed 155.0) |> to.equal (Err StaleLease)
+    expect (store.settle job_id c1.lease_token (PermanentFailure { reason = "stale" }) 155.0)
+      |> to.equal (Err StaleLease)
+    expect (store.settle job_id c1.lease_token (UncertainFailure { reason = "stale" }) 155.0)
+      |> to.equal (Err StaleLease)
+    expect
+      (store.settle
+        job_id
+        c1.lease_token
+        (RetryableFailure { reason = "stale"; delay_seconds = None })
+        155.0)
+      |> to.equal (Err StaleLease)
+
+    // Worker 2's active lease is completely untouched.
+    match store.get_job job_id with
+    | Some current ->
+      expect current.state
+        |> to.equal
+          (Leased {
+            worker = w2
+            lease_token = c2.lease_token
+            leased_at = 150.0
+            lease_expires_at = 180.0
+          })
+    | None -> Test.check (Test.is_true "expected job record" false)
+
+    // Worker 2 settles cleanly with its fencing token; duplicate settle fails closed.
+    let settled = must_record (store.settle job_id c2.lease_token Completed 160.0)
+    expect settled.state |> to.equal (Succeeded { completed_at = 160.0 })
+    expect (store.settle job_id c2.lease_token (PermanentFailure { reason = "late" }) 161.0)
+      |> to.equal (Err StaleLease)
+    expect (Option.map .state (store.get_job job_id))
+      |> to.equal (Some (Succeeded { completed_at = 160.0 }))
+  }
+
+  test "expired lease at max_attempts transitions to DeadLettered and does not wedge queue" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "critical"
+    let w1 = must_worker "w1"
+    let w2 = must_worker "w2"
+    let ttl = must_ttl 20.0
+    let one_shot =
+      must_retry_policy {
+        max_attempts = 1
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 30.0
+      }
+
+    let first_id =
+      must_enqueued (store.enqueue { ...(simple_req q "expires-out"); retry_policy = one_shot } 10.0)
+    let second_id =
+      must_enqueued (store.enqueue { ...(simple_req q "healthy-next"); retry_policy = one_shot } 11.0)
+
+    // Worker 1 claims first_id (attempts=1 == max_attempts=1) and crashes.
+    let c1 = must_claimed (store.claim_next q w1 ttl 10.0)
+    expect c1.job.id |> to.equal first_id
+    expect c1.job.attempts |> to.equal 1
+
+    // At t=30 (expiry), Worker 2's claim_next dead-letters first_id and claims second_id!
+    let c2 = must_claimed (store.claim_next q w2 ttl 30.0)
+    expect c2.job.id |> to.equal second_id
+    expect c2.job.attempts |> to.equal 1
+    expect (Jobs.lease_token_value c2.lease_token) |> to.equal 2n
+
+    expect (Option.map .state (store.get_job first_id))
+      |> to.equal (Some (DeadLettered { failed_at = 30.0; reason = "lease expired after max attempts" }))
+  }
+}
+
+suite "retries, permanent failure, and uncertain failure reconciliation" {
+  test "RetryableFailure uses bounded exponential backoff, honors valid delay override, and dead-letters at max_attempts" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "sync"
+    let worker = must_worker "w1"
+    let ttl = must_ttl 30.0
+    let policy =
+      must_retry_policy {
+        max_attempts = 3
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 12.0
+      }
+
+    let job_id =
+      must_enqueued (store.enqueue { ...(simple_req q "sync-1"); retry_policy = policy } 100.0)
+
+    // Attempt 1 -> RetryableFailure with default backoff (5.0s -> ready at 105.0).
+    let c1 = must_claimed (store.claim_next q worker ttl 100.0)
+    // Invalid retry delays fail closed without mutating leased state.
+    expect
+      (store.settle
+        job_id
+        c1.lease_token
+        (RetryableFailure { reason = "bad"; delay_seconds = Some (-1.0) })
+        100.0)
+      |> to.equal (Err InvalidRetryDelay)
+    expect
+      (store.settle
+        job_id
+        c1.lease_token
+        (RetryableFailure { reason = "bad"; delay_seconds = Some Float.nan })
+        100.0)
+      |> to.equal (Err InvalidRetryDelay)
+
+    let r1 =
+      must_record
+        (store.settle
+          job_id
+          c1.lease_token
+          (RetryableFailure { reason = "rate-limit"; delay_seconds = None })
+          100.0)
+    expect r1.state |> to.equal (RetryScheduled { next_attempt_at = 105.0; last_reason = "rate-limit" })
+    expect (store.claim_next q worker ttl 104.9) |> to.equal (Ok None)
+
+    // Attempt 2 -> explicit delay 999.0 is clamped to max_backoff_seconds (12.0s -> ready at 117.0).
+    let c2 = must_claimed (store.claim_next q worker ttl 105.0)
+    expect c2.job.attempts |> to.equal 2
+    let r2 =
+      must_record
+        (store.settle
+          job_id
+          c2.lease_token
+          (RetryableFailure { reason = "upstream-503"; delay_seconds = Some 999.0 })
+          105.0)
+    expect r2.state
+      |> to.equal (RetryScheduled { next_attempt_at = 117.0; last_reason = "upstream-503" })
+
+    // Attempt 3 (== max_attempts) -> DeadLettered.
+    let c3 = must_claimed (store.claim_next q worker ttl 117.0)
+    expect c3.job.attempts |> to.equal 3
+    let r3 =
+      must_record
+        (store.settle
+          job_id
+          c3.lease_token
+          (RetryableFailure { reason = "still-down"; delay_seconds = None })
+          120.0)
+    expect r3.state |> to.equal (DeadLettered { failed_at = 120.0; reason = "still-down" })
+    expect (store.claim_next q worker ttl 500.0) |> to.equal (Ok None)
+  }
+
+  test "PermanentFailure dead-letters immediately regardless of remaining attempts" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "billing"
+    let worker = must_worker "w1"
+    let ttl = must_ttl 30.0
+
+    let job_id = must_enqueued (store.enqueue (simple_req q "bad-payload") 10.0)
+    let c1 = must_claimed (store.claim_next q worker ttl 10.0)
+    let settled =
+      must_record
+        (store.settle job_id c1.lease_token (PermanentFailure { reason = "invalid card" }) 12.0)
+    expect settled.attempts |> to.equal 1
+    expect settled.state |> to.equal (DeadLettered { failed_at = 12.0; reason = "invalid card" })
+    expect (store.claim_next q worker ttl 1000.0) |> to.equal (Ok None)
+  }
+
+  test "UncertainFailure ALWAYS enters NeedsReconciliation without auto-retry and supports explicit operator resolution" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "payments"
+    let worker = must_worker "w1"
+    let ttl = must_ttl 30.0
+
+    // Default policy has 5 max_attempts, yet UncertainFailure on attempt 1 MUST NEVER auto-retry.
+    let job_resolve = must_enqueued (store.enqueue (simple_req q "charge-a") 100.0)
+    let job_requeue = must_enqueued (store.enqueue (simple_req q "charge-b") 101.0)
+
+    // Cannot reconcile a Queued job.
+    expect (store.resolve_as_succeeded job_resolve 100.0) |> to.equal (Err NotAwaitingReconciliation)
+    expect (store.requeue_after_reconciliation job_resolve 100.0)
+      |> to.equal (Err NotAwaitingReconciliation)
+
+    let c_a = must_claimed (store.claim_next q worker ttl 100.0)
+    // Cannot reconcile a Leased job.
+    expect (store.resolve_as_succeeded job_resolve 102.0) |> to.equal (Err NotAwaitingReconciliation)
+
+    let u_a =
+      must_record
+        (store.settle job_resolve c_a.lease_token (UncertainFailure { reason = "gateway timeout" }) 105.0)
+    expect u_a.state
+      |> to.equal (NeedsReconciliation { recorded_at = 105.0; reason = "gateway timeout" })
+
+    let c_b = must_claimed (store.claim_next q worker ttl 106.0)
+    let u_b =
+      must_record
+        (store.settle job_requeue c_b.lease_token (UncertainFailure { reason = "connection reset" }) 108.0)
+    expect u_b.state
+      |> to.equal (NeedsReconciliation { recorded_at = 108.0; reason = "connection reset" })
+
+    // Neither job is ever auto-claimed even far in the future (VOID-04).
+    expect (store.claim_next q worker ttl 999999.0) |> to.equal (Ok None)
+
+    // Path 1: operator verifies charge succeeded externally -> resolve_as_succeeded.
+    let resolved = must_record (store.resolve_as_succeeded job_resolve 200.0)
+    expect resolved.state |> to.equal (Succeeded { completed_at = 200.0 })
+    // Already resolved -> further reconciliation rejected.
+    expect (store.resolve_as_succeeded job_resolve 201.0) |> to.equal (Err NotAwaitingReconciliation)
+
+    // Path 2: operator confirms charge did not occur -> requeue_after_reconciliation.
+    let requeued = must_record (store.requeue_after_reconciliation job_requeue 210.0)
+    expect requeued.state |> to.equal (Queued { available_at = 210.0 })
+    expect (store.claim_next q worker ttl 209.0) |> to.equal (Ok None)
+
+    let c_b2 = must_claimed (store.claim_next q worker ttl 210.0)
+    expect c_b2.job.id |> to.equal job_requeue
+    expect c_b2.job.attempts |> to.equal 2
+    expect (c_b2.lease_token > c_b.lease_token) |> to.equal true
+    let done_b = must_record (store.settle job_requeue c_b2.lease_token Completed 212.0)
+    expect done_b.state |> to.equal (Succeeded { completed_at = 212.0 })
+
+    // Even when max_attempts = 1, operator requeue after UncertainFailure allows deliberate re-run.
+    let one_shot =
+      must_retry_policy {
+        max_attempts = 1
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 30.0
+      }
+    let key_once = must_idem_key "once-reconcile"
+    let job_once =
+      must_enqueued
+        (store.enqueue
+          {
+            ...(simple_req q "one-shot")
+            idempotency_key = Some key_once
+            retry_policy = one_shot
+          }
+          300.0)
+    let c_o1 = must_claimed (store.claim_next q worker ttl 300.0)
+    ignore (must_record (store.settle job_once c_o1.lease_token (UncertainFailure { reason = "dropped" }) 301.0))
+    // Deduplication remains active while awaiting reconciliation.
+    expect
+      (store.enqueue
+        {
+          ...(simple_req q "dup-during-reconcile")
+          idempotency_key = Some key_once
+          retry_policy = one_shot
+        }
+        302.0)
+      |> to.equal (Ok (Deduplicated job_once))
+    ignore (must_record (store.requeue_after_reconciliation job_once 305.0))
+    let c_o2 = must_claimed (store.claim_next q worker ttl 305.0)
+    expect c_o2.job.id |> to.equal job_once
+    expect c_o2.job.attempts |> to.equal 2
+    let done_o = must_record (store.settle job_once c_o2.lease_token Completed 306.0)
+    expect done_o.state |> to.equal (Succeeded { completed_at = 306.0 })
+    // Deduplication also persists after Succeeded.
+    expect
+      (store.enqueue
+        {
+          ...(simple_req q "dup-after-succeeded")
+          idempotency_key = Some key_once
+          retry_policy = one_shot
+        }
+        307.0)
+      |> to.equal (Ok (Deduplicated job_once))
+  }
+}
+
+suite "explicit clock guards and run_next helper" {
+  test "rejects non-finite and precision-collapsing timestamps across all operations (VOID-08)" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "clock"
+    let worker = must_worker "w1"
+    let ttl = must_ttl 30.0
+
+    expect (store.enqueue (simple_req q "a") Float.nan) |> to.equal (Err InvalidTimestamp)
+    expect (store.enqueue (simple_req q "a") Float.infinity) |> to.equal (Err InvalidTimestamp)
+    expect
+      (store.enqueue { ...(simple_req q "a"); available_at = Some (-Float.infinity) } 10.0)
+      |> to.equal (Err InvalidTimestamp)
+
+    let job_id = must_enqueued (store.enqueue (simple_req q "valid") 10.0)
+
+    // Huge timestamp 1.0e20 collapses 1.0e20 + 30.0 == 1.0e20 in IEEE-754 float64!
+    expect (store.claim_next q worker ttl 1.0e20) |> to.equal (Err InvalidTimestamp)
+    expect (store.claim_next q worker ttl 1.7976931348623157e308) |> to.equal (Err InvalidTimestamp)
+    expect (store.claim_next q worker ttl Float.nan) |> to.equal (Err InvalidTimestamp)
+
+    // Job remains untouched in Queued state.
+    expect (Option.map .state (store.get_job job_id)) |> to.equal (Some (Queued { available_at = 10.0 }))
+
+    let c1 = must_claimed (store.claim_next q worker ttl 10.0)
+    expect (store.heartbeat job_id c1.lease_token ttl Float.nan) |> to.equal (Err InvalidTimestamp)
+    expect (store.heartbeat job_id c1.lease_token ttl 1.0e20) |> to.equal (Err InvalidTimestamp)
+    expect (store.settle job_id c1.lease_token Completed Float.nan) |> to.equal (Err InvalidTimestamp)
+
+    // Positive retry delay that collapses at now=1.0e20 fails closed without mutating state.
+    expect
+      (store.settle
+        job_id
+        c1.lease_token
+        (RetryableFailure { reason = "huge-now"; delay_seconds = Some 1.0 })
+        1.0e20)
+      |> to.equal (Err InvalidTimestamp)
+    expect (Option.map .state (store.get_job job_id))
+      |> to.equal
+        (Some
+          (Leased {
+            worker
+            lease_token = c1.lease_token
+            leased_at = 10.0
+            lease_expires_at = 40.0
+          }))
+
+    expect (store.resolve_as_succeeded job_id Float.infinity) |> to.equal (Err InvalidTimestamp)
+    expect (store.requeue_after_reconciliation job_id Float.nan) |> to.equal (Err InvalidTimestamp)
+  }
+
+  test "run_next handles empty queue, execution outcomes, and stale-lease fencing during handler" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "runner"
+    let w1 = must_worker "w1"
+    let w2 = must_worker "w2"
+    let ttl = must_ttl 10.0
+
+    // Empty queue -> NoJobAvailable.
+    expect
+      (Jobs.run_next store {
+        queue = q
+        worker = w1
+        lease_ttl = ttl
+        now = 100.0
+        handle = fun _ -> Completed
+      })
+      |> to.equal (Ok NoJobAvailable)
+
+    // Happy path -> Executed with Succeeded state.
+    let ok_id = must_enqueued (store.enqueue (simple_req q "ok-job") 100.0)
+    expect
+      (Jobs.run_next store {
+        queue = q
+        worker = w1
+        lease_ttl = ttl
+        now = 100.0
+        handle = fun claimed ->
+          if claimed.job.payload == "ok-job" then Completed else PermanentFailure { reason = "wrong" }
+      })
+      |> to.equal (Ok (Executed { job_id = ok_id; state = Succeeded { completed_at = 100.0 } }))
+
+    // Controlled interleaving: while w1's handler runs, w2 reclaims after expiry and completes.
+    let raced_id = must_enqueued (store.enqueue (simple_req q "raced-job") 200.0)
+    let outcome =
+      Jobs.run_next store {
+        queue = q
+        worker = w1
+        lease_ttl = ttl
+        now = 200.0
+        handle = fun _claimed ->
+          // Simulate w2 reclaiming after w1's 10s lease expires at t=210 and completing at t=212.
+          match store.claim_next q w2 ttl 210.0 with
+          | Ok (Some c2) ->
+            ignore (store.settle raced_id c2.lease_token Completed 212.0)
+            PermanentFailure { reason = "stale worker 1 must not overwrite w2" }
+          | _ -> PermanentFailure { reason = "reclaim unexpectedly failed" }
+      }
+    expect outcome |> to.equal (Ok (SettledStaleLease { job_id = raced_id }))
+    expect (Option.map .state (store.get_job raced_id))
+      |> to.equal (Some (Succeeded { completed_at = 212.0 }))
+  }
+}

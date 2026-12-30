@@ -263,3 +263,45 @@ _Avoid_: Channel list, send queue, mutable dispatch state
 **Dispatch Report**:
 The complete, order-preserving record of per-channel outcomes produced after executing a delivery plan — distinguishing delivered, quiet-hours deferred, skipped, confirmed failure, and uncertain delivery without aborting remaining channels or auto-retrying uncertain sends.
 _Avoid_: Boolean sent flag, first error, silent partial failure
+
+## Background Jobs
+
+**Queue Name**:
+An opaque identifier partitioning background jobs into independent work streams with isolated claiming, deduplication, and expiry handling.
+_Avoid_: Topic string, global queue, raw channel name
+
+**Job Id**:
+An opaque, unique identifier addressing a single stored background job across enqueue, claim, heartbeat, settlement, and reconciliation operations.
+_Avoid_: Raw job string, task key, queue index
+
+**Idempotency Key**:
+An opaque caller-supplied deduplication token scoped strictly within one queue so repeated enqueue requests return the existing job without duplicating or mutating it.
+_Avoid_: Global dedupe key, job ID, request hash
+
+**Worker Id**:
+An opaque identifier naming the worker instance that currently holds a leased background job.
+_Avoid_: Process string, hostname, thread ID
+
+**Lease Token**:
+A strictly increasing fencing token assigned on every claim or reclaim of a background job so stale workers cannot extend leases or settle work owned by a newer claim.
+_Avoid_: Lock flag, lease expiry, attempt counter, row version
+
+**Lease TTL**:
+A bounded positive duration specifying how long a claimed job remains leased to a worker before another worker may reclaim it or dead-letter an exhausted job.
+_Avoid_: Infinite lock, raw timeout float, sleep duration
+
+**Job State**:
+The explicit lifecycle phase of a background job — queued, leased, retry-scheduled, succeeded, dead-lettered, or needs reconciliation — carrying only the fields valid in that phase.
+_Avoid_: Status string, nullable timestamp bag, boolean flags
+
+**Job Result**:
+The four-way outcome reported when a worker settles a claimed job: completed, retryable failure, permanent failure, or uncertain failure.
+_Avoid_: Success boolean, generic error, throw
+
+**Retry Policy**:
+An opaque configuration specifying maximum attempts and bounded exponential backoff limits governing automatic rescheduling after retryable failures.
+_Avoid_: Unbounded retries, static sleep, retry flag
+
+**Needs Reconciliation**:
+The terminal-until-resolved lifecycle phase entered unconditionally after an uncertain job failure, preventing automatic retries until an operator explicitly resolves the job as succeeded or requeues it.
+_Avoid_: Retryable failure, pending retry, failed job
