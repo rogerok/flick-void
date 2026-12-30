@@ -14,6 +14,11 @@ Void — проект типобезопасного фреймворка сер
 | [`packages/void-auth`](packages/void-auth) | `Void.Auth` | Ядро аутентификации (`Identity`, `Viewer`, `AuthAttempt`, `Redacted`/`SigningKey`, проверка паролей, стратегии сессий) | VM, Go, JS |
 | [`packages/void-auth-jwt`](packages/void-auth-jwt) | `Void.Auth.Jwt` | Кодек HS256 JWT поверх `void-auth` | VM, Go, JS |
 | [`packages/void-auth-http`](packages/void-auth-http) | `Void.Auth.Http` | Разбор HTTP-заголовка `Authorization` и проверка схем поверх `void-auth` | VM, Go, JS |
+| [`packages/void-db-pg`](packages/void-db-pg) | `Void.Db.Pg` | Транзакции с откатом по доменной ошибке, общая история миграций PostgreSQL 17 | Go |
+| [`packages/void-bus-pg`](packages/void-bus-pg) | `Void.Bus.Pg` | Запись события вместе с доменной сущностью, FIFO по партиции и дедупликация по подписчику | Go |
+| [`packages/void-jobs-pg`](packages/void-jobs-pg) | `Void.Jobs.Pg` | Конкурентный захват задач через `SKIP LOCKED`, защита от устаревшего `LeaseToken` | Go |
+| [`packages/void-auth-pg`](packages/void-auth-pg) | `Void.Auth.Throttle.Pg` | Ограничение попыток входа между экземплярами приложения | Go |
+| [`packages/void-mail-http`](packages/void-mail-http) | `Void.Mail.Http` | Отправка писем через Resend HTTPS, без автоповтора при неопределённом исходе | Go |
 | [`packages/void-policy`](packages/void-policy) | `Void.Policy` | Чистые политики доступа (`Policy`, `AccessDecision`, непрозрачный `Permit`) | VM, Go, JS |
 | [`packages/void-rest`](packages/void-rest) | `Void.Rest` | Транспорт-независимые операции (`PathTemplate`, строгий `ParsedQuery`, `SuccessKind`, `Permit`, HTTP-адаптер `Problem` и мост к `HttpApi`) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-openapi`](packages/void-openapi) | `Void.OpenApi` | Явная публикация операций (`Publication`, `PublicationSet`), вклад через слот `Void.Core`, экспорт OpenAPI 3.1 и проверка совместимости (`Compat`) | VM, Go, JS (`rt`, `effect`) |
@@ -34,7 +39,17 @@ flick test --package void-auth --forbid-only --warnings-as-errors --target vm
 
 # Полная проверка workspace (fmt, check, VM/Go/JS тесты, compile-fail и SQL hygiene)
 just verify
+
+# Адаптеры Go: одноразовые PostgreSQL 17 в Docker и локальный HTTP-сервер
+just check-adapters
+just check-adapters --only jobs-pg
 ```
+
+### PostgreSQL: одна транзакция на логическую запись
+
+Соберите миграции приложения и адаптеров в один список с постоянными возрастающими номерами. Передайте **всю историю** в `Void.Db.Pg.migrate`: у `Database.Migrate` единый журнал на базу. Не меняйте уже применённые шаги и не запускайте отдельный список с версии 1 для каждого пакета.
+
+Внутри `Void.Db.Pg.transaction` используйте один предоставленный `Database` для доменной записи и `append`. Верните `Err` при отказе любой операции: обычный `Database.transaction` считает возвращённое значение `Err` успешным завершением. Вложенная транзакция создаёт savepoint, а не независимый коммит. При `CommitUnknown` сначала сверяйте результат по устойчивому идентификатору, не повторяйте запись вслепую. Атомарность записи в outbox не гарантирует однократное выполнение внешнего эффекта.
 
 ## Документация и проектирование
 
