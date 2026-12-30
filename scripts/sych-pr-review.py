@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import urllib.error
@@ -20,11 +21,48 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 SUMMARY_MARKER = "<!-- sych:pr-summary -->"
 INLINE_MARKER_RE = re.compile(r"<!--\s*sych:inline:([A-Za-z0-9:._-]+)\s*-->")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_`])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)")
 GITHUB_COMMENT_LIMIT = 60_000
+DEFAULT_REVIEW_TIMEOUT_SECONDS = 1200
+
+SECRET_PATTERNS = (
+    re.compile(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{4,}"),
+    re.compile(r"(?i)(authorization\s*:\s*)[^\r\n,;]+"),
+    re.compile(r"(?i)((?:api[_-]?key|token|secret)\s*[=:]\s*)\S+"),
+    re.compile(r"\b(?:sk|ghp|gho|ghs|ghu|github_pat)[_-][A-Za-z0-9_-]{8,}\b"),
+)
+
+UNSUPPORTED_MAX_RE = re.compile(
+    r"(unknown variant [`'\"]?max[`'\"]?|unsupported_capability|"
+    r"reasoning_effort.*[`'\"]?max[`'\"]?|does not support.*max)",
+    re.IGNORECASE,
+)
+QUOTA_429_RE = re.compile(
+    r"(quota_exhausted|rate_limited|insufficient_quota|too many requests|"
+    r"\b(?:http|status)[ =:]+(?:429|402)\b|\b429\s+too\s+many)",
+    re.IGNORECASE,
+)
+TIMEOUT_RE = re.compile(
+    r"(timed?\s*out|deadline exceeded|active_deadline|request timeout|\b504\b)",
+    re.IGNORECASE,
+)
+MALFORMED_RE = re.compile(
+    r"(invalid json|jsondecodeerror|schema.*repair|malformed|unexpected eof|missing review_result)",
+    re.IGNORECASE,
+)
+PROVIDER_ERR_RE = re.compile(
+    r"(region not permitted|unauthorized|invalid api key|service unavailable|bad gateway|"
+    r"connection refused|connection reset|dns|tls|provider error|"
+    r"\b(?:http|status)[ =:]+(?:401|403|500|502|503)\b)",
+    re.IGNORECASE,
+)
 
 SEVERITY_ORDER = {
     "CRITICAL": 0,
@@ -41,9 +79,64 @@ SEVERITY_BADGE = {
     "INFO": "P4 · INFO",
 }
 
+FAILURE_LABELS_RU = {
+    "STALE_ALIAS": "Дрейф алиаса или метаданных каталога OpenCode Go (`STALE_ALIAS`)",
+    "CATALOG_UNAVAILABLE": "Не удалось проверить каталог OpenCode Go (`CATALOG_UNAVAILABLE`)",
+    "CONFIG_GUARD_FAILED": "Нарушены защитные настройки конфига Sych (`CONFIG_GUARD_FAILED`)",
+    "UNSUPPORTED_MAX_EFFORT": "Профиль `reasoning_effort: max` не поддерживается бинарником или провайдером (`UNSUPPORTED_MAX_EFFORT`)",
+    "QUOTA_OR_RATE_LIMITED": "Квота OpenCode Go исчерпана или сработал лимит запросов 429 (`QUOTA_OR_RATE_LIMITED`)",
+    "PROVIDER_ERROR": "Ошибка или недоступность провайдера моделей (`PROVIDER_ERROR`)",
+    "TIMEOUT": "Превышен лимит времени анализа или ожидания ответа (`TIMEOUT`)",
+    "MALFORMED_RESPONSE": "Некорректный или повреждённый ответ / отчёт Sych (`MALFORMED_RESPONSE`)",
+    "SYCH_FAILED": "Сбой выполнения Sych (`SYCH_FAILED`)",
+}
+
 
 class PublishError(RuntimeError):
     pass
+
+
+class ReviewFailure(RuntimeError):
+    """Structured, redacted failure from pre-flight, Sych execution, or report loading."""
+
+    def __init__(
+        self,
+        stop_reason: str,
+        summary_ru: str,
+        *,
+        detail: str = "",
+        exit_code: int = 1,
+        run_dir: Path | None = None,
+    ) -> None:
+        super().__init__(summary_ru)
+        self.stop_reason = stop_reason
+        self.summary_ru = summary_ru
+        self.detail = redact_sensitive(detail)
+        self.exit_code = exit_code
+        self.run_dir = run_dir
+
+
+@dataclass(frozen=True)
+class ProfileConfigSpec:
+    profile: str
+    provider: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    overage_disabled: bool | None = None
+    wait_for_usage_reset: bool | None = None
+    fallback_chains_empty: bool | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeMeta:
+    requested_profile: str
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    catalog_canonical_id: str | None = None
+    catalog_release_date: str | None = None
+    catalog_checked: bool = False
+    overage_disabled: bool | None = None
+    ephemeral_state: bool = False
 
 
 @dataclass
@@ -65,6 +158,312 @@ class InlinePlan:
     start_line: int
     end_line: int
     body: str
+
+
+def redact_sensitive(text: str) -> str:
+    """Strip credentials, tokens, and env secrets before any log or PR comment."""
+    if not text:
+        return ""
+    cleaned = text
+    for env_key in ("SYCH_OPENCODE_GO_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val and len(val) >= 6:
+            cleaned = cleaned.replace(val, "[REDACTED]")
+    for pattern in SECRET_PATTERNS:
+        if pattern.groups:
+            cleaned = pattern.sub(r"\1[REDACTED]", cleaned)
+        else:
+            cleaned = pattern.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec:
+    """Parse minimal requested profile & safety flags from sych-ci.yaml (stdlib only)."""
+    text = config_path.read_text(encoding="utf-8")
+    section: str | None = None
+    sub_section: str | None = None
+    sub_indent: int | None = None
+    entry_indent: int | None = None
+    field_indent: int | None = None
+    current_provider: str | None = None
+    current_profile: str | None = None
+
+    providers: dict[str, dict[str, str]] = {}
+    profiles: dict[str, dict[str, str]] = {}
+    fallback_chains: dict[str, str] = {}
+    wait_for_reset: bool | None = None
+    in_chains = False
+    chains_indent: int | None = None
+
+    for raw_line in text.splitlines():
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+
+        if indent == 0:
+            section = stripped[:-1] if stripped.endswith(":") else None
+            sub_section = None
+            sub_indent = None
+            entry_indent = None
+            field_indent = None
+            current_provider = None
+            current_profile = None
+            in_chains = False
+            chains_indent = None
+            continue
+        if section != "models":
+            continue
+
+        if sub_indent is None or indent <= sub_indent:
+            if stripped.endswith(":"):
+                sub_section = stripped[:-1]
+                sub_indent = indent
+                entry_indent = None
+                field_indent = None
+                current_provider = None
+                current_profile = None
+                in_chains = False
+                chains_indent = None
+            continue
+
+        if sub_section in ("providers", "profiles"):
+            if entry_indent is None or indent <= entry_indent:
+                if stripped.endswith(":"):
+                    entry_indent = indent
+                    field_indent = None
+                    name = stripped[:-1]
+                    if sub_section == "providers":
+                        current_provider = name
+                        providers[name] = {}
+                    else:
+                        current_profile = name
+                        profiles[name] = {}
+                continue
+            if field_indent is None:
+                field_indent = indent
+            if indent == field_indent and ":" in stripped:
+                k, v = stripped.split(":", 1)
+                if sub_section == "providers" and current_provider:
+                    providers[current_provider][k.strip()] = _unquote_yaml_scalar(v)
+                elif sub_section == "profiles" and current_profile:
+                    profiles[current_profile][k.strip()] = _unquote_yaml_scalar(v)
+        elif sub_section == "fallback":
+            if entry_indent is None or indent <= entry_indent:
+                entry_indent = indent
+                in_chains = False
+                chains_indent = None
+                if stripped.startswith("chains:"):
+                    rest = stripped[len("chains:") :].strip()
+                    if rest:
+                        fallback_chains["__inline__"] = rest
+                    else:
+                        in_chains = True
+                        chains_indent = indent
+                elif ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    if k.strip() == "wait_for_usage_reset":
+                        wait_for_reset = _unquote_yaml_scalar(v).lower() == "true"
+            elif in_chains and chains_indent is not None and indent > chains_indent:
+                if ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    key = k.strip()
+                    val = v.strip()
+                    if key in ("profiles", "roles", "providers") and field_indent in (None, indent):
+                        field_indent = indent
+                        fallback_chains[key] = val
+                    else:
+                        fallback_chains[f"__nested_{indent}_{key}"] = val or "nonempty"
+                else:
+                    fallback_chains[f"__item_{indent}"] = stripped
+
+    prof = profiles.get(profile_name) or {}
+    provider_name = prof.get("provider")
+    if provider_name is None and profile_name == "roles" and "opencode_go" in providers:
+        provider_name = "opencode_go"
+    prov = providers.get(provider_name or "") or {}
+    overage_raw = prov.get("overage_disabled")
+    overage_disabled = (
+        overage_raw.lower() == "true" if isinstance(overage_raw, str) else None
+    )
+    chains_empty = (
+        all(bool(re.fullmatch(r"\{\s*\}|\[\s*\]", v)) for v in fallback_chains.values())
+        if fallback_chains
+        else None
+    )
+    return ProfileConfigSpec(
+        profile=profile_name,
+        provider=provider_name,
+        model=prof.get("model"),
+        reasoning_effort=prof.get("reasoning_effort"),
+        overage_disabled=overage_disabled,
+        wait_for_usage_reset=wait_for_reset,
+        fallback_chains_empty=chains_empty,
+    )
+
+
+def verify_preflight(
+    config_path: str | None,
+    models: str,
+    *,
+    check_catalog: bool,
+    enforce_config_guards: bool = True,
+) -> RuntimeMeta:
+    """Enforce fail-closed no-overage, zero-fallback, and optional OpenCode Go catalog checks."""
+    ephemeral_state = (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        or "/tmp/" in os.environ.get("SYCH_DATABASE_URL", "")
+        or "runner_temp" in os.environ.get("SYCH_DATABASE_URL", "").lower()
+    )
+    spec: ProfileConfigSpec | None = None
+    if config_path and enforce_config_guards:
+        cfg_file = Path(config_path)
+        if not cfg_file.is_file():
+            raise ReviewFailure(
+                "CONFIG_GUARD_FAILED",
+                f"Файл конфигурации Sych `{config_path}` не найден.",
+                exit_code=2,
+            )
+        spec = read_profile_spec(cfg_file, models)
+        if spec.provider is None:
+            raise ReviewFailure(
+                "CONFIG_GUARD_FAILED",
+                f"Не удалось распознать профиль `{models}` или его провайдера в `{config_path}` (fail-closed).",
+                exit_code=2,
+            )
+        if spec.provider == "opencode_go":
+            if spec.overage_disabled is not True:
+                raise ReviewFailure(
+                    "CONFIG_GUARD_FAILED",
+                    "Провайдер `opencode_go` должен иметь `overage_disabled: true` (перерасход запрещён).",
+                    exit_code=2,
+                )
+            if spec.fallback_chains_empty is not True:
+                raise ReviewFailure(
+                    "CONFIG_GUARD_FAILED",
+                    "Автоматические цепочки fallback запрещены политикой Q6/Q10 (`models.fallback.chains` должны быть явно пусты).",
+                    exit_code=2,
+                )
+            if spec.wait_for_usage_reset is not False:
+                raise ReviewFailure(
+                    "CONFIG_GUARD_FAILED",
+                    "`wait_for_usage_reset: false` обязательно для `opencode_go` (нет циклов ожидания квоты).",
+                    exit_code=2,
+                )
+    elif config_path:
+        cfg_file = Path(config_path)
+        if cfg_file.is_file():
+            try:
+                spec = read_profile_spec(cfg_file, models)
+            except (OSError, UnicodeDecodeError):
+                spec = None
+
+    canonical_id: str | None = None
+    release_date: str | None = None
+    catalog_checked = False
+    if check_catalog:
+        try:
+            import sych_q5_probe as q5  # lazy import so standalone usage stays minimal
+        except ImportError as exc:
+            raise ReviewFailure(
+                "CATALOG_UNAVAILABLE",
+                "Не удалось загрузить модуль проверки каталога `sych_q5_probe`.",
+                detail=str(exc),
+                exit_code=2,
+            ) from exc
+        try:
+            items = q5.fetch_catalog()
+        except Exception as exc:  # noqa: BLE001 — fail closed on any network/JSON error
+            raise ReviewFailure(
+                "CATALOG_UNAVAILABLE",
+                "Не удалось получить каталог OpenCode Go перед запуском ревью (fail-closed).",
+                detail=str(exc),
+                exit_code=2,
+            ) from exc
+        try:
+            verified = q5.verify_deepseek_catalog(items)
+        except Exception as exc:  # noqa: BLE001 — alias/price/effort/privacy drift
+            raise ReviewFailure(
+                "STALE_ALIAS",
+                "Каталог OpenCode Go не прошёл проверку алиаса/цен/effort DeepSeek 1214; ревью остановлено без вызова модели.",
+                detail=str(exc),
+                exit_code=2,
+            ) from exc
+        canonical_id = str(verified.get("canonical_id") or "")
+        release_date = str(verified.get("release_date") or "")
+        catalog_checked = True
+        if spec and spec.model and spec.model != verified.get("id"):
+            raise ReviewFailure(
+                "STALE_ALIAS",
+                f"Запрошенная модель `{spec.model}` не совпадает с подтверждённым ID каталога `{verified.get('id')}`.",
+                exit_code=2,
+            )
+
+    return RuntimeMeta(
+        requested_profile=models,
+        requested_model=spec.model if spec else None,
+        requested_effort=spec.reasoning_effort if spec else None,
+        catalog_canonical_id=canonical_id,
+        catalog_release_date=release_date,
+        catalog_checked=catalog_checked,
+        overage_disabled=spec.overage_disabled if spec else None,
+        ephemeral_state=ephemeral_state,
+    )
+
+
+def classify_sych_failure(returncode: int, stderr_text: str) -> tuple[str, str]:
+    """Map Sych exit status and redacted stderr into a clear Russian stop reason."""
+    cleaned = redact_sensitive(stderr_text)
+    if UNSUPPORTED_MAX_RE.search(cleaned):
+        return (
+            "UNSUPPORTED_MAX_EFFORT",
+            "Запущенный бинарник или адаптер Sych не поддерживает `reasoning_effort: max`. Скрытое понижение effort запрещено.",
+        )
+    if QUOTA_429_RE.search(cleaned):
+        return (
+            "QUOTA_OR_RATE_LIMITED",
+            "OpenCode Go вернул ошибку квоты или лимита запросов (HTTP 429/402). Повторы ограничены, авто-фолбэк и перерасход отключены.",
+        )
+    if TIMEOUT_RE.search(cleaned):
+        return (
+            "TIMEOUT",
+            "Превышено время ожидания ответа модели или общий дедлайн анализа.",
+        )
+    if MALFORMED_RE.search(cleaned):
+        return (
+            "MALFORMED_RESPONSE",
+            "Модель вернула некорректный структурированный ответ или отчёт Sych повреждён.",
+        )
+    if PROVIDER_ERR_RE.search(cleaned) or returncode in (3, 4):
+        return (
+            "PROVIDER_ERROR",
+            f"Провайдер моделей недоступен или отклонил запрос (`sych review` завершился с кодом {returncode}).",
+        )
+    return (
+        "SYCH_FAILED",
+        f"`sych review` завершился с кодом {returncode} без готового отчёта.",
+    )
 
 
 class GitHubClient:
@@ -304,6 +703,8 @@ def run_sych_review(
     models: str,
     semantic: str,
     out_dir: Path,
+    *,
+    timeout: int = DEFAULT_REVIEW_TIMEOUT_SECONDS,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     before = {p.name for p in out_dir.iterdir() if p.is_dir()}
@@ -323,20 +724,69 @@ def run_sych_review(
         cmd.extend(["--config", config])
 
     print(f"[sych-pr-review] Running: {' '.join(cmd)}", file=sys.stderr)
-    proc = subprocess.run(cmd, check=False)
-    if proc.returncode != 0:
-        raise PublishError(f"`sych review` завершился с кодом {proc.returncode}")
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stderr_raw = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else str(exc.stderr or "")
+        )
+        timeout_stderr = redact_sensitive(stderr_raw)
+        if timeout_stderr.strip():
+            print(timeout_stderr.rstrip(), file=sys.stderr)
+        raise ReviewFailure(
+            "TIMEOUT",
+            f"`sych review` превысил таймаут запуска ({timeout} с) и был остановлен.",
+            detail=stderr_raw,
+            exit_code=124,
+        ) from exc
+
+    stderr_text = redact_sensitive(
+        proc.stderr.decode("utf-8", errors="replace")
+        if isinstance(proc.stderr, bytes)
+        else str(proc.stderr or "")
+    )
+    if stderr_text.strip():
+        print(stderr_text.rstrip(), file=sys.stderr)
 
     after_dirs = [p for p in out_dir.iterdir() if p.is_dir()]
     new_dirs = [p for p in after_dirs if p.name not in before]
-    candidates = new_dirs or after_dirs
-    if not candidates:
-        raise PublishError(f"В каталоге `{out_dir}` не найдена папка отчёта Sych.")
 
-    run_dir = max(candidates, key=lambda p: p.stat().st_mtime)
+    if proc.returncode != 0:
+        stop_reason, summary_ru = classify_sych_failure(proc.returncode, stderr_text)
+        failed_run_dir = max(new_dirs, key=lambda p: p.stat().st_mtime) if new_dirs else None
+        raise ReviewFailure(
+            stop_reason,
+            summary_ru,
+            detail=stderr_text,
+            exit_code=proc.returncode,
+            run_dir=failed_run_dir,
+        )
+
+    candidates = new_dirs or after_dirs
+    run_dir = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+    if run_dir is None:
+        raise ReviewFailure(
+            "MALFORMED_RESPONSE",
+            f"В каталоге `{out_dir}` не найдена папка отчёта Sych.",
+            exit_code=1,
+        )
+
     review_json = run_dir / "review.json"
     if not review_json.is_file():
-        raise PublishError(f"Файл `{review_json}` не найден.")
+        raise ReviewFailure(
+            "MALFORMED_RESPONSE",
+            f"Файл `{review_json.name}` отсутствует в каталоге отчёта Sych.",
+            exit_code=1,
+            run_dir=run_dir,
+        )
     return run_dir
 
 
@@ -482,6 +932,115 @@ def format_anchor_short(finding: dict[str, Any]) -> str:
     return f"`{path}`"
 
 
+def render_failure_summary(
+    *,
+    stop_reason: str,
+    summary_ru: str,
+    head_sha: str,
+    target_ref: str,
+    runtime_meta: RuntimeMeta | None = None,
+    detail: str = "",
+) -> str:
+    """Render a clear, sanitized Russian PR status comment when Sych stops before review.json."""
+    short_head = head_sha[:10] if head_sha else "?"
+    reason_label = FAILURE_LABELS_RU.get(stop_reason, f"`{stop_reason}`")
+    lines = [
+        SUMMARY_MARKER,
+        f"## Sych: ревью `{short_head}` не завершено",
+        "",
+        f"- **Статус:** ❌ Остановлено — {reason_label}",
+        "- **Покрытие:** ❌ Недоступно (`UNAVAILABLE`)",
+        f"- **База:** `{_safe_code_token(target_ref or 'main')}` | **Режим:** рекомендательный (`advisory`), без авто-фолбэка и без перерасхода",
+    ]
+    if runtime_meta is not None:
+        req_model = _safe_code_token(runtime_meta.requested_model or runtime_meta.requested_profile)
+        req_effort = _safe_code_token(runtime_meta.requested_effort or "default")
+        if runtime_meta.catalog_checked and runtime_meta.catalog_canonical_id:
+            cat_info = (
+                f"каталог подтверждён (`{_safe_code_token(runtime_meta.catalog_canonical_id)}`, "
+                f"релиз `{_safe_code_token(runtime_meta.catalog_release_date or '?')}`)"
+            )
+        elif runtime_meta.catalog_checked:
+            cat_info = "каталог проверен"
+        else:
+            cat_info = "каталог не проверялся / не подтверждён"
+        lines.append(
+            f"- **Модель и effort:** запрошено `{req_model}` (effort: `{req_effort}`), {cat_info}"
+        )
+    lines.append("- **Токены:** недоступно (отчёт не сформирован)")
+    run_url = github_actions_run_url()
+    if run_url:
+        lines.append(f"- **Запуск CI:** [Логи запуска]({run_url})")
+
+    lines.extend(
+        [
+            "",
+            "> ⚠️ **Покрытие недоступно:** изменения не проверены Sych; отсутствие замечаний не означает их отсутствие.",
+            "",
+            f"**Причина остановки:** {neutralize_prose(redact_sensitive(summary_ru))}",
+        ]
+    )
+    if detail.strip():
+        first_line = " ".join(redact_sensitive(detail).strip().splitlines()[:3])[:400]
+        if first_line:
+            lines.extend(["", f"**Диагностика (обезличенно):** `{_safe_code_token(first_line)}`"])
+
+    footer_note = "stop_reason: `" + _safe_code_token(stop_reason) + "`"
+    if runtime_meta and runtime_meta.ephemeral_state:
+        footer_note += " · state: ephemeral runner SQLite (месячный лимит контролируется провайдером при `overage_disabled: true`)"
+    lines.extend(["", "---", f"<sub>{footer_note}</sub>"])
+    return "\n".join(lines).strip() + "\n"
+
+
+def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isascii() and s.isdigit():
+            return int(s)
+    return None
+
+
+def _detect_missing_usage_warning(result: dict[str, Any], ru: bool) -> str | None:
+    raw_usage = result.get("usage_summary")
+    if not isinstance(raw_usage, dict):
+        return (
+            "Учёт токенов отсутствует (`usage_summary` не передан в отчёте) — расход не подтверждён."
+            if ru
+            else "Token usage missing (`usage_summary` absent) — spend unverified."
+        )
+    raw_unk_usage = raw_usage.get("unknown_usage_attempts")
+    unknown_usage = 0 if raw_unk_usage is None else _safe_int(raw_unk_usage)
+    cost_obj = raw_usage.get("cost") if isinstance(raw_usage.get("cost"), dict) else {}
+    raw_unk_cost = cost_obj.get("unknown_cost_attempts")
+    unknown_cost = 0 if raw_unk_cost is None else _safe_int(raw_unk_cost)
+    attempts = _safe_int(raw_usage.get("model_attempts"))
+    in_tok = _safe_int(raw_usage.get("input_tokens"))
+    out_tok = _safe_int(raw_usage.get("output_tokens"))
+    if (
+        attempts is None
+        or in_tok is None
+        or out_tok is None
+        or unknown_usage is None
+        or unknown_cost is None
+    ):
+        return (
+            "Некорректный формат счётчиков использования в отчёте — расход не подтверждён."
+            if ru
+            else "Malformed usage counters in report — spend unverified."
+        )
+    if unknown_usage > 0 or unknown_cost > 0 or (attempts > 0 and in_tok == 0 and out_tok == 0):
+        return (
+            f"Неполный учёт токенов/стоимости (попыток без usage: `{unknown_usage}`, без cost: `{unknown_cost}`)."
+            if ru
+            else f"Incomplete token/cost accounting (unknown usage attempts: `{unknown_usage}`, unknown cost: `{unknown_cost}`)."
+        )
+    return None
+
+
 def render_summary(
     result: dict[str, Any],
     head_sha: str,
@@ -489,6 +1048,7 @@ def render_summary(
     placements: dict[str, str],
     failed_inline_ids: set[str],
     policy: dict[str, Any] | None = None,
+    runtime_meta: RuntimeMeta | None = None,
 ) -> str:
     lang = str(result.get("language") or "ru")
     ru = lang == "ru"
@@ -521,20 +1081,64 @@ def render_summary(
         else f"- **Execution outcome:** `{outcome}` | **Target:** `{target_ref or 'main'}`",
     ]
 
+    prov = result.get("provenance") or {}
+    adapters_list = [str(a) for a in (prov.get("model_adapters") or [])]
+    if runtime_meta is not None:
+        req_model = _safe_code_token(runtime_meta.requested_model or runtime_meta.requested_profile)
+        req_effort = _safe_code_token(runtime_meta.requested_effort or "default")
+        verified_adapters = _safe_code_token(", ".join(adapters_list) or "—")
+        cat_tag = ""
+        if runtime_meta.catalog_checked and runtime_meta.catalog_canonical_id:
+            cat_tag = f" → `{_safe_code_token(runtime_meta.catalog_canonical_id)}`"
+        if runtime_meta.requested_effort:
+            effort_note = (
+                " (провайдер не возвращает эхо effort)"
+                if ru
+                else " (provider does not echo effort)"
+            )
+        else:
+            effort_note = ""
+        lines.append(
+            f"- **Маршрут:** запрошено `{req_model}` (effort: `{req_effort}`{effort_note}) | фактически: `{verified_adapters}`{cat_tag}"
+            if ru
+            else f"- **Route:** requested `{req_model}` (effort: `{req_effort}`{effort_note}) | actual: `{verified_adapters}`{cat_tag}"
+        )
+        expected_prefix = f"{runtime_meta.requested_profile}:"
+        if adapters_list and any(not a.startswith(expected_prefix) for a in adapters_list):
+            lines.append(
+                "> ⚠️ **Предупреждение маршрутизации:** фактический адаптер не совпадает с запрошенным профилем!"
+                if ru
+                else "> ⚠️ **Routing warning:** actual adapter does not match requested profile!"
+            )
+
     run_url = github_actions_run_url()
     if run_url:
         link_text = "Логи запуска и HTML-отчёт в артефактах" if ru else "Workflow run & HTML report artifact"
         lines.append(f"- **Запуск CI:** [{link_text}]({run_url})" if ru else f"- **CI run:** [{link_text}]({run_url})")
 
-    if cov != "COMPLETE_FOR_SCOPE":
+    if cov != "COMPLETE_FOR_SCOPE" or outcome != "PLAN_EXECUTED":
+        if outcome != "PLAN_EXECUTED":
+            stop_note = (
+                f" Причина остановки: `{_safe_code_token(outcome)}`."
+                if ru
+                else f" Stop reason: `{_safe_code_token(outcome)}`."
+            )
+        else:
+            stop_note = ""
         lines.extend(
             [
                 "",
-                "> ⚠️ **Покрытие неполное:** отсутствие замечаний в непроверенных частях не означает, что там нет проблем."
-                if ru
-                else "> ⚠️ **Partial coverage:** unreviewed code or skipped checks are not proven clean.",
+                (
+                    f"> ⚠️ **Покрытие неполное:** отсутствие замечаний в непроверенных частях не означает, что там нет проблем.{stop_note}"
+                    if ru
+                    else f"> ⚠️ **Partial coverage:** unreviewed code or skipped checks are not proven clean.{stop_note}"
+                ),
             ]
         )
+
+    usage_warn = _detect_missing_usage_warning(result, ru)
+    if usage_warn:
+        lines.extend(["", f"> ℹ️ **Учёт использования:** {usage_warn}" if ru else f"> ℹ️ **Usage accounting:** {usage_warn}"])
 
     all_findings: list[dict[str, Any]] = [
         f for f in (result.get("findings") or []) if isinstance(f, dict) and f.get("lifecycle") == "OPEN"
@@ -638,19 +1242,26 @@ def render_summary(
             lines.append(f"- **`[{sev}/{cat}]` {title}** ({loc}): {expl}")
         lines.extend(["", "</details>"])
 
-    usage = result.get("usage_summary") or {}
-    prov = result.get("provenance") or {}
-    attempts = _safe_code_token(str(usage.get("model_attempts", 0)))
-    in_tok = _safe_code_token(str(usage.get("input_tokens", 0)))
-    out_tok = _safe_code_token(str(usage.get("output_tokens", 0)))
+    usage = result.get("usage_summary")
+    usage_dict = usage if isinstance(usage, dict) else {}
     engine_v = _safe_code_token(str(prov.get("engine_version", "sych")))
-    adapters = _safe_code_token(", ".join(prov.get("model_adapters") or []) or "—")
+    adapters = _safe_code_token(", ".join(adapters_list) or "—")
     footer_parts = [
         f"`{engine_v}`",
         f"adapters: `{adapters}`",
-        f"attempts: `{attempts}`",
-        f"tokens: `{in_tok}` in / `{out_tok}` out",
     ]
+    if isinstance(usage, dict):
+        attempts = _safe_code_token(str(usage_dict.get("model_attempts", 0)))
+        in_tok = _safe_code_token(str(usage_dict.get("input_tokens", 0)))
+        out_tok = _safe_code_token(str(usage_dict.get("output_tokens", 0)))
+        reas_val = _safe_int(usage_dict.get("reasoning_tokens"))
+        tok_str = f"tokens: `{in_tok}` in / `{out_tok}` out"
+        if reas_val is not None and reas_val > 0:
+            tok_str += f" (`{reas_val}` reas)"
+        footer_parts.extend([f"attempts: `{attempts}`", tok_str])
+    else:
+        footer_parts.append("usage: `unavailable`")
+
     if isinstance(policy, dict):
         source = policy.get("source")
         p_commit = _safe_code_token(
@@ -661,6 +1272,8 @@ def render_summary(
             footer_parts.append(f"policy: `{p_commit[:10]}`")
         if r_hash:
             footer_parts.append(f"rules: `{r_hash[:12]}`")
+    if runtime_meta and runtime_meta.ephemeral_state:
+        footer_parts.append("budget: per-run/provider (`ephemeral SQLite`)")
     run_id = _safe_code_token(str(result.get("run_id", "?")))
     footer_parts.append(f"run `{run_id}`")
     lines.extend(
@@ -822,6 +1435,69 @@ def write_github_output(key: str, value: str) -> None:
             fh.write(f"{key}={value}\n")
 
 
+def _safe_pr_head_and_base(gh: GitHubClient, repo: str, pr_number: int) -> tuple[str, str]:
+    try:
+        pr_info = gh.get_json(f"/repos/{repo}/pulls/{pr_number}")
+        head = str((pr_info.get("head") or {}).get("sha") or "")
+        base = str((pr_info.get("base") or {}).get("ref") or "main")
+        return head, base
+    except PublishError:
+        return "", "main"
+
+
+def _handle_review_failure(
+    exc: ReviewFailure,
+    *,
+    gh: GitHubClient,
+    repo: str,
+    pr_number: int,
+    dry_run: bool,
+    runtime_meta: RuntimeMeta | None,
+    run_dir_written: bool = False,
+) -> int:
+    if exc.run_dir is not None and not run_dir_written:
+        write_github_output("run_dir", str(exc.run_dir))
+    head_sha, target_ref = _safe_pr_head_and_base(gh, repo, pr_number)
+    body = render_failure_summary(
+        stop_reason=exc.stop_reason,
+        summary_ru=exc.summary_ru,
+        head_sha=head_sha,
+        target_ref=target_ref,
+        runtime_meta=runtime_meta,
+        detail=exc.detail,
+    )
+    if dry_run:
+        print("=== FAILURE SUMMARY (DRY RUN) ===")
+        print(body)
+    else:
+        try:
+            upsert_summary_comment(gh, repo, pr_number, body)
+        except PublishError as pub_exc:
+            print(
+                f"[sych-pr-review] Warning: failed to publish failure status comment: {redact_sensitive(str(pub_exc))}",
+                file=sys.stderr,
+            )
+    return exc.exit_code or 1
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _default_timeout_from_env() -> int:
+    raw = os.environ.get("SYCH_REVIEW_TIMEOUT", "").strip()
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_REVIEW_TIMEOUT_SECONDS
+
+
+def _positive_int(raw: str) -> int:
+    s = raw.strip()
+    if not (s.isascii() and s.isdigit() and int(s) > 0):
+        raise argparse.ArgumentTypeError(f"должно быть положительным целым числом, получено: {raw!r}")
+    return int(s)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Запускает Sych на PR GitHub и публикует summary + inline-комментарии.",
@@ -838,6 +1514,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-inline", action="store_true", help="Публиковать только summary-комментарий, без inline.")
     parser.add_argument("--comment-id", type=int, help="ID комментария /sych для добавления реакции.")
     parser.add_argument("--sych-bin", default="sych", help="Имя или путь к бинарнику sych.")
+    parser.add_argument(
+        "--check-catalog",
+        action="store_true",
+        default=_env_truthy("SYCH_CHECK_CATALOG"),
+        help="Проверить живой каталог OpenCode Go (alias drift, цены, effort, ZDR) перед запуском Sych (также включается через SYCH_CHECK_CATALOG=1).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_positive_int,
+        default=_default_timeout_from_env(),
+        help=f"Максимальное время работы `sych review` в секундах (по умолчанию: SYCH_REVIEW_TIMEOUT или {DEFAULT_REVIEW_TIMEOUT_SECONDS}).",
+    )
     return parser.parse_args(argv)
 
 
@@ -851,29 +1539,83 @@ def main(argv: list[str]) -> int:
     if args.comment_id and not args.dry_run:
         react_to_comment(gh, repo, args.comment_id, "eyes")
 
-    if args.from_json:
-        review_json_path = Path(args.from_json)
-        run_dir = review_json_path.parent
-    else:
-        run_dir = run_sych_review(
-            sych_bin=args.sych_bin,
+    runtime_meta: RuntimeMeta | None = None
+    run_dir_written = False
+    try:
+        if args.from_json:
+            review_json_path = Path(args.from_json)
+            run_dir = review_json_path.parent
+            # --from-json publishes an existing report; never fail on local --config guards.
+            if args.check_catalog or args.config:
+                runtime_meta = verify_preflight(
+                    args.config,
+                    args.models,
+                    check_catalog=args.check_catalog,
+                    enforce_config_guards=False,
+                )
+        else:
+            runtime_meta = verify_preflight(
+                args.config, args.models, check_catalog=args.check_catalog
+            )
+            run_dir = run_sych_review(
+                sych_bin=args.sych_bin,
+                repo=repo,
+                pr_number=pr_number,
+                config=args.config,
+                models=args.models,
+                semantic=args.semantic,
+                out_dir=Path(args.out_dir),
+                timeout=args.timeout,
+            )
+            review_json_path = run_dir / "review.json"
+            write_github_output("run_dir", str(run_dir))
+            run_dir_written = True
+
+        try:
+            raw_report = json.loads(review_json_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ReviewFailure(
+                "MALFORMED_RESPONSE",
+                f"Не удалось прочитать JSON-отчёт `{review_json_path.name}`.",
+                detail=str(exc),
+                exit_code=1,
+                run_dir=run_dir,
+            ) from exc
+
+        if not isinstance(raw_report, dict):
+            raise ReviewFailure(
+                "MALFORMED_RESPONSE",
+                "Корневой объект `review.json` не является JSON-объектом.",
+                exit_code=1,
+                run_dir=run_dir,
+            )
+        if "review_result" in raw_report:
+            report = raw_report
+            result = raw_report["review_result"]
+        else:
+            report = {}
+            result = raw_report
+        if not isinstance(result, dict):
+            raise ReviewFailure(
+                "MALFORMED_RESPONSE",
+                "Поле `review_result` в отчёте Sych отсутствует или повреждено.",
+                exit_code=1,
+                run_dir=run_dir,
+            )
+    except KeyboardInterrupt:
+        # PR cancellation (SIGTERM/SIGINT): exit cleanly without corrupting PR comments.
+        print("[sych-pr-review] Cancelled before publication; leaving PR comments intact.", file=sys.stderr)
+        return 130
+    except ReviewFailure as exc:
+        return _handle_review_failure(
+            exc,
+            gh=gh,
             repo=repo,
             pr_number=pr_number,
-            config=args.config,
-            models=args.models,
-            semantic=args.semantic,
-            out_dir=Path(args.out_dir),
+            dry_run=args.dry_run,
+            runtime_meta=runtime_meta,
+            run_dir_written=run_dir_written,
         )
-        review_json_path = run_dir / "review.json"
-        write_github_output("run_dir", str(run_dir))
-
-    raw_report = json.loads(review_json_path.read_text(encoding="utf-8"))
-    if isinstance(raw_report, dict) and "review_result" in raw_report:
-        report = raw_report
-        result = raw_report["review_result"]
-    else:
-        report = {}
-        result = raw_report
 
     lang = str(result.get("language") or "ru")
     ru = lang == "ru"
@@ -940,7 +1682,15 @@ def main(argv: list[str]) -> int:
     policy = report.get("policy") if isinstance(report.get("policy"), dict) else None
 
     if args.dry_run:
-        summary = render_summary(result, head_sha, target_ref, placements, set(), policy=policy)
+        summary = render_summary(
+            result,
+            head_sha,
+            target_ref,
+            placements,
+            set(),
+            policy=policy,
+            runtime_meta=runtime_meta,
+        )
         print("=== SUMMARY ===")
         print(summary)
         print(f"=== PLANNED INLINE COMMENTS ({len(plans)}) ===")
@@ -951,7 +1701,15 @@ def main(argv: list[str]) -> int:
         return 0
 
     failed_inline = post_inline_comments(gh, repo, pr_number, head_sha, plans)
-    summary = render_summary(result, head_sha, target_ref, placements, failed_inline, policy=policy)
+    summary = render_summary(
+        result,
+        head_sha,
+        target_ref,
+        placements,
+        failed_inline,
+        policy=policy,
+        runtime_meta=runtime_meta,
+    )
     upsert_summary_comment(gh, repo, pr_number, summary)
 
     if args.comment_id:
@@ -963,9 +1721,17 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+def _sigterm_to_interrupt(signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _sigterm_to_interrupt)
     try:
         sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("[sych-pr-review] Cancelled before publication; leaving PR comments intact.", file=sys.stderr)
+        sys.exit(130)
     except PublishError as exc:
-        print(f"[sych-pr-review] ERROR: {exc}", file=sys.stderr)
+        print(f"[sych-pr-review] ERROR: {redact_sensitive(str(exc))}", file=sys.stderr)
         sys.exit(1)
