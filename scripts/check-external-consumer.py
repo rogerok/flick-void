@@ -63,12 +63,14 @@ HTTP_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&
 STREAM_SOURCE_PREFIX = (
     "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/stream"
 )
+CLI_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/cli"
+RPC_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/rpc"
 OFFICIAL_PACKAGE_SOURCES: dict[str, str] = {
     "std": STD_SOURCE_PREFIX,
     "http": HTTP_SOURCE_PREFIX,
     "stream": STREAM_SOURCE_PREFIX,
-    "cli": "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/cli",
-    "rpc": "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/rpc",
+    "cli": CLI_SOURCE_PREFIX,
+    "rpc": RPC_SOURCE_PREFIX,
 }
 CONSUMER_VOID_PACKAGES = ("void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev")
 _REQUIRED_MANIFESTS = tuple(

@@ -2,8 +2,11 @@
 """Exercise native Flick rebuild and live HTTP replay without editing the checkout."""
 
 import asyncio
+import os
 import shutil
+import signal
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +33,23 @@ async def expect_generation(output: asyncio.StreamReader, expected: str) -> None
     raise RuntimeError("flick dev exited before completing the replay")
 
 
+async def stop_watcher(proc: asyncio.subprocess.Process) -> None:
+    # The compiled server can inherit the pipe even if the watcher exits first.
+    for force in (False, True):
+        with suppress(ProcessLookupError):
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif proc.returncode is None:
+                proc.kill()
+        try:
+            async with asyncio.timeout(5):
+                await proc.communicate()
+            return
+        except TimeoutError:
+            if force:
+                raise
+
+
 async def check(root: Path) -> None:
     project = root / "tests/dev-replay"
     shutil.copytree(ROOT / "tests/dev-replay", project, ignore=shutil.ignore_patterns(".flick", "dist"))
@@ -42,6 +62,7 @@ async def check(root: Path) -> None:
     proc = await asyncio.create_subprocess_exec(
         "flick", "dev", "--project", str(project), "--target", "go", "--offline",
         cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        start_new_session=os.name == "posix",
     )
     try:
         assert proc.stdout is not None
@@ -51,9 +72,7 @@ async def check(root: Path) -> None:
         handler.write_text(original, encoding="utf-8")
         await expect_generation(proc.stdout, PASS)
     finally:
-        if proc.returncode is None:
-            proc.terminate()
-        await proc.communicate()
+        await stop_watcher(proc)
 
 
 if __name__ == "__main__":
