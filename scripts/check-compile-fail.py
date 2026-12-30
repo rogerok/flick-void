@@ -1912,6 +1912,15 @@ CASES: tuple[CompileFailCase, ...] = (
     ),
     # Only a successfully built, origin-relative URL can reach the renderer (#418).
     CompileFailCase(
+        name="cli-raw-operation-id",
+        project_dir="tests/compile-fail/cli-raw-operation-id",
+        expected_path="tests/compile-fail/cli-raw-operation-id/src/CliRawOperationId.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `OperationId`, found `String`",
+        expected_span_text="raw",
+        expected_line_substring="Routes.url catalog raw [] []",
+    ),
+    CompileFailCase(
         name="cli-raw-url",
         project_dir="tests/compile-fail/cli-raw-url",
         expected_path="tests/compile-fail/cli-raw-url/src/CliRawUrl.fl",

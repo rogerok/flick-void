@@ -47,7 +47,7 @@ suite "Explicit operations and opt-in contracts" {
     expect (Result.map Routes.routes (Routes.operations [show_article, named "same" show_article.spec])) |> to.equal (Err AmbiguousRoute)
     // REST chooses the path before the method: POST /articles/feed prevents GET /articles/:slug with slug=feed.
     let cross_method = must (Routes.operations [show_article, create])
-    expect (Routes.url cross_method "show" [("slug", "feed")] []) |> to.equal (Err ReservedSegment)
+    expect (Routes.url cross_method show_article.id [("slug", "feed")] []) |> to.equal (Err ReservedSegment)
   }
 
   test "hidden static routes guard the selected set but are never listed or addressable" {
@@ -57,9 +57,9 @@ suite "Explicit operations and opt-in contracts" {
     let pubs = [publish Publish.public_set article_route, publish Publish.admin_set admin]
     let public = must (Routes.published Publish.public_set [mounted] pubs)
     expect (Routes.routes public) |> to.equal "GET /articles/:slug show"
-    expect (Routes.url public "admin" [] []) |> to.equal (Err UnknownOperation)
-    expect (Routes.url public "show" [("slug", "admin")] []) |> to.equal (Err ReservedSegment)
-    expect (Routes.url public "show" [("slug", "internal")] []) |> to.equal (Err ReservedSegment)
+    expect (Routes.url public admin.id [] []) |> to.equal (Err UnknownOperation)
+    expect (Routes.url public article_route.id [("slug", "admin")] []) |> to.equal (Err ReservedSegment)
+    expect (Routes.url public article_route.id [("slug", "internal")] []) |> to.equal (Err ReservedSegment)
     expect (Result.map Routes.routes (Routes.published Publish.internal_set [mounted] pubs)) |> to.equal (Ok "")
     expect (Result.map Routes.routes (Routes.published Publish.admin_set [mounted] pubs)) |> to.equal (Ok "GET /articles/admin admin")
   }
@@ -70,13 +70,14 @@ suite "Typed relative URLs" {
     let catalog = article StrictUnknown
     let path = [("id", "a%2Fb"), ("slug", "café /雪?#~-._")]
     let query = [("tag[]", "a+b &"), ("page", "1"), ("tag[]", "=/%"), ("tag[]", "")]
-    expect (Result.map Routes.url_to_string (Routes.url catalog "show" path query))
+    let id = must (Publish.parse_operation_id "show")
+    expect (Result.map Routes.url_to_string (Routes.url catalog id path query))
       |> to.equal (Ok "/articles/caf%C3%A9%20%2F%E9%9B%AA%3F%23~-._/comments/a%252Fb?tag%5B%5D=a%2Bb%20%26&page=1&tag%5B%5D=%3D%2F%25&tag%5B%5D=")
   }
 
   test "rejects missing, extra, duplicate, empty and dot segments even in static templates" {
     let catalog = must (Routes.operations [named "show" (spec Get "/:slug")])
-    let build = Routes.url catalog "show" _ []
+    let build = Routes.url catalog (must (Publish.parse_operation_id "show")) _ []
     expect (build []) |> to.equal (Err MissingPathArgument)
     expect (build [("slug", "ok"), ("extra", "x")]) |> to.equal (Err ExtraPathArgument)
     expect (build [("slug", "ok"), ("slug", "ok")]) |> to.equal (Err DuplicatePathArgument)
@@ -95,23 +96,27 @@ suite "Typed relative URLs" {
       named "other" (spec Get "/other/:slug"),
       named "archive" (spec Get "/other/archive"),
     ])
-    let build = fun value -> Routes.url catalog "show" [("team", "my"), ("slug", value)] []
+    let id = must (Publish.parse_operation_id "show")
+    let build = fun value -> Routes.url catalog id [("team", "my"), ("slug", value)] []
     expect (build "feed") |> to.equal (Err ReservedSegment)
     expect (Result.map Routes.url_to_string (build "archive")) |> to.equal (Ok "/my/items/archive")
-    expect (Routes.url catalog "other" [("slug", "archive")] []) |> to.equal (Err ReservedSegment)
+    let other = must (Publish.parse_operation_id "other")
+    expect (Routes.url catalog other [("slug", "archive")] []) |> to.equal (Err ReservedSegment)
   }
 
   test "checks required and scalar cardinality; ignored keys are never emitted" {
     let strict = article StrictUnknown
     let path = [("slug", "a"), ("id", "1")]
-    let build = Routes.url strict "show" path
+    let id = must (Publish.parse_operation_id "show")
+    let build = Routes.url strict id path
     expect (build []) |> to.equal (Err MissingQueryParameter)
     expect (build [("page", "1"), ("page", "2")]) |> to.equal (Err DuplicateScalarQuery)
     expect (build [("page", "1"), ("token", "secret")]) |> to.equal (Err UnknownQueryParameter)
     let pairs = [("token", "secret"), ("page", "2")]
-    expect (Result.map Routes.url_to_string (Routes.url (article IgnoreUnknown) "show" path pairs))
+    expect (Result.map Routes.url_to_string (Routes.url (article IgnoreUnknown) id path pairs))
       |> to.equal (Ok "/articles/a/comments/1?page=2")
-    let root = must (Routes.operations [named "index" (spec Get "/")])
-    expect (Result.map Routes.url_to_string (Routes.url root "index" [] [])) |> to.equal (Ok "/")
+    let index = named "index" (spec Get "/")
+    let root = must (Routes.operations [index])
+    expect (Result.map Routes.url_to_string (Routes.url root index.id [] [])) |> to.equal (Ok "/")
   }
 }
