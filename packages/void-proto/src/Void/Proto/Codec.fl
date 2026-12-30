@@ -5,6 +5,8 @@
 /// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
 module Void.Proto.Codec exposing (
   DecodedMessage,
+  decoded_value,
+  decoded_unknown_fields,
   ScalarCodec,
   FieldCodec,
   MessageCodec,
@@ -68,12 +70,23 @@ import Void.Proto.Wire as Wire exposing (
   WireValue(..),
 )
 
-/// Result of decoding a typed protobuf message, pairing the decoded value with
-/// any preserved unknown wire fields in wire order.
-type alias DecodedMessage a = {
-  value : a
-  unknown_fields : List UnknownField
-}
+/// Opaque result of decoding a typed protobuf message via `decode_message`,
+/// pairing the decoded value with any preserved unknown wire fields in wire
+/// order so unparsed records cannot bypass wire decoding (`VOID-03`, `VOID-06`).
+opaque type DecodedMessage a =
+  | DecodedMessage {
+    value : a
+    unknown_fields : List UnknownField
+  }
+  deriving Eq, Show
+
+/// Returns the decoded message payload from a `DecodedMessage`.
+decoded_value : DecodedMessage a -> a
+let decoded_value (DecodedMessage inner) = inner.value
+
+/// Returns any preserved unknown wire fields from a `DecodedMessage` in wire order.
+decoded_unknown_fields : DecodedMessage a -> List UnknownField
+let decoded_unknown_fields (DecodedMessage inner) = inner.unknown_fields
 
 type alias DecodeContext = {
   limits : DecodeLimits
@@ -540,7 +553,8 @@ apply_wire_fields :
   Result WireError (DecodedMessage a)
 let rec apply_wire_fields ctx codecs remaining state =
   match remaining with
-  | [] -> Ok { value = state.value; unknown_fields = unknown_acc_to_list state.unknowns }
+  | [] ->
+    Ok (DecodedMessage { value = state.value; unknown_fields = unknown_acc_to_list state.unknowns })
   | [wf, ...rest] ->
     match find_field_codec wf.number codecs with
     | Some (FieldCodec fc) ->
@@ -602,7 +616,7 @@ let message_field num child_codec get set =
         }
         match decode_into_at child_ctx child_codec raw_child base with
         | Err err -> Err err
-        | Ok decoded -> Ok (set (Some decoded.value) msg)
+        | Ok decoded -> Ok (set (Some (decoded_value decoded)) msg)
   }
 
 /// Builds a repeated embedded submessage field codec (`List b`) enforcing
@@ -628,7 +642,7 @@ let repeated_message_field num child_codec get set =
         }
         match decode_into_at child_ctx child_codec raw_child child_mc.default_value with
         | Err err -> Err err
-        | Ok decoded -> Ok (set (List.append (get msg) [decoded.value]) msg)
+        | Ok decoded -> Ok (set (List.append (get msg) [decoded_value decoded]) msg)
   }
 
 /// Decodes protobuf binary wire `Bytes` into a `DecodedMessage a`, enforcing

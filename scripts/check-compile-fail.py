@@ -2156,6 +2156,27 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_span_text="Wire.DecodeLimits",
         expected_line_substring="let invalid = Wire.DecodeLimits { max_message_bytes = 0; max_depth = 0; max_fields = 0 }",
     ),
+    CompileFailCase(
+        name="proto-raw-record-decoded-message",
+        project_dir="tests/compile-fail/proto-raw-record-decoded-message",
+        expected_path="tests/compile-fail/proto-raw-record-decoded-message/src/ProtoRawRecordDecodedMessage.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `DecodedMessage _`, found `ForgedDecoded`",
+        expected_related_substrings=(
+            "`Codec.decoded_value` takes `DecodedMessage _` as its 1st argument",
+        ),
+        expected_span_text="forged",
+        expected_line_substring="let reject_raw_decoded_message forged = Codec.decoded_value forged",
+    ),
+    CompileFailCase(
+        name="proto-private-decoded-message-ctor",
+        project_dir="tests/compile-fail/proto-private-decoded-message-ctor",
+        expected_path="tests/compile-fail/proto-private-decoded-message-ctor/src/ProtoPrivateDecodedMessageCtor.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Codec.DecodedMessage` is a type, not a constructor or a service",
+        expected_span_text="Codec.DecodedMessage",
+        expected_line_substring="let forge_decoded_message () = Codec.DecodedMessage { value = 0; unknown_fields = [] }",
+    ),
 )
 
 POSITIVE_CONTROLS: tuple[PositiveControlCase, ...] = (

@@ -531,3 +531,7 @@ _Avoid_: Strict boolean flag, silent drop, raw extra map
 **Message Codec**:
 An opaque, field-number-bound binary encoder and decoder mapping a caller-defined message type to and from proto3-compatible wire bytes under explicit decode limits and unknown-field handling.
 _Avoid_: Raw byte serializer, reflection marshaler, untyped wire map
+
+**Decoded Message**:
+An opaque parsing result pairing a decoded message payload with any preserved unknown wire fields in wire order so unparsed records cannot bypass binary wire decoding.
+_Avoid_: Raw result record, unparsed struct, extra-fields map
