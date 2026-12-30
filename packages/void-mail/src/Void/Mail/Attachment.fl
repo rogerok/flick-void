@@ -1,0 +1,223 @@
+/// Opaque typed email attachments with path-traversal protection, MIME token
+/// validation, bounded payload size (`VOID-08`), and redacted `Show` (`VOID-04`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Mail.Attachment exposing (
+  FilenameError(..),
+  ContentTypeError(..),
+  AttachmentLimitError(..),
+  AttachmentError(..),
+  Filename,
+  ContentType,
+  MaxAttachmentBytes,
+  Attachment,
+  max_filename_bytes,
+  max_mime_part_bytes,
+  default_max_attachment_bytes,
+  hard_max_attachment_bytes,
+  default_attachment_limit,
+  parse_filename,
+  filename_text,
+  parse_content_type,
+  content_type_text,
+  max_attachment_bytes,
+  max_attachment_bytes_value,
+  attachment,
+  attachment_with_limit,
+  attachment_filename,
+  attachment_content_type,
+  attachment_content,
+  attachment_size_bytes,
+)
+
+import Bytes
+
+/// Failure when parsing an opaque `Filename`.
+type FilenameError =
+  | EmptyFilename
+  | FilenameTooLong
+  | DisallowedFilenameControlChar
+  | UnsafeFilenamePath
+  deriving Eq, Show
+
+/// Failure when parsing an opaque MIME `ContentType`.
+type ContentTypeError = EmptyContentType | InvalidContentType
+  deriving Eq, Show
+
+/// Failure when constructing an opaque `MaxAttachmentBytes` bound (`VOID-08`).
+type AttachmentLimitError = NonPositiveAttachmentLimit | AttachmentLimitTooLarge
+  deriving Eq, Show
+
+/// Failure when constructing an opaque `Attachment` exceeding its byte bound.
+type AttachmentError = AttachmentTooLarge { actual_bytes : Int; max_bytes : Int }
+  deriving Eq, Show
+
+/// Opaque validated attachment filename (non-empty, `<= 255` UTF-8 bytes,
+/// free of `/`, `\`, `..`, bare `.`, and ASCII control characters).
+opaque unboxed type Filename = Filename String
+  deriving Eq, Show
+
+/// Opaque validated MIME `type/subtype` content type canonicalized to lowercase
+/// without parameter smuggling (`;`, whitespace, or control characters).
+opaque unboxed type ContentType = ContentType String
+  deriving Eq, Show
+
+/// Opaque validated positive attachment byte limit (`1..52428800`, 50 MiB cap).
+/// Fits losslessly across 32-bit Flick VM `Int`, Go `int64`, and JS `Number` (`VOID-08`).
+opaque unboxed type MaxAttachmentBytes = MaxAttachmentBytes Int
+  deriving Eq, Ord, Show
+
+/// Opaque validated email attachment whose `Show` instance always redacts
+/// payload bytes as `<redacted>` (`VOID-04`).
+opaque type Attachment =
+  | Attachment {
+    filename : Filename
+    content_type : ContentType
+    content : Bytes.Bytes
+  }
+  deriving Eq
+
+instance Show Attachment =
+  let show (Attachment inner) =
+    "Attachment { filename = \{show inner.filename}; content_type = \{show inner.content_type}; size_bytes = \{show (Bytes.length inner.content)}; content = <redacted> }"
+
+/// Maximum allowed UTF-8 byte length of a `Filename`.
+max_filename_bytes : Int
+let max_filename_bytes = 255
+
+/// Maximum allowed byte length of each MIME type or subtype token per RFC 6838.
+max_mime_part_bytes : Int
+let max_mime_part_bytes = 127
+
+/// Default maximum attachment payload size (10 MiB = `10485760` bytes).
+default_max_attachment_bytes : Int
+let default_max_attachment_bytes = 10485760
+
+/// Hard maximum attachment payload size (50 MiB = `52428800` bytes).
+hard_max_attachment_bytes : Int
+let hard_max_attachment_bytes = 52428800
+
+/// Pre-validated default `MaxAttachmentBytes` limit (10 MiB).
+default_attachment_limit : MaxAttachmentBytes
+let default_attachment_limit = MaxAttachmentBytes default_max_attachment_bytes
+
+is_ascii_control_byte : Int -> Bool
+let is_ascii_control_byte byte = byte < 32 || byte == 127
+
+is_ascii_alnum_byte : Int -> Bool
+let is_ascii_alnum_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+ascii_lower_byte : Int -> Int
+let ascii_lower_byte byte = if byte >= 65 && byte <= 90 then byte + 32 else byte
+
+ascii_to_lower : String -> String
+let ascii_to_lower text =
+  let lowered = List.map ascii_lower_byte (Bytes.from_string text)
+  match Bytes.to_string lowered with
+  | Some s -> s
+  | None -> String.to_lower text
+
+// RFC 2045 / RFC 9110 MIME token non-alphanumeric bytes:
+// `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`
+mime_token_symbol_bytes : List Int
+let mime_token_symbol_bytes = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+is_mime_token_byte : Int -> Bool
+let is_mime_token_byte byte = is_ascii_alnum_byte byte || List.any (== byte) mime_token_symbol_bytes
+
+is_valid_mime_part : String -> Bool
+let is_valid_mime_part part =
+  let bytes = Bytes.from_string part
+  let len = List.length bytes
+  len >= 1 && len <= max_mime_part_bytes && List.all is_mime_token_byte bytes
+
+/// Parses a validated attachment `Filename`, rejecting `\r`, `\n`, `\0`, and
+/// ASCII control characters before trimming spaces, then rejecting empty names,
+/// names exceeding `255` UTF-8 bytes, `/`, `\`, `..`, and bare `.`.
+parse_filename : String -> Result FilenameError Filename
+let parse_filename raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedFilenameControlChar
+  else
+    let trimmed = String.trim raw
+    let byte_len = Bytes.length (Bytes.encode_utf8 trimmed)
+    if byte_len == 0 then
+      Err EmptyFilename
+    else if byte_len > max_filename_bytes then
+      Err FilenameTooLong
+    else if trimmed == "."
+      || String.contains "/" trimmed
+      || String.contains "\\" trimmed
+      || String.contains ".." trimmed then
+      Err UnsafeFilenamePath
+    else
+      Ok (Filename trimmed)
+
+/// Extracts the validated filename text of a `Filename`.
+filename_text : Filename -> String
+let filename_text (Filename text) = text
+
+/// Parses and lowercases a strict `type/subtype` MIME `ContentType` without
+/// whitespace, control characters, or `;` parameter smuggling.
+parse_content_type : String -> Result ContentTypeError ContentType
+let parse_content_type raw =
+  if raw == "" then
+    Err EmptyContentType
+  else
+    match String.split "/" raw with
+    | [media_type, subtype] ->
+      if is_valid_mime_part media_type && is_valid_mime_part subtype then
+        Ok (ContentType (ascii_to_lower media_type ++ "/" ++ ascii_to_lower subtype))
+      else
+        Err InvalidContentType
+    | _ -> Err InvalidContentType
+
+/// Extracts the canonical lowercase `type/subtype` string of a `ContentType`.
+content_type_text : ContentType -> String
+let content_type_text (ContentType text) = text
+
+/// Parses a strictly positive `MaxAttachmentBytes` bound in `1..52428800` (`VOID-08`).
+max_attachment_bytes : Int -> Result AttachmentLimitError MaxAttachmentBytes
+let max_attachment_bytes limit =
+  if limit < 1 then
+    Err NonPositiveAttachmentLimit
+  else if limit > hard_max_attachment_bytes then
+    Err AttachmentLimitTooLarge
+  else
+    Ok (MaxAttachmentBytes limit)
+
+/// Extracts the positive integer byte bound from `MaxAttachmentBytes`.
+max_attachment_bytes_value : MaxAttachmentBytes -> Int
+let max_attachment_bytes_value (MaxAttachmentBytes limit) = limit
+
+/// Constructs an `Attachment` validated against an explicit `MaxAttachmentBytes` bound.
+attachment_with_limit :
+  MaxAttachmentBytes -> Filename -> ContentType -> Bytes.Bytes -> Result AttachmentError Attachment
+let attachment_with_limit (MaxAttachmentBytes limit) filename content_type content =
+  let actual = Bytes.length content
+  if actual > limit then
+    Err (AttachmentTooLarge { actual_bytes = actual; max_bytes = limit })
+  else
+    Ok (Attachment { filename; content_type; content })
+
+/// Constructs an `Attachment` validated against `default_attachment_limit` (10 MiB).
+attachment : Filename -> ContentType -> Bytes.Bytes -> Result AttachmentError Attachment
+let attachment filename content_type content =
+  attachment_with_limit default_attachment_limit filename content_type content
+
+/// Extracts the validated `Filename` of an `Attachment`.
+attachment_filename : Attachment -> Filename
+let attachment_filename (Attachment inner) = inner.filename
+
+/// Extracts the validated `ContentType` of an `Attachment`.
+attachment_content_type : Attachment -> ContentType
+let attachment_content_type (Attachment inner) = inner.content_type
+
+/// Extracts the packed `Bytes.Bytes` payload of an `Attachment`.
+attachment_content : Attachment -> Bytes.Bytes
+let attachment_content (Attachment inner) = inner.content
+
+/// Returns the byte length of an `Attachment` payload.
+attachment_size_bytes : Attachment -> Int
+let attachment_size_bytes (Attachment inner) = Bytes.length inner.content

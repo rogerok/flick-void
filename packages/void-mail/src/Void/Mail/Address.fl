@@ -1,0 +1,272 @@
+/// Opaque validated email addresses, display names, and mailboxes with
+/// strict RFC 5321/5322 injection protection (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Mail.Address exposing (
+  AddressError(..),
+  DisplayNameError(..),
+  EmailAddress,
+  DisplayName,
+  Mailbox,
+  max_local_part_bytes,
+  max_domain_bytes,
+  max_domain_label_bytes,
+  max_display_name_bytes,
+  parse_email_address,
+  address_text,
+  address_local_part,
+  address_domain,
+  parse_display_name,
+  display_name_text,
+  mailbox,
+  mailbox_with_name,
+  mailbox_address,
+  mailbox_display_name,
+)
+
+import Bytes
+
+/// Failure when parsing an opaque `EmailAddress`.
+type AddressError =
+  | EmptyAddress
+  | InvalidAddress
+  | AddressLocalPartTooLong
+  | AddressDomainTooLong
+  | InvalidAddressDomain
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `DisplayName`.
+type DisplayNameError = EmptyDisplayName | DisplayNameTooLong | DisallowedDisplayNameControlChar
+  deriving Eq, Show
+
+/// Opaque validated email address (`local@domain`) with local-part case
+/// preserved and domain canonicalized to ASCII lowercase per RFC 5321.
+opaque type EmailAddress =
+  | EmailAddress {
+    local_part : String
+    domain : String
+    canonical : String
+  }
+  deriving Eq, Ord, Show
+
+/// Opaque validated, non-empty, control-character-free mailbox display name.
+opaque unboxed type DisplayName = DisplayName String
+  deriving Eq, Show
+
+/// Opaque validated sender or recipient mailbox pairing an `EmailAddress`
+/// with an optional `DisplayName`.
+opaque type Mailbox =
+  | Mailbox {
+    address : EmailAddress
+    display_name : Option DisplayName
+  }
+  deriving Eq, Show
+
+/// Maximum allowed UTF-8 byte length of an email local-part per RFC 5321.
+max_local_part_bytes : Int
+let max_local_part_bytes = 64
+
+/// Maximum allowed UTF-8 byte length of an email domain per RFC 5321.
+max_domain_bytes : Int
+let max_domain_bytes = 253
+
+/// Maximum allowed UTF-8 byte length of a single DNS domain label.
+max_domain_label_bytes : Int
+let max_domain_label_bytes = 63
+
+/// Maximum allowed UTF-8 byte length of a `DisplayName`.
+max_display_name_bytes : Int
+let max_display_name_bytes = 256
+
+is_ascii_control_byte : Int -> Bool
+let is_ascii_control_byte byte = byte < 32 || byte == 127
+
+is_ascii_alnum_byte : Int -> Bool
+let is_ascii_alnum_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+ascii_lower_byte : Int -> Int
+let ascii_lower_byte byte = if byte >= 65 && byte <= 90 then byte + 32 else byte
+
+ascii_to_lower : String -> String
+let ascii_to_lower text =
+  let lowered = List.map ascii_lower_byte (Bytes.from_string text)
+  match Bytes.to_string lowered with
+  | Some s -> s
+  | None -> String.to_lower text
+
+// RFC 5322 `atext` non-alphanumeric bytes plus `.` (46):
+// `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `/` `=` `?` `^` `_` `` ` `` `{` `|` `}` `~`
+local_part_symbol_bytes : List Int
+let local_part_symbol_bytes = [
+  33,
+  35,
+  36,
+  37,
+  38,
+  39,
+  42,
+  43,
+  45,
+  46,
+  47,
+  61,
+  63,
+  94,
+  95,
+  96,
+  123,
+  124,
+  125,
+  126,
+]
+
+is_valid_local_byte : Int -> Bool
+let is_valid_local_byte byte =
+  is_ascii_alnum_byte byte || List.any (== byte) local_part_symbol_bytes
+
+validate_local_part : String -> Result AddressError String
+let validate_local_part local =
+  let bytes = Bytes.from_string local
+  let len = List.length bytes
+  if len == 0 then
+    Err InvalidAddress
+  else if len > max_local_part_bytes then
+    Err AddressLocalPartTooLong
+  else if String.starts_with "." local
+    || String.ends_with "." local
+    || String.contains ".." local
+    || not (List.all is_valid_local_byte bytes) then
+    Err InvalidAddress
+  else
+    Ok local
+
+is_domain_label_byte : Int -> Bool
+let is_domain_label_byte byte = is_ascii_alnum_byte byte || byte == 45
+
+is_valid_domain_label : String -> Bool
+let is_valid_domain_label label =
+  let bytes = Bytes.from_string label
+  let len = List.length bytes
+  len >= 1
+    && len <= max_domain_label_bytes
+    && not (String.starts_with "-" label)
+    && not (String.ends_with "-" label)
+    && List.all is_domain_label_byte bytes
+
+validate_domain : String -> Result AddressError String
+let validate_domain domain =
+  let bytes = Bytes.from_string domain
+  let len = List.length bytes
+  if len == 0 then
+    Err InvalidAddressDomain
+  else if len > max_domain_bytes then
+    Err AddressDomainTooLong
+  else
+    let labels = String.split "." domain
+    if List.length labels < 2 || not (List.all is_valid_domain_label labels) then
+      Err InvalidAddressDomain
+    else
+      Ok (ascii_to_lower domain)
+
+has_forbidden_address_byte : Int -> Bool
+let has_forbidden_address_byte byte =
+  is_ascii_control_byte byte
+    || byte == 32
+    || byte == 34
+    || byte == 44
+    || byte == 59
+    || byte == 60
+    || byte == 62
+    || byte == 92
+
+/// Parses and canonicalizes an opaque `EmailAddress`.
+///
+/// Rejects whitespace (` `, `\t`), `\r`, `\n`, `\0`, ASCII control characters,
+/// angle brackets, commas, semicolons, quotes, backslashes, missing or multiple
+/// `@` signs, invalid or oversized local-parts (`> 64` bytes), bare single-label
+/// domains, and invalid or oversized domains (`> 253` bytes). Preserves
+/// local-part case while canonicalizing the domain to ASCII lowercase.
+///
+/// ```flick
+/// import Void.Mail.Address as Address
+///
+/// let parsed : Bool =
+///   match Address.parse_email_address "Alice.Tag+1@Example.COM" with
+///   | Ok addr ->
+///     Address.address_text addr == "Alice.Tag+1@example.com"
+///       && Address.address_local_part addr == "Alice.Tag+1"
+///       && Address.address_domain addr == "example.com"
+///   | Err _ -> false
+/// ```
+parse_email_address : String -> Result AddressError EmailAddress
+let parse_email_address raw =
+  if raw == "" then
+    Err EmptyAddress
+  else if List.any has_forbidden_address_byte (Bytes.from_string raw) then
+    Err InvalidAddress
+  else
+    match String.split "@" raw with
+    | [raw_local, raw_domain] ->
+      match validate_local_part raw_local with
+      | Err err -> Err err
+      | Ok local_part ->
+        match validate_domain raw_domain with
+        | Err err -> Err err
+        | Ok domain ->
+          Ok
+            (EmailAddress {
+              local_part
+              domain
+              canonical = local_part ++ "@" ++ domain
+            })
+    | _ -> Err InvalidAddress
+
+/// Returns the canonical `local@domain` string of an `EmailAddress`.
+address_text : EmailAddress -> String
+let address_text (EmailAddress inner) = inner.canonical
+
+/// Returns the case-preserved local-part of an `EmailAddress`.
+address_local_part : EmailAddress -> String
+let address_local_part (EmailAddress inner) = inner.local_part
+
+/// Returns the ASCII-lowercased domain of an `EmailAddress`.
+address_domain : EmailAddress -> String
+let address_domain (EmailAddress inner) = inner.domain
+
+/// Parses a validated `DisplayName`, rejecting `\r`, `\n`, `\0`, and any ASCII
+/// control character on the raw input before trimming spaces, then enforcing a
+/// non-empty result of at most `256` UTF-8 bytes.
+parse_display_name : String -> Result DisplayNameError DisplayName
+let parse_display_name raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedDisplayNameControlChar
+  else
+    let trimmed = String.trim raw
+    let byte_len = Bytes.length (Bytes.encode_utf8 trimmed)
+    if byte_len == 0 then
+      Err EmptyDisplayName
+    else if byte_len > max_display_name_bytes then
+      Err DisplayNameTooLong
+    else
+      Ok (DisplayName trimmed)
+
+/// Returns the trimmed display name text of a `DisplayName`.
+display_name_text : DisplayName -> String
+let display_name_text (DisplayName text) = text
+
+/// Constructs a `Mailbox` with an `EmailAddress` and no display name.
+mailbox : EmailAddress -> Mailbox
+let mailbox address = Mailbox { address; display_name = None }
+
+/// Constructs a `Mailbox` with a validated `DisplayName` and `EmailAddress`.
+mailbox_with_name : DisplayName -> EmailAddress -> Mailbox
+let mailbox_with_name display_name address = Mailbox { address; display_name = Some display_name }
+
+/// Extracts the `EmailAddress` of a `Mailbox`.
+mailbox_address : Mailbox -> EmailAddress
+let mailbox_address (Mailbox inner) = inner.address
+
+/// Extracts the optional `DisplayName` of a `Mailbox`.
+mailbox_display_name : Mailbox -> Option DisplayName
+let mailbox_display_name (Mailbox inner) = inner.display_name

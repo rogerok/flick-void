@@ -1,0 +1,155 @@
+module Void.Mail.MailerTest
+
+import Test exposing (expect, to)
+import Void.Mail as Mail exposing (
+  FailureMode(..),
+  MailError(..),
+  MailerLimitError(..),
+  MessageIdError(..),
+  Sensitivity(..),
+)
+
+sample_message : String -> Option Mail.EmailMessage
+let sample_message subj_raw =
+  match
+    (
+      Mail.parse_email_address "noreply@example.com",
+      Mail.parse_email_address "user@example.com",
+      Mail.parse_subject subj_raw,
+      Mail.text_only "Hello from Void.Mail",
+    )
+  with
+  | (Ok from_addr, Ok to_addr, Ok subj, Ok body) ->
+    Some (Mail.simple_message (Mail.mailbox from_addr) (Mail.mailbox to_addr) subj body)
+  | _ -> None
+
+suite "Void.Mail.Mailer types & retry taxonomy" {
+  test "validates MessageId and rejects empty, >256 bytes, and control chars" {
+    match Mail.parse_message_id "  msg-abc-123  " with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok mid ->
+      expect (Mail.message_id_text mid) |> to.equal "msg-abc-123"
+      let rcpt = Mail.mail_receipt mid
+      expect (Mail.receipt_message_id rcpt) |> to.equal mid
+
+    expect (Mail.parse_message_id "") |> to.equal (Err EmptyMessageId)
+    expect (Mail.parse_message_id "   ") |> to.equal (Err EmptyMessageId)
+    expect (Mail.parse_message_id "id\r\n") |> to.equal (Err DisallowedMessageIdControlChar)
+    expect (Mail.parse_message_id "id\u{0000}") |> to.equal (Err DisallowedMessageIdControlChar)
+  }
+
+  test "enforces MaxSentMessages bounds (min-1, min, max, max+1)" {
+    expect (Mail.max_sent_messages (-5)) |> to.equal (Err NonPositiveMaxMessages)
+    expect (Mail.max_sent_messages 0) |> to.equal (Err NonPositiveMaxMessages)
+    match Mail.max_sent_messages 1 with
+    | Ok cap -> expect (Mail.max_sent_messages_value cap) |> to.equal 1
+    | Err _ -> expect false |> to.be_true
+    match Mail.max_sent_messages Mail.hard_max_sent_messages with
+    | Ok cap -> expect (Mail.max_sent_messages_value cap) |> to.equal Mail.hard_max_sent_messages
+    | Err _ -> expect false |> to.be_true
+    expect (Mail.max_sent_messages (Mail.hard_max_sent_messages + 1))
+    |> to.equal (Err MaxMessagesTooLarge)
+  }
+
+  test "is_safe_to_retry permits only TemporaryFailure and forbids UncertainDelivery" {
+    expect (Mail.is_safe_to_retry (TemporaryFailure { reason = "451 try later" })) |> to.be_true
+    expect (Mail.is_safe_to_retry (PermanentFailure { reason = "550 mailbox unavailable" }))
+    |> to.equal false
+    expect (Mail.is_safe_to_retry (UncertainDelivery { reason = "socket EOF after DATA" }))
+    |> to.equal false
+    expect (Mail.is_safe_to_retry (MailerStoreFull { max_messages = 10 })) |> to.equal false
+  }
+}
+
+suite "Void.Mail.Mailer in_memory_mailer" {
+  test "records sent messages in order with monotonic BigInt IDs, clear, and capacity cap" {
+    match (
+      Mail.max_sent_messages 2,
+      sample_message "First",
+      sample_message "Second",
+      sample_message "Third",
+    ) with
+    | (Ok cap, Some m1, Some m2, Some m3) ->
+      let mem = Mail.in_memory_mailer cap
+      expect (mem.sent_count ()) |> to.equal 0
+      expect (mem.sent_messages ()) |> to.equal []
+
+      let r1 = mem.mailer.send m1
+      let r2 = mem.mailer.send m2
+      let r3 = mem.mailer.send m3
+
+      match (r1, r2) with
+      | (Ok rcpt1, Ok rcpt2) ->
+        expect (Mail.message_id_text (Mail.receipt_message_id rcpt1)) |> to.equal "in-memory-1"
+        expect (Mail.message_id_text (Mail.receipt_message_id rcpt2)) |> to.equal "in-memory-2"
+      | _ -> expect false |> to.be_true
+
+      expect r3 |> to.equal (Err (MailerStoreFull { max_messages = 2 }))
+      expect (mem.sent_count ()) |> to.equal 2
+      expect (mem.sent_messages ()) |> to.equal [m1, m2]
+
+      // Clearing resets stored list and count, while keeping generated IDs monotonic.
+      mem.clear ()
+      expect (mem.sent_count ()) |> to.equal 0
+      expect (mem.sent_messages ()) |> to.equal []
+
+      match mem.mailer.send m3 with
+      | Ok rcpt3 ->
+        expect (Mail.message_id_text (Mail.receipt_message_id rcpt3)) |> to.equal "in-memory-3"
+        expect (mem.sent_count ()) |> to.equal 1
+        expect (mem.sent_messages ()) |> to.equal [m3]
+      | Err _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+
+  test "supports deterministic FailOnce, FailWith, and FailSequence injection" {
+    match (Mail.max_sent_messages 10, sample_message "Alert") with
+    | (Ok cap, Some msg) ->
+      let mem = Mail.in_memory_mailer cap
+      let temp_err = TemporaryFailure { reason = "421 rate limited" }
+      let perm_err = PermanentFailure { reason = "550 rejected" }
+      let uncertain_err = UncertainDelivery { reason = "timeout awaiting 250 OK" }
+
+      // FailOnce injects one error then recovers.
+      mem.fail_next temp_err
+      expect (mem.mailer.send msg) |> to.equal (Err temp_err)
+      expect (mem.sent_count ()) |> to.equal 0
+      expect (Result.is_ok (mem.mailer.send msg)) |> to.be_true
+      expect (mem.sent_count ()) |> to.equal 1
+
+      // FailWith fails continuously until reset to AlwaysSucceed.
+      mem.set_failure_mode (FailWith uncertain_err)
+      expect (mem.mailer.send msg) |> to.equal (Err uncertain_err)
+      expect (mem.mailer.send msg) |> to.equal (Err uncertain_err)
+      mem.set_failure_mode AlwaysSucceed
+      expect (Result.is_ok (mem.mailer.send msg)) |> to.be_true
+      expect (mem.sent_count ()) |> to.equal 2
+
+      // FailSequence replays a scripted sequence of outcomes then returns to AlwaysSucceed.
+      mem.set_failure_mode (FailSequence [Some perm_err, None, Some uncertain_err])
+      expect (mem.mailer.send msg) |> to.equal (Err perm_err)
+      expect (Result.is_ok (mem.mailer.send msg)) |> to.be_true
+      expect (mem.mailer.send msg) |> to.equal (Err uncertain_err)
+      expect (Result.is_ok (mem.mailer.send msg)) |> to.be_true
+      expect (mem.sent_count ()) |> to.equal 4
+    | _ -> expect false |> to.be_true
+  }
+
+  test "facade Void.Mail end-to-end confidential send redacts Show on recorded message" {
+    match (Mail.max_sent_messages 5, sample_message "Reset Code 774411") with
+    | (Ok cap, Some base) ->
+      let secret_msg = Mail.with_sensitivity Confidential base
+      let mem = Mail.in_memory_mailer cap
+      match mem.mailer.send secret_msg with
+      | Err _ -> expect false |> to.be_true
+      | Ok _ ->
+        match mem.sent_messages () with
+        | [recorded] ->
+          expect (Mail.message_sensitivity recorded) |> to.equal Confidential
+          expect (String.contains "774411" (show recorded)) |> to.equal false
+          expect (String.contains "user@example.com" (show recorded)) |> to.equal false
+          expect (String.contains "Hello from Void.Mail" (show recorded)) |> to.equal false
+        | _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+}

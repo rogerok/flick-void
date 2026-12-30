@@ -203,3 +203,33 @@ _Avoid_: Raw view struct, server state, session payload
 **SSR Cache Policy**:
 An explicit HTTP caching rule for server-rendered pages that defaults authenticated responses to private non-cacheable delivery while allowing guest pages to opt into public revalidation.
 _Avoid_: Cache flag, CDN header string, static TTL
+
+## Mail
+
+**Email Address**:
+An opaque, validated `local@domain` address preserving local-part case and lowercasing the domain while rejecting whitespace, control characters, and bare single-label domains.
+_Avoid_: Raw email string, recipient text, address alias
+
+**Mailbox**:
+A validated sender or recipient pairing an email address with an optional control-character-free display name.
+_Avoid_: From string, raw address pair, formatted header
+
+**Email Body**:
+An opaque, non-empty message content payload representing plain text, HTML, or multipart text and HTML, always redacted in diagnostic output.
+_Avoid_: Raw HTML string, nullable body fields, body map
+
+**Email Message**:
+An opaque, transport-independent outbound email with a validated sender, bounded non-empty recipients, injection-safe subject and custom headers, typed attachments, and an explicit sensitivity classification whose diagnostics always redact message and attachment payloads.
+_Avoid_: SMTP payload, MIME buffer, raw email struct
+
+**Message Sensitivity**:
+An explicit diagnostic-visibility classification (`Standard` or `Confidential`) controlling whether subject, recipients, and custom headers are masked alongside the always-redacted body and attachment payloads.
+_Avoid_: Secret flag, log level, debug toggle
+
+**Mailer**:
+A transport-independent outbound mail delivery port returning either a delivery receipt or a typed delivery failure that keeps uncertain deliveries separate from retryable temporary failures.
+_Avoid_: SMTP client, send function, retryable email transport
+
+**Uncertain Delivery**:
+A mail delivery outcome where the provider may have accepted and queued the message despite a lost response or timeout; distinct from a temporary failure and never eligible for blind automatic retry.
+_Avoid_: Network error, temporary failure, retryable timeout

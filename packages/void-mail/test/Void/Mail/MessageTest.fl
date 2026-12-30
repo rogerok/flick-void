@@ -1,0 +1,279 @@
+module Void.Mail.MessageTest
+
+import Bytes
+import Test exposing (expect, to)
+import Void.Mail.Address as Address exposing (Mailbox)
+import Void.Mail.Attachment as Attachment
+import Void.Mail.Header as Header
+import Void.Mail.Message as Message exposing (
+  BodyError(..),
+  EmailBodyView(..),
+  MessageError(..),
+  Sensitivity(..),
+)
+
+mk_mailbox : String -> Option Mailbox
+let mk_mailbox raw = Result.to_option (Result.map Address.mailbox (Address.parse_email_address raw))
+
+build_many_mailboxes : Int -> Int -> List Mailbox -> Option (List Mailbox)
+let rec build_many_mailboxes idx limit acc =
+  if idx >= limit then
+    Some (List.reverse acc)
+  else
+    match mk_mailbox ("user" ++ show idx ++ "@example.com") with
+    | None -> None
+    | Some box -> build_many_mailboxes (idx + 1) limit ([box] ++ acc)
+
+suite "Void.Mail.Message EmailBody" {
+  test "rejects empty or whitespace-only text and HTML bodies" {
+    expect (Message.text_only "") |> to.equal (Err EmptyTextBody)
+    expect (Message.text_only "   \r\n\t ") |> to.equal (Err EmptyTextBody)
+    expect (Message.html_only "") |> to.equal (Err EmptyHtmlBody)
+    expect (Message.html_only "   \n ") |> to.equal (Err EmptyHtmlBody)
+    expect (Message.multipart "  " "<p>ok</p>") |> to.equal (Err EmptyTextBody)
+    expect (Message.multipart "ok" "  \t ") |> to.equal (Err EmptyHtmlBody)
+  }
+
+  test "preserves valid bodies via body_view and redacts them in Show" {
+    match (
+      Message.text_only "Reset token: SECRET-TEXT-999",
+      Message.html_only "<p>Reset token: SECRET-HTML-888</p>",
+      Message.multipart "Plain SECRET-MULTI-1" "<p>HTML SECRET-MULTI-2</p>",
+    ) with
+    | (Ok t, Ok h, Ok m) ->
+      expect (Message.body_view t == TextOnlyView "Reset token: SECRET-TEXT-999") |> to.be_true
+      expect (Message.body_text t) |> to.equal (Some "Reset token: SECRET-TEXT-999")
+      expect (Message.body_html t) |> to.equal None
+
+      expect (Message.body_view h == HtmlOnlyView "<p>Reset token: SECRET-HTML-888</p>")
+      |> to.be_true
+      expect (Message.body_text h) |> to.equal None
+      expect (Message.body_html h) |> to.equal (Some "<p>Reset token: SECRET-HTML-888</p>")
+
+      expect
+        (Message.body_view m
+          == MultipartView { text = "Plain SECRET-MULTI-1"; html = "<p>HTML SECRET-MULTI-2</p>" })
+      |> to.be_true
+
+      expect (String.contains "SECRET-TEXT-999" (show t)) |> to.equal false
+      expect (String.contains "<redacted>" (show t)) |> to.be_true
+      expect (String.contains "SECRET-HTML-888" (show h)) |> to.equal false
+      expect (String.contains "<redacted>" (show h)) |> to.be_true
+      expect (String.contains "SECRET-MULTI-1" (show m)) |> to.equal false
+      expect (String.contains "SECRET-MULTI-2" (show m)) |> to.equal false
+      expect (String.contains "<redacted>" (show m)) |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+}
+
+suite "Void.Mail.Message EmailMessage & Show redaction" {
+  test "requires at least one recipient and deduplicates duplicate addresses per list" {
+    match (
+      mk_mailbox "noreply@example.com",
+      mk_mailbox "Alice@Example.COM",
+      mk_mailbox "Alice@example.com",
+      mk_mailbox "bob@example.com",
+      Header.parse_subject "Hello",
+      Message.text_only "Body text",
+    ) with
+    | (Some sender, Some alice1, Some alice2, Some bob, Ok subject, Ok body) ->
+      let no_rcpt =
+        Message.email_message {
+          sender
+          to = []
+          cc = []
+          bcc = []
+          reply_to = None
+          subject
+          body
+          headers = []
+          attachments = []
+          sensitivity = Standard
+        }
+      expect no_rcpt |> to.equal (Err NoRecipients)
+
+      // BCC-only message is valid.
+      let bcc_only =
+        Message.email_message {
+          sender
+          to = []
+          cc = []
+          bcc = [bob]
+          reply_to = None
+          subject
+          body
+          headers = []
+          attachments = []
+          sensitivity = Standard
+        }
+      match bcc_only with
+      | Err err -> expect (show err) |> to.equal "expected Ok"
+      | Ok msg -> expect (Message.message_recipient_count msg) |> to.equal 1
+
+      // Duplicates within a list are deduplicated preserving first-seen order.
+      let deduped =
+        Message.email_message {
+          sender
+          to = [alice1, bob, alice2]
+          cc = [bob, bob]
+          bcc = []
+          reply_to = None
+          subject
+          body
+          headers = []
+          attachments = []
+          sensitivity = Standard
+        }
+      match deduped with
+      | Err err -> expect (show err) |> to.equal "expected Ok"
+      | Ok msg ->
+        expect (Message.message_to msg) |> to.equal [alice1, bob]
+        expect (Message.message_cc msg) |> to.equal [bob]
+        expect (Message.message_recipient_count msg) |> to.equal 3
+    | _ -> expect false |> to.be_true
+  }
+
+  test "rejects duplicate custom header names case-insensitively" {
+    match (
+      mk_mailbox "noreply@example.com",
+      mk_mailbox "alice@example.com",
+      Header.parse_subject "Hi",
+      Message.text_only "Hello",
+      Header.parse_header_name "X-Trace-Id",
+      Header.parse_header_name "x-trace-id",
+      Header.parse_header_value "abc",
+      Header.parse_header_value "def",
+    ) with
+    | (Some sender, Some rcpt, Ok subject, Ok body, Ok h1, Ok h2, Ok v1, Ok v2) ->
+      let res =
+        Message.email_message {
+          sender
+          to = [rcpt]
+          cc = []
+          bcc = []
+          reply_to = None
+          subject
+          body
+          headers = [Header.email_header h1 v1, Header.email_header h2 v2]
+          attachments = []
+          sensitivity = Standard
+        }
+      expect res |> to.equal (Err (DuplicateHeaderName "x-trace-id"))
+    | _ -> expect false |> to.be_true
+  }
+
+  test "enforces 1000 total recipient upper bound (1000 ok, 1001 rejected)" {
+    match (
+      mk_mailbox "noreply@example.com",
+      Header.parse_subject "Broadcast",
+      Message.text_only "Update",
+      build_many_mailboxes 0 1000 [],
+      mk_mailbox "extra@example.com",
+    ) with
+    | (Some sender, Ok subject, Ok body, Some thousand, Some extra) ->
+      let at_limit =
+        Message.email_message {
+          sender
+          to = thousand
+          cc = []
+          bcc = []
+          reply_to = None
+          subject
+          body
+          headers = []
+          attachments = []
+          sensitivity = Standard
+        }
+      expect (Result.is_ok at_limit) |> to.be_true
+
+      let over_limit =
+        Message.email_message {
+          sender
+          to = thousand
+          cc = [extra]
+          bcc = []
+          reply_to = None
+          subject
+          body
+          headers = []
+          attachments = []
+          sensitivity = Standard
+        }
+      expect over_limit
+      |> to.equal (Err (TooManyRecipients { actual = 1001; max_recipients = 1000 }))
+    | _ -> expect false |> to.be_true
+  }
+
+  test "Standard Show masks body and attachment bytes while Confidential also masks subject and recipients" {
+    match (
+      mk_mailbox "noreply@example.com",
+      mk_mailbox "alice-private@example.com",
+      mk_mailbox "cc-private@example.com",
+      mk_mailbox "bcc-private@example.com",
+      mk_mailbox "reply-private@example.com",
+      Header.parse_subject "OTP-CODE-918273",
+      Message.multipart "BODY-SECRET-PLAINTEXT" "<p>BODY-SECRET-HTML</p>",
+      Header.parse_header_name "X-Token-Ref",
+      Header.parse_header_value "HEADER-SECRET-444",
+      Attachment.parse_filename "recovery.txt",
+      Attachment.parse_content_type "text/plain",
+    ) with
+    | (
+      Some sender,
+      Some to_box,
+      Some cc_box,
+      Some bcc_box,
+      Some reply_box,
+      Ok subject,
+      Ok body,
+      Ok hname,
+      Ok hval,
+      Ok fname,
+      Ok ctype,
+    ) ->
+      match Attachment.attachment fname ctype (Bytes.encode_utf8 "ATTACHMENT-SECRET-BYTES") with
+      | Err err -> expect (show err) |> to.equal "expected Ok"
+      | Ok att ->
+        let base_res =
+          Message.email_message {
+            sender
+            to = [to_box]
+            cc = [cc_box]
+            bcc = [bcc_box]
+            reply_to = Some reply_box
+            subject
+            body
+            headers = [Header.email_header hname hval]
+            attachments = [att]
+            sensitivity = Standard
+          }
+        match base_res with
+        | Err err -> expect (show err) |> to.equal "expected Ok"
+        | Ok std_msg ->
+          let std_str = show std_msg
+          // Standard ALWAYS masks body & attachment bytes.
+          expect (String.contains "BODY-SECRET-PLAINTEXT" std_str) |> to.equal false
+          expect (String.contains "BODY-SECRET-HTML" std_str) |> to.equal false
+          expect (String.contains "ATTACHMENT-SECRET-BYTES" std_str) |> to.equal false
+          expect (String.contains "<redacted>" std_str) |> to.be_true
+          // Standard retains non-confidential metadata.
+          expect (String.contains "OTP-CODE-918273" std_str) |> to.be_true
+          expect (String.contains "alice-private@example.com" std_str) |> to.be_true
+
+          // Confidential ALSO masks subject, recipients, reply_to, and custom headers.
+          let conf_msg = Message.with_sensitivity Confidential std_msg
+          let conf_str = show conf_msg
+          expect (Message.message_sensitivity conf_msg) |> to.equal Confidential
+          expect (String.contains "BODY-SECRET-PLAINTEXT" conf_str) |> to.equal false
+          expect (String.contains "BODY-SECRET-HTML" conf_str) |> to.equal false
+          expect (String.contains "ATTACHMENT-SECRET-BYTES" conf_str) |> to.equal false
+          expect (String.contains "OTP-CODE-918273" conf_str) |> to.equal false
+          expect (String.contains "alice-private@example.com" conf_str) |> to.equal false
+          expect (String.contains "cc-private@example.com" conf_str) |> to.equal false
+          expect (String.contains "bcc-private@example.com" conf_str) |> to.equal false
+          expect (String.contains "reply-private@example.com" conf_str) |> to.equal false
+          expect (String.contains "HEADER-SECRET-444" conf_str) |> to.equal false
+          expect (String.contains "sensitivity = Confidential" conf_str) |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+}

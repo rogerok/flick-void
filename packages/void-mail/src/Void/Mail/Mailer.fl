@@ -1,0 +1,222 @@
+/// Transport-independent `Mailer` port, explicit delivery error taxonomy
+/// separating `UncertainDelivery` (`VOID-04`, №147), and bounded deterministic
+/// `in_memory_mailer` for tests (`VOID-01`, `VOID-03`, `VOID-06`, `VOID-08`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Mail.Mailer exposing (
+  MessageIdError(..),
+  MailerLimitError(..),
+  MessageId,
+  MailReceipt,
+  MailError(..),
+  MaxSentMessages,
+  FailureMode(..),
+  SentRecord,
+  Mailer,
+  InMemoryMailer,
+  max_message_id_bytes,
+  hard_max_sent_messages,
+  parse_message_id,
+  message_id_text,
+  mail_receipt,
+  receipt_message_id,
+  is_safe_to_retry,
+  max_sent_messages,
+  max_sent_messages_value,
+  in_memory_mailer,
+)
+
+import BigInt
+import Bytes
+import Ref
+import Void.Mail.Message exposing (EmailMessage)
+
+/// Failure when parsing an opaque `MessageId`.
+type MessageIdError = EmptyMessageId | MessageIdTooLong | DisallowedMessageIdControlChar
+  deriving Eq, Show
+
+/// Failure when constructing an opaque `MaxSentMessages` capacity bound (`VOID-08`).
+type MailerLimitError = NonPositiveMaxMessages | MaxMessagesTooLarge
+  deriving Eq, Show
+
+/// Opaque non-empty provider or in-memory message identifier.
+opaque unboxed type MessageId = MessageId String
+  deriving Eq, Ord, Show
+
+/// Opaque delivery confirmation carrying the assigned `MessageId`.
+opaque type MailReceipt = MailReceipt { message_id : MessageId }
+  deriving Eq, Show
+
+/// Explicit mail delivery failure taxonomy (`VOID-04`, №147).
+///
+/// `UncertainDelivery` is intentionally distinct from `TemporaryFailure`:
+/// when a transport times out or drops the connection after transmitting
+/// `DATA`, the mail provider may have already accepted and queued the email,
+/// so callers must **never** blindly auto-retry `UncertainDelivery`.
+type MailError =
+  | TemporaryFailure { reason : String }
+  | PermanentFailure { reason : String }
+  | UncertainDelivery { reason : String }
+  | MailerStoreFull { max_messages : Int }
+  deriving Eq, Show
+
+/// Opaque positive upper bound (`1..100000`) on messages retained by
+/// `in_memory_mailer` (`VOID-08`).
+opaque unboxed type MaxSentMessages = MaxSentMessages Int
+  deriving Eq, Ord, Show
+
+/// Explicit failure-injection state machine for `in_memory_mailer` (`VOID-06`).
+type FailureMode =
+  | AlwaysSucceed
+  | FailOnce MailError
+  | FailWith MailError
+  | FailSequence (List (Option MailError))
+  deriving Eq, Show
+
+/// Recorded sent email entry pairing its generated `MessageId` and `EmailMessage`.
+type alias SentRecord = {
+  message_id : MessageId
+  message : EmailMessage
+}
+
+/// Transport-independent mail delivery port.
+type alias Mailer r = {
+  send : EmailMessage ->{r} Result MailError MailReceipt
+}
+
+/// Bounded deterministic in-memory mailer handle for unit and integration tests.
+type alias InMemoryMailer = {
+  mailer : Mailer {State}
+  sent_messages : Unit ->{State} List EmailMessage
+  sent_records : Unit ->{State} List SentRecord
+  sent_count : Unit ->{State} Int
+  set_failure_mode : FailureMode ->{State} Unit
+  fail_next : MailError ->{State} Unit
+  clear : Unit ->{State} Unit
+}
+
+/// Maximum allowed UTF-8 byte length of a `MessageId`.
+max_message_id_bytes : Int
+let max_message_id_bytes = 256
+
+/// Hard maximum capacity for `in_memory_mailer` (`100000` messages, `VOID-08`).
+hard_max_sent_messages : Int
+let hard_max_sent_messages = 100000
+
+is_ascii_control_byte : Int -> Bool
+let is_ascii_control_byte byte = byte < 32 || byte == 127
+
+/// Parses a validated non-empty `MessageId` (`<= 256` UTF-8 bytes, no ASCII
+/// control characters).
+parse_message_id : String -> Result MessageIdError MessageId
+let parse_message_id raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedMessageIdControlChar
+  else
+    let trimmed = String.trim raw
+    let byte_len = Bytes.length (Bytes.encode_utf8 trimmed)
+    if byte_len == 0 then
+      Err EmptyMessageId
+    else if byte_len > max_message_id_bytes then
+      Err MessageIdTooLong
+    else
+      Ok (MessageId trimmed)
+
+/// Extracts the string representation of a `MessageId`.
+message_id_text : MessageId -> String
+let message_id_text (MessageId text) = text
+
+/// Constructs a `MailReceipt` from a validated `MessageId`.
+mail_receipt : MessageId -> MailReceipt
+let mail_receipt message_id = MailReceipt { message_id }
+
+/// Extracts the `MessageId` from a `MailReceipt`.
+receipt_message_id : MailReceipt -> MessageId
+let receipt_message_id (MailReceipt inner) = inner.message_id
+
+/// Reports whether a `MailError` is safe for automatic retry (`VOID-04`, №147).
+///
+/// Returns `true` **only** for `TemporaryFailure`. Returns `false` for
+/// `PermanentFailure`, `UncertainDelivery`, and `MailerStoreFull`.
+is_safe_to_retry : MailError -> Bool
+let is_safe_to_retry err =
+  match err with
+  | TemporaryFailure _ -> true
+  | PermanentFailure _ -> false
+  | UncertainDelivery _ -> false
+  | MailerStoreFull _ -> false
+
+/// Parses a strictly positive `MaxSentMessages` bound in `1..100000` (`VOID-08`).
+max_sent_messages : Int -> Result MailerLimitError MaxSentMessages
+let max_sent_messages limit =
+  if limit < 1 then
+    Err NonPositiveMaxMessages
+  else if limit > hard_max_sent_messages then
+    Err MaxMessagesTooLarge
+  else
+    Ok (MaxSentMessages limit)
+
+/// Extracts the positive integer capacity from `MaxSentMessages`.
+max_sent_messages_value : MaxSentMessages -> Int
+let max_sent_messages_value (MaxSentMessages limit) = limit
+
+step_failure_mode : FailureMode -> (Option MailError, FailureMode)
+let step_failure_mode mode =
+  match mode with
+  | AlwaysSucceed -> (None, AlwaysSucceed)
+  | FailOnce err -> (Some err, AlwaysSucceed)
+  | FailWith err -> (Some err, FailWith err)
+  | FailSequence [] -> (None, AlwaysSucceed)
+  | FailSequence [outcome, ...rest] ->
+    let next_mode = if List.is_empty rest then AlwaysSucceed else FailSequence rest
+    (outcome, next_mode)
+
+/// Creates a bounded, deterministic `Ref`-backed in-memory mailer for tests.
+///
+/// - Stores full `EmailMessage` values in chronological order up to
+///   `MaxSentMessages` (returning `Err (MailerStoreFull ...)` at capacity).
+/// - Generates monotonically increasing `BigInt`-backed `MessageId` values
+///   (`"in-memory-1"`, `"in-memory-2"`, ...) that never reset across `clear`
+///   and never overflow (`VOID-08`).
+/// - Supports deterministic failure injection (`fail_next`, `set_failure_mode`)
+///   for testing `TemporaryFailure`, `PermanentFailure`, and `UncertainDelivery`.
+in_memory_mailer : MaxSentMessages ->{Alloc} InMemoryMailer
+let in_memory_mailer (MaxSentMessages limit) =
+  let records_ref : Ref (List SentRecord) = Ref.make []
+  let count_ref : Ref Int = Ref.make 0
+  let seq_ref : Ref BigInt = Ref.make 0n
+  let mode_ref : Ref FailureMode = Ref.make AlwaysSucceed
+  let send msg =
+    let (injected, next_mode) = step_failure_mode (Ref.get mode_ref)
+    Ref.set mode_ref next_mode
+    match injected with
+    | Some err -> Err err
+    | None ->
+      let count = Ref.get count_ref
+      if count >= limit then
+        Err (MailerStoreFull { max_messages = limit })
+      else
+        let next_seq = Ref.get seq_ref + 1n
+        Ref.set seq_ref next_seq
+        let msg_id = MessageId ("in-memory-" ++ BigInt.to_string next_seq)
+        let entry = { message_id = msg_id; message = msg }
+        Ref.set records_ref ([entry] ++ Ref.get records_ref)
+        Ref.set count_ref (count + 1)
+        Ok (MailReceipt { message_id = msg_id })
+  let sent_records () = List.reverse (Ref.get records_ref)
+  let sent_messages () = List.map .message (sent_records ())
+  let sent_count () = Ref.get count_ref
+  let set_failure_mode = Ref.set mode_ref _
+  let fail_next err = Ref.set mode_ref (FailOnce err)
+  let clear () =
+    Ref.set records_ref []
+    Ref.set count_ref 0
+  {
+    mailer = { send }
+    sent_messages
+    sent_records
+    sent_count
+    set_failure_mode
+    fail_next
+    clear
+  }

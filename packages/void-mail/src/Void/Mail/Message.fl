@@ -1,0 +1,326 @@
+/// Opaque validated email body and message types with safe `Show` redaction
+/// (`VOID-01`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Mail.Message exposing (
+  BodyError(..),
+  MessageError(..),
+  EmailBodyView(..),
+  EmailBody,
+  Sensitivity(..),
+  EmailMessageSpec,
+  EmailMessage,
+  max_total_recipients,
+  text_only,
+  html_only,
+  multipart,
+  body_view,
+  body_text,
+  body_html,
+  email_message,
+  simple_message,
+  with_sensitivity,
+  message_sender,
+  message_to,
+  message_cc,
+  message_bcc,
+  message_reply_to,
+  message_subject,
+  message_body,
+  message_headers,
+  message_attachments,
+  message_sensitivity,
+  message_recipient_count,
+)
+
+import HashSet
+import Void.Mail.Address as Address exposing (Mailbox)
+import Void.Mail.Attachment exposing (Attachment)
+import Void.Mail.Header as Header exposing (EmailHeader, Subject)
+
+/// Failure when constructing an opaque `EmailBody` from empty or blank content.
+type BodyError = EmptyTextBody | EmptyHtmlBody
+  deriving Eq, Show
+
+/// Failure when constructing an opaque `EmailMessage`.
+type MessageError =
+  | NoRecipients
+  | TooManyRecipients { actual : Int; max_recipients : Int }
+  | DuplicateHeaderName String
+  deriving Eq, Show
+
+/// Read-only projection of a validated `EmailBody` for transport adapters and tests.
+type EmailBodyView =
+  | TextOnlyView String
+  | HtmlOnlyView String
+  | MultipartView { text : String; html : String }
+  deriving Eq
+
+/// Opaque validated email body making empty text or HTML unrepresentable (`VOID-06`).
+/// `Show` always redacts body text and HTML as `<redacted>` (`VOID-04`).
+opaque type EmailBody =
+  | TextOnlyBody String
+  | HtmlOnlyBody String
+  | MultipartBody { text : String; html : String }
+  deriving Eq
+
+instance Show EmailBody =
+  let show body =
+    match body with
+    | TextOnlyBody _ -> "EmailBody(TextOnly <redacted>)"
+    | HtmlOnlyBody _ -> "EmailBody(HtmlOnly <redacted>)"
+    | MultipartBody _ -> "EmailBody(Multipart <redacted>)"
+
+/// Diagnostic visibility classification for an `EmailMessage` (`VOID-04`).
+///
+/// - `Standard`: `Show EmailMessage` masks `body` and attachment payload bytes.
+/// - `Confidential`: `Show EmailMessage` additionally masks `subject`,
+///   `to`, `cc`, `bcc`, `reply_to`, and custom `headers` as `<redacted>`.
+type Sensitivity = Standard | Confidential
+  deriving Eq, Show
+
+/// Input record validated by `email_message`.
+type alias EmailMessageSpec = {
+  sender : Mailbox
+  to : List Mailbox
+  cc : List Mailbox
+  bcc : List Mailbox
+  reply_to : Option Mailbox
+  subject : Subject
+  body : EmailBody
+  headers : List EmailHeader
+  attachments : List Attachment
+  sensitivity : Sensitivity
+}
+
+/// Opaque validated email message guaranteeing a validated sender, at least
+/// one recipient (deduplicated per list and bounded to `<= 1000` total),
+/// unique custom header names (case-insensitive), validated attachments, and
+/// safe `Show` redaction (`VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`).
+opaque type EmailMessage = EmailMessage EmailMessageSpec
+  deriving Eq
+
+/// Maximum total recipients across `to`, `cc`, and `bcc` combined.
+max_total_recipients : Int
+let max_total_recipients = 1000
+
+show_list_items : List String -> String
+let show_list_items items = "[" ++ String.join ", " items ++ "]"
+
+show_mailbox_list : List Mailbox -> String
+let show_mailbox_list mailboxes = show_list_items (List.map show mailboxes)
+
+show_header_list : List EmailHeader -> String
+let show_header_list headers = show_list_items (List.map show headers)
+
+show_attachment_list : List Attachment -> String
+let show_attachment_list attachments = show_list_items (List.map show attachments)
+
+show_optional_mailbox : Option Mailbox -> String
+let show_optional_mailbox maybe_box =
+  match maybe_box with
+  | None -> "None"
+  | Some box -> "Some (" ++ show box ++ ")"
+
+instance Show EmailMessage =
+  let show (EmailMessage inner) =
+    match inner.sensitivity with
+    | Standard ->
+      "EmailMessage { sender = \{show inner.sender}; to = \{show_mailbox_list inner.to}; cc = \{show_mailbox_list inner.cc}; bcc = \{show_mailbox_list inner.bcc}; reply_to = \{show_optional_mailbox inner.reply_to}; subject = \{show inner.subject}; body = <redacted>; headers = \{show_header_list inner.headers}; attachments = \{show_attachment_list inner.attachments}; sensitivity = Standard }"
+    | Confidential ->
+      "EmailMessage { sender = \{show inner.sender}; to = <redacted>; cc = <redacted>; bcc = <redacted>; reply_to = <redacted>; subject = <redacted>; body = <redacted>; headers = <redacted>; attachments = \{show_attachment_list inner.attachments}; sensitivity = Confidential }"
+
+/// Constructs a plain-text-only `EmailBody`, rejecting empty or whitespace-only text.
+text_only : String -> Result BodyError EmailBody
+let text_only text = if String.trim text == "" then Err EmptyTextBody else Ok (TextOnlyBody text)
+
+/// Constructs an HTML-only `EmailBody`, rejecting empty or whitespace-only HTML.
+html_only : String -> Result BodyError EmailBody
+let html_only html = if String.trim html == "" then Err EmptyHtmlBody else Ok (HtmlOnlyBody html)
+
+/// Constructs a multipart plain-text + HTML `EmailBody`, rejecting empty or
+/// whitespace-only content in either part.
+multipart : String -> String -> Result BodyError EmailBody
+let multipart text html =
+  if String.trim text == "" then
+    Err EmptyTextBody
+  else if String.trim html == "" then
+    Err EmptyHtmlBody
+  else
+    Ok (MultipartBody { text; html })
+
+/// Projects a validated `EmailBody` into its `EmailBodyView` for transport adapters.
+body_view : EmailBody -> EmailBodyView
+let body_view body =
+  match body with
+  | TextOnlyBody text -> TextOnlyView text
+  | HtmlOnlyBody html -> HtmlOnlyView html
+  | MultipartBody parts -> MultipartView parts
+
+/// Extracts the plain-text part of an `EmailBody`, if present.
+body_text : EmailBody -> Option String
+let body_text body =
+  match body with
+  | TextOnlyBody text -> Some text
+  | HtmlOnlyBody _ -> None
+  | MultipartBody parts -> Some parts.text
+
+/// Extracts the HTML part of an `EmailBody`, if present.
+body_html : EmailBody -> Option String
+let body_html body =
+  match body with
+  | TextOnlyBody _ -> None
+  | HtmlOnlyBody html -> Some html
+  | MultipartBody parts -> Some parts.html
+
+type MailboxAcc = EmptyMailboxes | ConsMailbox Mailbox MailboxAcc
+
+acc_to_mailboxes : MailboxAcc -> List Mailbox
+let acc_to_mailboxes acc =
+  List.reverse
+    (Seq.to_list
+      (Seq.unfold
+        (fun current ->
+          match current with
+          | EmptyMailboxes -> None
+          | ConsMailbox head tail -> Some (head, tail)
+        )
+        acc))
+
+dedupe_mailbox_loop : List Mailbox -> HashSet.HashSet w String -> MailboxAcc -> List Mailbox
+let rec dedupe_mailbox_loop remaining seen acc =
+  match remaining with
+  | [] -> acc_to_mailboxes acc
+  | [box, ...rest] ->
+    let key = Address.address_text (Address.mailbox_address box)
+    if HashSet.member key seen then
+      dedupe_mailbox_loop rest seen acc
+    else
+      dedupe_mailbox_loop rest (HashSet.insert key seen) (ConsMailbox box acc)
+
+dedupe_mailboxes : List Mailbox -> List Mailbox
+let dedupe_mailboxes boxes =
+  match boxes with
+  | [] -> []
+  | [only] -> [only]
+  | _ -> dedupe_mailbox_loop boxes HashSet.empty EmptyMailboxes
+
+find_duplicate_header : List EmailHeader -> HashSet.HashSet w String -> Option String
+let rec find_duplicate_header headers seen =
+  match headers with
+  | [] -> None
+  | [hdr, ...rest] ->
+    let key = Header.header_name_canonical (Header.header_name hdr)
+    if HashSet.member key seen then
+      Some key
+    else
+      find_duplicate_header rest (HashSet.insert key seen)
+
+check_recipient_count : Int -> Int -> Int -> Result MessageError Int
+let check_recipient_count to_len cc_len bcc_len =
+  if to_len > max_total_recipients then
+    Err (TooManyRecipients { actual = to_len; max_recipients = max_total_recipients })
+  else if cc_len > max_total_recipients then
+    Err (TooManyRecipients { actual = cc_len; max_recipients = max_total_recipients })
+  else if bcc_len > max_total_recipients then
+    Err (TooManyRecipients { actual = bcc_len; max_recipients = max_total_recipients })
+  else
+    let total = to_len + cc_len + bcc_len
+    if total == 0 then
+      Err NoRecipients
+    else if total > max_total_recipients then
+      Err (TooManyRecipients { actual = total; max_recipients = max_total_recipients })
+    else
+      Ok total
+
+/// Validates and constructs an opaque `EmailMessage`.
+///
+/// Deduplicates recipients within each of `to`, `cc`, and `bcc` by canonical
+/// `EmailAddress` (preserving first-seen order), requires `1..1000` total
+/// recipients across all three lists (`VOID-08`), and rejects duplicate custom
+/// header names case-insensitively.
+email_message : EmailMessageSpec -> Result MessageError EmailMessage
+let email_message spec =
+  let to = dedupe_mailboxes spec.to
+  let cc = dedupe_mailboxes spec.cc
+  let bcc = dedupe_mailboxes spec.bcc
+  match check_recipient_count (List.length to) (List.length cc) (List.length bcc) with
+  | Err err -> Err err
+  | Ok _ ->
+    match find_duplicate_header spec.headers HashSet.empty with
+    | Some dup -> Err (DuplicateHeaderName dup)
+    | None ->
+      Ok
+        (EmailMessage {
+          ...spec
+          to
+          cc
+          bcc
+        })
+
+/// Constructs a valid `Standard`-sensitivity `EmailMessage` addressed to a
+/// single `to` recipient with no `cc`, `bcc`, `reply_to`, custom headers, or
+/// attachments. Cannot fail because all inputs are already validated opaque values.
+simple_message : Mailbox -> Mailbox -> Subject -> EmailBody -> EmailMessage
+let simple_message sender recipient subject body =
+  EmailMessage {
+    sender
+    to = [recipient]
+    cc = []
+    bcc = []
+    reply_to = None
+    subject
+    body
+    headers = []
+    attachments = []
+    sensitivity = Standard
+  }
+
+/// Updates the `Sensitivity` classification of a validated `EmailMessage`.
+with_sensitivity : Sensitivity -> EmailMessage -> EmailMessage
+let with_sensitivity sensitivity (EmailMessage inner) = EmailMessage { ...inner; sensitivity }
+
+/// Extracts the validated sender `Mailbox`.
+message_sender : EmailMessage -> Mailbox
+let message_sender (EmailMessage inner) = inner.sender
+
+/// Extracts the deduplicated `to` recipients.
+message_to : EmailMessage -> List Mailbox
+let message_to (EmailMessage inner) = inner.to
+
+/// Extracts the deduplicated `cc` recipients.
+message_cc : EmailMessage -> List Mailbox
+let message_cc (EmailMessage inner) = inner.cc
+
+/// Extracts the deduplicated `bcc` recipients.
+message_bcc : EmailMessage -> List Mailbox
+let message_bcc (EmailMessage inner) = inner.bcc
+
+/// Extracts the optional `reply_to` `Mailbox`.
+message_reply_to : EmailMessage -> Option Mailbox
+let message_reply_to (EmailMessage inner) = inner.reply_to
+
+/// Extracts the validated `Subject`.
+message_subject : EmailMessage -> Subject
+let message_subject (EmailMessage inner) = inner.subject
+
+/// Extracts the validated `EmailBody`.
+message_body : EmailMessage -> EmailBody
+let message_body (EmailMessage inner) = inner.body
+
+/// Extracts the validated custom `EmailHeader` list.
+message_headers : EmailMessage -> List EmailHeader
+let message_headers (EmailMessage inner) = inner.headers
+
+/// Extracts the validated `Attachment` list.
+message_attachments : EmailMessage -> List Attachment
+let message_attachments (EmailMessage inner) = inner.attachments
+
+/// Extracts the `Sensitivity` classification of an `EmailMessage`.
+message_sensitivity : EmailMessage -> Sensitivity
+let message_sensitivity (EmailMessage inner) = inner.sensitivity
+
+/// Returns the total deduplicated recipient count across `to`, `cc`, and `bcc`.
+message_recipient_count : EmailMessage -> Int
+let message_recipient_count (EmailMessage inner) =
+  List.length inner.to + List.length inner.cc + List.length inner.bcc

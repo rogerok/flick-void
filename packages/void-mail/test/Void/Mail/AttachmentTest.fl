@@ -1,0 +1,115 @@
+module Void.Mail.AttachmentTest
+
+import Bytes
+import Test exposing (expect, to)
+import Void.Mail.Attachment as Attachment exposing (
+  AttachmentError(..),
+  AttachmentLimitError(..),
+  ContentTypeError(..),
+  FilenameError(..),
+)
+
+repeat_str : Int -> String -> String
+let rec repeat_str count piece = if count <= 0 then "" else piece ++ repeat_str (count - 1) piece
+
+suite "Void.Mail.Attachment Filename & ContentType" {
+  test "parses safe filenames and enforces 255-byte bound" {
+    match Attachment.parse_filename "  Q4 Report (Final).pdf  " with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok name -> expect (Attachment.filename_text name) |> to.equal "Q4 Report (Final).pdf"
+
+    expect (Result.is_ok (Attachment.parse_filename (repeat_str 255 "f"))) |> to.be_true
+    expect (Attachment.parse_filename (repeat_str 256 "f")) |> to.equal (Err FilenameTooLong)
+  }
+
+  test "rejects empty, path traversal, and CRLF/control chars in Filename" {
+    expect (Attachment.parse_filename "") |> to.equal (Err EmptyFilename)
+    expect (Attachment.parse_filename "   ") |> to.equal (Err EmptyFilename)
+
+    let traversal =
+      ["../secret.txt", "..", ".", "dir/file.pdf", "dir\\file.pdf", "a..b.txt", "/etc/passwd"]
+    List.each
+      (fun raw -> expect (Attachment.parse_filename raw) |> to.equal (Err UnsafeFilenamePath))
+      traversal
+
+    let controls =
+      ["report.pdf\r\nContent-Type: text/html", "report.pdf\n", "a\u{0000}.pdf", "a\tb.pdf", "a\u{007f}.pdf"]
+    List.each
+      (fun raw ->
+        expect (Attachment.parse_filename raw) |> to.equal (Err DisallowedFilenameControlChar)
+      )
+      controls
+  }
+
+  test "parses and lowercases MIME ContentType and rejects parameter smuggling" {
+    match Attachment.parse_content_type "Application/VND.Api+JSON" with
+    | Err err -> expect (show err) |> to.equal "expected Ok"
+    | Ok ct -> expect (Attachment.content_type_text ct) |> to.equal "application/vnd.api+json"
+
+    expect (Attachment.parse_content_type "") |> to.equal (Err EmptyContentType)
+    let bad_types =
+      [
+        "text",
+        "text/",
+        "/plain",
+        "text/plain/extra",
+        "text/plain; charset=utf-8",
+        "text/plain\r\nX-Inject: 1",
+        " text/plain",
+        "text/plain ",
+        "text/plain\t",
+        "text/pla in",
+        "text/(plain)",
+        repeat_str 128 "a" ++ "/plain",
+      ]
+    List.each
+      (fun raw -> expect (Attachment.parse_content_type raw) |> to.equal (Err InvalidContentType))
+      bad_types
+  }
+}
+
+suite "Void.Mail.Attachment bounds & Show redaction" {
+  test "enforces MaxAttachmentBytes boundaries (min-1, min, max, max+1)" {
+    expect (Attachment.max_attachment_bytes (-1)) |> to.equal (Err NonPositiveAttachmentLimit)
+    expect (Attachment.max_attachment_bytes 0) |> to.equal (Err NonPositiveAttachmentLimit)
+    match Attachment.max_attachment_bytes 1 with
+    | Ok limit -> expect (Attachment.max_attachment_bytes_value limit) |> to.equal 1
+    | Err _ -> expect false |> to.be_true
+    match Attachment.max_attachment_bytes Attachment.hard_max_attachment_bytes with
+    | Ok limit ->
+      expect (Attachment.max_attachment_bytes_value limit)
+      |> to.equal Attachment.hard_max_attachment_bytes
+    | Err _ -> expect false |> to.be_true
+    expect (Attachment.max_attachment_bytes (Attachment.hard_max_attachment_bytes + 1))
+    |> to.equal (Err AttachmentLimitTooLarge)
+  }
+
+  test "enforces attachment byte size limit and redacts payload bytes in Show" {
+    match (
+      Attachment.parse_filename "secret-keys.txt",
+      Attachment.parse_content_type "text/plain",
+      Attachment.max_attachment_bytes 16,
+    ) with
+    | (Ok name, Ok ct, Ok limit16) ->
+      let payload = Bytes.encode_utf8 "TOP_SECRET_12345"
+      expect (Bytes.length payload) |> to.equal 16
+      match Attachment.attachment_with_limit limit16 name ct payload with
+      | Err err -> expect (show err) |> to.equal "expected Ok"
+      | Ok att ->
+        expect (Attachment.attachment_filename att) |> to.equal name
+        expect (Attachment.attachment_content_type att) |> to.equal ct
+        expect (Attachment.attachment_size_bytes att) |> to.equal 16
+        expect (Attachment.attachment_content att == payload) |> to.be_true
+        let rendered = show att
+        expect (String.contains "<redacted>" rendered) |> to.be_true
+        expect (String.contains "TOP_SECRET_12345" rendered) |> to.equal false
+        expect (String.contains "secret-keys.txt" rendered) |> to.be_true
+
+      let oversized = Bytes.encode_utf8 "TOP_SECRET_123456"
+      expect (Attachment.attachment_with_limit limit16 name ct oversized)
+      |> to.equal (Err (AttachmentTooLarge { actual_bytes = 17; max_bytes = 16 }))
+
+      expect (Result.is_ok (Attachment.attachment name ct oversized)) |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+}

@@ -1,0 +1,206 @@
+/// Opaque validated email subjects and custom headers with CRLF injection
+/// protection and reserved-header rejection (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Mail.Header exposing (
+  SubjectError(..),
+  HeaderNameError(..),
+  HeaderValueError(..),
+  Subject,
+  HeaderName,
+  HeaderValue,
+  EmailHeader,
+  max_subject_bytes,
+  max_header_name_bytes,
+  max_header_value_bytes,
+  parse_subject,
+  subject_text,
+  parse_header_name,
+  header_name_text,
+  header_name_canonical,
+  parse_header_value,
+  header_value_text,
+  email_header,
+  header_name,
+  header_value,
+)
+
+import Bytes
+
+/// Failure when parsing an opaque `Subject`.
+type SubjectError = EmptySubject | SubjectTooLong | DisallowedSubjectControlChar
+  deriving Eq, Show
+
+/// Failure when parsing an opaque custom `HeaderName`.
+type HeaderNameError = EmptyHeaderName | HeaderNameTooLong | InvalidHeaderName | ReservedHeaderName
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `HeaderValue`.
+type HeaderValueError = EmptyHeaderValue | HeaderValueTooLong | DisallowedHeaderValueControlChar
+  deriving Eq, Show
+
+/// Opaque validated email subject line (non-empty, `<= 998` UTF-8 bytes,
+/// free of `\r`, `\n`, `\0`, and ASCII control characters).
+opaque unboxed type Subject = Subject String
+  deriving Eq, Show
+
+/// Opaque validated custom RFC 5322 header field name excluding reserved
+/// envelope/MIME headers. Preserves original casing while comparing equal
+/// case-insensitively via canonical lowercase.
+opaque type HeaderName =
+  | HeaderName {
+    raw : String
+    canonical : String
+  }
+  deriving Show
+
+instance Eq HeaderName =
+  let eq (HeaderName left) (HeaderName right) = left.canonical == right.canonical
+
+/// Opaque validated email header value (non-empty, `<= 998` UTF-8 bytes,
+/// free of `\r`, `\n`, `\0`, and ASCII control characters).
+opaque unboxed type HeaderValue = HeaderValue String
+  deriving Eq, Show
+
+/// Opaque custom email header pairing a validated `HeaderName` and `HeaderValue`.
+opaque type EmailHeader =
+  | EmailHeader {
+    name : HeaderName
+    value : HeaderValue
+  }
+  deriving Eq, Show
+
+/// Maximum allowed UTF-8 byte length of a `Subject` per RFC 5322 line limits.
+max_subject_bytes : Int
+let max_subject_bytes = 998
+
+/// Maximum allowed byte length of a custom `HeaderName`.
+max_header_name_bytes : Int
+let max_header_name_bytes = 128
+
+/// Maximum allowed UTF-8 byte length of a `HeaderValue` per RFC 5322 line limits.
+max_header_value_bytes : Int
+let max_header_value_bytes = 998
+
+reserved_header_names : List String
+let reserved_header_names = [
+  "from",
+  "to",
+  "cc",
+  "bcc",
+  "reply-to",
+  "subject",
+  "content-type",
+  "mime-version",
+  "date",
+  "message-id",
+  "content-transfer-encoding",
+]
+
+is_ascii_control_byte : Int -> Bool
+let is_ascii_control_byte byte = byte < 32 || byte == 127
+
+ascii_lower_byte : Int -> Int
+let ascii_lower_byte byte = if byte >= 65 && byte <= 90 then byte + 32 else byte
+
+ascii_to_lower : String -> String
+let ascii_to_lower text =
+  let lowered = List.map ascii_lower_byte (Bytes.from_string text)
+  match Bytes.to_string lowered with
+  | Some s -> s
+  | None -> String.to_lower text
+
+// RFC 5322 `ftext`: printable US-ASCII 33..126 excluding `:` (58).
+is_rfc5322_ftext_byte : Int -> Bool
+let is_rfc5322_ftext_byte byte = byte >= 33 && byte <= 126 && byte != 58
+
+/// Parses a validated `Subject`, rejecting `\r`, `\n`, `\0`, and any ASCII
+/// control character before trimming spaces, then enforcing a non-empty value
+/// of at most `998` UTF-8 bytes.
+///
+/// ```flick
+/// import Void.Mail.Header as Header exposing (SubjectError(..))
+///
+/// let ok_and_rejected : Bool =
+///   Header.parse_subject "  Welcome to Void  " != Err EmptySubject
+///     && Header.parse_subject "Hello\r\nBcc: attacker@evil.example"
+///       == Err DisallowedSubjectControlChar
+/// ```
+parse_subject : String -> Result SubjectError Subject
+let parse_subject raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedSubjectControlChar
+  else
+    let trimmed = String.trim raw
+    let byte_len = Bytes.length (Bytes.encode_utf8 trimmed)
+    if byte_len == 0 then
+      Err EmptySubject
+    else if byte_len > max_subject_bytes then
+      Err SubjectTooLong
+    else
+      Ok (Subject trimmed)
+
+/// Extracts the validated text of a `Subject`.
+subject_text : Subject -> String
+let subject_text (Subject text) = text
+
+/// Parses a custom RFC 5322 `HeaderName` (`1..128` printable US-ASCII bytes
+/// excluding `:`), rejecting reserved envelope and MIME headers
+/// case-insensitively.
+parse_header_name : String -> Result HeaderNameError HeaderName
+let parse_header_name raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyHeaderName
+  else if len > max_header_name_bytes then
+    Err HeaderNameTooLong
+  else if not (List.all is_rfc5322_ftext_byte bytes) then
+    Err InvalidHeaderName
+  else
+    let canonical = ascii_to_lower raw
+    if List.any (== canonical) reserved_header_names then
+      Err ReservedHeaderName
+    else
+      Ok (HeaderName { raw; canonical })
+
+/// Extracts the original field-name text of a `HeaderName`.
+header_name_text : HeaderName -> String
+let header_name_text (HeaderName inner) = inner.raw
+
+/// Extracts the canonical lowercase field name of a `HeaderName`.
+header_name_canonical : HeaderName -> String
+let header_name_canonical (HeaderName inner) = inner.canonical
+
+/// Parses a validated `HeaderValue`, rejecting `\r`, `\n`, `\0`, and any ASCII
+/// control character before trimming spaces, then enforcing a non-empty value
+/// of at most `998` UTF-8 bytes.
+parse_header_value : String -> Result HeaderValueError HeaderValue
+let parse_header_value raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedHeaderValueControlChar
+  else
+    let trimmed = String.trim raw
+    let byte_len = Bytes.length (Bytes.encode_utf8 trimmed)
+    if byte_len == 0 then
+      Err EmptyHeaderValue
+    else if byte_len > max_header_value_bytes then
+      Err HeaderValueTooLong
+    else
+      Ok (HeaderValue trimmed)
+
+/// Extracts the validated text of a `HeaderValue`.
+header_value_text : HeaderValue -> String
+let header_value_text (HeaderValue text) = text
+
+/// Constructs an `EmailHeader` from a validated `HeaderName` and `HeaderValue`.
+email_header : HeaderName -> HeaderValue -> EmailHeader
+let email_header name value = EmailHeader { name; value }
+
+/// Extracts the `HeaderName` of an `EmailHeader`.
+header_name : EmailHeader -> HeaderName
+let header_name (EmailHeader inner) = inner.name
+
+/// Extracts the `HeaderValue` of an `EmailHeader`.
+header_value : EmailHeader -> HeaderValue
+let header_value (EmailHeader inner) = inner.value
