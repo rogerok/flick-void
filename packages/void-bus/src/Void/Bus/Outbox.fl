@@ -1,0 +1,597 @@
+/// Outbox persistence ports, idempotent deduplication port, strict per-partition
+/// FIFO `relay_batch`, operator reconciliation helpers, and bounded in-memory
+/// reference stores (`VOID-01`, `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`, №147).
+module Void.Bus.Outbox exposing (
+  OutboxStore,
+  ProcessedEventStore,
+  InMemoryOutboxStore,
+  InMemoryProcessedStore,
+  RelayRequest,
+  RelayReport,
+  empty_relay_report,
+  mark_reconciled_ack,
+  requeue_reconciled,
+  relay_batch,
+  new_in_memory_outbox_store,
+  in_memory_outbox_store,
+  new_in_memory_processed_store,
+  in_memory_processed_store,
+)
+
+import BigInt
+import EqHash
+import Float
+import HashMap
+import Int
+import Ref
+import Void.Bus as Bus exposing (
+  BatchLimit,
+  BusRelayError(..),
+  BusStoreError(..),
+  BusTimeError(..),
+  BusTransitionError(..),
+  DeliveryOutcome(..),
+  EventEnvelope,
+  EventId,
+  MaxEntries,
+  OutboxEntry,
+  OutboxSeq,
+  OutboxStatus(..),
+  PartitionKey,
+  PlannedTransition,
+  RetryPolicy,
+  SubscriberName,
+  TopicName,
+)
+
+/// Persistence port for durable outbox storage (in-memory, PostgreSQL, or broker-backed).
+///
+/// All state-mutating operations accept an opaque `PlannedTransition` constructed
+/// exclusively by `Void.Bus` planners (`VOID-03`, `VOID-06`, `VOID-10`).
+type alias OutboxStore payload r = {
+  append : EventEnvelope payload -> Float ->{r} Result BusStoreError (OutboxEntry payload)
+  list_entries : TopicName ->{r} Result BusStoreError (List (OutboxEntry payload))
+  transition : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+  reconcile_ack : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+  reconcile_requeue : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+}
+
+/// Persistence port tracking `(SubscriberName, EventId)` pairs already applied
+/// by a consumer so redeliveries settle idempotently without re-running handlers.
+type alias ProcessedEventStore r = {
+  has_processed : SubscriberName -> EventId ->{r} Result BusStoreError Bool
+  mark_processed : SubscriberName -> EventId -> Float ->{r} Result BusStoreError Unit
+}
+
+/// Bounded in-memory `OutboxStore` handle exposing live cardinality and point lookup.
+type alias InMemoryOutboxStore payload = {
+  store : OutboxStore payload {State}
+  entry_count : Unit ->{State} Int
+  get_entry : OutboxSeq ->{State} Option (OutboxEntry payload)
+}
+
+/// Bounded in-memory `ProcessedEventStore` handle exposing live cardinality.
+type alias InMemoryProcessedStore = {
+  store : ProcessedEventStore {State}
+  entry_count : Unit ->{State} Int
+}
+
+/// Parameters for one bounded, deterministic `relay_batch` execution.
+type alias RelayRequest = {
+  subscriber : SubscriberName
+  topic : TopicName
+  policy : RetryPolicy
+  now : Float
+  limit : BatchLimit
+}
+
+/// Structured summary of outcomes produced by `relay_batch`.
+///
+/// `blocked_by_partition_fifo` counts eligible (`Pending` or due `RetryScheduled`)
+/// entries skipped because an earlier entry in the same `PartitionKey` is waiting
+/// on retry backoff, halted in `NeedsReconciliation`, or hit a `StaleTransition`.
+type alias RelayReport = {
+  acknowledged : Int
+  deduplicated : Int
+  retry_scheduled : Int
+  dead_lettered : Int
+  needs_reconciliation : Int
+  blocked_by_partition_fifo : Int
+  stale_conflicts : Int
+}
+
+/// Zeroed `RelayReport` baseline.
+empty_relay_report : RelayReport
+let empty_relay_report = {
+  acknowledged = 0
+  deduplicated = 0
+  retry_scheduled = 0
+  dead_lettered = 0
+  needs_reconciliation = 0
+  blocked_by_partition_fifo = 0
+  stale_conflicts = 0
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ascending OutboxSeq merge sort
+// ---------------------------------------------------------------------------
+
+split_entries :
+  List (OutboxEntry payload) ->
+  List (OutboxEntry payload) ->
+  List (OutboxEntry payload) ->
+  (List (OutboxEntry payload), List (OutboxEntry payload))
+let rec split_entries remaining left right =
+  match remaining with
+  | [] -> (left, right)
+  | [a] -> ([a] ++ left, right)
+  | [a, b, ...rest] -> split_entries rest ([a] ++ left) ([b] ++ right)
+
+merge_sorted_entries :
+  List (OutboxEntry payload) ->
+  List (OutboxEntry payload) ->
+  List (OutboxEntry payload) ->
+  List (OutboxEntry payload)
+let rec merge_sorted_entries left right acc =
+  match (left, right) with
+  | ([], ys) -> List.reverse acc ++ ys
+  | (xs, []) -> List.reverse acc ++ xs
+  | ([x, ...xs], [y, ...ys]) ->
+    if Bus.entry_seq x <= Bus.entry_seq y then
+      merge_sorted_entries xs right ([x] ++ acc)
+    else
+      merge_sorted_entries left ys ([y] ++ acc)
+
+sort_by_seq : List (OutboxEntry payload) -> List (OutboxEntry payload)
+let rec sort_by_seq entries =
+  match entries with
+  | [] -> []
+  | [single] -> [single]
+  | _ ->
+    let (left, right) = split_entries entries [] []
+    merge_sorted_entries (sort_by_seq left) (sort_by_seq right) []
+
+// ---------------------------------------------------------------------------
+// Operator reconciliation helpers (VOID-04, VOID-10)
+// ---------------------------------------------------------------------------
+
+/// Explicitly settles a `NeedsReconciliation` outbox entry as `Acknowledged`
+/// after an operator verifies downstream state took effect (`VOID-04`).
+///
+/// Rejects entries not in `NeedsReconciliation` (`InvalidStatusTransition`),
+/// non-finite timestamps (`InvalidStoreTimestamp`), and stale snapshots
+/// (`StaleTransition`).
+mark_reconciled_ack :
+  OutboxStore payload r ->
+  OutboxEntry payload ->
+  Float ->{r}
+  Result BusStoreError (OutboxEntry payload)
+let mark_reconciled_ack outbox entry now =
+  match Bus.plan_reconcile_ack entry now with
+  | Err err -> Err err
+  | Ok planned -> outbox.reconcile_ack planned
+
+/// Explicitly authorizes redelivery of a `NeedsReconciliation` outbox entry by
+/// transitioning `NeedsReconciliation -> Pending` after an operator verifies
+/// downstream state did not take effect (`VOID-04`).
+///
+/// Rejects entries not in `NeedsReconciliation` (`InvalidStatusTransition`),
+/// non-finite timestamps (`InvalidStoreTimestamp`), and stale snapshots
+/// (`StaleTransition`).
+requeue_reconciled :
+  OutboxStore payload r ->
+  OutboxEntry payload ->
+  Float ->{r}
+  Result BusStoreError (OutboxEntry payload)
+let requeue_reconciled outbox entry now =
+  match Bus.plan_reconcile_requeue entry now with
+  | Err err -> Err err
+  | Ok planned -> outbox.reconcile_requeue planned
+
+// ---------------------------------------------------------------------------
+// Strict per-partition FIFO relay_batch
+// ---------------------------------------------------------------------------
+
+type alias PartitionBlockSet = HashMap.HashMap EqHash.Canonical String Unit
+
+type alias RelayLoopState = {
+  blocked : PartitionBlockSet
+  report : RelayReport
+  acted : Int
+}
+
+is_partition_blocked : PartitionKey -> PartitionBlockSet -> Bool
+let is_partition_blocked partition blocked = HashMap.has (Bus.partition_key_text partition) blocked
+
+block_partition : PartitionKey -> PartitionBlockSet -> PartitionBlockSet
+let block_partition partition blocked = HashMap.insert (Bus.partition_key_text partition) () blocked
+
+type EntryEligibility = SkipTerminal | BlockNotDue | BlockReconciliation | Deliverable
+
+classify_entry : Float -> OutboxEntry payload -> Result BusRelayError EntryEligibility
+let classify_entry now entry =
+  match Bus.entry_status entry with
+  | Acknowledged -> Ok SkipTerminal
+  | DeadLettered _ -> Ok SkipTerminal
+  | NeedsReconciliation _ -> Ok BlockReconciliation
+  | Pending -> Ok Deliverable
+  | RetryScheduled info ->
+    if not (Float.is_finite info.next_attempt_at) then
+      Err (RelayTimeError InvalidTimestamp)
+    else if info.next_attempt_at > now then
+      Ok BlockNotDue
+    else
+      Ok Deliverable
+
+record_stale_conflict : PartitionKey -> RelayLoopState -> RelayLoopState
+let record_stale_conflict partition state =
+  let rep = state.report
+  {
+    blocked = block_partition partition state.blocked
+    report = { ...rep; stale_conflicts = rep.stale_conflicts + 1 }
+    acted = state.acted + 1
+  }
+
+record_transition_outcome : PartitionKey -> OutboxStatus -> RelayLoopState -> RelayLoopState
+let record_transition_outcome partition status state =
+  let rep = state.report
+  match status with
+  | Acknowledged -> {
+    ...state
+    report = { ...rep; acknowledged = rep.acknowledged + 1 }
+    acted = state.acted + 1
+  }
+  | DeadLettered _ -> {
+    ...state
+    report = { ...rep; dead_lettered = rep.dead_lettered + 1 }
+    acted = state.acted + 1
+  }
+  | RetryScheduled _ -> {
+    blocked = block_partition partition state.blocked
+    report = { ...rep; retry_scheduled = rep.retry_scheduled + 1 }
+    acted = state.acted + 1
+  }
+  | NeedsReconciliation _ -> {
+    blocked = block_partition partition state.blocked
+    report = { ...rep; needs_reconciliation = rep.needs_reconciliation + 1 }
+    acted = state.acted + 1
+  }
+  | Pending -> {
+    ...state
+    blocked = block_partition partition state.blocked
+    acted = state.acted + 1
+  }
+
+apply_deduplicated_ack :
+  OutboxStore payload r ->
+  OutboxEntry payload ->
+  Float ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let apply_deduplicated_ack outbox entry now state =
+  let partition = Bus.envelope_partition_key (Bus.entry_envelope entry)
+  match Bus.plan_deduplicated_ack entry now with
+  | Err err -> Err (RelayStoreError err)
+  | Ok planned ->
+    match outbox.transition planned with
+    | Ok _ ->
+      let rep = state.report
+      Ok {
+        ...state
+        report = { ...rep; deduplicated = rep.deduplicated + 1 }
+        acted = state.acted + 1
+      }
+    | Err StaleTransition -> Ok (record_stale_conflict partition state)
+    | Err err -> Err (RelayStoreError err)
+
+fence_after_processed_store_failure :
+  OutboxStore payload r ->
+  { entry : OutboxEntry payload; now : Float; err : BusStoreError } ->{r}
+  Unit
+let fence_after_processed_store_failure outbox info =
+  let reason = "processed store failed after handler Ack: " ++ show info.err
+  match Bus.plan_processed_store_fence info.entry reason info.now with
+  | Ok planned -> ignore (outbox.transition planned)
+  | Err _ -> ()
+
+commit_planned_delivery :
+  OutboxStore payload r ->
+  OutboxEntry payload ->
+  PlannedTransition ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let commit_planned_delivery outbox entry planned state =
+  let partition = Bus.envelope_partition_key (Bus.entry_envelope entry)
+  match outbox.transition planned with
+  | Ok _ -> Ok (record_transition_outcome partition (Bus.planned_next_status planned) state)
+  | Err StaleTransition -> Ok (record_stale_conflict partition state)
+  | Err err -> Err (RelayStoreError err)
+
+settle_handler_outcome :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  { req : RelayRequest; entry : OutboxEntry payload; outcome : DeliveryOutcome } ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let settle_handler_outcome outbox processed ctx state =
+  match Bus.plan_delivery_transition ctx.req.policy ctx.entry ctx.outcome ctx.req.now with
+  | Err err -> Err (RelayTransitionError err)
+  | Ok planned ->
+    let env = Bus.entry_envelope ctx.entry
+    match ctx.outcome with
+    | Ack ->
+      match processed.mark_processed ctx.req.subscriber (Bus.envelope_id env) ctx.req.now with
+      | Ok () -> commit_planned_delivery outbox ctx.entry planned state
+      | Err store_err ->
+        fence_after_processed_store_failure outbox {
+          entry = ctx.entry
+          now = ctx.req.now
+          err = store_err
+        }
+        Err (RelayStoreError store_err)
+    | NackRetry _ -> commit_planned_delivery outbox ctx.entry planned state
+    | DeadLetter _ -> commit_planned_delivery outbox ctx.entry planned state
+    | UncertainOutcome _ -> commit_planned_delivery outbox ctx.entry planned state
+
+deliver_entry :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  {
+    req : RelayRequest
+    entry : OutboxEntry payload
+    handler : EventEnvelope payload ->{r} DeliveryOutcome
+  } ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let deliver_entry outbox processed ctx state =
+  let env = Bus.entry_envelope ctx.entry
+  match processed.has_processed ctx.req.subscriber (Bus.envelope_id env) with
+  | Err err -> Err (RelayStoreError err)
+  | Ok true -> apply_deduplicated_ack outbox ctx.entry ctx.req.now state
+  | Ok false ->
+    let attempts = Bus.entry_attempts ctx.entry
+    if attempts >= Bus.max_attempt_count then
+      Err (RelayTransitionError AttemptOverflow)
+    else
+      match Bus.envelope_with_attempt (attempts + 1) env with
+      | Err _ -> Err (RelayTransitionError AttemptOverflow)
+      | Ok delivery_env ->
+        let outcome = ctx.handler delivery_env
+        settle_handler_outcome outbox processed { req = ctx.req; entry = ctx.entry; outcome } state
+
+step_relay_entry :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  {
+    req : RelayRequest
+    entry : OutboxEntry payload
+    handler : EventEnvelope payload ->{r} DeliveryOutcome
+  } ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let step_relay_entry outbox processed ctx state =
+  let env = Bus.entry_envelope ctx.entry
+  if Bus.envelope_topic env != ctx.req.topic then
+    Ok state
+  else
+    let partition = Bus.envelope_partition_key env
+    match classify_entry ctx.req.now ctx.entry with
+    | Err err -> Err err
+    | Ok SkipTerminal -> Ok state
+    | Ok BlockNotDue -> Ok { ...state; blocked = block_partition partition state.blocked }
+    | Ok BlockReconciliation -> Ok { ...state; blocked = block_partition partition state.blocked }
+    | Ok Deliverable ->
+      if is_partition_blocked partition state.blocked then
+        let rep = state.report
+        Ok {
+          ...state
+          report = { ...rep; blocked_by_partition_fifo = rep.blocked_by_partition_fifo + 1 }
+        }
+      else
+        deliver_entry outbox processed ctx state
+
+relay_loop :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  {
+    req : RelayRequest
+    limit : Int
+    handler : EventEnvelope payload ->{r} DeliveryOutcome
+  } ->
+  (RelayLoopState, List (OutboxEntry payload)) ->{r}
+  Result BusRelayError RelayReport
+let rec relay_loop outbox processed ctx (state, remaining) =
+  if state.acted >= ctx.limit then
+    Ok state.report
+  else
+    match remaining with
+    | [] -> Ok state.report
+    | [entry, ...rest] ->
+      let step_ctx = { req = ctx.req; entry; handler = ctx.handler }
+      match step_relay_entry outbox processed step_ctx state with
+      | Err err -> Err err
+      | Ok next_state -> relay_loop outbox processed ctx (next_state, rest)
+
+/// Relays up to `req.limit` eligible entries for `req.topic` in strict ascending
+/// `OutboxSeq` order while enforcing per-`PartitionKey` FIFO and subscriber
+/// idempotency.
+///
+/// - Entries in `NeedsReconciliation` or future `RetryScheduled` (`next_attempt_at > now`)
+///   block all subsequent entries sharing their `PartitionKey` without blocking
+///   other partitions.
+/// - Entries already present in `processed` for `(req.subscriber, event_id)` settle
+///   to `Acknowledged` without invoking `handler`.
+/// - `UncertainOutcome` transitions to `NeedsReconciliation`, blocks its partition,
+///   and is **never** auto-retried (`VOID-04`).
+///
+/// ```flick
+/// import Void.Bus as Bus exposing (DeliveryOutcome(..))
+/// import Void.Bus.Outbox as Outbox
+///
+/// run_sample_relay : Unit ->{Alloc, State} Result Bus.BusRelayError Outbox.RelayReport
+/// let run_sample_relay () =
+///   match
+///     (
+///       Bus.max_entries 100,
+///       Bus.batch_limit 10,
+///       Bus.parse_subscriber_name "billing",
+///       Bus.parse_topic_name "orders",
+///     )
+///   with
+///   | (Ok cap, Ok limit, Ok subscriber, Ok topic) ->
+///     let outbox = Outbox.in_memory_outbox_store cap
+///     let processed = Outbox.in_memory_processed_store cap
+///     Outbox.relay_batch
+///       outbox
+///       processed
+///       { subscriber; topic; policy = Bus.default_retry_policy; now = 1000.0; limit }
+///       (fun _env -> Ack)
+///   | _ -> Ok Outbox.empty_relay_report
+/// ```
+relay_batch :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  RelayRequest ->
+  (EventEnvelope payload ->{r} DeliveryOutcome) ->{r}
+  Result BusRelayError RelayReport
+let relay_batch outbox processed req handler =
+  if not (Float.is_finite req.now) then
+    Err (RelayTimeError InvalidTimestamp)
+  else
+    match outbox.list_entries req.topic with
+    | Err err -> Err (RelayStoreError err)
+    | Ok entries ->
+      let sorted = sort_by_seq entries
+      let initial = { blocked = HashMap.empty; report = empty_relay_report; acted = 0 }
+      relay_loop outbox processed { req; limit = Bus.batch_limit_value req.limit; handler } (
+        initial,
+        sorted,
+      )
+
+// ---------------------------------------------------------------------------
+// Bounded in-memory OutboxStore & ProcessedEventStore (VOID-08, VOID-10)
+// ---------------------------------------------------------------------------
+
+seq_key : OutboxSeq -> String
+let seq_key seq = BigInt.to_string (Bus.outbox_seq_value seq)
+
+processed_key : SubscriberName -> EventId -> String
+let processed_key subscriber event_id =
+  let sub_text = Bus.subscriber_name_text subscriber
+  Int.to_string (String.length sub_text) ++ ":" ++ sub_text ++ ":" ++ Bus.event_id_text event_id
+
+validate_delivery_plan :
+  PlannedTransition -> OutboxEntry payload -> Result BusStoreError (OutboxEntry payload)
+let validate_delivery_plan plan existing =
+  if Bus.planned_is_reconciliation plan then
+    Err InvalidStatusTransition
+  else
+    Bus.apply_planned_transition existing plan
+
+validate_reconcile_plan :
+  OutboxStatus ->
+  PlannedTransition ->
+  OutboxEntry payload ->
+  Result BusStoreError (OutboxEntry payload)
+let validate_reconcile_plan expected_next plan existing =
+  if not (Bus.planned_is_reconciliation plan) || Bus.planned_next_status plan != expected_next then
+    Err InvalidStatusTransition
+  else
+    Bus.apply_planned_transition existing plan
+
+collect_topic_entries :
+  TopicName ->
+  HashMap.HashMap EqHash.Canonical String (OutboxEntry payload) ->
+  List (OutboxEntry payload)
+let collect_topic_entries topic table =
+  let matched =
+    HashMap.reduce
+      ([] : List (OutboxEntry payload))
+      (fun acc entry _ ->
+        if Bus.envelope_topic (Bus.entry_envelope entry) == topic then [entry] ++ acc else acc
+      )
+      table
+  sort_by_seq matched
+
+/// Creates a bounded `Ref`-backed in-memory `OutboxStore` enforcing `MaxEntries`
+/// fail-closed (`StoreFull`) and optimistic concurrency fencing (`StaleTransition`).
+new_in_memory_outbox_store : MaxEntries ->{Alloc} InMemoryOutboxStore payload
+let new_in_memory_outbox_store capacity =
+  let limit = Bus.max_entries_value capacity
+  let table : Ref (HashMap.HashMap EqHash.Canonical String (OutboxEntry payload)) =
+    Ref.make HashMap.empty
+  let next_seq_ref : Ref OutboxSeq = Ref.make Bus.first_outbox_seq
+  let append envelope now =
+    if not (Float.is_finite now) then
+      Err InvalidStoreTimestamp
+    else
+      let current = Ref.get table
+      if HashMap.size current >= limit then
+        Err StoreFull
+      else
+        let seq = Ref.get next_seq_ref
+        match Bus.new_pending_entry seq envelope now with
+        | Err err -> Err err
+        | Ok entry ->
+          Ref.set next_seq_ref (Bus.next_outbox_seq seq)
+          Ref.set table (HashMap.insert (seq_key seq) entry current)
+          Ok entry
+  let list_entries topic = Ok (collect_topic_entries topic (Ref.get table))
+  let update_entry seq fn =
+    let key = seq_key seq
+    let current = Ref.get table
+    match HashMap.get key current with
+    | None -> Err EntryNotFound
+    | Some existing ->
+      match fn existing with
+      | Err err -> Err err
+      | Ok updated ->
+        Ref.set table (HashMap.insert key updated current)
+        Ok updated
+  let transition plan = update_entry (Bus.planned_seq plan) (validate_delivery_plan plan)
+  let reconcile_ack plan =
+    update_entry (Bus.planned_seq plan) (validate_reconcile_plan Acknowledged plan)
+  let reconcile_requeue plan =
+    update_entry (Bus.planned_seq plan) (validate_reconcile_plan Pending plan)
+  let entry_count () = HashMap.size (Ref.get table)
+  let get_entry seq = HashMap.get (seq_key seq) (Ref.get table)
+  {
+    store = { append; list_entries; transition; reconcile_ack; reconcile_requeue }
+    entry_count
+    get_entry
+  }
+
+/// Convenience wrapper returning only the `OutboxStore payload {State}` port of
+/// `new_in_memory_outbox_store`.
+in_memory_outbox_store : MaxEntries ->{Alloc} OutboxStore payload {State}
+let in_memory_outbox_store capacity = (new_in_memory_outbox_store capacity).store
+
+/// Creates a bounded `Ref`-backed in-memory `ProcessedEventStore` enforcing
+/// `MaxEntries` fail-closed (`StoreFull`) with collision-free `(subscriber, event_id)`
+/// keys. Re-marking an already processed pair is idempotent even at capacity.
+new_in_memory_processed_store : MaxEntries ->{Alloc} InMemoryProcessedStore
+let new_in_memory_processed_store capacity =
+  let limit = Bus.max_entries_value capacity
+  let table : Ref (HashMap.HashMap EqHash.Canonical String Float) = Ref.make HashMap.empty
+  let has_processed subscriber event_id =
+    Ok (HashMap.has (processed_key subscriber event_id) (Ref.get table))
+  let mark_processed subscriber event_id now =
+    if not (Float.is_finite now) then
+      Err InvalidStoreTimestamp
+    else
+      let key = processed_key subscriber event_id
+      let current = Ref.get table
+      if HashMap.has key current then
+        Ok ()
+      else if HashMap.size current >= limit then
+        Err StoreFull
+      else
+        Ref.set table (HashMap.insert key now current)
+        Ok ()
+  let entry_count () = HashMap.size (Ref.get table)
+  { store = { has_processed; mark_processed }; entry_count }
+
+/// Convenience wrapper returning only the `ProcessedEventStore {State}` port of
+/// `new_in_memory_processed_store`.
+in_memory_processed_store : MaxEntries ->{Alloc} ProcessedEventStore {State}
+let in_memory_processed_store capacity = (new_in_memory_processed_store capacity).store

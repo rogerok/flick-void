@@ -1,0 +1,453 @@
+/// Deterministic unit tests for `Void.Bus` domain types, numeric/float boundaries
+/// (`VOID-08`), and pure outbox state-machine transitions (`VOID-04`, `VOID-06`)
+/// across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.BusTest
+
+import Float
+import Test exposing (expect, to)
+import Void.Bus as Bus exposing (
+  BusConfigError(..),
+  BusKeyError(..),
+  BusStoreError(..),
+  BusTimeError(..),
+  BusTransitionError(..),
+  DeliveryOutcome(..),
+  EventEnvelope,
+  EventId,
+  OutboxEntry,
+  OutboxStatus(..),
+  PartitionKey,
+  RetryPolicy,
+  TopicName,
+)
+
+repeat_char : String -> Int -> String
+let rec repeat_char ch count = if count <= 0 then "" else ch ++ repeat_char ch (count - 1)
+
+must_event_id : String ->{; Test.AssertionFailed} EventId
+let rec must_event_id raw =
+  match Bus.parse_event_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid EventId \{raw}, got \{show err}" false)
+    must_event_id "fallback-evt"
+
+must_topic : String ->{; Test.AssertionFailed} TopicName
+let rec must_topic raw =
+  match Bus.parse_topic_name raw with
+  | Ok topic -> topic
+  | Err err ->
+    Test.check (Test.is_true "expected valid TopicName \{raw}, got \{show err}" false)
+    must_topic "fallback-topic"
+
+must_partition : String ->{; Test.AssertionFailed} PartitionKey
+let rec must_partition raw =
+  match Bus.parse_partition_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid PartitionKey \{raw}, got \{show err}" false)
+    must_partition "fallback-part"
+
+must_policy : Bus.RetryPolicyConfig ->{; Test.AssertionFailed} RetryPolicy
+let must_policy cfg =
+  match Bus.retry_policy cfg with
+  | Ok policy -> policy
+  | Err err ->
+    Test.check (Test.is_true "expected valid RetryPolicy, got \{show err}" false)
+    Bus.default_retry_policy
+
+must_envelope : String -> String -> Float ->{; Test.AssertionFailed} EventEnvelope String
+let rec must_envelope id_raw part_raw occurred_at =
+  let id = must_event_id id_raw
+  let topic = must_topic "orders"
+  let partition_key = must_partition part_raw
+  match Bus.make_envelope { id; topic; partition_key; occurred_at; payload = "order-body" } with
+  | Ok env -> env
+  | Err err ->
+    Test.check (Test.is_true "expected valid EventEnvelope, got \{show err}" false)
+    match
+      Bus.make_envelope {
+        id
+        topic
+        partition_key
+        occurred_at = 0.0
+        payload = "fallback"
+      }
+    with
+    | Ok fallback -> fallback
+    | Err _ -> must_envelope "e" "p" 0.0
+
+must_pending_entry : Float ->{; Test.AssertionFailed} OutboxEntry String
+let rec must_pending_entry now =
+  let env = must_envelope "evt-1" "order-1" now
+  match Bus.new_pending_entry Bus.first_outbox_seq env now with
+  | Ok entry -> entry
+  | Err err ->
+    Test.check (Test.is_true "expected valid pending entry, got \{show err}" false)
+    must_pending_entry 0.0
+
+suite "opaque identifier parsing" {
+  test "trims valid identifiers and preserves text" {
+    expect (Result.map Bus.event_id_text (Bus.parse_event_id "  evt-001  "))
+      |> to.equal (Ok "evt-001")
+    expect (Result.map Bus.topic_name_text (Bus.parse_topic_name " orders.created "))
+      |> to.equal (Ok "orders.created")
+    expect (Result.map Bus.partition_key_text (Bus.parse_partition_key " tenant:42/order:9 "))
+      |> to.equal (Ok "tenant:42/order:9")
+    expect (Result.map Bus.subscriber_name_text (Bus.parse_subscriber_name " billing-worker "))
+      |> to.equal (Ok "billing-worker")
+  }
+
+  test "rejects blank, internal whitespace, and control characters" {
+    expect (Bus.parse_event_id "") |> to.equal (Err BlankIdentifier)
+    expect (Bus.parse_event_id "   \t\n  ") |> to.equal (Err BlankIdentifier)
+    expect (Bus.parse_topic_name "orders created") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_partition_key "order\t1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_subscriber_name "worker\n1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_event_id "evt\r1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_event_id "evt-1\n") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_event_id "evt-1\r\n") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_topic_name "\torders") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_partition_key "part\u{0000}1") |> to.equal (Err InvalidIdentifierChars)
+    expect (Bus.parse_subscriber_name "sub\u{007f}1") |> to.equal (Err InvalidIdentifierChars)
+  }
+
+  test "enforces exact 256-byte boundary" {
+    let exact = repeat_char "a" 256
+    let too_long = repeat_char "a" 257
+    expect (Result.map Bus.event_id_text (Bus.parse_event_id exact)) |> to.equal (Ok exact)
+    expect (Bus.parse_event_id too_long) |> to.equal (Err IdentifierTooLong)
+    expect (Bus.parse_partition_key too_long) |> to.equal (Err IdentifierTooLong)
+    expect (Bus.parse_topic_name too_long) |> to.equal (Err IdentifierTooLong)
+    expect (Bus.parse_subscriber_name too_long) |> to.equal (Err IdentifierTooLong)
+  }
+}
+
+suite "numeric boundaries and VOID-08" {
+  test "OutboxSeq and OutboxVersion preserve exact BigInt values beyond 2^53" {
+    expect (Bus.parse_outbox_seq 0n) |> to.equal (Err InvalidOutboxSeq)
+    expect (Bus.parse_outbox_seq (-1n)) |> to.equal (Err InvalidOutboxSeq)
+    expect (Bus.parse_outbox_version 0n) |> to.equal (Err InvalidOutboxVersion)
+    expect (Bus.parse_outbox_version (-5n)) |> to.equal (Err InvalidOutboxVersion)
+
+    match (Bus.parse_outbox_seq 9007199254740992n, Bus.parse_outbox_seq 9007199254740993n) with
+    | (Ok low, Ok high) ->
+      expect (low == high) |> to.equal false
+      expect (low < high) |> to.be_true
+      expect (Bus.next_outbox_seq low) |> to.equal high
+      expect (Bus.outbox_seq_value high) |> to.equal 9007199254740993n
+    | _ -> Test.check (Test.is_true "expected BigInt sequences beyond 2^53 to parse" false)
+  }
+
+  test "MaxEntries and BatchLimit enforce inclusive [1, 1_000_000] bounds" {
+    expect (Bus.max_entries 0) |> to.equal (Err InvalidMaxEntries)
+    expect (Bus.max_entries (-10)) |> to.equal (Err InvalidMaxEntries)
+    expect (Result.map Bus.max_entries_value (Bus.max_entries 1)) |> to.equal (Ok 1)
+    expect (Result.map Bus.max_entries_value (Bus.max_entries 1000000)) |> to.equal (Ok 1000000)
+    expect (Bus.max_entries 1000001) |> to.equal (Err InvalidMaxEntries)
+
+    expect (Bus.batch_limit 0) |> to.equal (Err InvalidBatchLimit)
+    expect (Bus.batch_limit (-1)) |> to.equal (Err InvalidBatchLimit)
+    expect (Result.map Bus.batch_limit_value (Bus.batch_limit 1)) |> to.equal (Ok 1)
+    expect (Result.map Bus.batch_limit_value (Bus.batch_limit 1000000)) |> to.equal (Ok 1000000)
+    expect (Bus.batch_limit 1000001) |> to.equal (Err InvalidBatchLimit)
+  }
+
+  test "RetryPolicy rejects non-positive, out-of-range, and non-finite bounds" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    expect (Bus.retry_policy {
+      max_attempts = 0
+      base_backoff_seconds = 1.0
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidMaxAttempts)
+    expect (Bus.retry_policy {
+      max_attempts = 1001
+      base_backoff_seconds = 1.0
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidMaxAttempts)
+    expect (Bus.retry_policy {
+      max_attempts = 3
+      base_backoff_seconds = 0.0
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect (Bus.retry_policy {
+      max_attempts = 3
+      base_backoff_seconds = -1.0
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect (Bus.retry_policy {
+      max_attempts = 3
+      base_backoff_seconds = 15.0
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect (Bus.retry_policy {
+      max_attempts = 3
+      base_backoff_seconds = nan
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect (Bus.retry_policy {
+      max_attempts = 3
+      base_backoff_seconds = 1.0
+      max_backoff_seconds = inf
+    })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect (Bus.retry_policy {
+      max_attempts = 3
+      base_backoff_seconds = neg_inf
+      max_backoff_seconds = 10.0
+    })
+      |> to.equal (Err InvalidBackoffBounds)
+
+    let valid =
+      must_policy { max_attempts = 4; base_backoff_seconds = 2.0; max_backoff_seconds = 10.0 }
+    expect (Bus.retry_max_attempts valid) |> to.equal 4
+    expect (Bus.retry_base_backoff_seconds valid) |> to.equal 2.0
+    expect (Bus.retry_max_backoff_seconds valid) |> to.equal 10.0
+  }
+
+  test "make_envelope and parse_envelope reject non-finite occurred_at and bad attempts" {
+    let id = must_event_id "evt-nan"
+    let topic = must_topic "orders"
+    let partition_key = must_partition "order-1"
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    expect (Bus.make_envelope { id; topic; partition_key; occurred_at = nan; payload = 1 })
+      |> to.equal (Err InvalidOccurredAt)
+    expect (Bus.make_envelope { id; topic; partition_key; occurred_at = inf; payload = 1 })
+      |> to.equal (Err InvalidOccurredAt)
+    expect (Bus.parse_envelope {
+      id
+      topic
+      partition_key
+      occurred_at = 100.0
+      attempt = 0
+      payload = 1
+    })
+      |> to.equal (Err InvalidAttempt)
+    expect (Bus.parse_envelope {
+      id
+      topic
+      partition_key
+      occurred_at = 100.0
+      attempt = Bus.max_attempt_count + 1
+      payload = 1
+    })
+      |> to.equal (Err InvalidAttempt)
+  }
+
+  test "compute_backoff_delay caps exponential growth without float overflow" {
+    let policy =
+      must_policy { max_attempts = 100; base_backoff_seconds = 2.0; max_backoff_seconds = 10.0 }
+    expect (Bus.compute_backoff_delay policy 1 None) |> to.equal (Ok 2.0)
+    expect (Bus.compute_backoff_delay policy 2 None) |> to.equal (Ok 4.0)
+    expect (Bus.compute_backoff_delay policy 3 None) |> to.equal (Ok 8.0)
+    expect (Bus.compute_backoff_delay policy 4 None) |> to.equal (Ok 10.0)
+    expect (Bus.compute_backoff_delay policy 99 None) |> to.equal (Ok 10.0)
+
+    let huge_policy =
+      must_policy {
+        max_attempts = 10
+        base_backoff_seconds = 1.0e308
+        max_backoff_seconds = 1.5e308
+      }
+    match Bus.compute_backoff_delay huge_policy 5 None with
+    | Ok delay ->
+      expect (Float.is_finite delay) |> to.be_true
+      expect delay |> to.equal 1.5e308
+    | Err err -> Test.check (Test.is_true "expected capped finite backoff, got \{show err}" false)
+
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    expect (Bus.compute_backoff_delay policy 1 (Some nan)) |> to.equal (Err InvalidRetryDelay)
+    expect (Bus.compute_backoff_delay policy 1 (Some inf)) |> to.equal (Err InvalidRetryDelay)
+    expect (Bus.compute_backoff_delay policy 1 (Some (-0.5))) |> to.equal (Err InvalidRetryDelay)
+    expect (Bus.compute_backoff_delay policy 1 (Some 0.0)) |> to.equal (Ok 0.0)
+    expect (Bus.compute_backoff_delay policy 1 (Some 500.0)) |> to.equal (Ok 10.0)
+  }
+}
+
+suite "pure outbox state-machine transitions" {
+  test "UncertainOutcome ALWAYS transitions to NeedsReconciliation regardless of remaining attempts" {
+    let policy =
+      must_policy { max_attempts = 10; base_backoff_seconds = 1.0; max_backoff_seconds = 30.0 }
+    let entry = must_pending_entry 100.0
+    match
+      Bus.plan_delivery_transition
+        policy
+        entry
+        (UncertainOutcome { reason = "upstream connection reset" })
+        105.0
+    with
+    | Err err -> Test.check (Test.is_true "expected NeedsReconciliation plan, got \{show err}" false)
+    | Ok plan ->
+      expect (Bus.planned_next_status plan)
+        |> to.equal (NeedsReconciliation { reason = "upstream connection reset" })
+      expect (Bus.planned_next_attempts plan) |> to.equal 1
+      expect (Bus.planned_updated_at plan) |> to.equal 105.0
+      expect (Bus.planned_is_reconciliation plan) |> to.equal false
+  }
+
+  test "NackRetry schedules backoff until max_attempts then dead-letters" {
+    let policy =
+      must_policy { max_attempts = 3; base_backoff_seconds = 5.0; max_backoff_seconds = 30.0 }
+    let entry0 = must_pending_entry 100.0
+
+    match
+      Bus.plan_delivery_transition
+        policy
+        entry0
+        (NackRetry { reason = "timeout 1"; delay_seconds = None })
+        100.0
+    with
+    | Err err -> Test.check (Test.is_true "expected retry 1, got \{show err}" false)
+    | Ok plan1 ->
+      expect (Bus.planned_next_status plan1)
+        |> to.equal (RetryScheduled { next_attempt_at = 105.0; last_reason = "timeout 1" })
+      expect (Bus.planned_next_attempts plan1) |> to.equal 1
+      expect (Bus.planned_updated_at plan1) |> to.equal 100.0
+      match Bus.apply_planned_transition entry0 plan1 with
+      | Err err -> Test.check (Test.is_true "expected apply 1, got \{show err}" false)
+      | Ok entry1 ->
+        // Re-applying stale plan1 against updated entry1 MUST fail closed with StaleTransition.
+        expect (Bus.apply_planned_transition entry1 plan1) |> to.equal (Err StaleTransition)
+        match
+          Bus.plan_delivery_transition
+            policy
+            entry1
+            (NackRetry { reason = "timeout 2"; delay_seconds = None })
+            105.0
+        with
+        | Err err -> Test.check (Test.is_true "expected retry 2, got \{show err}" false)
+        | Ok plan2 ->
+          expect (Bus.planned_next_status plan2)
+            |> to.equal (RetryScheduled { next_attempt_at = 115.0; last_reason = "timeout 2" })
+          expect (Bus.planned_next_attempts plan2) |> to.equal 2
+          expect (Bus.planned_updated_at plan2) |> to.equal 105.0
+          match Bus.apply_planned_transition entry1 plan2 with
+          | Err err -> Test.check (Test.is_true "expected apply 2, got \{show err}" false)
+          | Ok entry2 ->
+            match
+              Bus.plan_delivery_transition
+                policy
+                entry2
+                (NackRetry { reason = "timeout 3"; delay_seconds = None })
+                115.0
+            with
+            | Err err -> Test.check (Test.is_true "expected dead-letter plan, got \{show err}" false)
+            | Ok plan3 ->
+              expect (Bus.planned_next_status plan3)
+                |> to.equal (DeadLettered { reason = "timeout 3" })
+              expect (Bus.planned_next_attempts plan3) |> to.equal 3
+              expect (Bus.planned_updated_at plan3) |> to.equal 115.0
+  }
+
+  test "rejects non-advancing float retry timestamps and attempt overflow (VOID-08)" {
+    let policy =
+      must_policy { max_attempts = 5; base_backoff_seconds = 1.0; max_backoff_seconds = 60.0 }
+    let entry = must_pending_entry 100.0
+
+    expect (Bus.plan_delivery_transition
+      policy
+      entry
+      (NackRetry { reason = "ulp collapse"; delay_seconds = Some 1.0 })
+      1.0e20)
+      |> to.equal (Err (TransitionTimeError NonAdvancingRetryTime))
+
+    let nan = 0.0 / 0.0
+    expect (Bus.plan_delivery_transition policy entry Ack nan)
+      |> to.equal (Err (TransitionTimeError InvalidTimestamp))
+
+    let max_entry_result =
+      Bus.parse_outbox_entry {
+        seq = Bus.first_outbox_seq
+        envelope = must_envelope "evt-max" "p-1" 10.0
+        status = Pending
+        attempts = Bus.max_attempt_count
+        version = Bus.initial_outbox_version
+        updated_at = 10.0
+      }
+    match max_entry_result with
+    | Ok saturated ->
+      expect (Bus.plan_delivery_transition policy saturated Ack 20.0)
+        |> to.equal (Err AttemptOverflow)
+    | Err err -> Test.check (Test.is_true "expected max_attempt_count entry, got \{show err}" false)
+  }
+
+  test "rejects delivery transition on terminal or NeedsReconciliation entries" {
+    let policy = Bus.default_retry_policy
+    let env = must_envelope "evt-term" "p-1" 10.0
+    let make_with status =
+      Bus.parse_outbox_entry {
+        seq = Bus.first_outbox_seq
+        envelope = env
+        status
+        attempts = 1
+        version = Bus.initial_outbox_version
+        updated_at = 10.0
+      }
+
+    match make_with Acknowledged with
+    | Ok e ->
+      expect (Bus.plan_delivery_transition policy e Ack 20.0) |> to.equal (Err NonDeliverableStatus)
+    | Err _ -> Test.check (Test.is_true "expected Ack entry" false)
+
+    match make_with (DeadLettered { reason = "bad" }) with
+    | Ok e ->
+      expect (Bus.plan_delivery_transition policy e Ack 20.0) |> to.equal (Err NonDeliverableStatus)
+    | Err _ -> Test.check (Test.is_true "expected DeadLettered entry" false)
+
+    match make_with (NeedsReconciliation { reason = "uncertain" }) with
+    | Ok e ->
+      expect (Bus.plan_delivery_transition policy e Ack 20.0) |> to.equal (Err NonDeliverableStatus)
+    | Err _ -> Test.check (Test.is_true "expected NeedsReconciliation entry" false)
+  }
+
+  test "reconciliation planners accept only NeedsReconciliation with finite timestamps" {
+    let env = must_envelope "evt-rec" "p-1" 10.0
+    let pending = must_pending_entry 10.0
+    expect (Bus.plan_reconcile_ack pending 20.0) |> to.equal (Err InvalidStatusTransition)
+    expect (Bus.plan_reconcile_requeue pending 20.0) |> to.equal (Err InvalidStatusTransition)
+
+    match
+      Bus.parse_outbox_entry {
+        seq = Bus.first_outbox_seq
+        envelope = env
+        status = NeedsReconciliation { reason = "lost ack" }
+        attempts = 2
+        version = Bus.initial_outbox_version
+        updated_at = 15.0
+      }
+    with
+    | Err err -> Test.check (Test.is_true "expected NeedsReconciliation entry, got \{show err}" false)
+    | Ok halted ->
+      let nan = 0.0 / 0.0
+      expect (Bus.plan_reconcile_ack halted nan) |> to.equal (Err InvalidStoreTimestamp)
+      expect (Bus.plan_reconcile_requeue halted nan) |> to.equal (Err InvalidStoreTimestamp)
+      match Bus.plan_reconcile_ack halted 30.0 with
+      | Err err -> Test.check (Test.is_true "expected reconcile ack plan, got \{show err}" false)
+      | Ok ack_plan ->
+        expect (Bus.planned_next_status ack_plan) |> to.equal Acknowledged
+        expect (Bus.planned_next_attempts ack_plan) |> to.equal 2
+        expect (Bus.planned_updated_at ack_plan) |> to.equal 30.0
+        expect (Bus.planned_is_reconciliation ack_plan) |> to.be_true
+      match Bus.plan_reconcile_requeue halted 30.0 with
+      | Err err -> Test.check (Test.is_true "expected reconcile requeue plan, got \{show err}" false)
+      | Ok req_plan ->
+        expect (Bus.planned_next_status req_plan) |> to.equal Pending
+        expect (Bus.planned_next_attempts req_plan) |> to.equal 2
+        expect (Bus.planned_updated_at req_plan) |> to.equal 30.0
+        expect (Bus.planned_is_reconciliation req_plan) |> to.be_true
+        // Applying a reconciliation plan against a different status entry fails closed.
+        expect (Bus.apply_planned_transition pending req_plan) |> to.equal (Err StaleTransition)
+  }
+}

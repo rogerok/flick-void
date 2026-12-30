@@ -1,0 +1,930 @@
+/// Strictly `std`-only typed domain event bus primitives, opaque identifiers,
+/// validated retry policy, explicit delivery outcomes, and pure outbox state
+/// machine portable across Flick VM, Go, JS `rt`, and JS `effect`
+/// (`VOID-01`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`, №147).
+///
+/// All timestamps are passed explicitly as finite Unix-seconds `Float` values.
+/// Pure state transitions perform zero network, database, UI, or timer effects,
+/// and `UncertainOutcome` **always** transitions to `NeedsReconciliation`
+/// without automatic retry (`VOID-04`).
+module Void.Bus exposing (
+  BusKeyError(..),
+  BusConfigError(..),
+  BusTimeError(..),
+  BusTransitionError(..),
+  BusStoreError(..),
+  BusRelayError(..),
+  EventId,
+  TopicName,
+  PartitionKey,
+  SubscriberName,
+  OutboxSeq,
+  OutboxVersion,
+  MaxEntries,
+  BatchLimit,
+  RetryPolicyConfig,
+  RetryPolicy,
+  NewEvent,
+  EventEnvelopeFields,
+  EventEnvelope,
+  DeliveryOutcome(..),
+  OutboxStatus(..),
+  OutboxEntrySnapshot,
+  OutboxEntry,
+  PlannedTransition,
+  max_identifier_bytes,
+  max_entries_limit,
+  max_batch_limit,
+  max_retry_attempts_limit,
+  max_attempt_count,
+  parse_event_id,
+  event_id_text,
+  parse_topic_name,
+  topic_name_text,
+  parse_partition_key,
+  partition_key_text,
+  parse_subscriber_name,
+  subscriber_name_text,
+  first_outbox_seq,
+  next_outbox_seq,
+  parse_outbox_seq,
+  outbox_seq_value,
+  initial_outbox_version,
+  next_outbox_version,
+  parse_outbox_version,
+  outbox_version_value,
+  max_entries,
+  max_entries_value,
+  batch_limit,
+  batch_limit_value,
+  retry_policy,
+  default_retry_policy,
+  retry_max_attempts,
+  retry_base_backoff_seconds,
+  retry_max_backoff_seconds,
+  make_envelope,
+  parse_envelope,
+  envelope_id,
+  envelope_topic,
+  envelope_partition_key,
+  envelope_occurred_at,
+  envelope_attempt,
+  envelope_payload,
+  envelope_with_attempt,
+  parse_outbox_entry,
+  outbox_entry_snapshot,
+  new_pending_entry,
+  apply_planned_transition,
+  entry_seq,
+  entry_envelope,
+  entry_status,
+  entry_attempts,
+  entry_version,
+  entry_updated_at,
+  planned_seq,
+  planned_expected_version,
+  planned_expected_attempts,
+  planned_next_status,
+  planned_next_attempts,
+  planned_updated_at,
+  planned_is_reconciliation,
+  compute_backoff_delay,
+  plan_delivery_transition,
+  plan_deduplicated_ack,
+  plan_processed_store_fence,
+  plan_reconcile_ack,
+  plan_reconcile_requeue,
+)
+
+import Bytes
+import Float
+
+/// Maximum UTF-8 byte length accepted for `EventId`, `TopicName`,
+/// `PartitionKey`, and `SubscriberName`.
+max_identifier_bytes : Int
+let max_identifier_bytes = 256
+
+/// Maximum capacity bound accepted by `max_entries`.
+max_entries_limit : Int
+let max_entries_limit = 1000000
+
+/// Maximum per-batch relay limit accepted by `batch_limit`.
+max_batch_limit : Int
+let max_batch_limit = 1000000
+
+/// Maximum `max_attempts` value accepted by `retry_policy`.
+max_retry_attempts_limit : Int
+let max_retry_attempts_limit = 1000
+
+/// Cross-target exact upper bound on delivery attempt counters (`<= 1_000_000_000`),
+/// preventing integer overflow or binary64 rounding across VM, Go, and JS (`VOID-08`).
+max_attempt_count : Int
+let max_attempt_count = 1000000000
+
+/// Failure when parsing an opaque bus identifier (`EventId`, `TopicName`,
+/// `PartitionKey`, or `SubscriberName`).
+type BusKeyError = BlankIdentifier | InvalidIdentifierChars | IdentifierTooLong
+  deriving Eq, Show
+
+/// Failure when validating retry policies, capacities, envelopes, or persisted snapshots.
+type BusConfigError =
+  | InvalidMaxAttempts
+  | InvalidBackoffBounds
+  | InvalidMaxEntries
+  | InvalidBatchLimit
+  | InvalidOutboxSeq
+  | InvalidOutboxVersion
+  | InvalidOccurredAt
+  | InvalidAttempt
+  | InvalidOutboxEntry
+  deriving Eq, Show
+
+/// Failure when a timestamp or retry delay violates finiteness or monotonicity (`VOID-08`).
+type BusTimeError = InvalidTimestamp | InvalidRetryDelay | NonAdvancingRetryTime
+  deriving Eq, Show
+
+/// Failure when computing a pure delivery state transition.
+type BusTransitionError = NonDeliverableStatus | AttemptOverflow | TransitionTimeError BusTimeError
+  deriving Eq, Show
+
+/// Failure returned by `OutboxStore` and `ProcessedEventStore` persistence ports.
+type BusStoreError =
+  | StoreFull
+  | EntryNotFound
+  | StaleTransition
+  | InvalidStatusTransition
+  | InvalidStoreTimestamp
+  | StoreBackendError String
+  deriving Eq, Show
+
+/// Failure returned by `Void.Bus.Outbox.relay_batch`.
+type BusRelayError =
+  | RelayTimeError BusTimeError
+  | RelayTransitionError BusTransitionError
+  | RelayStoreError BusStoreError
+  deriving Eq, Show
+
+/// Opaque validated unique event identifier (trimmed, non-empty, `<= 256` UTF-8 bytes,
+/// no whitespace or ASCII control characters).
+opaque unboxed type EventId = EventId String
+  deriving Eq, Ord, Show
+
+/// Opaque validated logical event topic name (trimmed, non-empty, `<= 256` UTF-8 bytes,
+/// no whitespace or ASCII control characters).
+opaque unboxed type TopicName = TopicName String
+  deriving Eq, Ord, Show
+
+/// Opaque broker-agnostic partition key preserving strict FIFO delivery order
+/// within one partition while allowing independent partitions to progress concurrently.
+opaque unboxed type PartitionKey = PartitionKey String
+  deriving Eq, Ord, Show
+
+/// Opaque validated logical subscriber name used to scope idempotent deduplication.
+opaque unboxed type SubscriberName = SubscriberName String
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` outbox sequence assigned by an
+/// `OutboxStore` (`>= 1n`). Uses arbitrary-precision `BigInt` so sequence keys
+/// never suffer binary64 rounding on JS targets (`VOID-08`).
+opaque unboxed type OutboxSeq = OutboxSeq BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque strictly positive monotonic `BigInt` optimistic concurrency version
+/// (`>= 1n`) bumped on every outbox state mutation to reject stale relay or
+/// reconciliation writes (`VOID-10`).
+opaque unboxed type OutboxVersion = OutboxVersion BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque bounded entry capacity (`1 <= n <= 1_000_000`) for in-memory stores.
+opaque unboxed type MaxEntries = MaxEntries Int
+  deriving Eq, Ord, Show
+
+/// Opaque bounded per-batch delivery limit (`1 <= n <= 1_000_000`) for `relay_batch`.
+opaque unboxed type BatchLimit = BatchLimit Int
+  deriving Eq, Ord, Show
+
+/// Raw configuration record validated by `retry_policy`.
+type alias RetryPolicyConfig = {
+  max_attempts : Int
+  base_backoff_seconds : Float
+  max_backoff_seconds : Float
+}
+
+/// Opaque validated retry and exponential-backoff policy.
+opaque type RetryPolicy =
+  | RetryPolicy {
+    max_attempts : Int
+    base_backoff_seconds : Float
+    max_backoff_seconds : Float
+  }
+  deriving Eq, Show
+
+/// Input fields for creating a fresh `EventEnvelope` (`attempt` starts at `1`).
+type alias NewEvent payload = {
+  id : EventId
+  topic : TopicName
+  partition_key : PartitionKey
+  occurred_at : Float
+  payload : payload
+}
+
+/// Full field projection for reconstructing an `EventEnvelope` from persistence.
+type alias EventEnvelopeFields payload = {
+  id : EventId
+  topic : TopicName
+  partition_key : PartitionKey
+  occurred_at : Float
+  attempt : Int
+  payload : payload
+}
+
+/// Opaque immutable typed domain event envelope carrying validated metadata
+/// (`EventId`, `TopicName`, `PartitionKey`, finite `occurred_at`, `attempt >= 1`)
+/// and a strongly typed domain `payload`.
+opaque type EventEnvelope payload =
+  | EventEnvelope {
+    id : EventId
+    topic : TopicName
+    partition_key : PartitionKey
+    occurred_at : Float
+    attempt : Int
+    payload : payload
+  }
+  deriving Eq, Show
+
+/// Explicit handler delivery outcome distinguishing confirmed acknowledgement,
+/// confirmed retryable failure, permanent dead-letter rejection, and uncertain
+/// side-effect outcomes (`VOID-04`, `VOID-06`, №147).
+type DeliveryOutcome =
+  | Ack
+  | NackRetry { reason : String; delay_seconds : Option Float }
+  | DeadLetter { reason : String }
+  | UncertainOutcome { reason : String }
+  deriving Eq, Show
+
+/// Explicit outbox lifecycle state machine (`VOID-06`).
+///
+/// - `Pending`: ready for delivery once earlier entries in the same partition settle.
+/// - `RetryScheduled`: waiting until `next_attempt_at` before redelivery; blocks
+///   subsequent entries on the same `PartitionKey`.
+/// - `Acknowledged`: terminal success; partition advances.
+/// - `DeadLettered`: terminal permanent failure; partition advances.
+/// - `NeedsReconciliation`: halted after `UncertainOutcome`; never auto-retried
+///   (`VOID-04`) and blocks subsequent entries on the same `PartitionKey` until
+///   an operator settles it via `mark_reconciled_ack` or `requeue_reconciled`.
+type OutboxStatus =
+  | Pending
+  | RetryScheduled { next_attempt_at : Float; last_reason : String }
+  | Acknowledged
+  | DeadLettered { reason : String }
+  | NeedsReconciliation { reason : String }
+  deriving Eq, Show
+
+/// Serializable snapshot of an `OutboxEntry` for external persistence adapters.
+type alias OutboxEntrySnapshot payload = {
+  seq : OutboxSeq
+  envelope : EventEnvelope payload
+  status : OutboxStatus
+  attempts : Int
+  version : OutboxVersion
+  updated_at : Float
+}
+
+/// Opaque outbox entry pairing a monotonic `OutboxSeq`, immutable `EventEnvelope`,
+/// explicit `OutboxStatus`, attempt counter, optimistic concurrency `OutboxVersion`,
+/// and finite `updated_at` timestamp.
+opaque type OutboxEntry payload =
+  | OutboxEntry {
+    seq : OutboxSeq
+    envelope : EventEnvelope payload
+    status : OutboxStatus
+    attempts : Int
+    version : OutboxVersion
+    updated_at : Float
+  }
+  deriving Eq, Show
+
+/// Opaque validated outbox transition plan bound to a specific `OutboxEntry`
+/// `(seq, expected_version, expected_attempts)` (`VOID-03`, `VOID-06`, `VOID-10`).
+///
+/// Constructible only through `Void.Bus` planners (`plan_delivery_transition`,
+/// `plan_deduplicated_ack`, `plan_processed_store_fence`, `plan_reconcile_ack`,
+/// and `plan_reconcile_requeue`) so external callers cannot forge illegal
+/// state transitions or bypass terminal status checks.
+opaque type PlannedTransition =
+  | PlannedTransition {
+    seq : OutboxSeq
+    expected_version : OutboxVersion
+    expected_attempts : Int
+    next_status : OutboxStatus
+    next_attempts : Int
+    updated_at : Float
+    is_reconciliation : Bool
+  }
+  deriving Eq, Show
+
+// ---------------------------------------------------------------------------
+// Identifier parsing
+// ---------------------------------------------------------------------------
+
+is_control_byte : Int -> Bool
+let is_control_byte byte = byte < 32 || byte == 127
+
+is_allowed_identifier_byte : Int -> Bool
+let is_allowed_identifier_byte byte = byte > 32 && byte != 127
+
+validate_identifier : String -> Result BusKeyError String
+let validate_identifier raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err BlankIdentifier
+  else if List.any is_control_byte (Bytes.from_string raw) then
+    Err InvalidIdentifierChars
+  else
+    let bytes = Bytes.from_string trimmed
+    if List.length bytes > max_identifier_bytes then
+      Err IdentifierTooLong
+    else if List.all is_allowed_identifier_byte bytes then
+      Ok trimmed
+    else
+      Err InvalidIdentifierChars
+
+/// Validates and constructs an opaque `EventId`.
+parse_event_id : String -> Result BusKeyError EventId
+let parse_event_id raw = Result.map EventId (validate_identifier raw)
+
+/// Extracts the canonical text of an `EventId`.
+event_id_text : EventId -> String
+let event_id_text (EventId text) = text
+
+/// Validates and constructs an opaque `TopicName`.
+parse_topic_name : String -> Result BusKeyError TopicName
+let parse_topic_name raw = Result.map TopicName (validate_identifier raw)
+
+/// Extracts the canonical text of a `TopicName`.
+topic_name_text : TopicName -> String
+let topic_name_text (TopicName text) = text
+
+/// Validates and constructs an opaque `PartitionKey`.
+parse_partition_key : String -> Result BusKeyError PartitionKey
+let parse_partition_key raw = Result.map PartitionKey (validate_identifier raw)
+
+/// Extracts the canonical text of a `PartitionKey`.
+partition_key_text : PartitionKey -> String
+let partition_key_text (PartitionKey text) = text
+
+/// Validates and constructs an opaque `SubscriberName`.
+parse_subscriber_name : String -> Result BusKeyError SubscriberName
+let parse_subscriber_name raw = Result.map SubscriberName (validate_identifier raw)
+
+/// Extracts the canonical text of a `SubscriberName`.
+subscriber_name_text : SubscriberName -> String
+let subscriber_name_text (SubscriberName text) = text
+
+// ---------------------------------------------------------------------------
+// Monotonic sequences, versions & bounds
+// ---------------------------------------------------------------------------
+
+/// The first outbox sequence (`1n`).
+first_outbox_seq : OutboxSeq
+let first_outbox_seq = OutboxSeq 1n
+
+/// Advances an `OutboxSeq` monotonically by `1n`.
+next_outbox_seq : OutboxSeq -> OutboxSeq
+let next_outbox_seq (OutboxSeq n) = OutboxSeq (n + 1n)
+
+/// Validates a persisted strictly positive `BigInt` (`>= 1n`) into an `OutboxSeq`.
+parse_outbox_seq : BigInt -> Result BusConfigError OutboxSeq
+let parse_outbox_seq n = if n >= 1n then Ok (OutboxSeq n) else Err InvalidOutboxSeq
+
+/// Extracts the underlying `BigInt` value of an `OutboxSeq`.
+outbox_seq_value : OutboxSeq -> BigInt
+let outbox_seq_value (OutboxSeq n) = n
+
+/// The initial optimistic concurrency version (`1n`) assigned on outbox append.
+initial_outbox_version : OutboxVersion
+let initial_outbox_version = OutboxVersion 1n
+
+/// Advances an `OutboxVersion` monotonically by `1n`.
+next_outbox_version : OutboxVersion -> OutboxVersion
+let next_outbox_version (OutboxVersion n) = OutboxVersion (n + 1n)
+
+/// Validates a persisted strictly positive `BigInt` (`>= 1n`) into an `OutboxVersion`.
+parse_outbox_version : BigInt -> Result BusConfigError OutboxVersion
+let parse_outbox_version n = if n >= 1n then Ok (OutboxVersion n) else Err InvalidOutboxVersion
+
+/// Extracts the underlying `BigInt` value of an `OutboxVersion`.
+outbox_version_value : OutboxVersion -> BigInt
+let outbox_version_value (OutboxVersion n) = n
+
+/// Validates a bounded capacity (`1 <= limit <= 1_000_000`) for in-memory stores.
+max_entries : Int -> Result BusConfigError MaxEntries
+let max_entries limit =
+  if limit >= 1 && limit <= max_entries_limit then Ok (MaxEntries limit) else Err InvalidMaxEntries
+
+/// Extracts the validated integer capacity from a `MaxEntries` bound.
+max_entries_value : MaxEntries -> Int
+let max_entries_value (MaxEntries limit) = limit
+
+/// Validates a bounded batch size (`1 <= limit <= 1_000_000`) for `relay_batch`.
+batch_limit : Int -> Result BusConfigError BatchLimit
+let batch_limit limit =
+  if limit >= 1 && limit <= max_batch_limit then Ok (BatchLimit limit) else Err InvalidBatchLimit
+
+/// Extracts the validated integer limit from a `BatchLimit`.
+batch_limit_value : BatchLimit -> Int
+let batch_limit_value (BatchLimit limit) = limit
+
+// ---------------------------------------------------------------------------
+// Retry policy & backoff arithmetic (VOID-08)
+// ---------------------------------------------------------------------------
+
+/// Validates and constructs an opaque `RetryPolicy`.
+///
+/// Requires `1 <= max_attempts <= 1_000`, finite `base_backoff_seconds > 0.0`,
+/// and finite `max_backoff_seconds >= base_backoff_seconds`.
+retry_policy : RetryPolicyConfig -> Result BusConfigError RetryPolicy
+let retry_policy cfg =
+  if cfg.max_attempts < 1 || cfg.max_attempts > max_retry_attempts_limit then
+    Err InvalidMaxAttempts
+  else if not (Float.is_finite cfg.base_backoff_seconds)
+    || not (Float.is_finite cfg.max_backoff_seconds)
+    || cfg.base_backoff_seconds <= 0.0
+    || cfg.base_backoff_seconds > cfg.max_backoff_seconds then
+    Err InvalidBackoffBounds
+  else
+    Ok (RetryPolicy cfg)
+
+/// Default retry policy: `5` attempts, `1.0s` base backoff, `60.0s` max backoff.
+default_retry_policy : RetryPolicy
+let default_retry_policy =
+  RetryPolicy {
+    max_attempts = 5
+    base_backoff_seconds = 1.0
+    max_backoff_seconds = 60.0
+  }
+
+/// Returns the maximum total delivery attempts permitted by a `RetryPolicy`.
+retry_max_attempts : RetryPolicy -> Int
+let retry_max_attempts (RetryPolicy cfg) = cfg.max_attempts
+
+/// Returns the initial exponential backoff delay in seconds.
+retry_base_backoff_seconds : RetryPolicy -> Float
+let retry_base_backoff_seconds (RetryPolicy cfg) = cfg.base_backoff_seconds
+
+/// Returns the maximum capped backoff delay in seconds.
+retry_max_backoff_seconds : RetryPolicy -> Float
+let retry_max_backoff_seconds (RetryPolicy cfg) = cfg.max_backoff_seconds
+
+scale_backoff : Float -> Float -> Int -> Float
+let rec scale_backoff current cap remaining_steps =
+  if remaining_steps <= 0 || current >= cap then
+    Float.min current cap
+  else
+    let doubled = current * 2.0
+    if not (Float.is_finite doubled) || doubled >= cap then
+      cap
+    else
+      scale_backoff doubled cap (remaining_steps - 1)
+
+/// Computes a bounded, finite retry delay in seconds from `RetryPolicy`, the
+/// completed attempt number (`attempt >= 1`), and an optional caller-supplied
+/// `delay_seconds` override.
+///
+/// Rejects `NaN`, `Infinity`, `-Infinity`, and negative overrides fail-closed
+/// (`VOID-08`), clamping valid overrides to `max_backoff_seconds`.
+compute_backoff_delay : RetryPolicy -> Int -> Option Float -> Result BusTimeError Float
+let compute_backoff_delay (RetryPolicy cfg) completed_attempt override_delay =
+  match override_delay with
+  | Some delay ->
+    if not (Float.is_finite delay) || delay < 0.0 then
+      Err InvalidRetryDelay
+    else
+      Ok (Float.min delay cfg.max_backoff_seconds)
+  | None ->
+    let steps = if completed_attempt <= 1 then 0 else completed_attempt - 1
+    Ok (scale_backoff cfg.base_backoff_seconds cfg.max_backoff_seconds steps)
+
+// ---------------------------------------------------------------------------
+// EventEnvelope & OutboxEntry constructors
+// ---------------------------------------------------------------------------
+
+/// Creates a validated `EventEnvelope` with initial `attempt = 1`.
+///
+/// Rejects non-finite `occurred_at` timestamps (`NaN`, `Infinity`, `-Infinity`).
+///
+/// ```flick
+/// import Void.Bus as Bus
+///
+/// type OrderEvent = OrderPlaced String
+///   deriving Eq, Show
+///
+/// build_order_envelope : Result Bus.BusConfigError (Bus.EventEnvelope OrderEvent)
+/// let build_order_envelope =
+///   match
+///     (Bus.parse_event_id "evt-1", Bus.parse_topic_name "orders", Bus.parse_partition_key "order-42")
+///   with
+///   | (Ok id, Ok topic, Ok partition_key) ->
+///     Bus.make_envelope {
+///       id
+///       topic
+///       partition_key
+///       occurred_at = 1700000000.0
+///       payload = OrderPlaced "order-42"
+///     }
+///   | _ -> Err Bus.InvalidOccurredAt
+/// ```
+make_envelope : NewEvent payload -> Result BusConfigError (EventEnvelope payload)
+let make_envelope input =
+  if not (Float.is_finite input.occurred_at) then
+    Err InvalidOccurredAt
+  else
+    Ok
+      (EventEnvelope {
+        id = input.id
+        topic = input.topic
+        partition_key = input.partition_key
+        occurred_at = input.occurred_at
+        attempt = 1
+        payload = input.payload
+      })
+
+/// Validates and reconstructs an `EventEnvelope` from persisted fields.
+parse_envelope : EventEnvelopeFields payload -> Result BusConfigError (EventEnvelope payload)
+let parse_envelope fields =
+  if not (Float.is_finite fields.occurred_at) then
+    Err InvalidOccurredAt
+  else if fields.attempt < 1 || fields.attempt > max_attempt_count then
+    Err InvalidAttempt
+  else
+    Ok (EventEnvelope fields)
+
+/// Extracts the `EventId` of an `EventEnvelope`.
+envelope_id : EventEnvelope payload -> EventId
+let envelope_id (EventEnvelope inner) = inner.id
+
+/// Extracts the `TopicName` of an `EventEnvelope`.
+envelope_topic : EventEnvelope payload -> TopicName
+let envelope_topic (EventEnvelope inner) = inner.topic
+
+/// Extracts the `PartitionKey` of an `EventEnvelope`.
+envelope_partition_key : EventEnvelope payload -> PartitionKey
+let envelope_partition_key (EventEnvelope inner) = inner.partition_key
+
+/// Extracts the finite `occurred_at` Unix-seconds timestamp of an `EventEnvelope`.
+envelope_occurred_at : EventEnvelope payload -> Float
+let envelope_occurred_at (EventEnvelope inner) = inner.occurred_at
+
+/// Extracts the 1-based delivery attempt number of an `EventEnvelope`.
+envelope_attempt : EventEnvelope payload -> Int
+let envelope_attempt (EventEnvelope inner) = inner.attempt
+
+/// Extracts the typed domain `payload` of an `EventEnvelope`.
+envelope_payload : EventEnvelope payload -> payload
+let envelope_payload (EventEnvelope inner) = inner.payload
+
+/// Returns a copy of `envelope` with a validated `attempt` (`1 <= attempt <= max_attempt_count`).
+envelope_with_attempt :
+  Int -> EventEnvelope payload -> Result BusConfigError (EventEnvelope payload)
+let envelope_with_attempt attempt (EventEnvelope inner) =
+  if attempt < 1 || attempt > max_attempt_count then
+    Err InvalidAttempt
+  else
+    Ok (EventEnvelope { ...inner; attempt })
+
+is_valid_outbox_status : OutboxStatus -> Bool
+let is_valid_outbox_status status =
+  match status with
+  | RetryScheduled info -> Float.is_finite info.next_attempt_at
+  | Pending -> true
+  | Acknowledged -> true
+  | DeadLettered _ -> true
+  | NeedsReconciliation _ -> true
+
+/// Validates and reconstructs an opaque `OutboxEntry` from persisted snapshot fields.
+parse_outbox_entry : OutboxEntrySnapshot payload -> Result BusConfigError (OutboxEntry payload)
+let parse_outbox_entry snap =
+  if snap.attempts < 0
+    || snap.attempts > max_attempt_count
+    || not (Float.is_finite snap.updated_at)
+    || not (is_valid_outbox_status snap.status) then
+    Err InvalidOutboxEntry
+  else
+    Ok (OutboxEntry snap)
+
+/// Projects an opaque `OutboxEntry` into a serializable `OutboxEntrySnapshot`.
+outbox_entry_snapshot : OutboxEntry payload -> OutboxEntrySnapshot payload
+let outbox_entry_snapshot (OutboxEntry inner) = inner
+
+/// Constructs a fresh `Pending` `OutboxEntry` with `attempts = 0` and
+/// `version = initial_outbox_version` for store `append` implementations.
+new_pending_entry :
+  OutboxSeq -> EventEnvelope payload -> Float -> Result BusStoreError (OutboxEntry payload)
+let new_pending_entry seq envelope now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else
+    Ok
+      (OutboxEntry {
+        seq
+        envelope
+        status = Pending
+        attempts = 0
+        version = initial_outbox_version
+        updated_at = now
+      })
+
+is_legal_status_transition : OutboxStatus -> OutboxStatus -> Bool -> Bool
+let is_legal_status_transition current next is_reconciliation =
+  if is_reconciliation then
+    match (current, next) with
+    | (NeedsReconciliation _, Acknowledged) -> true
+    | (NeedsReconciliation _, Pending) -> true
+    | _ -> false
+  else
+    match (current, next) with
+    | (Pending, Pending) -> false
+    | (RetryScheduled _, Pending) -> false
+    | (Pending, _) -> true
+    | (RetryScheduled _, _) -> true
+    | _ -> false
+
+/// Applies a validated opaque `PlannedTransition` to an `OutboxEntry`, enforcing
+/// exact `(seq, expected_version, expected_attempts)` fencing (`VOID-10`) and
+/// legal status transitions (`VOID-06`) before advancing `OutboxVersion`.
+apply_planned_transition :
+  OutboxEntry payload -> PlannedTransition -> Result BusStoreError (OutboxEntry payload)
+let apply_planned_transition (OutboxEntry current) (PlannedTransition plan) =
+  if current.seq != plan.seq
+    || current.version != plan.expected_version
+    || current.attempts != plan.expected_attempts then
+    Err StaleTransition
+  else if not (Float.is_finite plan.updated_at) || not (is_valid_outbox_status plan.next_status) then
+    Err InvalidStoreTimestamp
+  else if not (is_legal_status_transition current.status plan.next_status plan.is_reconciliation)
+    || plan.next_attempts < current.attempts
+    || plan.next_attempts > max_attempt_count then
+    Err InvalidStatusTransition
+  else
+    Ok
+      (OutboxEntry {
+        ...current
+        status = plan.next_status
+        attempts = plan.next_attempts
+        version = next_outbox_version current.version
+        updated_at = plan.updated_at
+      })
+
+/// Extracts the target `OutboxSeq` of a `PlannedTransition`.
+planned_seq : PlannedTransition -> OutboxSeq
+let planned_seq (PlannedTransition inner) = inner.seq
+
+/// Extracts the expected optimistic concurrency `OutboxVersion` of a `PlannedTransition`.
+planned_expected_version : PlannedTransition -> OutboxVersion
+let planned_expected_version (PlannedTransition inner) = inner.expected_version
+
+/// Extracts the expected prior attempt count of a `PlannedTransition`.
+planned_expected_attempts : PlannedTransition -> Int
+let planned_expected_attempts (PlannedTransition inner) = inner.expected_attempts
+
+/// Extracts the planned next `OutboxStatus` of a `PlannedTransition`.
+planned_next_status : PlannedTransition -> OutboxStatus
+let planned_next_status (PlannedTransition inner) = inner.next_status
+
+/// Extracts the planned next attempt count of a `PlannedTransition`.
+planned_next_attempts : PlannedTransition -> Int
+let planned_next_attempts (PlannedTransition inner) = inner.next_attempts
+
+/// Extracts the finite `updated_at` timestamp of a `PlannedTransition`.
+planned_updated_at : PlannedTransition -> Float
+let planned_updated_at (PlannedTransition inner) = inner.updated_at
+
+/// Reports whether a `PlannedTransition` was produced by an explicit operator
+/// reconciliation planner (`plan_reconcile_ack` / `plan_reconcile_requeue`).
+planned_is_reconciliation : PlannedTransition -> Bool
+let planned_is_reconciliation (PlannedTransition inner) = inner.is_reconciliation
+
+/// Extracts the monotonic `OutboxSeq` of an `OutboxEntry`.
+entry_seq : OutboxEntry payload -> OutboxSeq
+let entry_seq (OutboxEntry inner) = inner.seq
+
+/// Extracts the immutable `EventEnvelope` of an `OutboxEntry`.
+entry_envelope : OutboxEntry payload -> EventEnvelope payload
+let entry_envelope (OutboxEntry inner) = inner.envelope
+
+/// Extracts the current `OutboxStatus` of an `OutboxEntry`.
+entry_status : OutboxEntry payload -> OutboxStatus
+let entry_status (OutboxEntry inner) = inner.status
+
+/// Extracts the completed delivery attempt count of an `OutboxEntry`.
+entry_attempts : OutboxEntry payload -> Int
+let entry_attempts (OutboxEntry inner) = inner.attempts
+
+/// Extracts the optimistic concurrency `OutboxVersion` of an `OutboxEntry`.
+entry_version : OutboxEntry payload -> OutboxVersion
+let entry_version (OutboxEntry inner) = inner.version
+
+/// Extracts the finite `updated_at` timestamp of an `OutboxEntry`.
+entry_updated_at : OutboxEntry payload -> Float
+let entry_updated_at (OutboxEntry inner) = inner.updated_at
+
+// ---------------------------------------------------------------------------
+// Pure outbox state-machine transitions (VOID-04, VOID-06, VOID-08)
+// ---------------------------------------------------------------------------
+
+is_deliverable_status : OutboxStatus -> Bool
+let is_deliverable_status status =
+  match status with
+  | Pending -> true
+  | RetryScheduled _ -> true
+  | Acknowledged -> false
+  | DeadLettered _ -> false
+  | NeedsReconciliation _ -> false
+
+make_planned_transition :
+  OutboxEntry payload ->
+  {
+    next_status : OutboxStatus
+    next_attempts : Int
+    updated_at : Float
+    is_reconciliation : Bool
+  } ->
+  PlannedTransition
+let make_planned_transition (OutboxEntry entry) spec =
+  PlannedTransition {
+    seq = entry.seq
+    expected_version = entry.version
+    expected_attempts = entry.attempts
+    next_status = spec.next_status
+    next_attempts = spec.next_attempts
+    updated_at = spec.updated_at
+    is_reconciliation = spec.is_reconciliation
+  }
+
+schedule_next_retry :
+  RetryPolicy ->
+  OutboxEntry payload ->
+  { reason : String; delay_seconds : Option Float } ->
+  Float ->
+  Result BusTransitionError PlannedTransition
+let schedule_next_retry policy entry info now =
+  let next_attempts = entry_attempts entry + 1
+  if next_attempts >= retry_max_attempts policy then
+    Ok
+      (make_planned_transition entry {
+        next_status = DeadLettered { reason = info.reason }
+        next_attempts
+        updated_at = now
+        is_reconciliation = false
+      })
+  else
+    match compute_backoff_delay policy next_attempts info.delay_seconds with
+    | Err time_err -> Err (TransitionTimeError time_err)
+    | Ok delay ->
+      let next_attempt_at = now + delay
+      let strictly_advances = delay == 0.0 || next_attempt_at > now
+      if not (Float.is_finite next_attempt_at) || not strictly_advances then
+        Err (TransitionTimeError NonAdvancingRetryTime)
+      else
+        Ok
+          (make_planned_transition entry {
+            next_status = RetryScheduled { next_attempt_at; last_reason = info.reason }
+            next_attempts
+            updated_at = now
+            is_reconciliation = false
+          })
+
+/// Pure outbox transition function computing an opaque `PlannedTransition` for
+/// a delivery outcome as of finite Unix-seconds `now`.
+///
+/// Guarantees:
+/// - Rejects non-finite `now`, non-deliverable entries (`Acknowledged`,
+///   `DeadLettered`, `NeedsReconciliation`), and attempt overflow before addition.
+/// - `UncertainOutcome` **always** transitions to `NeedsReconciliation` and
+///   **never** schedules an automatic retry, regardless of remaining attempts (`VOID-04`).
+/// - `NackRetry` dead-letters once `next_attempts >= retry_max_attempts policy`,
+///   or validates finite backoff and strictly advancing `next_attempt_at` (`VOID-08`).
+plan_delivery_transition :
+  RetryPolicy ->
+  OutboxEntry payload ->
+  DeliveryOutcome ->
+  Float ->
+  Result BusTransitionError PlannedTransition
+let plan_delivery_transition policy entry outcome now =
+  if not (Float.is_finite now) then
+    Err (TransitionTimeError InvalidTimestamp)
+  else if not (is_deliverable_status (entry_status entry)) then
+    Err NonDeliverableStatus
+  else if entry_attempts entry >= max_attempt_count then
+    Err AttemptOverflow
+  else
+    let next_attempts = entry_attempts entry + 1
+    match outcome with
+    | Ack ->
+      Ok
+        (make_planned_transition entry {
+          next_status = Acknowledged
+          next_attempts
+          updated_at = now
+          is_reconciliation = false
+        })
+    | DeadLetter info ->
+      Ok
+        (make_planned_transition entry {
+          next_status = DeadLettered { reason = info.reason }
+          next_attempts
+          updated_at = now
+          is_reconciliation = false
+        })
+    | UncertainOutcome info ->
+      Ok
+        (make_planned_transition entry {
+          next_status = NeedsReconciliation { reason = info.reason }
+          next_attempts
+          updated_at = now
+          is_reconciliation = false
+        })
+    | NackRetry info -> schedule_next_retry policy entry info now
+
+/// Plans an idempotent deduplicated acknowledgement for a deliverable entry
+/// whose `(SubscriberName, EventId)` was already recorded as processed.
+plan_deduplicated_ack : OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition
+let plan_deduplicated_ack entry now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else if not (is_deliverable_status (entry_status entry)) then
+    Err InvalidStatusTransition
+  else
+    Ok
+      (make_planned_transition entry {
+        next_status = Acknowledged
+        next_attempts = entry_attempts entry
+        updated_at = now
+        is_reconciliation = false
+      })
+
+/// Plans a fail-closed `NeedsReconciliation` fence when a handler returned `Ack`
+/// but recording deduplication in `ProcessedEventStore` failed (`VOID-04`).
+plan_processed_store_fence :
+  OutboxEntry payload -> String -> Float -> Result BusStoreError PlannedTransition
+let plan_processed_store_fence entry reason now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else if not (is_deliverable_status (entry_status entry))
+    || entry_attempts entry >= max_attempt_count then
+    Err InvalidStatusTransition
+  else
+    Ok
+      (make_planned_transition entry {
+        next_status = NeedsReconciliation { reason }
+        next_attempts = entry_attempts entry + 1
+        updated_at = now
+        is_reconciliation = false
+      })
+
+/// Plans an explicit operator settlement transitioning `NeedsReconciliation -> Acknowledged`.
+///
+/// Rejects non-finite `now` (`InvalidStoreTimestamp`) and any entry not currently
+/// in `NeedsReconciliation` (`InvalidStatusTransition`).
+plan_reconcile_ack : OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition
+let plan_reconcile_ack entry now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else
+    match entry_status entry with
+    | NeedsReconciliation _ ->
+      Ok
+        (make_planned_transition entry {
+          next_status = Acknowledged
+          next_attempts = entry_attempts entry
+          updated_at = now
+          is_reconciliation = true
+        })
+    | Pending -> Err InvalidStatusTransition
+    | RetryScheduled _ -> Err InvalidStatusTransition
+    | Acknowledged -> Err InvalidStatusTransition
+    | DeadLettered _ -> Err InvalidStatusTransition
+
+/// Plans an explicit operator settlement transitioning `NeedsReconciliation -> Pending`
+/// so the operator explicitly authorizes redelivery after verifying downstream state.
+///
+/// Rejects non-finite `now` (`InvalidStoreTimestamp`) and any entry not currently
+/// in `NeedsReconciliation` (`InvalidStatusTransition`).
+plan_reconcile_requeue : OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition
+let plan_reconcile_requeue entry now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else
+    match entry_status entry with
+    | NeedsReconciliation _ ->
+      Ok
+        (make_planned_transition entry {
+          next_status = Pending
+          next_attempts = entry_attempts entry
+          updated_at = now
+          is_reconciliation = true
+        })
+    | Pending -> Err InvalidStatusTransition
+    | RetryScheduled _ -> Err InvalidStatusTransition
+    | Acknowledged -> Err InvalidStatusTransition
+    | DeadLettered _ -> Err InvalidStatusTransition
