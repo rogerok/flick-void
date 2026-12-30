@@ -118,6 +118,22 @@ _Avoid_: Session handle, raw token, secret key
 An explicit HTTP `Authorization` scheme (such as `Token` or `Bearer`) matched case-insensitively against an application's non-empty allow-list before credential verification.
 _Avoid_: Header prefix, raw auth string
 
+**Client Key**:
+An opaque, redacted caller-source identifier (such as a normalized IPv4 address, an IPv6 `/64` prefix, or a trusted custom client identifier) used to scope brute-force and spraying contours without trusting spoofable proxy headers.
+_Avoid_: Raw IP string, X-Forwarded-For value, host header
+
+**Account Key**:
+An opaque, redacted non-PII identifier derived from a normalized account handle so throttling stores and diagnostics never retain raw emails or usernames.
+_Avoid_: Raw email, username string, account ID
+
+**Throttle Decision**:
+The explicit outcome — allowed, or throttled with a required retry delay — produced by evaluating active rate-limit contours before credential verification.
+_Avoid_: Boolean lock flag, sleep delay, HTTP 429
+
+**Throttle Policy**:
+An opaque configuration of decaying-window and exponential-backoff contours across client-account pairs, clients, and soft-capped accounts that limits brute-force and spraying attempts without exposing account existence or enabling long lockout denial of service.
+_Avoid_: Global retry count, static lockout timer, flat config map
+
 ## Authorization
 
 **Policy**:

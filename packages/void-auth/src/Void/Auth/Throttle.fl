@@ -1,0 +1,1094 @@
+/// Opt-in, strictly `std`-only password brute-force throttling and
+/// anti-enumeration lockout core portable across Flick VM, Go, JS `rt`,
+/// and JS `effect` (№24, `VOID-01`, `VOID-03`, `VOID-04`, `VOID-06`, `VOID-08`).
+///
+/// Uses a three-contour keying model:
+/// 1. Mandatory `(ClientKey, AccountKey)` pair bucket (tight threshold +
+///    exponential backoff so attacking one account from one IP does not lock
+///    out the legitimate owner from another IP).
+/// 2. Optional `ClientKey` bucket (enabled in `default_policy`) to stop
+///    password spraying across many accounts from one IP; never reset on
+///    successful login.
+/// 3. Optional soft `AccountKey` bucket (enabled in `default_policy` with a
+///    higher threshold and short capped `max_backoff_seconds`) to slow
+///    dynamic-IP / botnet rotation without enabling long lockout-DoS.
+///
+/// All wall-clock timestamps are passed explicitly as Unix-seconds `Float`
+/// values (`now`); this pure core never calls `sleep` and never touches HTTP,
+/// JWT, database, or UI modules.
+module Void.Auth.Throttle exposing (
+  ThrottleKeyError(..),
+  ThrottleConfigError(..),
+  ThrottleTimeError(..),
+  BucketStateError(..),
+  ThrottleDecision(..),
+  GuardedLoginOutcome(..),
+  ClientKey,
+  AccountKey,
+  BucketKey,
+  BucketPolicyConfig,
+  BucketPolicy,
+  ThrottlePolicy,
+  BucketStateSnapshot,
+  BucketState,
+  MaxEntries,
+  ThrottleKeys,
+  ThrottleStore,
+  InMemoryThrottleStore,
+  PasswordVerifier,
+  PasswordLoginAttempt,
+  parse_client_ip,
+  parse_client_key,
+  derive_account_key,
+  parse_account_key,
+  pair_bucket_key,
+  client_bucket_key,
+  account_bucket_key,
+  bucket_key_text,
+  bucket_policy,
+  bucket_free_attempts,
+  bucket_window_seconds,
+  bucket_base_backoff_seconds,
+  bucket_max_backoff_seconds,
+  throttle_policy,
+  with_client_bucket,
+  with_account_bucket,
+  policy_pair_bucket,
+  policy_client_bucket,
+  policy_account_bucket,
+  default_policy,
+  parse_bucket_state,
+  bucket_state_snapshot,
+  max_entries,
+  max_entries_value,
+  new_in_memory_store,
+  in_memory_store,
+  check,
+  record_failure,
+  record_success,
+  guard_login_with,
+  guard_password_login,
+)
+
+import Bytes
+import Crypto
+import EqHash
+import Float
+import HashMap
+import Int
+import Ref
+import Void.Auth.Password as Password
+
+/// Failure when parsing or deriving an opaque `ClientKey` or `AccountKey`.
+type ThrottleKeyError = BlankKey | InvalidClientIp | KeyCryptoFailure
+  deriving Eq, Show
+
+/// Failure when constructing a validated `BucketPolicy` or `MaxEntries` bound.
+type ThrottleConfigError =
+  | NonPositiveFreeAttempts
+  | InvalidWindowSeconds
+  | InvalidBackoffBounds
+  | NonPositiveMaxEntries
+  deriving Eq, Show
+
+/// Failure when a throttle operation receives a non-finite or non-advancing timestamp.
+type ThrottleTimeError = InvalidTime
+  deriving Eq, Show
+
+/// Failure when reconstructing a `BucketState` from persisted snapshot fields.
+type BucketStateError = InvalidBucketState
+  deriving Eq, Show
+
+/// Explicit decision produced by checking or updating active throttle buckets.
+type ThrottleDecision = Allow | Throttled { retry_after_seconds : Float }
+  deriving Eq, Show
+
+/// Explicit outcome of a throttled anti-enumeration password login attempt.
+type GuardedLoginOutcome account =
+  | SignedIn account
+  | InvalidCredentials
+  | RateLimited { retry_after_seconds : Float }
+  | VerifierFailure
+  | InvalidTimestamp
+  deriving Eq, Show
+
+/// Opaque normalized client identifier (validated IPv4, IPv6 `/64` prefix, or
+/// normalized custom client key). `Show` always renders `"<redacted>"` (`VOID-04`).
+///
+/// **Security warning:** never populate `ClientKey` from untrusted
+/// `X-Forwarded-For` or `Forwarded` headers. Use the authenticated peer socket
+/// address or a trusted reverse-proxy boundary configured explicitly by your
+/// deployment.
+opaque unboxed type ClientKey = ClientKey String
+  deriving Eq
+
+instance Show ClientKey =
+  let show _key = "<redacted>"
+
+/// Opaque non-PII account identifier (SHA-256 base64url digest from
+/// `derive_account_key`, or a caller-provided pre-hashed key via
+/// `parse_account_key`). `Show` always renders `"<redacted>"` (`VOID-04`).
+opaque unboxed type AccountKey = AccountKey String
+  deriving Eq
+
+instance Show AccountKey =
+  let show _key = "<redacted>"
+
+/// Opaque throttle bucket key addressing one of the three contours:
+/// `(ClientKey, AccountKey)`, `ClientKey`, or `AccountKey`.
+/// `Show` always renders `"<redacted>"`; use `bucket_key_text` only at a
+/// persistence boundary (such as PostgreSQL or Redis).
+opaque type BucketKey =
+  | PairBucket ClientKey AccountKey
+  | ClientBucket ClientKey
+  | AccountBucket AccountKey
+  deriving Eq
+
+instance Show BucketKey =
+  let show _key = "<redacted>"
+
+/// Raw configuration fields validated by `bucket_policy`.
+type alias BucketPolicyConfig = {
+  free_attempts : Int
+  window_seconds : Float
+  base_backoff_seconds : Float
+  max_backoff_seconds : Float
+}
+
+/// Opaque validated decaying-window and exponential-backoff policy for one bucket.
+opaque type BucketPolicy =
+  | BucketPolicy {
+    free_attempts : Int
+    window_seconds : Float
+    base_backoff_seconds : Float
+    max_backoff_seconds : Float
+  }
+  deriving Eq, Show
+
+/// Opaque three-contour throttling policy (`pair`, optional `client`, optional `account`).
+opaque type ThrottlePolicy =
+  | ThrottlePolicy {
+    pair : BucketPolicy
+    client : Option BucketPolicy
+    account : Option BucketPolicy
+  }
+  deriving Eq, Show
+
+/// Serializable projection of a `BucketState` for external PostgreSQL/Redis adapters.
+type alias BucketStateSnapshot = {
+  failures : Int
+  last_failed_at : Float
+  blocked_until : Option Float
+  expires_at : Float
+}
+
+/// Opaque persisted failure streak and cooldown state for one bucket.
+opaque type BucketState =
+  | BucketState {
+    failures : Int
+    last_failed_at : Float
+    blocked_until : Option Float
+    expires_at : Float
+  }
+  deriving Eq, Show
+
+/// Opaque strictly positive upper bound (`>= 1`) on entries retained by `in_memory_store`.
+opaque unboxed type MaxEntries = MaxEntries Int
+  deriving Eq, Ord, Show
+
+/// Opaque `(client, account)` key pair passed to `check`, `record_failure`,
+/// `record_success`, and guarded login helpers.
+type alias ThrottleKeys = {
+  client : ClientKey
+  account : AccountKey
+}
+
+/// Minimal pluggable persistence port over opaque `BucketKey` and `BucketState`,
+/// suitable for `in_memory_store`, PostgreSQL, or Redis adapters.
+type alias ThrottleStore r = {
+  get : BucketKey ->{r} Option BucketState
+  put : BucketKey -> BucketState ->{r} Unit
+  delete : BucketKey ->{r} Unit
+}
+
+/// Bounded in-memory store handle exposing `ThrottleStore`, live cardinality,
+/// and explicit expired-entry sweeping.
+type alias InMemoryThrottleStore = {
+  store : ThrottleStore {State}
+  entry_count : Unit ->{State} Int
+  purge_expired : Float ->{State} Unit
+}
+
+/// Pluggable password verifier used with `guard_login_with` for deterministic
+/// tests or custom password hashers.
+type alias PasswordVerifier r = {
+  verify : String -> String ->{r; Crypto.CryptoError} Bool
+  dummy_hash : String
+}
+
+/// Input for `guard_password_login` and `guard_login_with`.
+///
+/// `load_candidate` is invoked **only** when `check` returns `Allow`, avoiding
+/// database lookups and PBKDF2 hashing while a client or account is throttled.
+type alias PasswordLoginAttempt account r = {
+  keys : ThrottleKeys
+  now : Float
+  password : String
+  load_candidate : Unit ->{r} Option (account, String)
+}
+
+// ---------------------------------------------------------------------------
+// ASCII & IP address parsing / normalization
+// ---------------------------------------------------------------------------
+
+ascii_lower_byte : Int -> Int
+let ascii_lower_byte b = if b >= 65 && b <= 90 then b + 32 else b
+
+ascii_to_lower : String -> String
+let ascii_to_lower text =
+  let lowered = List.map ascii_lower_byte (Bytes.from_string text)
+  match Bytes.to_string lowered with
+  | Some s -> s
+  | None -> String.to_lower text
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit byte = byte >= 48 && byte <= 57
+
+parse_octet_digits : List Int -> Int -> Option Int
+let rec parse_octet_digits digits acc =
+  match digits with
+  | [] -> if acc <= 255 then Some acc else None
+  | [byte, ...rest] ->
+    let next = acc * 10 + (byte - 48)
+    if next > 255 then None else parse_octet_digits rest next
+
+parse_ipv4_octet : String -> Option Int
+let parse_ipv4_octet raw =
+  let bytes = Bytes.from_string raw
+  let leading_zero = String.length raw > 1 && String.starts_with "0" raw
+  if List.is_empty bytes || leading_zero || not (List.all is_ascii_digit bytes) then
+    None
+  else
+    parse_octet_digits bytes 0
+
+parse_ipv4_octets : String -> Option (Int, Int, Int, Int)
+let parse_ipv4_octets raw =
+  match String.split "." raw with
+  | [a, b, c, d] ->
+    match (parse_ipv4_octet a, parse_ipv4_octet b, parse_ipv4_octet c, parse_ipv4_octet d) with
+    | (Some o1, Some o2, Some o3, Some o4) -> Some (o1, o2, o3, o4)
+    | _ -> None
+  | _ -> None
+
+format_ipv4 : Int -> Int -> Int -> Int -> String
+let format_ipv4 o1 o2 o3 o4 = "\{show o1}.\{show o2}.\{show o3}.\{show o4}"
+
+hex_nibble_value : Int -> Option Int
+let hex_nibble_value byte =
+  if byte >= 48 && byte <= 57 then
+    Some (byte - 48)
+  else if byte >= 65 && byte <= 70 then
+    Some (byte - 55)
+  else if byte >= 97 && byte <= 102 then
+    Some (byte - 87)
+  else
+    None
+
+parse_hex_digits : List Int -> Int -> Option Int
+let rec parse_hex_digits digits acc =
+  match digits with
+  | [] -> Some acc
+  | [byte, ...rest] ->
+    match hex_nibble_value byte with
+    | None -> None
+    | Some digit -> parse_hex_digits rest (acc * 16 + digit)
+
+parse_hex_group : String -> Option Int
+let parse_hex_group raw =
+  let bytes = Bytes.from_string raw
+  let n = List.length bytes
+  if n >= 1 && n <= 4 then parse_hex_digits bytes 0 else None
+
+hex_digit_char : Int -> String
+let hex_digit_char nibble = Option.with_default "0" (String.char_at nibble "0123456789abcdef")
+
+format_hex4 : Int -> String
+let format_hex4 word =
+  let d0 = hex_digit_char ((word / 4096) % 16)
+  let d1 = hex_digit_char ((word / 256) % 16)
+  let d2 = hex_digit_char ((word / 16) % 16)
+  let d3 = hex_digit_char (word % 16)
+  d0 ++ d1 ++ d2 ++ d3
+
+parse_hex_only_groups : List String -> List Int -> Option (List Int)
+let rec parse_hex_only_groups groups acc =
+  match groups with
+  | [] -> Some (List.reverse acc)
+  | [group, ...rest] ->
+    match parse_hex_group group with
+    | None -> None
+    | Some word -> parse_hex_only_groups rest ([word] ++ acc)
+
+parse_ipv6_tail_groups : List String -> List Int -> Option (List Int)
+let rec parse_ipv6_tail_groups groups acc =
+  match groups with
+  | [] -> Some (List.reverse acc)
+  | [last] ->
+    match parse_hex_group last with
+    | Some word -> Some (List.reverse ([word] ++ acc))
+    | None ->
+      match parse_ipv4_octets last with
+      | Some (o1, o2, o3, o4) ->
+        let hi = o1 * 256 + o2
+        let lo = o3 * 256 + o4
+        Some (List.reverse ([lo, hi] ++ acc))
+      | None -> None
+  | [group, ...rest] ->
+    match parse_hex_group group with
+    | None -> None
+    | Some word -> parse_ipv6_tail_groups rest ([word] ++ acc)
+
+has_edge_colon : String -> Bool
+let has_edge_colon text = String.starts_with ":" text || String.ends_with ":" text
+
+parse_ipv6_left : String -> Option (List Int)
+let parse_ipv6_left left =
+  if left == "" then
+    Some []
+  else if has_edge_colon left then
+    None
+  else
+    parse_hex_only_groups (String.split ":" left) []
+
+parse_ipv6_right : String -> Option (List Int)
+let parse_ipv6_right right =
+  if right == "" then
+    Some []
+  else if has_edge_colon right then
+    None
+  else
+    parse_ipv6_tail_groups (String.split ":" right) []
+
+repeat_zeros : Int -> List Int
+let rec repeat_zeros count = if count <= 0 then [] else [0] ++ repeat_zeros (count - 1)
+
+has_disallowed_ipv6_chars : String -> Bool
+let has_disallowed_ipv6_chars raw =
+  not (String.contains ":" raw)
+    || String.contains ":::" raw
+    || String.contains "%" raw
+    || String.contains "[" raw
+    || String.contains "]" raw
+
+parse_uncompressed_ipv6 : String -> Option (List Int)
+let parse_uncompressed_ipv6 single =
+  if has_edge_colon single then
+    None
+  else
+    match parse_ipv6_tail_groups (String.split ":" single) [] with
+    | Some words -> if List.length words == 8 then Some words else None
+    | None -> None
+
+parse_compressed_ipv6 : String -> String -> Option (List Int)
+let parse_compressed_ipv6 left right =
+  match (parse_ipv6_left left, parse_ipv6_right right) with
+  | (Some lw, Some rw) ->
+    let total = List.length lw + List.length rw
+    if total <= 7 then Some (lw ++ repeat_zeros (8 - total) ++ rw) else None
+  | _ -> None
+
+parse_ipv6_words : String -> Option (List Int)
+let parse_ipv6_words raw =
+  if has_disallowed_ipv6_chars raw then
+    None
+  else
+    match String.split "::" raw with
+    | [single] -> parse_uncompressed_ipv6 single
+    | [left, right] -> parse_compressed_ipv6 left right
+    | _ -> None
+
+normalize_ipv6_words : List Int -> Option ClientKey
+let normalize_ipv6_words words =
+  match words with
+  | [0, 0, 0, 0, 0, 65535, hi, lo] ->
+    let v4 = format_ipv4 (hi / 256) (hi % 256) (lo / 256) (lo % 256)
+    Some (ClientKey ("ip4:" ++ v4))
+  | [w0, w1, w2, w3, _, _, _, _] ->
+    let prefix =
+      format_hex4 w0 ++ ":" ++ format_hex4 w1 ++ ":" ++ format_hex4 w2 ++ ":" ++ format_hex4 w3
+    Some (ClientKey ("ip6:" ++ prefix ++ "::/64"))
+  | _ -> None
+
+/// Validates and normalizes an IPv4 or IPv6 literal into an opaque `ClientKey`.
+///
+/// - IPv4 addresses are validated strictly (no ports, CIDR suffixes, or leading
+///   zeros) and preserved verbatim.
+/// - IPv6 addresses are validated strictly (rejecting zone IDs such as `%eth0`,
+///   brackets, and ports) and collapsed to their canonical `/64` prefix so
+///   host-bit rotation cannot bypass throttling.
+/// - RFC 4291 IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unmapped to
+///   their canonical IPv4 key so dual-stack IPv4 clients do not collapse into a
+///   single `::/64` bucket.
+///
+/// **Security warning:** never pass untrusted `X-Forwarded-For` header values
+/// directly to `parse_client_ip`.
+parse_client_ip : String -> Result ThrottleKeyError ClientKey
+let parse_client_ip raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err BlankKey
+  else
+    match parse_ipv4_octets trimmed with
+    | Some (o1, o2, o3, o4) -> Ok (ClientKey ("ip4:" ++ format_ipv4 o1 o2 o3 o4))
+    | None ->
+      match parse_ipv6_words trimmed with
+      | Some words ->
+        match normalize_ipv6_words words with
+        | Some key -> Ok key
+        | None -> Err InvalidClientIp
+      | None -> Err InvalidClientIp
+
+/// Validates and normalizes a non-blank custom client identifier (trimmed and
+/// ASCII-lowercased) into an opaque `ClientKey` in a namespace disjoint from
+/// IP keys.
+///
+/// **Security warning:** never populate `ClientKey` from untrusted
+/// `X-Forwarded-For` headers or spoofable client-supplied headers.
+parse_client_key : String -> Result ThrottleKeyError ClientKey
+let parse_client_key raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then Err BlankKey else Ok (ClientKey ("key:" ++ ascii_to_lower trimmed))
+
+/// Derives an opaque, PII-free `AccountKey` by trimming and ASCII-lowercasing
+/// the raw identifier (e.g. email or username) and hashing it with SHA-256
+/// base64url so raw identifiers never enter `ThrottleStore`, logs, or errors.
+derive_account_key : String ->{Async, Crypto.Crypto | r} Result ThrottleKeyError AccountKey
+let derive_account_key raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then
+    Err BlankKey
+  else
+    let normalized = ascii_to_lower trimmed
+    try
+      let digest = Crypto.digest Crypto.Sha256 (Bytes.from_string normalized)
+      Ok (AccountKey (Bytes.to_base64url digest))
+    with
+    | Crypto.CryptoError _ -> Err KeyCryptoFailure
+
+/// Wraps a caller-provided pre-hashed or already-normalized non-blank account
+/// key into an opaque `AccountKey` (preserving case for base64url digests;
+/// `Show` still renders `"<redacted>"`).
+parse_account_key : String -> Result ThrottleKeyError AccountKey
+let parse_account_key raw =
+  let trimmed = String.trim raw
+  if trimmed == "" then Err BlankKey else Ok (AccountKey trimmed)
+
+/// Builds the `(ClientKey, AccountKey)` primary bucket key.
+pair_bucket_key : ClientKey -> AccountKey -> BucketKey
+let pair_bucket_key client account = PairBucket client account
+
+/// Builds the `ClientKey` password-spraying bucket key.
+client_bucket_key : ClientKey -> BucketKey
+let client_bucket_key client = ClientBucket client
+
+/// Builds the `AccountKey` soft global bucket key.
+account_bucket_key : AccountKey -> BucketKey
+let account_bucket_key account = AccountBucket account
+
+/// Encodes an opaque `BucketKey` as a deterministic, collision-free non-secret
+/// storage key string for PostgreSQL, Redis, or in-memory store adapters.
+bucket_key_text : BucketKey -> String
+let bucket_key_text key =
+  match key with
+  | PairBucket (ClientKey client) (AccountKey account) ->
+    "pair:" ++ Int.to_string (String.length client) ++ ":" ++ client ++ ":" ++ account
+  | ClientBucket (ClientKey client) -> "client:" ++ client
+  | AccountBucket (AccountKey account) -> "account:" ++ account
+
+// ---------------------------------------------------------------------------
+// Policy, MaxEntries & BucketState constructors
+// ---------------------------------------------------------------------------
+
+/// Validates and constructs an opaque `BucketPolicy`.
+///
+/// Requires `free_attempts >= 1`, finite `window_seconds > 0.0`, and finite
+/// `0.0 < base_backoff_seconds <= max_backoff_seconds`.
+bucket_policy : BucketPolicyConfig -> Result ThrottleConfigError BucketPolicy
+let bucket_policy cfg =
+  if cfg.free_attempts < 1 then
+    Err NonPositiveFreeAttempts
+  else if not (Float.is_finite cfg.window_seconds) || cfg.window_seconds <= 0.0 then
+    Err InvalidWindowSeconds
+  else if not (Float.is_finite cfg.base_backoff_seconds)
+    || not (Float.is_finite cfg.max_backoff_seconds)
+    || cfg.base_backoff_seconds <= 0.0
+    || cfg.base_backoff_seconds > cfg.max_backoff_seconds then
+    Err InvalidBackoffBounds
+  else
+    Ok (BucketPolicy cfg)
+
+/// Returns the failure threshold before backoff begins for a `BucketPolicy`.
+bucket_free_attempts : BucketPolicy -> Int
+let bucket_free_attempts (BucketPolicy cfg) = cfg.free_attempts
+
+/// Returns the decaying-window duration in seconds for a `BucketPolicy`.
+bucket_window_seconds : BucketPolicy -> Float
+let bucket_window_seconds (BucketPolicy cfg) = cfg.window_seconds
+
+/// Returns the initial exponential backoff delay in seconds for a `BucketPolicy`.
+bucket_base_backoff_seconds : BucketPolicy -> Float
+let bucket_base_backoff_seconds (BucketPolicy cfg) = cfg.base_backoff_seconds
+
+/// Returns the maximum capped backoff delay in seconds for a `BucketPolicy`.
+bucket_max_backoff_seconds : BucketPolicy -> Float
+let bucket_max_backoff_seconds (BucketPolicy cfg) = cfg.max_backoff_seconds
+
+/// Constructs a `ThrottlePolicy` with the mandatory primary `(ClientKey, AccountKey)`
+/// bucket and optional `client`/`account` buckets initially disabled (`None`).
+throttle_policy : BucketPolicy -> ThrottlePolicy
+let throttle_policy pair = ThrottlePolicy { pair; client = None; account = None }
+
+/// Configures or disables (`None`) the `ClientKey` password-spraying bucket.
+with_client_bucket : Option BucketPolicy -> ThrottlePolicy -> ThrottlePolicy
+let with_client_bucket client (ThrottlePolicy inner) = ThrottlePolicy { ...inner; client }
+
+/// Configures or disables (`None`) the soft `AccountKey` dynamic-IP bucket.
+with_account_bucket : Option BucketPolicy -> ThrottlePolicy -> ThrottlePolicy
+let with_account_bucket account (ThrottlePolicy inner) = ThrottlePolicy { ...inner; account }
+
+/// Returns the mandatory `(ClientKey, AccountKey)` policy of a `ThrottlePolicy`.
+policy_pair_bucket : ThrottlePolicy -> BucketPolicy
+let policy_pair_bucket (ThrottlePolicy inner) = inner.pair
+
+/// Returns the optional `ClientKey` policy of a `ThrottlePolicy`.
+policy_client_bucket : ThrottlePolicy -> Option BucketPolicy
+let policy_client_bucket (ThrottlePolicy inner) = inner.client
+
+/// Returns the optional `AccountKey` policy of a `ThrottlePolicy`.
+policy_account_bucket : ThrottlePolicy -> Option BucketPolicy
+let policy_account_bucket (ThrottlePolicy inner) = inner.account
+
+/// Default three-contour throttling policy:
+/// - `(ClientKey, AccountKey)`: 5 attempts / 900s window, 5s..900s backoff.
+/// - `ClientKey` (spraying): 20 attempts / 900s window, 5s..300s backoff.
+/// - `AccountKey` (soft dynamic-IP cap): 15 attempts / 900s window, 2s..60s backoff.
+default_policy : ThrottlePolicy
+let default_policy =
+  ThrottlePolicy {
+    pair =
+      BucketPolicy {
+        free_attempts = 5
+        window_seconds = 900.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 900.0
+      }
+    client =
+      Some
+        (BucketPolicy {
+          free_attempts = 20
+          window_seconds = 900.0
+          base_backoff_seconds = 5.0
+          max_backoff_seconds = 300.0
+        })
+    account =
+      Some
+        (BucketPolicy {
+          free_attempts = 15
+          window_seconds = 900.0
+          base_backoff_seconds = 2.0
+          max_backoff_seconds = 60.0
+        })
+  }
+
+is_valid_blocked_until : Option Float -> Float -> Bool
+let is_valid_blocked_until blocked_until expires_at =
+  match blocked_until with
+  | None -> true
+  | Some until -> Float.is_finite until && until <= expires_at
+
+/// Validates and reconstructs an opaque `BucketState` from persisted fields.
+parse_bucket_state : BucketStateSnapshot -> Result BucketStateError BucketState
+let parse_bucket_state snap =
+  if snap.failures < 1
+    || not (Float.is_finite snap.last_failed_at)
+    || not (Float.is_finite snap.expires_at)
+    || snap.expires_at < snap.last_failed_at
+    || not (is_valid_blocked_until snap.blocked_until snap.expires_at) then
+    Err InvalidBucketState
+  else
+    Ok (BucketState snap)
+
+/// Projects an opaque `BucketState` into a serializable `BucketStateSnapshot`.
+bucket_state_snapshot : BucketState -> BucketStateSnapshot
+let bucket_state_snapshot (BucketState inner) = inner
+
+/// Parses a strictly positive entry capacity (`>= 1`) for `in_memory_store`.
+max_entries : Int -> Result ThrottleConfigError MaxEntries
+let max_entries limit = if limit >= 1 then Ok (MaxEntries limit) else Err NonPositiveMaxEntries
+
+/// Returns the positive integer capacity of a `MaxEntries` bound.
+max_entries_value : MaxEntries -> Int
+let max_entries_value (MaxEntries limit) = limit
+
+// ---------------------------------------------------------------------------
+// Bounded in-memory reference store
+// ---------------------------------------------------------------------------
+
+type alias StoredEntry = {
+  state : BucketState
+  last_seen : Float
+  seq : BigInt
+}
+
+type alias EvictCandidate = {
+  key : String
+  last_seen : Float
+  seq : BigInt
+}
+
+is_older_entry : StoredEntry -> String -> EvictCandidate -> Bool
+let is_older_entry entry key best =
+  if entry.last_seen < best.last_seen then
+    true
+  else if entry.last_seen > best.last_seen then
+    false
+  else if entry.seq < best.seq then
+    true
+  else if entry.seq > best.seq then
+    false
+  else
+    key < best.key
+
+oldest_entry_key : HashMap.HashMap EqHash.Canonical String StoredEntry -> Option String
+let oldest_entry_key entries =
+  let picked =
+    HashMap.reduce
+      (None : Option EvictCandidate)
+      (fun best entry key ->
+        match best with
+        | None -> Some { key; last_seen = entry.last_seen; seq = entry.seq }
+        | Some current ->
+          if is_older_entry entry key current then
+            Some { key; last_seen = entry.last_seen; seq = entry.seq }
+          else
+            best
+      )
+      entries
+  Option.map .key picked
+
+evict_for_capacity :
+  Int ->
+  Float ->
+  HashMap.HashMap EqHash.Canonical String StoredEntry ->
+  HashMap.HashMap EqHash.Canonical String StoredEntry
+let evict_for_capacity limit now current =
+  if HashMap.size current < limit then
+    current
+  else
+    let pruned =
+      HashMap.filter (fun entry _ -> (bucket_state_snapshot entry.state).expires_at > now) current
+    if HashMap.size pruned < limit then
+      pruned
+    else
+      match oldest_entry_key pruned with
+      | Some victim -> HashMap.remove victim pruned
+      | None -> pruned
+
+/// Creates a bounded `Ref`-backed in-memory throttle store with observability
+/// (`entry_count`) and explicit expiry sweeping (`purge_expired`).
+///
+/// When inserting a new key at capacity `MaxEntries`, expired entries as of
+/// the incoming record's `last_failed_at` are purged first; if still full, the
+/// oldest live entry by `(last_seen, insertion_order)` is evicted so random-key
+/// floods cannot cause unbounded memory growth.
+new_in_memory_store : MaxEntries ->{Alloc} InMemoryThrottleStore
+let new_in_memory_store (MaxEntries limit) =
+  let table : Ref (HashMap.HashMap EqHash.Canonical String StoredEntry) = Ref.make HashMap.empty
+  let seq_counter : Ref BigInt = Ref.make 0n
+  let get key = Option.map .state (HashMap.get (bucket_key_text key) (Ref.get table))
+  let put key state =
+    let key_text = bucket_key_text key
+    let now = (bucket_state_snapshot state).last_failed_at
+    let next_seq = Ref.get seq_counter + 1n
+    Ref.set seq_counter next_seq
+    let current = Ref.get table
+    let base =
+      if HashMap.has key_text current then current else evict_for_capacity limit now current
+    let entry = { state; last_seen = now; seq = next_seq }
+    Ref.set table (HashMap.insert key_text entry base)
+  let delete key = Ref.update table (HashMap.remove (bucket_key_text key) _)
+  let entry_count () = HashMap.size (Ref.get table)
+  let purge_expired now =
+    if Float.is_finite now then
+      Ref.update
+        table
+        (HashMap.filter (fun entry _ -> (bucket_state_snapshot entry.state).expires_at > now) _)
+  { store = { get; put; delete }; entry_count; purge_expired }
+
+/// Convenience wrapper returning only the `ThrottleStore {State}` port of
+/// `new_in_memory_store`.
+in_memory_store : MaxEntries ->{Alloc} ThrottleStore {State}
+let in_memory_store capacity = (new_in_memory_store capacity).store
+
+// ---------------------------------------------------------------------------
+// Decaying window & capped exponential backoff mechanics
+// ---------------------------------------------------------------------------
+
+active_buckets : ThrottlePolicy -> ThrottleKeys -> List (BucketKey, BucketPolicy)
+let active_buckets (ThrottlePolicy policy) keys =
+  let pair_item = [(pair_bucket_key keys.client keys.account, policy.pair)]
+  let client_item =
+    match policy.client with
+    | None -> []
+    | Some bp -> [(client_bucket_key keys.client, bp)]
+  let account_item =
+    match policy.account with
+    | None -> []
+    | Some bp -> [(account_bucket_key keys.account, bp)]
+  pair_item ++ client_item ++ account_item
+
+remaining_block_seconds : Float -> BucketState -> Option Float
+let remaining_block_seconds now (BucketState state) =
+  match state.blocked_until with
+  | None -> None
+  | Some until ->
+    let diff = until - now
+    if until > now && Float.is_finite diff && diff > 0.0 then Some diff else None
+
+merge_decisions : ThrottleDecision -> ThrottleDecision -> ThrottleDecision
+let merge_decisions left right =
+  match (left, right) with
+  | (Allow, other) -> other
+  | (other, Allow) -> other
+  | (Throttled a, Throttled b) ->
+    Throttled { retry_after_seconds = Float.max a.retry_after_seconds b.retry_after_seconds }
+
+scale_backoff : Float -> Float -> Int -> Float
+let rec scale_backoff current cap remaining_steps =
+  if remaining_steps <= 0 || current >= cap then
+    Float.min current cap
+  else
+    let doubled = current * 2.0
+    if not (Float.is_finite doubled) || doubled >= cap then
+      cap
+    else
+      scale_backoff doubled cap (remaining_steps - 1)
+
+saturating_inc : Int -> Int
+let saturating_inc n = if n >= Int.max_value then Int.max_value else n + 1
+
+next_failure_count : BucketPolicy -> Option BucketState -> Float -> Int
+let next_failure_count (BucketPolicy cfg) existing now =
+  match existing with
+  | None -> 1
+  | Some (BucketState prev) ->
+    let currently_blocked = Option.is_some (remaining_block_seconds now (BucketState prev))
+    let decayed = not currently_blocked && (now - prev.last_failed_at >= cfg.window_seconds)
+    if decayed then 1 else saturating_inc prev.failures
+
+preserve_longer_block : Option BucketState -> Float -> Float
+let preserve_longer_block existing new_until =
+  match existing with
+  | Some (BucketState prev) ->
+    match prev.blocked_until with
+    | Some prev_until -> Float.max prev_until new_until
+    | None -> new_until
+  | None -> new_until
+
+compute_next_state :
+  BucketPolicy ->
+  Option BucketState ->
+  Float ->
+  Result ThrottleTimeError (BucketState, ThrottleDecision)
+let compute_next_state (BucketPolicy cfg) existing now =
+  let window_end = now + cfg.window_seconds
+  if not (Float.is_finite window_end) || window_end <= now then
+    Err InvalidTime
+  else
+    let failures = next_failure_count (BucketPolicy cfg) existing now
+    if failures < cfg.free_attempts then
+      let st =
+        BucketState {
+          failures
+          last_failed_at = now
+          blocked_until = None
+          expires_at = window_end
+        }
+      Ok (st, Allow)
+    else
+      let delay =
+        scale_backoff
+          cfg.base_backoff_seconds
+          cfg.max_backoff_seconds
+          (failures - cfg.free_attempts)
+      let raw_until = now + delay
+      if not (Float.is_finite raw_until) || raw_until <= now then
+        Err InvalidTime
+      else
+        let until = preserve_longer_block existing raw_until
+        let expires_at = Float.max until window_end
+        let st =
+          BucketState {
+            failures
+            last_failed_at = now
+            blocked_until = Some until
+            expires_at
+          }
+        Ok (st, Throttled { retry_after_seconds = until - now })
+
+check_buckets :
+  ThrottleStore r ->
+  Float ->
+  ThrottleDecision ->
+  List (BucketKey, BucketPolicy) ->{r}
+  ThrottleDecision
+let rec check_buckets store now acc remaining =
+  match remaining with
+  | [] -> acc
+  | [(key, _), ...rest] ->
+    let next_acc =
+      match store.get key with
+      | None -> acc
+      | Some state ->
+        match remaining_block_seconds now state with
+        | None -> acc
+        | Some secs -> merge_decisions acc (Throttled { retry_after_seconds = secs })
+    check_buckets store now next_acc rest
+
+type alias PlannedUpdates = {
+  writes : List (BucketKey, BucketState)
+  decision : ThrottleDecision
+}
+
+plan_bucket_updates :
+  ThrottleStore r ->
+  Float ->
+  PlannedUpdates ->
+  List (BucketKey, BucketPolicy) ->{r}
+  Result ThrottleTimeError PlannedUpdates
+let rec plan_bucket_updates store now acc remaining =
+  match remaining with
+  | [] -> Ok { writes = List.reverse acc.writes; decision = acc.decision }
+  | [(key, policy), ...rest] ->
+    let existing = store.get key
+    match compute_next_state policy existing now with
+    | Err err -> Err err
+    | Ok (next_state, decision) ->
+      let next_acc = {
+        writes = [(key, next_state)] ++ acc.writes
+        decision = merge_decisions acc.decision decision
+      }
+      plan_bucket_updates store now next_acc rest
+
+record_buckets :
+  ThrottleStore r ->
+  Float ->
+  List (BucketKey, BucketPolicy) ->{r}
+  Result ThrottleTimeError ThrottleDecision
+let record_buckets store now buckets =
+  match plan_bucket_updates store now { writes = []; decision = Allow } buckets with
+  | Err err -> Err err
+  | Ok planned ->
+    List.each (fun (key, state) -> store.put key state) planned.writes
+    Ok planned.decision
+
+/// Evaluates all active buckets in `policy` as of explicit Unix-seconds `now`.
+///
+/// Returns `Ok Allow` if no bucket is blocked, `Ok (Throttled { retry_after_seconds })`
+/// with the maximum remaining delay across blocked buckets, or `Err InvalidTime`
+/// if `now` is non-finite.
+///
+/// Reusable for login, registration, and password-reset anti-enumeration flows:
+///
+/// ```flick
+/// import Crypto
+/// import Void.Auth.Throttle as Throttle exposing (ThrottleDecision(..))
+///
+/// type ResetResponse = ResetAccepted | ResetThrottled Float | ResetBadInput
+///   deriving Eq, Show
+///
+/// // Registration or password-reset anti-enumeration flow: throttle by
+/// // (ClientKey, AccountKey) before touching the account store, and always
+/// // record an attempt uniformly so existing and unknown emails behave identically.
+/// handle_password_reset :
+///   Throttle.ThrottleStore r ->
+///   String ->
+///   String ->
+///   Float ->{Async, Crypto.Crypto | r}
+///   ResetResponse
+/// let handle_password_reset store peer_ip raw_email now =
+///   match (Throttle.parse_client_ip peer_ip, Throttle.derive_account_key raw_email) with
+///   | (Ok client, Ok account) ->
+///     let keys = { client; account }
+///     match Throttle.check Throttle.default_policy store keys now with
+///     | Err _ -> ResetBadInput
+///     | Ok (Throttled info) -> ResetThrottled info.retry_after_seconds
+///     | Ok Allow ->
+///       ignore (Throttle.record_failure Throttle.default_policy store keys now)
+///       ResetAccepted
+///   | _ -> ResetBadInput
+/// ```
+check :
+  ThrottlePolicy ->
+  ThrottleStore r ->
+  ThrottleKeys ->
+  Float ->{r}
+  Result ThrottleTimeError ThrottleDecision
+let check policy store keys now =
+  if Float.is_finite now then
+    Ok (check_buckets store now Allow (active_buckets policy keys))
+  else
+    Err InvalidTime
+
+/// Records one failed attempt across all active buckets in `policy` as of `now`
+/// and returns the resulting `ThrottleDecision`.
+record_failure :
+  ThrottlePolicy ->
+  ThrottleStore r ->
+  ThrottleKeys ->
+  Float ->{r}
+  Result ThrottleTimeError ThrottleDecision
+let record_failure policy store keys now =
+  if Float.is_finite now then
+    record_buckets store now (active_buckets policy keys)
+  else
+    Err InvalidTime
+
+/// Resets failure streaks after a verified successful authentication.
+///
+/// Deletes the `(ClientKey, AccountKey)` pair bucket and (when enabled in
+/// `policy`) the `AccountKey` bucket, while **never** resetting the `ClientKey`
+/// bucket so an attacker cannot clear password-spraying counters by logging
+/// into their own account.
+record_success : ThrottlePolicy -> ThrottleStore r -> ThrottleKeys ->{r} Unit
+let record_success (ThrottlePolicy policy) store keys =
+  store.delete (pair_bucket_key keys.client keys.account)
+  match policy.account with
+  | Some _ -> store.delete (account_bucket_key keys.account)
+  | None -> ()
+
+// ---------------------------------------------------------------------------
+// Anti-enumeration guarded login helpers
+// ---------------------------------------------------------------------------
+
+type VerifiedResult account = VerifiedOk account | VerifiedBadPassword | VerifiedCryptoError
+
+settle_login :
+  ThrottlePolicy ->
+  ThrottleStore r ->
+  PasswordLoginAttempt account r ->
+  VerifiedResult account ->{r}
+  GuardedLoginOutcome account
+let settle_login policy store attempt result =
+  match result with
+  | VerifiedCryptoError -> VerifierFailure
+  | VerifiedOk account ->
+    record_success policy store attempt.keys
+    SignedIn account
+  | VerifiedBadPassword ->
+    match record_failure policy store attempt.keys attempt.now with
+    | Ok _ -> InvalidCredentials
+    | Err InvalidTime -> InvalidTimestamp
+
+/// Composes three-contour throttling with an injected `PasswordVerifier` for
+/// deterministic pure testing or custom hashers while preserving full
+/// anti-enumeration semantics.
+guard_login_with :
+  ThrottlePolicy ->
+  ThrottleStore r ->
+  PasswordVerifier r ->
+  PasswordLoginAttempt account r ->{r}
+  GuardedLoginOutcome account
+let guard_login_with policy store verifier attempt =
+  match check policy store attempt.keys attempt.now with
+  | Err InvalidTime -> InvalidTimestamp
+  | Ok (Throttled info) -> RateLimited { retry_after_seconds = info.retry_after_seconds }
+  | Ok Allow ->
+    let candidate = attempt.load_candidate ()
+    let verified =
+      try
+        match
+          Password.verify_login_with verifier.verify verifier.dummy_hash attempt.password candidate
+        with
+        | Ok account -> VerifiedOk account
+        | Err Password.InvalidCredentials -> VerifiedBadPassword
+      with
+      | Crypto.CryptoError _ -> VerifiedCryptoError
+    settle_login policy store attempt verified
+
+/// Composes three-contour throttling with `Void.Auth.Password.verify_password_login`
+/// while preserving anti-enumeration guarantees across both normal failures and
+/// active lockouts:
+///
+/// 1. Evaluates `check` before loading the account or hashing; throttled calls
+///    short-circuit with `RateLimited { retry_after_seconds }` (zero existence
+///    oracle, zero DB lookup, zero PBKDF2 CPU cost).
+/// 2. On `Allow`, loads the candidate and verifies with
+///    `Void.Auth.Password.verify_password_login` (which runs `default_dummy_hash`
+///    on `None`).
+/// 3. On `Ok account`, runs `record_success` (resetting pair + account buckets
+///    while preserving the `ClientKey` bucket) and returns `SignedIn account`.
+/// 4. On `InvalidCredentials`, records failure identically for existing and
+///    missing accounts and returns `InvalidCredentials`.
+/// 5. On `Crypto.CryptoError`, returns `VerifierFailure` without penalizing the
+///    caller's throttle buckets.
+///
+/// ```flick
+/// import Crypto
+/// import Void.Auth.Throttle as Throttle exposing (GuardedLoginOutcome(..))
+///
+/// type alias Account = { id : Int }
+///
+/// type LoginReply =
+///   | LoggedIn Account
+///   | BadCredentials
+///   | TooManyAttempts Float
+///   | ServiceError
+///   deriving Eq, Show
+///
+/// // Pass the trusted peer socket IP (never untrusted X-Forwarded-For).
+/// login_with_throttle :
+///   Throttle.ThrottleStore r ->
+///   (String ->{r} Option (Account, String)) ->
+///   { peer_ip : String; email : String; password : String; now : Float } ->{Async, Crypto.Crypto | r}
+///   LoginReply
+/// let login_with_throttle store find_account req =
+///   match (Throttle.parse_client_ip req.peer_ip, Throttle.derive_account_key req.email) with
+///   | (Ok client, Ok account) ->
+///     let outcome =
+///       Throttle.guard_password_login
+///         Throttle.default_policy
+///         store
+///         {
+///           keys = { client; account }
+///           now = req.now
+///           password = req.password
+///           load_candidate = fun () -> find_account req.email
+///         }
+///     match outcome with
+///     | SignedIn acc -> LoggedIn acc
+///     | InvalidCredentials -> BadCredentials
+///     | RateLimited info -> TooManyAttempts info.retry_after_seconds
+///     | VerifierFailure -> ServiceError
+///     | InvalidTimestamp -> ServiceError
+///   | _ -> BadCredentials
+/// ```
+guard_password_login :
+  ThrottlePolicy ->
+  ThrottleStore r ->
+  PasswordLoginAttempt account r ->{Async | r}
+  GuardedLoginOutcome account
+let guard_password_login policy store attempt =
+  match check policy store attempt.keys attempt.now with
+  | Err InvalidTime -> InvalidTimestamp
+  | Ok (Throttled info) -> RateLimited { retry_after_seconds = info.retry_after_seconds }
+  | Ok Allow ->
+    let candidate = attempt.load_candidate ()
+    let verified =
+      try
+        match Password.verify_password_login attempt.password candidate with
+        | Ok account -> VerifiedOk account
+        | Err Password.InvalidCredentials -> VerifiedBadPassword
+      with
+      | Crypto.CryptoError _ -> VerifiedCryptoError
+    settle_login policy store attempt verified
