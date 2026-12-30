@@ -421,3 +421,49 @@ _Avoid_: Mock client, HTTP-only harness, raw fetch helper
 **Scenario Transcript**:
 The ordered, secret-redacted record of every step, actor, request, response status, and assertion outcome produced by a scenario run to diagnose failures without leaking credentials or cookies.
 _Avoid_: Raw HTTP dump, unredacted log, stack trace
+
+## Extension Points
+
+**Extension Slot**:
+A typed, package-owned extension point with a validated identity and an ordered sequence of named stages into which independent packages contribute values without editing a central sum type.
+_Avoid_: Global registry, plugin enum, untyped map
+
+**Extension Stage**:
+A named phase declared by an extension slot that establishes deterministic coarse ordering across contributed extensions before fine-grained dependency edges are resolved.
+_Avoid_: Priority number, load order, numeric weight
+
+**Contribution**:
+A typed, uniquely identified value explicitly wired by an application into a target extension slot and stage, optionally declaring explicit ordering edges relative to sibling contributions in the same stage.
+_Avoid_: Auto-loaded plugin, implicit hook, global registration
+
+## REST Operations
+
+**Operation**:
+A transport-independent domain action pairing an explicit access mode, validated inputs, and typed success or problem outcomes so the same business rule runs uniformly across HTTP, CLI, jobs, and external tools.
+_Avoid_: Route handler, controller method, raw endpoint
+
+**Access Mode**:
+The explicit, mandatory authorization requirement declared on every operation — public, optional authentication, required authentication, or policy-checked capability — with no silent public default.
+_Avoid_: Public default, auth flag, middleware guess
+
+**Reserved Path Segment**:
+A static URL segment colliding with a sibling parameterized route segment (such as `feed` alongside `:slug`), derived from the route table so domain validation rejects conflicting identifiers cleanly.
+_Avoid_: Hardcoded banlist, declaration-order routing, magic slug
+
+**Problem Encoder**:
+An explicit HTTP boundary mapping from a portable problem document to an HTTP response body, defaulting to RFC 9457 while allowing compatibility with external wire conventions.
+_Avoid_: Error formatter hack, raw JSON override, global catch-all
+
+## OpenAPI & Contract Publication
+
+**Publication**:
+An explicit, opt-in contract entry exposing a specific operation under a stable operation identifier and access profile that may narrow, but never widen, the operation's server-side access mode.
+_Avoid_: Auto-exposed route, public flag, hidden endpoint toggle
+
+**Publication Set**:
+A named collection of explicitly published operations (such as `public`, `admin`, or `internal`) exported as an independent contract document from one application without altering server-side authorization.
+_Avoid_: Tag filter, global spec, hidden route list
+
+**Contract Snapshot**:
+A normalized, transport-independent record of a publication set's external paths, methods, access requirements, schemas, statuses, and problem codes used to classify contract changes as compatible, additive, or breaking.
+_Avoid_: Raw JSON diff, git patch, schema guess
