@@ -10,10 +10,13 @@ Void — проект типобезопасного фреймворка сер
 
 | Пакет | Модуль | Область | Проверяемые цели |
 |---|---|---|---|
+| [`packages/void-core`](packages/void-core) | `Void.Core` | Типизированные точки расширения (`Slot`, `Contribution`, `Resolved`, детерминированное поэтапное упорядочение вкладов) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-auth`](packages/void-auth) | `Void.Auth` | Ядро аутентификации (`Identity`, `Viewer`, `AuthAttempt`, `Redacted`/`SigningKey`, проверка паролей, стратегии сессий) | VM, Go, JS |
 | [`packages/void-auth-jwt`](packages/void-auth-jwt) | `Void.Auth.Jwt` | Кодек HS256 JWT поверх `void-auth` | VM, Go, JS |
 | [`packages/void-auth-http`](packages/void-auth-http) | `Void.Auth.Http` | Разбор HTTP-заголовка `Authorization` и проверка схем поверх `void-auth` | VM, Go, JS |
 | [`packages/void-policy`](packages/void-policy) | `Void.Policy` | Чистые политики доступа (`Policy`, `AccessDecision`, непрозрачный `Permit`) | VM, Go, JS |
+| [`packages/void-rest`](packages/void-rest) | `Void.Rest` | Транспорт-независимые операции (`PathTemplate`, строгий `ParsedQuery`, `SuccessKind`, `Permit`, HTTP-адаптер `Problem` и мост к `HttpApi`) | VM, Go, JS (`rt`, `effect`) |
+| [`packages/void-openapi`](packages/void-openapi) | `Void.OpenApi` | Явная публикация операций (`Publication`, `PublicationSet`), вклад через слот `Void.Core`, экспорт OpenAPI 3.1 и проверка совместимости (`Compat`) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-security`](packages/void-security) | `Void.Security` | Защита браузерных записей (`OriginPolicy`, `Csrf`, `Headers`, HTTP-middleware и заголовки безопасности) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-submit-contract`](packages/void-submit-contract) | `Void.Submit.Contract` | UI-независимый контракт надёжных мутаций (4 исхода записи, непрозрачные ошибки и идентификаторы) | VM, Go, JS |
 | [`packages/void-submit-core`](packages/void-submit-core) | `Void.Submit.Core` | Чистый UI-независимый MVU-протокол надёжных мутаций и сверки чтением | VM, Go, JS |
