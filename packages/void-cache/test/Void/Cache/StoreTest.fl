@@ -219,7 +219,7 @@ suite "version fencing and VOID-10 stale-write interleavings" {
     expect (store.put { key; value = "doc-v4"; version = ByReadVersion v4; ttl } 103.0)
       |> to.equal (Ok (RejectedStale StaleReadVersion))
 
-    // Store v5, then delete and let expiry pass: watermark still blocks v4.
+    // Store v5, then delete it: watermark still blocks v4 at later timestamps.
     expect_stored (store.put { key; value = "doc-v5"; version = ByReadVersion v5; ttl } 104.0)
     expect (store.delete key) |> to.equal (Ok ())
     expect (store.put { key; value = "doc-v4"; version = ByReadVersion v4; ttl } 200.0)
@@ -290,6 +290,31 @@ suite "clock and expiry boundaries (VOID-08)" {
       |> to.equal (Err InvalidTimestamp)
     expect (store.purge_expired neg_inf) |> to.equal (Err InvalidTimestamp)
     expect (mem.entry_count ()) |> to.equal 0
+  }
+
+  test "parse_cached_entry validates persisted CachedEntrySnapshot timestamps (VOID-06)" {
+    let key = public_key "snap-1"
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let valid_snap = {
+      key
+      value = "persisted"
+      version = ByReadVersion Cache.initial_read_version
+      stored_at = 100.0
+      expires_at = 160.0
+    }
+    match Store.parse_cached_entry valid_snap with
+    | Ok entry -> expect (Store.entry_snapshot entry) |> to.equal valid_snap
+    | Err err -> Test.check (Test.is_true "expected Ok, got \{show err}" false)
+
+    expect (Store.parse_cached_entry { ...valid_snap; stored_at = nan })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; expires_at = pos_inf })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; expires_at = 100.0 })
+      |> to.equal (Err NonAdvancingExpiry)
+    expect (Store.parse_cached_entry { ...valid_snap; expires_at = 99.0 })
+      |> to.equal (Err NonAdvancingExpiry)
   }
 }
 

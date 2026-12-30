@@ -574,22 +574,38 @@ let build_unsigned_url base_url target exp_seconds =
     ++ BigInt.to_string exp_seconds
     ++ aud_part
 
+// Exact binary64 safe integer ceiling as Float (`2^53 - 1`, `VOID-08`).
+max_safe_epoch_seconds_float : Float
+let max_safe_epoch_seconds_float = 9007199254740991.0
+
+// Exact ceiling of `a + b` for `0.0 <= a < 1.0` and `0.0 <= b < 1.0`:
+// ordering `(lo, hi)` ensures `1.0 - hi` is exact by Sterbenz's Lemma when `hi >= 0.5` (`VOID-08`).
+ceil_frac_sum : Float -> Float -> BigInt
+let ceil_frac_sum a b =
+  let (lo, hi) = if a <= b then (a, b) else (b, a)
+  if hi == 0.0 then 0n else if hi < 0.5 || lo <= 1.0 - hi then 1n else 2n
+
+compute_exact_ceil_expiry : Float -> Float -> Result SignedUrlError BigInt
+let compute_exact_ceil_expiry now req_ttl =
+  let now_whole = Float.floor now
+  let ttl_whole = Float.floor req_ttl
+  match (BigInt.from_number now_whole, BigInt.from_number ttl_whole) with
+  | (Some now_bi, Some ttl_bi) ->
+    let extra = ceil_frac_sum (now - now_whole) (req_ttl - ttl_whole)
+    let exp_bi = now_bi + ttl_bi + extra
+    if exp_bi < 1n || exp_bi > max_safe_epoch_seconds then Err InvalidIssueTimestamp else Ok exp_bi
+  | _ -> Err InvalidIssueTimestamp
+
 compute_expiry_seconds : Float -> UrlTtl -> UrlTtl -> Result SignedUrlError BigInt
 let compute_expiry_seconds now ttl max_ttl =
   let req_ttl = url_ttl_value ttl
   let cap_ttl = url_ttl_value max_ttl
-  if not (Float.is_finite now) || now < 0.0 then
+  if not (Float.is_finite now) || now < 0.0 || now >= max_safe_epoch_seconds_float then
     Err InvalidIssueTimestamp
   else if req_ttl > cap_ttl then
     Err (TtlExceedsMax { requested = req_ttl; max_ttl = cap_ttl })
   else
-    let ceiled = Float.ceil (now + req_ttl)
-    if not (Float.is_safe_integer ceiled) || ceiled <= now || ceiled < 1.0 then
-      Err InvalidIssueTimestamp
-    else
-      match BigInt.from_number ceiled with
-      | Some exp_bi -> Ok exp_bi
-      | None -> Err InvalidIssueTimestamp
+    compute_exact_ceil_expiry now req_ttl
 
 // ---------------------------------------------------------------------------
 // Strict raw signed URL parsing (for verify_raw)
