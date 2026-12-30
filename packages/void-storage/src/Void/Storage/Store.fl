@@ -1,0 +1,495 @@
+/// Transport-independent `ObjectStore` port, closed `StorageError` taxonomy
+/// separating `UncertainWrite` (`VOID-04`), redacted `StoredObject`, and bounded
+/// deterministic `Ref`-backed `in_memory_object_store` (`VOID-01`, `VOID-06`,
+/// `VOID-08`, `VOID-10`).
+///
+/// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
+///
+/// ```flick
+/// import Bytes
+/// import Void.Storage as Storage exposing (WriteCondition(..))
+/// import Void.Storage.Store as Store exposing (DeleteOutcome(..))
+///
+/// run_store_roundtrip : Unit ->{Alloc, State} Bool
+/// let run_store_roundtrip () =
+///   match (
+///     Storage.max_object_bytes 1024,
+///     Storage.max_objects 10,
+///     Storage.storage_quota_bytes 4096n,
+///     Storage.parse_storage_scope "tenant-a",
+///   ) with
+///   | (Ok max_obj, Ok max_objs, Ok quota, Ok storage_scope) ->
+///     match (
+///       Storage.parse_object_key "reports/q1.txt",
+///       Storage.parse_content_type "text/plain",
+///     ) with
+///     | (Ok key, Ok ct) ->
+///       let policy =
+///         Storage.storage_policy {
+///           mime_policy = Storage.safe_attachment_mime_policy
+///           max_object_bytes = max_obj
+///           max_objects = max_objs
+///           quota_bytes = quota
+///         }
+///       let store = Store.in_memory_object_store policy
+///       let payload = Bytes.encode_utf8 "quarterly summary"
+///       let req = { storage_scope; key; content_type = ct; content = payload; condition = IfAbsent }
+///       match store.put req 1700000000.0 with
+///       | Ok meta ->
+///         let got_head = store.head storage_scope key == Ok (Some meta)
+///         let deleted = store.delete storage_scope key == Ok Deleted
+///         got_head && deleted
+///       | Err _ -> false
+///     | _ -> false
+///   | _ -> false
+/// ```
+module Void.Storage.Store exposing (
+  StoredObjectMeta,
+  StoredObjectError(..),
+  StoredObject,
+  PutObjectRequest,
+  DeleteOutcome(..),
+  StorageError(..),
+  FailureMode(..),
+  ObjectStore,
+  InMemoryObjectStore,
+  make_stored_object,
+  stored_object_meta,
+  stored_object_content,
+  is_safe_to_retry,
+  new_in_memory_object_store,
+  in_memory_object_store,
+)
+
+import Bytes
+import EqHash
+import Float
+import HashMap
+import Int
+import Ref
+import Std.Base exposing (into)
+import Void.Storage as Storage exposing (
+  ContentType,
+  ListLimit,
+  ObjectKey,
+  ObjectPrefix,
+  ObjectVersion,
+  StoragePolicy,
+  StorageScope,
+  WriteCondition(..),
+)
+
+// ---------------------------------------------------------------------------
+// Types & closed error taxonomy
+// ---------------------------------------------------------------------------
+
+/// Metadata projection of a stored object (returned by `put`, `head`, and `list_prefix`
+/// without loading payload bytes).
+type alias StoredObjectMeta = {
+  storage_scope : StorageScope
+  key : ObjectKey
+  content_type : ContentType
+  size_bytes : Int
+  version : ObjectVersion
+  updated_at : Float
+}
+
+/// Failure when pairing `StoredObjectMeta` with payload bytes whose length disagrees.
+type StoredObjectError = SizeMismatch { meta_bytes : Int; actual_bytes : Int }
+  deriving Eq, Show
+
+/// Opaque stored object pairing `StoredObjectMeta` with its packed `Bytes.Bytes`
+/// payload. `Show StoredObject` **always** redacts payload bytes (`VOID-04`).
+opaque type StoredObject =
+  | StoredObject {
+    meta : StoredObjectMeta
+    content : Bytes.Bytes
+  }
+  deriving Eq
+
+instance Show StoredObject =
+  let show (StoredObject inner) = "StoredObject { meta = \{show inner.meta}; content = <redacted> }"
+
+/// Input request for `ObjectStore.put`.
+type alias PutObjectRequest = {
+  storage_scope : StorageScope
+  key : ObjectKey
+  content_type : ContentType
+  content : Bytes.Bytes
+  condition : WriteCondition
+}
+
+/// Result of `ObjectStore.delete` distinguishing deletion from absence.
+type DeleteOutcome = Deleted | NotFound
+  deriving Eq, Show
+
+/// Closed storage failure ADT (`VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`).
+///
+/// `UncertainWrite` is strictly distinct from `TemporaryFailure`: callers must
+/// **never** blindly auto-retry `UncertainWrite` (`is_safe_to_retry` returns `false`).
+/// In `QuotaExceeded`, `needed_bytes` is the exact `BigInt` total byte usage
+/// (`used_bytes - previous_object_bytes + new_object_bytes`) that exceeded `quota_bytes`.
+type StorageError =
+  | InvalidTimestamp
+  | DisallowedContentType ContentType
+  | ObjectTooLarge { actual_bytes : Int; max_bytes : Int }
+  | QuotaExceeded { used_bytes : BigInt; needed_bytes : BigInt; quota_bytes : BigInt }
+  | StoreFull { max_objects : Int }
+  | AlreadyExists
+  | VersionConflict { expected : ObjectVersion; actual : Option ObjectVersion }
+  | TemporaryFailure { reason : String }
+  | PermanentFailure { reason : String }
+  | UncertainWrite { reason : String }
+  deriving Eq, Show
+
+/// Deterministic failure-injection state machine for `in_memory_object_store` (`VOID-06`).
+type FailureMode =
+  | AlwaysSucceed
+  | FailOnce StorageError
+  | FailWith StorageError
+  | FailSequence (List (Option StorageError))
+  deriving Eq, Show
+
+/// Transport-independent object storage port.
+type alias ObjectStore r = {
+  put : PutObjectRequest -> Float ->{r} Result StorageError StoredObjectMeta
+  get : StorageScope -> ObjectKey ->{r} Result StorageError (Option StoredObject)
+  head : StorageScope -> ObjectKey ->{r} Result StorageError (Option StoredObjectMeta)
+  delete : StorageScope -> ObjectKey ->{r} Result StorageError DeleteOutcome
+  list_prefix : StorageScope ->
+    Option ObjectPrefix ->
+    ListLimit ->{r}
+    Result StorageError (List StoredObjectMeta)
+}
+
+/// Bounded `Ref`-backed in-memory object store handle for deterministic tests.
+type alias InMemoryObjectStore = {
+  store : ObjectStore {State}
+  object_count : Unit ->{State} Int
+  used_bytes : Unit ->{State} BigInt
+  set_failure_mode : FailureMode ->{State} Unit
+  fail_next : StorageError ->{State} Unit
+}
+
+// ---------------------------------------------------------------------------
+// StoredObject & retry classification
+// ---------------------------------------------------------------------------
+
+/// Constructs a `StoredObject` only when `meta.size_bytes` equals `Bytes.length content`.
+make_stored_object : StoredObjectMeta -> Bytes.Bytes -> Result StoredObjectError StoredObject
+let make_stored_object meta content =
+  let actual = Bytes.length content
+  if meta.size_bytes == actual then
+    Ok (StoredObject { meta; content })
+  else
+    Err (SizeMismatch { meta_bytes = meta.size_bytes; actual_bytes = actual })
+
+/// Extracts metadata from a `StoredObject`.
+stored_object_meta : StoredObject -> StoredObjectMeta
+let stored_object_meta (StoredObject inner) = inner.meta
+
+/// Extracts payload bytes from a `StoredObject`.
+stored_object_content : StoredObject -> Bytes.Bytes
+let stored_object_content (StoredObject inner) = inner.content
+
+/// Reports whether a `StorageError` is safe to retry automatically (`VOID-04`).
+///
+/// Returns `true` **only** for `TemporaryFailure`, and `false` for `UncertainWrite`
+/// and all confirmed or policy failures.
+is_safe_to_retry : StorageError -> Bool
+let is_safe_to_retry err =
+  match err with
+  | TemporaryFailure _ -> true
+  | InvalidTimestamp -> false
+  | DisallowedContentType _ -> false
+  | ObjectTooLarge _ -> false
+  | QuotaExceeded _ -> false
+  | StoreFull _ -> false
+  | AlreadyExists -> false
+  | VersionConflict _ -> false
+  | PermanentFailure _ -> false
+  | UncertainWrite _ -> false
+
+// ---------------------------------------------------------------------------
+// Internal helpers for in-memory store
+// ---------------------------------------------------------------------------
+
+type alias StoreState = {
+  entries : HashMap.HashMap EqHash.Canonical String StoredObject
+  used_bytes : BigInt
+}
+
+int_to_bigint : Int -> BigInt
+let int_to_bigint = into
+
+store_key : StorageScope -> ObjectKey -> String
+let store_key storage_scope key =
+  let scope_text = Storage.storage_scope_text storage_scope
+  Int.to_string (String.length scope_text)
+    ++ ":"
+    ++ scope_text
+    ++ ":"
+    ++ Storage.object_key_text key
+
+step_failure_mode : FailureMode -> (Option StorageError, FailureMode)
+let step_failure_mode mode =
+  match mode with
+  | AlwaysSucceed -> (None, AlwaysSucceed)
+  | FailOnce err -> (Some err, AlwaysSucceed)
+  | FailWith err -> (Some err, FailWith err)
+  | FailSequence [] -> (None, AlwaysSucceed)
+  | FailSequence [outcome, ...rest] ->
+    let next_mode = if List.is_empty rest then AlwaysSucceed else FailSequence rest
+    (outcome, next_mode)
+
+consume_injected_failure : Ref FailureMode ->{State} Option StorageError
+let consume_injected_failure mode_ref =
+  let (injected, next_mode) = step_failure_mode (Ref.get mode_ref)
+  Ref.set mode_ref next_mode
+  injected
+
+check_write_condition : WriteCondition -> Option StoredObject -> Result StorageError Unit
+let check_write_condition condition existing =
+  match (condition, existing) with
+  | (AlwaysOverwrite, _) -> Ok ()
+  | (IfAbsent, None) -> Ok ()
+  | (IfAbsent, Some _) -> Err AlreadyExists
+  | (IfVersion expected, None) -> Err (VersionConflict { expected; actual = None })
+  | (IfVersion expected, Some obj) ->
+    let actual_ver = (stored_object_meta obj).version
+    if actual_ver == expected then
+      Ok ()
+    else
+      Err (VersionConflict { expected; actual = Some actual_ver })
+
+validate_put_request : StoragePolicy -> PutObjectRequest -> Float -> Result StorageError Int
+let validate_put_request policy req now =
+  if not (Float.is_finite now) then
+    Err InvalidTimestamp
+  else if not (Storage.is_content_type_allowed
+    (Storage.storage_policy_mime policy)
+    req.content_type) then
+    Err (DisallowedContentType req.content_type)
+  else
+    let actual_bytes = Bytes.length req.content
+    let max_bytes = Storage.max_object_bytes_value (Storage.storage_policy_max_object_bytes policy)
+    if actual_bytes > max_bytes then
+      Err (ObjectTooLarge { actual_bytes; max_bytes })
+    else
+      Ok actual_bytes
+
+check_capacity_and_quota :
+  StoragePolicy -> StoreState -> Option StoredObject -> Int -> Result StorageError BigInt
+let check_capacity_and_quota policy state existing new_bytes =
+  let max_objs = Storage.max_objects_value (Storage.storage_policy_max_objects policy)
+  let quota_bi = Storage.storage_quota_value (Storage.storage_policy_quota_bytes policy)
+  match existing with
+  | None ->
+    if HashMap.size state.entries >= max_objs then
+      Err (StoreFull { max_objects = max_objs })
+    else
+      let next_used = state.used_bytes + int_to_bigint new_bytes
+      if next_used > quota_bi then
+        Err
+          (QuotaExceeded {
+            used_bytes = state.used_bytes
+            needed_bytes = next_used
+            quota_bytes = quota_bi
+          })
+      else
+        Ok next_used
+  | Some prev ->
+    let old_bytes = int_to_bigint (stored_object_meta prev).size_bytes
+    let next_used = state.used_bytes - old_bytes + int_to_bigint new_bytes
+    if next_used > quota_bi then
+      Err
+        (QuotaExceeded {
+          used_bytes = state.used_bytes
+          needed_bytes = next_used
+          quota_bytes = quota_bi
+        })
+    else
+      Ok next_used
+
+next_version_for : Option StoredObject -> ObjectVersion
+let next_version_for existing =
+  match existing with
+  | None -> Storage.initial_object_version
+  | Some prev -> Storage.next_object_version (stored_object_meta prev).version
+
+apply_put :
+  StoragePolicy ->
+  StoreState ->
+  PutObjectRequest ->
+  Float ->
+  Result StorageError (StoreState, StoredObjectMeta)
+let apply_put policy state req now =
+  match validate_put_request policy req now with
+  | Err err -> Err err
+  | Ok size_bytes ->
+    let map_key = store_key req.storage_scope req.key
+    let existing = HashMap.get map_key state.entries
+    match check_write_condition req.condition existing with
+    | Err err -> Err err
+    | Ok () ->
+      match check_capacity_and_quota policy state existing size_bytes with
+      | Err err -> Err err
+      | Ok next_used ->
+        let meta = {
+          storage_scope = req.storage_scope
+          key = req.key
+          content_type = req.content_type
+          size_bytes
+          version = next_version_for existing
+          updated_at = now
+        }
+        let obj = StoredObject { meta; content = req.content }
+        let next_state = {
+          entries = HashMap.insert map_key obj state.entries
+          used_bytes = next_used
+        }
+        Ok (next_state, meta)
+
+// ---------------------------------------------------------------------------
+// Deterministic ascending ObjectKey merge sort & prefix listing
+// ---------------------------------------------------------------------------
+
+split_metas :
+  List StoredObjectMeta ->
+  List StoredObjectMeta ->
+  List StoredObjectMeta ->
+  (List StoredObjectMeta, List StoredObjectMeta)
+let rec split_metas remaining left right =
+  match remaining with
+  | [] -> (left, right)
+  | [a] -> ([a] ++ left, right)
+  | [a, b, ...rest] -> split_metas rest ([a] ++ left) ([b] ++ right)
+
+merge_sorted_metas :
+  List StoredObjectMeta -> List StoredObjectMeta -> List StoredObjectMeta -> List StoredObjectMeta
+let rec merge_sorted_metas left right acc =
+  match (left, right) with
+  | ([], ys) -> List.reverse acc ++ ys
+  | (xs, []) -> List.reverse acc ++ xs
+  | ([x, ...xs], [y, ...ys]) ->
+    if Storage.object_key_text x.key <= Storage.object_key_text y.key then
+      merge_sorted_metas xs right ([x] ++ acc)
+    else
+      merge_sorted_metas left ys ([y] ++ acc)
+
+sort_metas_by_key : List StoredObjectMeta -> List StoredObjectMeta
+let rec sort_metas_by_key metas =
+  match metas with
+  | [] -> []
+  | [single] -> [single]
+  | _ ->
+    let (left, right) = split_metas metas [] []
+    merge_sorted_metas (sort_metas_by_key left) (sort_metas_by_key right) []
+
+take_metas : Int -> List StoredObjectMeta -> List StoredObjectMeta -> List StoredObjectMeta
+let rec take_metas remaining items acc =
+  if remaining <= 0 then
+    List.reverse acc
+  else
+    match items with
+    | [] -> List.reverse acc
+    | [x, ...xs] -> take_metas (remaining - 1) xs ([x] ++ acc)
+
+matches_scope_and_prefix : StorageScope -> Option ObjectPrefix -> StoredObjectMeta -> Bool
+let matches_scope_and_prefix storage_scope prefix_opt meta =
+  if meta.storage_scope != storage_scope then
+    false
+  else
+    match prefix_opt with
+    | None -> true
+    | Some prefix -> Storage.object_key_matches_prefix prefix meta.key
+
+collect_matching_metas :
+  StorageScope ->
+  Option ObjectPrefix ->
+  ListLimit ->
+  HashMap.HashMap EqHash.Canonical String StoredObject ->
+  List StoredObjectMeta
+let collect_matching_metas storage_scope prefix_opt limit entries =
+  let matched =
+    HashMap.reduce
+      ([] : List StoredObjectMeta)
+      (fun acc obj _ ->
+        let meta = stored_object_meta obj
+        if matches_scope_and_prefix storage_scope prefix_opt meta then [meta] ++ acc else acc
+      )
+      entries
+  take_metas (Storage.list_limit_value limit) (sort_metas_by_key matched) []
+
+// ---------------------------------------------------------------------------
+// Bounded Ref-backed in_memory_object_store
+// ---------------------------------------------------------------------------
+
+run_with_failure_mode :
+  Ref FailureMode -> (Unit ->{State} Result StorageError a) ->{State} Result StorageError a
+let run_with_failure_mode mode_ref action =
+  match consume_injected_failure mode_ref with
+  | Some err -> Err err
+  | None -> action ()
+
+/// Creates a bounded, deterministic `Ref`-backed `InMemoryObjectStore` enforcing
+/// MIME allow-lists, per-object byte limits, `WriteCondition` fencing, `MaxObjects`
+/// capacity (allowing in-place overwrites at capacity), exact `BigInt` quota deltas,
+/// and deterministic failure injection.
+new_in_memory_object_store : StoragePolicy ->{Alloc} InMemoryObjectStore
+let new_in_memory_object_store policy =
+  let state_ref : Ref StoreState = Ref.make { entries = HashMap.empty; used_bytes = 0n }
+  let mode_ref : Ref FailureMode = Ref.make AlwaysSucceed
+  let put req now =
+    run_with_failure_mode mode_ref (fun () ->
+      match apply_put policy (Ref.get state_ref) req now with
+      | Err err -> Err err
+      | Ok (next_state, meta) ->
+        Ref.set state_ref next_state
+        Ok meta
+    )
+  let get storage_scope key =
+    run_with_failure_mode mode_ref (fun () ->
+      Ok (HashMap.get (store_key storage_scope key) (Ref.get state_ref).entries)
+    )
+  let head storage_scope key =
+    run_with_failure_mode mode_ref (fun () ->
+      Ok
+        (Option.map
+          stored_object_meta
+          (HashMap.get (store_key storage_scope key) (Ref.get state_ref).entries))
+    )
+  let delete storage_scope key =
+    run_with_failure_mode mode_ref (fun () ->
+      let current = Ref.get state_ref
+      let map_key = store_key storage_scope key
+      match HashMap.get map_key current.entries with
+      | None -> Ok NotFound
+      | Some existing ->
+        let freed = int_to_bigint (stored_object_meta existing).size_bytes
+        Ref.set state_ref {
+          entries = HashMap.remove map_key current.entries
+          used_bytes = current.used_bytes - freed
+        }
+        Ok Deleted
+    )
+  let list_prefix storage_scope prefix_opt limit =
+    run_with_failure_mode mode_ref (fun () ->
+      Ok (collect_matching_metas storage_scope prefix_opt limit (Ref.get state_ref).entries)
+    )
+  let object_count () = HashMap.size (Ref.get state_ref).entries
+  let used_bytes () = (Ref.get state_ref).used_bytes
+  let set_failure_mode = Ref.set mode_ref _
+  let fail_next err = Ref.set mode_ref (FailOnce err)
+  {
+    store = { put; get; head; delete; list_prefix }
+    object_count
+    used_bytes
+    set_failure_mode
+    fail_next
+  }
+
+/// Convenience wrapper returning only the `ObjectStore {State}` port of
+/// `new_in_memory_object_store`.
+in_memory_object_store : StoragePolicy ->{Alloc} ObjectStore {State}
+let in_memory_object_store policy = (new_in_memory_object_store policy).store

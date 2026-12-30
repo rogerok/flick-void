@@ -1,0 +1,590 @@
+/// Pure `std`-only file and object storage domain primitives: path-traversal-safe
+/// scopes and object keys, fail-closed MIME allow-lists, cross-target numeric
+/// bounds (`VOID-08`), optimistic object versions (`VOID-10`), and explicit write
+/// conditions (`VOID-01`, `VOID-03`, `VOID-06`).
+///
+/// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero foreign
+/// declarations or transport dependencies.
+///
+/// ```flick
+/// import Void.Storage as Storage exposing (WriteCondition(..))
+///
+/// type alias UploadIntent = {
+///   storage_scope : Storage.StorageScope
+///   key : Storage.ObjectKey
+///   content_type : Storage.ContentType
+///   condition : WriteCondition
+/// }
+///
+/// check_upload_intent : String -> String -> String -> Option UploadIntent
+/// let check_upload_intent raw_scope raw_key raw_ct =
+///   match (
+///     Storage.parse_storage_scope raw_scope,
+///     Storage.parse_object_key raw_key,
+///     Storage.parse_content_type raw_ct,
+///   ) with
+///   | (Ok storage_scope, Ok key, Ok content_type) ->
+///     if Storage.is_content_type_allowed Storage.safe_attachment_mime_policy content_type then
+///       Some { storage_scope; key; content_type; condition = IfAbsent }
+///     else
+///       None
+///   | _ -> None
+///
+/// let allowed_pdf : Bool =
+///   Option.is_some (check_upload_intent "acme-docs" "invoices/2026/inv-1.pdf" "Application/PDF")
+/// let blocked_svg : Bool =
+///   Option.is_none (check_upload_intent "acme-docs" "avatars/pic.svg" "image/svg+xml")
+/// let blocked_traversal : Bool =
+///   Option.is_none (check_upload_intent "acme-docs" "invoices/../secret.pdf" "application/pdf")
+/// let ok : Bool = allowed_pdf && blocked_svg && blocked_traversal
+/// ```
+module Void.Storage exposing (
+  StorageScopeError(..),
+  ObjectKeyError(..),
+  DownloadFilenameError(..),
+  ContentTypeError(..),
+  MimePolicyError(..),
+  StorageLimitError(..),
+  ObjectVersionError(..),
+  StorageScope,
+  ObjectKey,
+  ObjectPrefix,
+  DownloadFilename,
+  ContentType,
+  MimePolicy,
+  MaxObjectBytes,
+  StorageQuota,
+  MaxObjects,
+  ListLimit,
+  ObjectVersion,
+  WriteCondition(..),
+  StoragePolicyConfig,
+  StoragePolicy,
+  max_storage_scope_bytes,
+  max_object_key_bytes,
+  max_object_key_segments,
+  max_object_key_segment_bytes,
+  max_download_filename_bytes,
+  max_mime_part_bytes,
+  default_max_object_bytes,
+  hard_max_object_bytes,
+  hard_max_objects,
+  hard_list_limit,
+  default_object_limit,
+  parse_storage_scope,
+  storage_scope_text,
+  parse_object_key,
+  object_key_text,
+  object_key_segments,
+  parse_object_prefix,
+  object_prefix_text,
+  object_key_matches_prefix,
+  parse_download_filename,
+  download_filename_text,
+  parse_content_type,
+  content_type_text,
+  allow_list_mime_policy,
+  allow_any_validated_mime,
+  safe_attachment_mime_policy,
+  is_content_type_allowed,
+  max_object_bytes,
+  max_object_bytes_value,
+  storage_quota_bytes,
+  storage_quota_value,
+  max_objects,
+  max_objects_value,
+  list_limit,
+  list_limit_value,
+  initial_object_version,
+  next_object_version,
+  parse_object_version,
+  object_version_value,
+  storage_policy,
+  storage_policy_mime,
+  storage_policy_max_object_bytes,
+  storage_policy_max_objects,
+  storage_policy_quota_bytes,
+)
+
+import Bytes
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Maximum allowed UTF-8 byte length of a `StorageScope`.
+max_storage_scope_bytes : Int
+let max_storage_scope_bytes = 128
+
+/// Maximum allowed UTF-8 byte length of an `ObjectKey` or `ObjectPrefix`.
+max_object_key_bytes : Int
+let max_object_key_bytes = 512
+
+/// Maximum allowed `/`-separated path segments in an `ObjectKey` or `ObjectPrefix`.
+max_object_key_segments : Int
+let max_object_key_segments = 16
+
+/// Maximum allowed UTF-8 byte length of any single segment in an `ObjectKey`.
+max_object_key_segment_bytes : Int
+let max_object_key_segment_bytes = 255
+
+/// Maximum allowed UTF-8 byte length of a `DownloadFilename`.
+max_download_filename_bytes : Int
+let max_download_filename_bytes = 255
+
+/// Maximum allowed byte length of each MIME type or subtype token (RFC 6838).
+max_mime_part_bytes : Int
+let max_mime_part_bytes = 127
+
+/// Default maximum object payload size (10 MiB = `10485760` bytes).
+default_max_object_bytes : Int
+let default_max_object_bytes = 10485760
+
+/// Hard maximum object payload size (50 MiB = `52428800` bytes, fits losslessly
+/// across 32-bit Flick VM `Int`, Go `int64`, and JS `Number`).
+hard_max_object_bytes : Int
+let hard_max_object_bytes = 52428800
+
+/// Hard maximum object cardinality bound (`1000000` objects).
+hard_max_objects : Int
+let hard_max_objects = 1000000
+
+/// Hard maximum `list_prefix` page size (`10000` entries).
+hard_list_limit : Int
+let hard_list_limit = 10000
+
+// ---------------------------------------------------------------------------
+// Domain error ADTs
+// ---------------------------------------------------------------------------
+
+/// Failure when parsing an opaque `StorageScope`.
+type StorageScopeError =
+  | EmptyStorageScope
+  | StorageScopeTooLong
+  | DisallowedStorageScopeControlChar
+  | UnsafeStorageScope
+  | InvalidStorageScopeChars
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `ObjectKey` or `ObjectPrefix`.
+type ObjectKeyError =
+  | EmptyObjectKey
+  | ObjectKeyTooLong
+  | DisallowedObjectKeyControlChar
+  | UnsafeObjectKeyPath
+  | TooManyObjectKeySegments
+  | ObjectKeySegmentTooLong
+  | InvalidObjectKeyChars
+  deriving Eq, Show
+
+/// Failure when parsing an opaque `DownloadFilename`.
+type DownloadFilenameError =
+  | EmptyDownloadFilename
+  | DownloadFilenameTooLong
+  | DisallowedDownloadFilenameControlChar
+  | UnsafeDownloadFilename
+  deriving Eq, Show
+
+/// Failure when parsing an opaque MIME `ContentType`.
+type ContentTypeError = EmptyContentType | InvalidContentType
+  deriving Eq, Show
+
+/// Failure when building a fail-closed allow-list `MimePolicy`.
+type MimePolicyError = EmptyMimeAllowList
+  deriving Eq, Show
+
+/// Failure when constructing a bounded storage limit (`VOID-08`).
+type StorageLimitError = NonPositiveLimit | LimitTooLarge
+  deriving Eq, Show
+
+/// Failure when parsing an optimistic `ObjectVersion`.
+type ObjectVersionError = NonPositiveObjectVersion
+  deriving Eq, Show
+
+// ---------------------------------------------------------------------------
+// Opaque domain types
+// ---------------------------------------------------------------------------
+
+/// Opaque validated bucket or tenant namespace (`1..128` ASCII `[A-Za-z0-9._-]`,
+/// excluding `.` and `..`).
+opaque unboxed type StorageScope = StorageScope String
+  deriving Eq, Ord, Show
+
+/// Opaque path-traversal-safe relative POSIX-style object key (`1..512` bytes,
+/// `1..16` segments of `1..255` `[A-Za-z0-9._-]` bytes, never `.` or `..`).
+opaque unboxed type ObjectKey = ObjectKey String
+  deriving Eq, Ord, Show
+
+/// Opaque validated segment-aligned prefix for `list_prefix` queries.
+opaque unboxed type ObjectPrefix = ObjectPrefix String
+  deriving Eq, Ord, Show
+
+/// Opaque validated filename safe for HTTP `Content-Disposition` headers.
+opaque unboxed type DownloadFilename = DownloadFilename String
+  deriving Eq, Show
+
+/// Opaque canonical lowercase RFC 2045/6838 `type/subtype` MIME content type
+/// without parameter smuggling.
+opaque unboxed type ContentType = ContentType String
+  deriving Eq, Ord, Show
+
+/// Opaque MIME admission policy; allow-lists reject empty sets fail-closed.
+opaque type MimePolicy = AllowAnyValidated | AllowOnly (List ContentType)
+  deriving Eq, Show
+
+/// Opaque positive per-object byte limit (`1..52428800`, 50 MiB cap, `VOID-08`).
+opaque unboxed type MaxObjectBytes = MaxObjectBytes Int
+  deriving Eq, Ord, Show
+
+/// Opaque positive arbitrary-precision aggregate byte quota (`>= 1n`, `VOID-08`).
+opaque unboxed type StorageQuota = StorageQuota BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque positive object count capacity (`1..1000000`, `VOID-08`).
+opaque unboxed type MaxObjects = MaxObjects Int
+  deriving Eq, Ord, Show
+
+/// Opaque positive `list_prefix` page size limit (`1..10000`, `VOID-08`).
+opaque unboxed type ListLimit = ListLimit Int
+  deriving Eq, Ord, Show
+
+/// Opaque monotonically increasing optimistic concurrency version (`>= 1n`, `VOID-10`).
+opaque unboxed type ObjectVersion = ObjectVersion BigInt
+  deriving Eq, Ord, Show
+
+/// Explicit conditional write semantics for object mutations (`VOID-06`, `VOID-10`).
+type WriteCondition = AlwaysOverwrite | IfAbsent | IfVersion ObjectVersion
+  deriving Eq, Show
+
+/// Configuration fields for constructing a `StoragePolicy`.
+type alias StoragePolicyConfig = {
+  mime_policy : MimePolicy
+  max_object_bytes : MaxObjectBytes
+  max_objects : MaxObjects
+  quota_bytes : StorageQuota
+}
+
+/// Opaque validated storage policy enforced by `ObjectStore` implementations.
+opaque type StoragePolicy = StoragePolicy StoragePolicyConfig
+  deriving Eq, Show
+
+/// Pre-validated default `MaxObjectBytes` limit (10 MiB).
+default_object_limit : MaxObjectBytes
+let default_object_limit = MaxObjectBytes default_max_object_bytes
+
+// ---------------------------------------------------------------------------
+// Internal ASCII classification helpers
+// ---------------------------------------------------------------------------
+
+is_ascii_control_byte : Int -> Bool
+let is_ascii_control_byte byte = byte < 32 || byte == 127
+
+is_ascii_alnum_byte : Int -> Bool
+let is_ascii_alnum_byte byte =
+  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+is_safe_path_byte : Int -> Bool
+let is_safe_path_byte byte = is_ascii_alnum_byte byte || byte == 45 || byte == 46 || byte == 95
+
+ascii_lower_byte : Int -> Int
+let ascii_lower_byte byte = if byte >= 65 && byte <= 90 then byte + 32 else byte
+
+ascii_to_lower : String -> String
+let ascii_to_lower text =
+  let lowered = List.map ascii_lower_byte (Bytes.from_string text)
+  match Bytes.to_string lowered with
+  | Some s -> s
+  | None -> String.to_lower text
+
+// RFC 2045 / RFC 9110 MIME token non-alphanumeric bytes:
+// `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`
+mime_token_symbol_bytes : List Int
+let mime_token_symbol_bytes = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+is_mime_token_byte : Int -> Bool
+let is_mime_token_byte byte = is_ascii_alnum_byte byte || List.any (== byte) mime_token_symbol_bytes
+
+is_valid_mime_part : String -> Bool
+let is_valid_mime_part part =
+  let bytes = Bytes.from_string part
+  let len = List.length bytes
+  len >= 1 && len <= max_mime_part_bytes && List.all is_mime_token_byte bytes
+
+// ---------------------------------------------------------------------------
+// StorageScope
+// ---------------------------------------------------------------------------
+
+/// Parses a validated `StorageScope`, checking ASCII control characters before
+/// length or character hygiene (no implicit trimming).
+parse_storage_scope : String -> Result StorageScopeError StorageScope
+let parse_storage_scope raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if List.any is_ascii_control_byte bytes then
+    Err DisallowedStorageScopeControlChar
+  else if len == 0 then
+    Err EmptyStorageScope
+  else if len > max_storage_scope_bytes then
+    Err StorageScopeTooLong
+  else if raw == "." || raw == ".." then
+    Err UnsafeStorageScope
+  else if List.all is_safe_path_byte bytes then
+    Ok (StorageScope raw)
+  else
+    Err InvalidStorageScopeChars
+
+/// Extracts the validated text of a `StorageScope`.
+storage_scope_text : StorageScope -> String
+let storage_scope_text (StorageScope text) = text
+
+// ---------------------------------------------------------------------------
+// ObjectKey & ObjectPrefix
+// ---------------------------------------------------------------------------
+
+is_unsafe_segment : String -> Bool
+let is_unsafe_segment seg = seg == "" || seg == "." || seg == ".."
+
+is_oversized_segment : String -> Bool
+let is_oversized_segment seg = List.length (Bytes.from_string seg) > max_object_key_segment_bytes
+
+has_invalid_segment_chars : String -> Bool
+let has_invalid_segment_chars seg = not (List.all is_safe_path_byte (Bytes.from_string seg))
+
+validate_segments : List String -> Result ObjectKeyError Unit
+let validate_segments segments =
+  if List.length segments > max_object_key_segments then
+    Err TooManyObjectKeySegments
+  else if List.any is_unsafe_segment segments then
+    Err UnsafeObjectKeyPath
+  else if List.any is_oversized_segment segments then
+    Err ObjectKeySegmentTooLong
+  else if List.any has_invalid_segment_chars segments then
+    Err InvalidObjectKeyChars
+  else
+    Ok ()
+
+validate_object_path : String -> Result ObjectKeyError String
+let validate_object_path raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if List.any is_ascii_control_byte bytes then
+    Err DisallowedObjectKeyControlChar
+  else if len == 0 then
+    Err EmptyObjectKey
+  else if len > max_object_key_bytes then
+    Err ObjectKeyTooLong
+  else if String.contains "\\" raw || String.starts_with "/" raw || String.ends_with "/" raw then
+    Err UnsafeObjectKeyPath
+  else
+    Result.map (fun () -> raw) (validate_segments (String.split "/" raw))
+
+/// Parses a path-traversal-safe relative POSIX-style `ObjectKey`.
+parse_object_key : String -> Result ObjectKeyError ObjectKey
+let parse_object_key raw = Result.map ObjectKey (validate_object_path raw)
+
+/// Extracts the validated text of an `ObjectKey`.
+object_key_text : ObjectKey -> String
+let object_key_text (ObjectKey text) = text
+
+/// Returns the non-empty validated path segments of an `ObjectKey`.
+object_key_segments : ObjectKey -> List String
+let object_key_segments (ObjectKey text) = String.split "/" text
+
+/// Parses a validated `ObjectPrefix` using the exact same hygiene rules as `ObjectKey`.
+parse_object_prefix : String -> Result ObjectKeyError ObjectPrefix
+let parse_object_prefix raw = Result.map ObjectPrefix (validate_object_path raw)
+
+/// Extracts the validated text of an `ObjectPrefix`.
+object_prefix_text : ObjectPrefix -> String
+let object_prefix_text (ObjectPrefix text) = text
+
+/// Reports whether `key` matches `prefix` on an exact segment boundary
+/// (for example `"docs"` matches `"docs"` and `"docs/a.pdf"`, but not `"docs2/a.pdf"`).
+object_key_matches_prefix : ObjectPrefix -> ObjectKey -> Bool
+let object_key_matches_prefix (ObjectPrefix prefix) (ObjectKey key) =
+  key == prefix || String.starts_with (prefix ++ "/") key
+
+// ---------------------------------------------------------------------------
+// DownloadFilename
+// ---------------------------------------------------------------------------
+
+has_unsafe_filename_chars : String -> Bool
+let has_unsafe_filename_chars text =
+  text == "."
+    || String.contains "/" text
+    || String.contains "\\" text
+    || String.contains ".." text
+    || String.contains "\"" text
+    || String.contains ";" text
+
+/// Parses a safe `DownloadFilename` for `Content-Disposition` headers.
+/// Checks ASCII control characters before trimming surrounding spaces.
+parse_download_filename : String -> Result DownloadFilenameError DownloadFilename
+let parse_download_filename raw =
+  if List.any is_ascii_control_byte (Bytes.from_string raw) then
+    Err DisallowedDownloadFilenameControlChar
+  else
+    let trimmed = String.trim raw
+    let byte_len = Bytes.length (Bytes.encode_utf8 trimmed)
+    if byte_len == 0 then
+      Err EmptyDownloadFilename
+    else if byte_len > max_download_filename_bytes then
+      Err DownloadFilenameTooLong
+    else if has_unsafe_filename_chars trimmed then
+      Err UnsafeDownloadFilename
+    else
+      Ok (DownloadFilename trimmed)
+
+/// Extracts the validated text of a `DownloadFilename`.
+download_filename_text : DownloadFilename -> String
+let download_filename_text (DownloadFilename text) = text
+
+// ---------------------------------------------------------------------------
+// ContentType & MimePolicy
+// ---------------------------------------------------------------------------
+
+/// Parses and ASCII-lowercases a strict RFC 2045/6838 `type/subtype` MIME
+/// `ContentType`, rejecting parameter smuggling (`;`), whitespace, and control chars.
+parse_content_type : String -> Result ContentTypeError ContentType
+let parse_content_type raw =
+  if raw == "" then
+    Err EmptyContentType
+  else
+    match String.split "/" raw with
+    | [media_type, subtype] ->
+      if is_valid_mime_part media_type && is_valid_mime_part subtype then
+        Ok (ContentType (ascii_to_lower media_type ++ "/" ++ ascii_to_lower subtype))
+      else
+        Err InvalidContentType
+    | _ -> Err InvalidContentType
+
+/// Extracts the canonical lowercase `type/subtype` string of a `ContentType`.
+content_type_text : ContentType -> String
+let content_type_text (ContentType text) = text
+
+dedup_content_types : List ContentType -> List ContentType -> List ContentType
+let rec dedup_content_types remaining acc =
+  match remaining with
+  | [] -> List.reverse acc
+  | [ct, ...rest] ->
+    if List.any (== ct) acc then
+      dedup_content_types rest acc
+    else
+      dedup_content_types rest ([ct] ++ acc)
+
+/// Constructs a fail-closed allow-list `MimePolicy`, rejecting empty lists.
+allow_list_mime_policy : List ContentType -> Result MimePolicyError MimePolicy
+let allow_list_mime_policy allowed =
+  if List.is_empty allowed then
+    Err EmptyMimeAllowList
+  else
+    Ok (AllowOnly (dedup_content_types allowed []))
+
+/// Explicit opt-in `MimePolicy` accepting any syntactically validated `ContentType`.
+allow_any_validated_mime : MimePolicy
+let allow_any_validated_mime = AllowAnyValidated
+
+/// Curated safe attachment MIME allow-list deliberately excluding active web
+/// content types (`text/html`, `image/svg+xml`, JavaScript, `application/xhtml+xml`).
+safe_attachment_mime_policy : MimePolicy
+let safe_attachment_mime_policy =
+  AllowOnly [
+    ContentType "application/pdf",
+    ContentType "text/plain",
+    ContentType "image/png",
+    ContentType "image/jpeg",
+    ContentType "image/webp",
+    ContentType "image/gif",
+    ContentType "application/json",
+    ContentType "text/csv",
+    ContentType "application/zip",
+  ]
+
+/// Reports whether `content_type` is admitted by `policy`.
+is_content_type_allowed : MimePolicy -> ContentType -> Bool
+let is_content_type_allowed policy content_type =
+  match policy with
+  | AllowAnyValidated -> true
+  | AllowOnly allowed -> List.any (== content_type) allowed
+
+// ---------------------------------------------------------------------------
+// Numeric bounds, versions, and StoragePolicy (VOID-08, VOID-10)
+// ---------------------------------------------------------------------------
+
+parse_bounded_int : Int -> Int -> Result StorageLimitError Int
+let parse_bounded_int hard_max value =
+  if value < 1 then
+    Err NonPositiveLimit
+  else if value > hard_max then
+    Err LimitTooLarge
+  else
+    Ok value
+
+/// Parses a strictly positive `MaxObjectBytes` bound in `1..52428800` (50 MiB).
+max_object_bytes : Int -> Result StorageLimitError MaxObjectBytes
+let max_object_bytes value =
+  Result.map MaxObjectBytes (parse_bounded_int hard_max_object_bytes value)
+
+/// Extracts the positive integer byte limit from `MaxObjectBytes`.
+max_object_bytes_value : MaxObjectBytes -> Int
+let max_object_bytes_value (MaxObjectBytes value) = value
+
+/// Parses a strictly positive arbitrary-precision `StorageQuota` (`>= 1n`).
+storage_quota_bytes : BigInt -> Result StorageLimitError StorageQuota
+let storage_quota_bytes value = if value < 1n then Err NonPositiveLimit else Ok (StorageQuota value)
+
+/// Extracts the exact `BigInt` byte quota from `StorageQuota`.
+storage_quota_value : StorageQuota -> BigInt
+let storage_quota_value (StorageQuota value) = value
+
+/// Parses a strictly positive `MaxObjects` capacity bound in `1..1000000`.
+max_objects : Int -> Result StorageLimitError MaxObjects
+let max_objects value = Result.map MaxObjects (parse_bounded_int hard_max_objects value)
+
+/// Extracts the positive object count capacity from `MaxObjects`.
+max_objects_value : MaxObjects -> Int
+let max_objects_value (MaxObjects value) = value
+
+/// Parses a strictly positive `ListLimit` page bound in `1..10000`.
+list_limit : Int -> Result StorageLimitError ListLimit
+let list_limit value = Result.map ListLimit (parse_bounded_int hard_list_limit value)
+
+/// Extracts the positive page size bound from `ListLimit`.
+list_limit_value : ListLimit -> Int
+let list_limit_value (ListLimit value) = value
+
+/// Initial optimistic concurrency version (`1n`) assigned to newly created objects.
+initial_object_version : ObjectVersion
+let initial_object_version = ObjectVersion 1n
+
+/// Advances an `ObjectVersion` by `1n` without overflow (`BigInt`, `VOID-08`).
+next_object_version : ObjectVersion -> ObjectVersion
+let next_object_version (ObjectVersion v) = ObjectVersion (v + 1n)
+
+/// Parses a persisted positive `ObjectVersion` (`>= 1n`).
+parse_object_version : BigInt -> Result ObjectVersionError ObjectVersion
+let parse_object_version v = if v < 1n then Err NonPositiveObjectVersion else Ok (ObjectVersion v)
+
+/// Extracts the exact `BigInt` value of an `ObjectVersion`.
+object_version_value : ObjectVersion -> BigInt
+let object_version_value (ObjectVersion v) = v
+
+/// Constructs a validated `StoragePolicy` from its typed components.
+storage_policy : StoragePolicyConfig -> StoragePolicy
+let storage_policy cfg = StoragePolicy cfg
+
+/// Returns the `MimePolicy` configured on `policy`.
+storage_policy_mime : StoragePolicy -> MimePolicy
+let storage_policy_mime (StoragePolicy cfg) = cfg.mime_policy
+
+/// Returns the per-object `MaxObjectBytes` limit configured on `policy`.
+storage_policy_max_object_bytes : StoragePolicy -> MaxObjectBytes
+let storage_policy_max_object_bytes (StoragePolicy cfg) = cfg.max_object_bytes
+
+/// Returns the `MaxObjects` capacity configured on `policy`.
+storage_policy_max_objects : StoragePolicy -> MaxObjects
+let storage_policy_max_objects (StoragePolicy cfg) = cfg.max_objects
+
+/// Returns the aggregate `StorageQuota` configured on `policy`.
+storage_policy_quota_bytes : StoragePolicy -> StorageQuota
+let storage_policy_quota_bytes (StoragePolicy cfg) = cfg.quota_bytes

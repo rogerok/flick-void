@@ -1,0 +1,428 @@
+/// Unit tests for `Void.Storage.Store` (`ObjectStore` port, bounded
+/// `in_memory_object_store`, `WriteCondition` fencing, exact `BigInt` quota
+/// deltas, `UncertainWrite` retry separation, and `StoredObject` redaction).
+module Void.Storage.StoreTest
+
+import Bytes
+import Float
+import Test exposing (expect, to)
+import Void.Storage as Storage exposing (
+  ContentType,
+  ListLimit,
+  ObjectKey,
+  ObjectPrefix,
+  StoragePolicy,
+  StorageScope,
+  WriteCondition(..),
+)
+import Void.Storage.Store as Store exposing (
+  DeleteOutcome(..),
+  FailureMode(..),
+  StorageError(..),
+  StoredObjectError(..),
+)
+
+with_scope :
+  String -> (StorageScope ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_scope raw run =
+  match Storage.parse_storage_scope raw with
+  | Ok s -> run s
+  | Err err -> Test.check (Test.is_true "bad scope: \{show err}" false)
+
+with_key :
+  String -> (ObjectKey ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_key raw run =
+  match Storage.parse_object_key raw with
+  | Ok k -> run k
+  | Err err -> Test.check (Test.is_true "bad key: \{show err}" false)
+
+with_prefix :
+  String -> (ObjectPrefix ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_prefix raw run =
+  match Storage.parse_object_prefix raw with
+  | Ok p -> run p
+  | Err err -> Test.check (Test.is_true "bad prefix: \{show err}" false)
+
+with_ct :
+  String -> (ContentType ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_ct raw run =
+  match Storage.parse_content_type raw with
+  | Ok ct -> run ct
+  | Err err -> Test.check (Test.is_true "bad content type: \{show err}" false)
+
+with_limit :
+  Int -> (ListLimit ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e} Unit
+let with_limit n run =
+  match Storage.list_limit n with
+  | Ok lim -> run lim
+  | Err err -> Test.check (Test.is_true "bad list limit: \{show err}" false)
+
+with_policy :
+  Int ->
+  Int ->
+  BigInt ->
+  (StoragePolicy ->{r; Test.AssertionFailed | e} Unit) ->{r; Test.AssertionFailed | e}
+  Unit
+let with_policy max_obj max_objs quota run =
+  match
+    (
+      Storage.max_object_bytes max_obj,
+      Storage.max_objects max_objs,
+      Storage.storage_quota_bytes quota,
+    )
+  with
+  | (Ok obj_lim, Ok count_lim, Ok quota_lim) ->
+    run
+      (Storage.storage_policy {
+        mime_policy = Storage.safe_attachment_mime_policy
+        max_object_bytes = obj_lim
+        max_objects = count_lim
+        quota_bytes = quota_lim
+      })
+  | _ -> Test.check (Test.is_true "invalid test policy" false)
+
+suite "Void.Storage.Store StoredObject & retry classification" {
+  test "make_stored_object enforces exact byte length and Show redacts payload" {
+    with_scope "acme" (fun sc ->
+      with_key "notes/secret.txt" (fun k ->
+        with_ct "text/plain" (fun ct ->
+          let payload = Bytes.encode_utf8 "TOP_SECRET_PAYLOAD_999"
+          let good_meta = {
+            storage_scope = sc
+            key = k
+            content_type = ct
+            size_bytes = Bytes.length payload
+            version = Storage.initial_object_version
+            updated_at = 1700000000.0
+          }
+          match Store.make_stored_object good_meta payload with
+          | Err err -> expect (show err) |> to.equal "expected Ok"
+          | Ok obj ->
+            expect (Store.stored_object_meta obj) |> to.equal good_meta
+            expect (Store.stored_object_content obj == payload) |> to.be_true
+            let rendered = show obj
+            expect (String.contains "content = <redacted>" rendered) |> to.be_true
+            expect (String.contains "TOP_SECRET_PAYLOAD_999" rendered) |> to.equal false
+
+          let bad_meta = { ...good_meta; size_bytes = 3 }
+          expect (Store.make_stored_object bad_meta payload)
+          |> to.equal (Err (SizeMismatch { meta_bytes = 3; actual_bytes = 22 }))
+        )
+      )
+    )
+  }
+
+  test "is_safe_to_retry returns true ONLY for TemporaryFailure and false for UncertainWrite" {
+    expect (Store.is_safe_to_retry (TemporaryFailure { reason = "503" })) |> to.be_true
+    expect (Store.is_safe_to_retry (UncertainWrite { reason = "timeout after write" }))
+    |> to.equal false
+    expect (Store.is_safe_to_retry (PermanentFailure { reason = "denied" })) |> to.equal false
+    expect (Store.is_safe_to_retry InvalidTimestamp) |> to.equal false
+    expect (Store.is_safe_to_retry AlreadyExists) |> to.equal false
+    expect (Store.is_safe_to_retry (StoreFull { max_objects = 1 })) |> to.equal false
+    expect (Store.is_safe_to_retry (ObjectTooLarge { actual_bytes = 10; max_bytes = 5 }))
+    |> to.equal false
+    expect
+      (Store.is_safe_to_retry
+        (QuotaExceeded { used_bytes = 5n; needed_bytes = 10n; quota_bytes = 8n }))
+    |> to.equal false
+    expect
+      (Store.is_safe_to_retry
+        (VersionConflict { expected = Storage.initial_object_version; actual = None }))
+    |> to.equal false
+    with_ct "text/html" (fun html ->
+      expect (Store.is_safe_to_retry (DisallowedContentType html)) |> to.equal false
+    )
+  }
+}
+
+suite "Void.Storage.Store policy, quota deltas & optimistic concurrency" {
+  test "enforces finite timestamps, MIME policy, and exact max_object_bytes boundary" {
+    with_policy 8 10 100n (fun pol ->
+      let mem = Store.new_in_memory_object_store pol
+      with_scope "bucket-1" (fun sc ->
+        with_key "a.txt" (fun k ->
+          with_ct "text/plain" (fun txt ->
+            with_ct "text/html" (fun html ->
+              let ok8 = Bytes.encode_utf8 "12345678"
+              let bad9 = Bytes.encode_utf8 "123456789"
+              let base_req = {
+                storage_scope = sc
+                key = k
+                content_type = txt
+                content = ok8
+                condition = AlwaysOverwrite
+              }
+
+              expect (mem.store.put base_req Float.nan) |> to.equal (Err InvalidTimestamp)
+              expect (mem.store.put base_req Float.infinity) |> to.equal (Err InvalidTimestamp)
+              expect (mem.store.put base_req (-Float.infinity)) |> to.equal (Err InvalidTimestamp)
+
+              expect (mem.store.put { ...base_req; content_type = html } 100.0)
+              |> to.equal (Err (DisallowedContentType html))
+
+              expect (mem.store.put { ...base_req; content = bad9 } 100.0)
+              |> to.equal (Err (ObjectTooLarge { actual_bytes = 9; max_bytes = 8 }))
+
+              match mem.store.put base_req 100.0 with
+              | Ok meta ->
+                expect meta.size_bytes |> to.equal 8
+                expect meta.version |> to.equal Storage.initial_object_version
+                expect (mem.object_count ()) |> to.equal 1
+                expect (mem.used_bytes ()) |> to.equal 8n
+              | Err err -> expect (show err) |> to.equal "expected Ok"
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "enforces IfAbsent and IfVersion optimistic concurrency fencing (VOID-10)" {
+    with_policy 64 10 1024n (fun pol ->
+      let store = Store.in_memory_object_store pol
+      with_scope "bucket-1" (fun sc ->
+        with_key "doc.txt" (fun k ->
+          with_ct "text/plain" (fun txt ->
+            let v1 = Storage.initial_object_version
+            let v2 = Storage.next_object_version v1
+            let mk body cond = {
+              storage_scope = sc
+              key = k
+              content_type = txt
+              content = Bytes.encode_utf8 body
+              condition = cond
+            }
+
+            // IfVersion on absent key fails with actual = None
+            expect (store.put (mk "first" (IfVersion v1)) 10.0)
+            |> to.equal (Err (VersionConflict { expected = v1; actual = None }))
+
+            // IfAbsent creates at v1
+            match store.put (mk "first" IfAbsent) 10.0 with
+            | Ok m1 -> expect m1.version |> to.equal v1
+            | Err err -> expect (show err) |> to.equal "expected Ok"
+
+            // IfAbsent on existing fails with AlreadyExists and preserves content
+            expect (store.put (mk "second" IfAbsent) 20.0) |> to.equal (Err AlreadyExists)
+
+            // IfVersion with matching v1 advances to v2
+            match store.put (mk "second" (IfVersion v1)) 30.0 with
+            | Ok m2 ->
+              expect m2.version |> to.equal v2
+              expect m2.updated_at |> to.equal 30.0
+            | Err err -> expect (show err) |> to.equal "expected Ok"
+
+            // Stale IfVersion v1 now fails with VersionConflict { expected = v1; actual = Some v2 }
+            expect (store.put (mk "stale" (IfVersion v1)) 40.0)
+            |> to.equal (Err (VersionConflict { expected = v1; actual = Some v2 }))
+
+            // Stored content remains "second" at v2
+            match store.get sc k with
+            | Ok (Some obj) ->
+              expect (Store.stored_object_meta obj).version |> to.equal v2
+              expect (Store.stored_object_content obj == Bytes.encode_utf8 "second") |> to.be_true
+            | _ -> expect false |> to.be_true
+          )
+        )
+      )
+    )
+  }
+
+  test "enforces MaxObjects on new keys only and exact BigInt quota deltas on overwrite and delete" {
+    // 100-byte quota, max 2 objects, max 100 bytes per object
+    with_policy 100 2 100n (fun pol ->
+      let mem = Store.new_in_memory_object_store pol
+      with_scope "acme" (fun sc ->
+        with_key "a.txt" (fun ka ->
+          with_key "b.txt" (fun kb ->
+            with_key "c.txt" (fun kc ->
+              with_ct "text/plain" (fun txt ->
+                let b60 = Bytes.encode_utf8 "012345678901234567890123456789012345678901234567890123456789"
+                let b40 = Bytes.encode_utf8 "0123456789012345678901234567890123456789"
+                let b20 = Bytes.encode_utf8 "01234567890123456789"
+                let b50 = Bytes.encode_utf8 "01234567890123456789012345678901234567890123456789"
+
+                expect
+                  (Result.is_ok
+                    (mem.store.put
+                      { storage_scope = sc; key = ka; content_type = txt; content = b60; condition = IfAbsent }
+                      1.0))
+                |> to.be_true
+                expect
+                  (Result.is_ok
+                    (mem.store.put
+                      { storage_scope = sc; key = kb; content_type = txt; content = b40; condition = IfAbsent }
+                      2.0))
+                |> to.be_true
+                expect (mem.object_count ()) |> to.equal 2
+                expect (mem.used_bytes ()) |> to.equal 100n
+
+                // Third distinct key fails with StoreFull (at MaxObjects = 2)
+                expect
+                  (mem.store.put
+                    { storage_scope = sc; key = kc; content_type = txt; content = Bytes.empty; condition = AlwaysOverwrite }
+                    3.0)
+                |> to.equal (Err (StoreFull { max_objects = 2 }))
+
+                // Overwriting existing key at MaxObjects and full quota with LARGER size fails QuotaExceeded
+                // and leaves existing object and used_bytes untouched!
+                expect
+                  (mem.store.put
+                    { storage_scope = sc; key = kb; content_type = txt; content = b50; condition = AlwaysOverwrite }
+                    4.0)
+                |> to.equal
+                  (Err (QuotaExceeded { used_bytes = 100n; needed_bytes = 110n; quota_bytes = 100n }))
+                expect (mem.used_bytes ()) |> to.equal 100n
+
+                // Overwriting existing key at MaxObjects and full quota with SMALLER size (40 -> 20) SUCCEEDS!
+                expect
+                  (Result.is_ok
+                    (mem.store.put
+                      { storage_scope = sc; key = kb; content_type = txt; content = b20; condition = AlwaysOverwrite }
+                      5.0))
+                |> to.be_true
+                expect (mem.object_count ()) |> to.equal 2
+                expect (mem.used_bytes ()) |> to.equal 80n
+
+                // Deleting frees exact bytes; deleting again returns NotFound
+                expect (mem.store.delete sc ka) |> to.equal (Ok Deleted)
+                expect (mem.object_count ()) |> to.equal 1
+                expect (mem.used_bytes ()) |> to.equal 20n
+                expect (mem.store.delete sc ka) |> to.equal (Ok NotFound)
+                expect (mem.used_bytes ()) |> to.equal 20n
+              )
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "supports BigInt quota above 2^53 without overflow or precision loss (VOID-08)" {
+    with_policy 1024 10 9007199254740993n (fun pol ->
+      let mem = Store.new_in_memory_object_store pol
+      with_scope "huge" (fun sc ->
+        with_key "item.txt" (fun k ->
+          with_ct "text/plain" (fun txt ->
+            let req = {
+              storage_scope = sc
+              key = k
+              content_type = txt
+              content = Bytes.encode_utf8 "hello"
+              condition = IfAbsent
+            }
+            expect (Result.is_ok (mem.store.put req 10.0)) |> to.be_true
+            expect (mem.used_bytes ()) |> to.equal 5n
+          )
+        )
+      )
+    )
+  }
+}
+
+suite "Void.Storage.Store head, list_prefix & failure injection" {
+  test "head returns metadata, list_prefix isolates scopes, respects segment boundaries, sorts, and caps" {
+    with_policy 1024 50 10000n (fun pol ->
+      let mem = Store.new_in_memory_object_store pol
+      with_scope "tenant-a" (fun sa ->
+        with_scope "tenant-b" (fun sb ->
+          with_ct "text/plain" (fun txt ->
+            let put_str sc raw_k body ts =
+              with_key raw_k (fun k ->
+                expect
+                  (Result.is_ok
+                    (mem.store.put
+                      {
+                        storage_scope = sc
+                        key = k
+                        content_type = txt
+                        content = Bytes.encode_utf8 body
+                        condition = AlwaysOverwrite
+                      }
+                      ts))
+                |> to.be_true
+              )
+
+            put_str sa "docs/z.txt" "z" 1.0
+            put_str sa "docs/a.txt" "a" 2.0
+            put_str sa "docs/sub/m.txt" "m" 3.0
+            put_str sa "docs2/should-not-match.txt" "nope" 4.0
+            put_str sa "other.txt" "other" 5.0
+            put_str sb "docs/b.txt" "other-tenant" 6.0
+
+            with_key "docs/a.txt" (fun ka ->
+              match (mem.store.head sa ka, mem.store.get sa ka) with
+              | (Ok (Some head_meta), Ok (Some full_obj)) ->
+                expect head_meta |> to.equal (Store.stored_object_meta full_obj)
+              | _ -> expect false |> to.be_true
+            )
+
+            with_prefix "docs" (fun docs_prefix ->
+              with_limit 10 (fun lim10 ->
+                match mem.store.list_prefix sa (Some docs_prefix) lim10 with
+                | Ok metas ->
+                  let names = List.map (Storage.object_key_text _.key) metas
+                  expect names |> to.equal ["docs/a.txt", "docs/sub/m.txt", "docs/z.txt"]
+                | Err err -> expect (show err) |> to.equal "expected Ok"
+              )
+
+              with_limit 2 (fun lim2 ->
+                match mem.store.list_prefix sa (Some docs_prefix) lim2 with
+                | Ok metas ->
+                  let names = List.map (Storage.object_key_text _.key) metas
+                  expect names |> to.equal ["docs/a.txt", "docs/sub/m.txt"]
+                | Err err -> expect (show err) |> to.equal "expected Ok"
+              )
+            )
+
+            with_limit 10 (fun lim10 ->
+              match mem.store.list_prefix sb None lim10 with
+              | Ok metas ->
+                let names = List.map (Storage.object_key_text _.key) metas
+                expect names |> to.equal ["docs/b.txt"]
+              | Err err -> expect (show err) |> to.equal "expected Ok"
+            )
+          )
+        )
+      )
+    )
+  }
+
+  test "supports deterministic fail_next, FailWith, and FailSequence injection" {
+    with_policy 1024 10 10000n (fun pol ->
+      let mem = Store.new_in_memory_object_store pol
+      with_scope "acme" (fun sc ->
+        with_key "f.txt" (fun k ->
+          with_ct "text/plain" (fun txt ->
+            let req = {
+              storage_scope = sc
+              key = k
+              content_type = txt
+              content = Bytes.encode_utf8 "ok"
+              condition = AlwaysOverwrite
+            }
+            let uncertain = UncertainWrite { reason = "socket dropped" }
+            let temp = TemporaryFailure { reason = "overloaded" }
+
+            mem.fail_next uncertain
+            expect (mem.store.put req 1.0) |> to.equal (Err uncertain)
+            expect (Result.is_ok (mem.store.put req 2.0)) |> to.be_true
+
+            mem.set_failure_mode (FailSequence [Some temp, None, Some uncertain])
+            expect (mem.store.head sc k) |> to.equal (Err temp)
+            expect (Result.is_ok (mem.store.head sc k)) |> to.be_true
+            expect (mem.store.delete sc k) |> to.equal (Err uncertain)
+            expect (mem.store.delete sc k) |> to.equal (Ok Deleted)
+
+            mem.set_failure_mode (FailWith (PermanentFailure { reason = "read-only" }))
+            expect (mem.store.put req 3.0)
+            |> to.equal (Err (PermanentFailure { reason = "read-only" }))
+            expect (mem.store.get sc k)
+            |> to.equal (Err (PermanentFailure { reason = "read-only" }))
+          )
+        )
+      )
+    )
+  }
+}
