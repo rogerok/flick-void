@@ -27,8 +27,12 @@ suite "ItemName boundary parsing" {
     expect (Contract.parse_item_name raw) |> to.equal (Err BlankItemName)
   }
 
-  test "rejects None optional name as blank" {
+  test "parses None, blank Some, and valid Some via parse_optional_item_name" {
     expect (Contract.parse_optional_item_name None) |> to.equal (Err BlankItemName)
+    expect (Contract.parse_optional_item_name (Some "   ")) |> to.equal (Err BlankItemName)
+    match Contract.parse_optional_item_name (Some "  Apples  ") with
+    | Ok name -> expect (Contract.item_name_text name) |> to.equal "Apples"
+    | Err err -> fail_msg "expected Ok from Some input, got \{show err}"
   }
 
   test "accepts exact 200-character name and rejects 201-character name" {
@@ -50,6 +54,12 @@ suite "ItemId boundary parsing (VOID-08)" {
       expect (Contract.item_id_text id) |> to.equal max_str
       expect (Contract.item_id_bigint id) |> to.equal Contract.pg_bigint_max
     | Err err -> fail_msg "expected max signed 64-bit id to parse, got \{show err}"
+    match Contract.item_id_from_bigint 1n with
+    | Ok id -> expect (Contract.item_id_text id) |> to.equal "1"
+    | Err err -> fail_msg "expected item_id_from_bigint 1n to succeed, got \{show err}"
+    match Contract.item_id_from_bigint Contract.pg_bigint_max with
+    | Ok id -> expect (Contract.item_id_bigint id) |> to.equal Contract.pg_bigint_max
+    | Err err -> fail_msg "expected item_id_from_bigint max to succeed, got \{show err}"
   }
 
   test "rejects 64-bit signed overflow" {
@@ -113,27 +123,30 @@ suite "wire codecs and submit binding" {
     | Err err -> fail_msg "expected ItemListResponse decode, got \{show err}"
   }
 
-  test "422 validation error payload round-trips and maps to Void.Submit FieldError" {
+  test "422 validation error payload matches independent reference JSON and maps to Void.Submit FieldError" {
+    let reference_json = "{\"error\":\"validation failed\",\"fields\":{\"name\":[\"must not be blank\"]}}"
     let payload = Contract.name_validation_error_payload BlankItemName
     match Codec.encode_result Contract.error_payload_codec payload with
     | Err err -> fail_msg "encode error payload failed: \{show err}"
-    | Ok encoded ->
-      let wire = Json.stringify encoded
-      match Contract.decode_error_payload_json wire with
-      | Err err -> fail_msg "decode error payload failed: \{show err}"
-      | Ok decoded ->
-        expect decoded.message |> to.equal "validation failed"
-        expect (Contract.field_errors_from_payload decoded)
-        |> to.equal [field_error ItemNameField "must not be blank"]
+    | Ok encoded -> expect (Json.stringify encoded) |> to.equal reference_json
+
+    match Contract.decode_error_payload_json reference_json with
+    | Err err -> fail_msg "decode reference 422 payload failed: \{show err}"
+    | Ok decoded ->
+      expect decoded.message |> to.equal "validation failed"
+      expect (Contract.field_errors_from_payload decoded)
+      |> to.equal [field_error ItemNameField "must not be blank"]
   }
 
-  test "Void.Submit item_binding validates, encodes, and extracts" {
+  test "Void.Submit item_binding validates, encodes opaque CreateItemWire, and extracts" {
     expect (Contract.item_binding.validate { name = "   " })
     |> to.equal (Err [field_error ItemNameField "must not be blank"])
     match Contract.item_binding.validate { name = "  Tea  " } with
     | Err errs -> fail_msg "expected valid draft, got \{show errs}"
     | Ok valid ->
-      expect (Contract.item_binding.encode valid) |> to.equal { name = "Tea" }
+      let wire = Contract.item_binding.encode valid
+      expect (Contract.create_item_wire_name wire) |> to.equal "Tea"
+      expect (Contract.encode_create_item_wire_json wire) |> to.equal (Ok "{\"name\":\"Tea\"}")
       let extracted =
         Contract.item_binding.extract {
           item = {

@@ -78,6 +78,7 @@ curl -i -X POST -H "Authorization: Bearer $ALICE_TOKEN" -H 'Content-Type: applic
 ITEM_ID="$(curl -sS -X POST -H "Authorization: Bearer $ALICE_TOKEN" -H 'Content-Type: application/json' \
   -d '{"name":"Oat Milk","author":"bob"}' http://127.0.0.1:8081/api/items \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["item"]["id"])')"
+curl -i -H "Authorization: Bearer $BOB_TOKEN" http://127.0.0.1:8081/api/items
 curl -i -X DELETE -H "Authorization: Bearer $BOB_TOKEN" "http://127.0.0.1:8081/api/items/$ITEM_ID"
 curl -i -X DELETE -H "Authorization: Bearer $ALICE_TOKEN" "http://127.0.0.1:8081/api/items/$ITEM_ID"
 curl -i -X DELETE -H "Authorization: Bearer $ALICE_TOKEN" "http://127.0.0.1:8081/api/items/$ITEM_ID"

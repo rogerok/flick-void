@@ -30,7 +30,8 @@ module Shopping.Contract exposing (
   item_list_response_codec,
   create_item_input_codec,
   create_item_input,
-  create_item_wire_codec,
+  create_item_wire_name,
+  encode_create_item_wire_json,
   error_payload_codec,
   error_payload,
   field_error_payload,
@@ -117,10 +118,16 @@ type ItemIdError = InvalidItemId | NonPositiveItemId | ItemIdOutOfRange
 opaque unboxed type ItemId = ItemId BigInt
   deriving Eq, Ord, Show
 
+ascii_zero : Int
+let ascii_zero = 48
+
+ascii_nine : Int
+let ascii_nine = 57
+
 is_ascii_digits : Int -> String -> Bool
 let rec is_ascii_digits index raw =
   match String.char_code_at index raw with
-  | Some code -> code >= 48 && code <= 57 && is_ascii_digits (index + 1) raw
+  | Some code -> code >= ascii_zero && code <= ascii_nine && is_ascii_digits (index + 1) raw
   | None -> index > 0
 
 /// Validates a `BigInt` into a strictly positive 64-bit `ItemId`.
@@ -197,8 +204,11 @@ type alias ItemListResponse = { items : List ShoppingItem }
 type alias CreateItemInput = { name? : String }
   deriving Schema
 
-/// Validated client wire payload encoded strictly from `ItemName` (`T12`, `VOID-03`).
-type alias CreateItemWire = { name : String }
+/// Opaque validated client wire payload constructible strictly from `ItemName` (`T12`, `VOID-03`).
+opaque type CreateItemWire = CreateItemWire { name : String }
+  deriving Eq, Show
+
+type alias CreateItemWireRecord = { name : String }
   deriving Schema
 
 /// Field-level error entries serialized as a JSON object (`{"name": ["must not be blank"]}`).
@@ -255,9 +265,19 @@ let create_item_input_codec =
 create_item_input : PureCodec Json CreateItemInput
 let create_item_input = create_item_input_codec
 
-/// JSON codec for validated `CreateItemWire`.
-create_item_wire_codec : PureCodec Json CreateItemWire
-let create_item_wire_codec = Codec.json CreateItemWire.schema
+create_item_wire_record_codec : PureCodec Json CreateItemWireRecord
+let create_item_wire_record_codec = Codec.json CreateItemWireRecord.schema
+
+/// Extracts the validated item name from an opaque `CreateItemWire` payload.
+create_item_wire_name : CreateItemWire -> String
+let create_item_wire_name (CreateItemWire inner) = inner.name
+
+/// Encodes an opaque `CreateItemWire` payload to a JSON string.
+encode_create_item_wire_json : CreateItemWire -> Result SchemaError String
+let encode_create_item_wire_json (CreateItemWire inner) =
+  match Codec.encode_result create_item_wire_record_codec inner with
+  | Ok json -> Ok (Json.stringify json)
+  | Err err -> Err err
 
 /// JSON codec for `ErrorPayload` encoding `message` as `"error"` and `fields` as a JSON object map.
 error_payload_codec : PureCodec Json ErrorPayload
@@ -284,10 +304,7 @@ let name_validation_error_payload err =
 
 /// Encodes a validated `ItemName` directly into a JSON string wire payload.
 encode_create_item_json : ItemName -> Result SchemaError String
-let encode_create_item_json valid =
-  match Codec.encode_result create_item_wire_codec (encode_item_name valid) with
-  | Ok json -> Ok (Json.stringify json)
-  | Err err -> Err err
+let encode_create_item_json valid = encode_create_item_wire_json (encode_item_name valid)
 
 /// Decodes an `ItemResponse` from raw JSON text.
 decode_item_response_json : String -> Result SchemaError ItemResponse
@@ -324,9 +341,9 @@ let parse_item_draft draft =
   | Ok valid -> Ok valid
   | Err err -> Err [field_error ItemNameField (item_name_error_message err)]
 
-/// Encodes a validated `ItemName` into the wire payload `{ name }`.
+/// Encodes a validated `ItemName` into an opaque `CreateItemWire` payload (`VOID-03`).
 encode_item_name : ItemName -> CreateItemWire
-let encode_item_name valid = { name = item_name_text valid }
+let encode_item_name valid = CreateItemWire { name = item_name_text valid }
 
 /// Explicit `Void.Submit.Contract.Binding` for the shopping item creation form (`#52`).
 item_binding : Binding ItemDraft ItemName CreateItemWire ItemResponse ShoppingItem ItemField
