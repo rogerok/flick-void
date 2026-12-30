@@ -32,6 +32,7 @@ module Void.Bus exposing (
   OutboxEntrySnapshot,
   OutboxEntry,
   PlannedTransition,
+  ReconcilePlan,
   max_identifier_bytes,
   max_entries_limit,
   max_batch_limit,
@@ -75,6 +76,7 @@ module Void.Bus exposing (
   outbox_entry_snapshot,
   new_pending_entry,
   apply_planned_transition,
+  apply_reconcile_plan,
   entry_seq,
   entry_envelope,
   entry_status,
@@ -87,7 +89,11 @@ module Void.Bus exposing (
   planned_next_status,
   planned_next_attempts,
   planned_updated_at,
-  planned_is_reconciliation,
+  reconcile_seq,
+  reconcile_expected_version,
+  reconcile_expected_attempts,
+  reconcile_next_status,
+  reconcile_updated_at,
   compute_backoff_delay,
   plan_delivery_transition,
   plan_deduplicated_ack,
@@ -304,13 +310,14 @@ opaque type OutboxEntry payload =
   }
   deriving Eq, Show
 
-/// Opaque validated outbox transition plan bound to a specific `OutboxEntry`
-/// `(seq, expected_version, expected_attempts)` (`VOID-03`, `VOID-06`, `VOID-10`).
+/// Opaque validated outbox delivery transition plan bound to a specific
+/// `OutboxEntry` `(seq, expected_version, expected_attempts)`
+/// (`VOID-03`, `VOID-06`, `VOID-10`).
 ///
-/// Constructible only through `Void.Bus` planners (`plan_delivery_transition`,
-/// `plan_deduplicated_ack`, `plan_processed_store_fence`, `plan_reconcile_ack`,
-/// and `plan_reconcile_requeue`) so external callers cannot forge illegal
-/// state transitions or bypass terminal status checks.
+/// Constructible only through `Void.Bus` delivery planners
+/// (`plan_delivery_transition`, `plan_deduplicated_ack`, and
+/// `plan_processed_store_fence`) so external callers cannot forge illegal
+/// delivery state transitions or mix delivery plans with operator reconciliation.
 opaque type PlannedTransition =
   | PlannedTransition {
     seq : OutboxSeq
@@ -319,7 +326,22 @@ opaque type PlannedTransition =
     next_status : OutboxStatus
     next_attempts : Int
     updated_at : Float
-    is_reconciliation : Bool
+  }
+  deriving Eq, Show
+
+/// Opaque validated operator reconciliation plan bound to a specific
+/// `NeedsReconciliation` `OutboxEntry` `(seq, expected_version, expected_attempts)`
+/// (`VOID-03`, `VOID-04`, `VOID-06`, `VOID-10`).
+///
+/// Constructible only through `plan_reconcile_ack` and `plan_reconcile_requeue`
+/// so operator reconciliation cannot be conflated with automatic delivery transitions.
+opaque type ReconcilePlan =
+  | ReconcilePlan {
+    seq : OutboxSeq
+    expected_version : OutboxVersion
+    expected_attempts : Int
+    next_status : OutboxStatus
+    updated_at : Float
   }
   deriving Eq, Show
 
@@ -634,24 +656,27 @@ let new_pending_entry seq envelope now =
         updated_at = now
       })
 
-is_legal_status_transition : OutboxStatus -> OutboxStatus -> Bool -> Bool
-let is_legal_status_transition current next is_reconciliation =
-  if is_reconciliation then
-    match (current, next) with
-    | (NeedsReconciliation _, Acknowledged) -> true
-    | (NeedsReconciliation _, Pending) -> true
-    | _ -> false
-  else
-    match (current, next) with
-    | (Pending, Pending) -> false
-    | (RetryScheduled _, Pending) -> false
-    | (Pending, _) -> true
-    | (RetryScheduled _, _) -> true
-    | _ -> false
+is_legal_delivery_transition : OutboxStatus -> OutboxStatus -> Bool
+let is_legal_delivery_transition current next =
+  match (current, next) with
+  | (Pending, Pending) -> false
+  | (RetryScheduled _, Pending) -> false
+  | (Pending, _) -> true
+  | (RetryScheduled _, _) -> true
+  | _ -> false
 
-/// Applies a validated opaque `PlannedTransition` to an `OutboxEntry`, enforcing
-/// exact `(seq, expected_version, expected_attempts)` fencing (`VOID-10`) and
-/// legal status transitions (`VOID-06`) before advancing `OutboxVersion`.
+is_legal_reconcile_transition : OutboxStatus -> OutboxStatus -> Bool
+let is_legal_reconcile_transition current next =
+  match (current, next) with
+  | (NeedsReconciliation _, Acknowledged) -> true
+  | (NeedsReconciliation _, Pending) -> true
+  | _ -> false
+
+/// Applies a validated opaque delivery `PlannedTransition` to an `OutboxEntry`,
+/// enforcing exact `(seq, expected_version, expected_attempts)` fencing (`VOID-10`)
+/// and legal delivery status transitions (`Pending | RetryScheduled -> Acknowledged
+/// | RetryScheduled | DeadLettered | NeedsReconciliation`, `VOID-06`) before
+/// advancing `OutboxVersion`.
 apply_planned_transition :
   OutboxEntry payload -> PlannedTransition -> Result BusStoreError (OutboxEntry payload)
 let apply_planned_transition (OutboxEntry current) (PlannedTransition plan) =
@@ -661,7 +686,7 @@ let apply_planned_transition (OutboxEntry current) (PlannedTransition plan) =
     Err StaleTransition
   else if not (Float.is_finite plan.updated_at) || not (is_valid_outbox_status plan.next_status) then
     Err InvalidStoreTimestamp
-  else if not (is_legal_status_transition current.status plan.next_status plan.is_reconciliation)
+  else if not (is_legal_delivery_transition current.status plan.next_status)
     || plan.next_attempts < current.attempts
     || plan.next_attempts > max_attempt_count then
     Err InvalidStatusTransition
@@ -671,6 +696,31 @@ let apply_planned_transition (OutboxEntry current) (PlannedTransition plan) =
         ...current
         status = plan.next_status
         attempts = plan.next_attempts
+        version = next_outbox_version current.version
+        updated_at = plan.updated_at
+      })
+
+/// Applies a validated opaque `ReconcilePlan` to an `OutboxEntry`, enforcing
+/// exact `(seq, expected_version, expected_attempts)` fencing (`VOID-10`),
+/// finite `updated_at`, and legal reconciliation transitions
+/// (`NeedsReconciliation -> Acknowledged | Pending`, `VOID-04`, `VOID-06`)
+/// while preserving `attempts` and advancing `OutboxVersion`.
+apply_reconcile_plan :
+  OutboxEntry payload -> ReconcilePlan -> Result BusStoreError (OutboxEntry payload)
+let apply_reconcile_plan (OutboxEntry current) (ReconcilePlan plan) =
+  if current.seq != plan.seq
+    || current.version != plan.expected_version
+    || current.attempts != plan.expected_attempts then
+    Err StaleTransition
+  else if not (Float.is_finite plan.updated_at) then
+    Err InvalidStoreTimestamp
+  else if not (is_legal_reconcile_transition current.status plan.next_status) then
+    Err InvalidStatusTransition
+  else
+    Ok
+      (OutboxEntry {
+        ...current
+        status = plan.next_status
         version = next_outbox_version current.version
         updated_at = plan.updated_at
       })
@@ -699,10 +749,25 @@ let planned_next_attempts (PlannedTransition inner) = inner.next_attempts
 planned_updated_at : PlannedTransition -> Float
 let planned_updated_at (PlannedTransition inner) = inner.updated_at
 
-/// Reports whether a `PlannedTransition` was produced by an explicit operator
-/// reconciliation planner (`plan_reconcile_ack` / `plan_reconcile_requeue`).
-planned_is_reconciliation : PlannedTransition -> Bool
-let planned_is_reconciliation (PlannedTransition inner) = inner.is_reconciliation
+/// Extracts the target `OutboxSeq` of a `ReconcilePlan`.
+reconcile_seq : ReconcilePlan -> OutboxSeq
+let reconcile_seq (ReconcilePlan inner) = inner.seq
+
+/// Extracts the expected optimistic concurrency `OutboxVersion` of a `ReconcilePlan`.
+reconcile_expected_version : ReconcilePlan -> OutboxVersion
+let reconcile_expected_version (ReconcilePlan inner) = inner.expected_version
+
+/// Extracts the expected prior attempt count of a `ReconcilePlan`.
+reconcile_expected_attempts : ReconcilePlan -> Int
+let reconcile_expected_attempts (ReconcilePlan inner) = inner.expected_attempts
+
+/// Extracts the planned next `OutboxStatus` (`Acknowledged` or `Pending`) of a `ReconcilePlan`.
+reconcile_next_status : ReconcilePlan -> OutboxStatus
+let reconcile_next_status (ReconcilePlan inner) = inner.next_status
+
+/// Extracts the finite `updated_at` timestamp of a `ReconcilePlan`.
+reconcile_updated_at : ReconcilePlan -> Float
+let reconcile_updated_at (ReconcilePlan inner) = inner.updated_at
 
 /// Extracts the monotonic `OutboxSeq` of an `OutboxEntry`.
 entry_seq : OutboxEntry payload -> OutboxSeq
@@ -747,7 +812,6 @@ make_planned_transition :
     next_status : OutboxStatus
     next_attempts : Int
     updated_at : Float
-    is_reconciliation : Bool
   } ->
   PlannedTransition
 let make_planned_transition (OutboxEntry entry) spec =
@@ -758,7 +822,16 @@ let make_planned_transition (OutboxEntry entry) spec =
     next_status = spec.next_status
     next_attempts = spec.next_attempts
     updated_at = spec.updated_at
-    is_reconciliation = spec.is_reconciliation
+  }
+
+make_reconcile_plan : OutboxEntry payload -> OutboxStatus -> Float -> ReconcilePlan
+let make_reconcile_plan (OutboxEntry entry) next_status updated_at =
+  ReconcilePlan {
+    seq = entry.seq
+    expected_version = entry.version
+    expected_attempts = entry.attempts
+    next_status
+    updated_at
   }
 
 schedule_next_retry :
@@ -775,7 +848,6 @@ let schedule_next_retry policy entry info now =
         next_status = DeadLettered { reason = info.reason }
         next_attempts
         updated_at = now
-        is_reconciliation = false
       })
   else
     match compute_backoff_delay policy next_attempts info.delay_seconds with
@@ -791,7 +863,6 @@ let schedule_next_retry policy entry info now =
             next_status = RetryScheduled { next_attempt_at; last_reason = info.reason }
             next_attempts
             updated_at = now
-            is_reconciliation = false
           })
 
 /// Pure outbox transition function computing an opaque `PlannedTransition` for
@@ -826,7 +897,6 @@ let plan_delivery_transition policy entry outcome now =
           next_status = Acknowledged
           next_attempts
           updated_at = now
-          is_reconciliation = false
         })
     | DeadLetter info ->
       Ok
@@ -834,7 +904,6 @@ let plan_delivery_transition policy entry outcome now =
           next_status = DeadLettered { reason = info.reason }
           next_attempts
           updated_at = now
-          is_reconciliation = false
         })
     | UncertainOutcome info ->
       Ok
@@ -842,7 +911,6 @@ let plan_delivery_transition policy entry outcome now =
           next_status = NeedsReconciliation { reason = info.reason }
           next_attempts
           updated_at = now
-          is_reconciliation = false
         })
     | NackRetry info -> schedule_next_retry policy entry info now
 
@@ -860,7 +928,6 @@ let plan_deduplicated_ack entry now =
         next_status = Acknowledged
         next_attempts = entry_attempts entry
         updated_at = now
-        is_reconciliation = false
       })
 
 /// Plans a fail-closed `NeedsReconciliation` fence when a handler returned `Ack`
@@ -879,27 +946,19 @@ let plan_processed_store_fence entry reason now =
         next_status = NeedsReconciliation { reason }
         next_attempts = entry_attempts entry + 1
         updated_at = now
-        is_reconciliation = false
       })
 
 /// Plans an explicit operator settlement transitioning `NeedsReconciliation -> Acknowledged`.
 ///
 /// Rejects non-finite `now` (`InvalidStoreTimestamp`) and any entry not currently
 /// in `NeedsReconciliation` (`InvalidStatusTransition`).
-plan_reconcile_ack : OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition
+plan_reconcile_ack : OutboxEntry payload -> Float -> Result BusStoreError ReconcilePlan
 let plan_reconcile_ack entry now =
   if not (Float.is_finite now) then
     Err InvalidStoreTimestamp
   else
     match entry_status entry with
-    | NeedsReconciliation _ ->
-      Ok
-        (make_planned_transition entry {
-          next_status = Acknowledged
-          next_attempts = entry_attempts entry
-          updated_at = now
-          is_reconciliation = true
-        })
+    | NeedsReconciliation _ -> Ok (make_reconcile_plan entry Acknowledged now)
     | Pending -> Err InvalidStatusTransition
     | RetryScheduled _ -> Err InvalidStatusTransition
     | Acknowledged -> Err InvalidStatusTransition
@@ -910,20 +969,13 @@ let plan_reconcile_ack entry now =
 ///
 /// Rejects non-finite `now` (`InvalidStoreTimestamp`) and any entry not currently
 /// in `NeedsReconciliation` (`InvalidStatusTransition`).
-plan_reconcile_requeue : OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition
+plan_reconcile_requeue : OutboxEntry payload -> Float -> Result BusStoreError ReconcilePlan
 let plan_reconcile_requeue entry now =
   if not (Float.is_finite now) then
     Err InvalidStoreTimestamp
   else
     match entry_status entry with
-    | NeedsReconciliation _ ->
-      Ok
-        (make_planned_transition entry {
-          next_status = Pending
-          next_attempts = entry_attempts entry
-          updated_at = now
-          is_reconciliation = true
-        })
+    | NeedsReconciliation _ -> Ok (make_reconcile_plan entry Pending now)
     | Pending -> Err InvalidStatusTransition
     | RetryScheduled _ -> Err InvalidStatusTransition
     | Acknowledged -> Err InvalidStatusTransition
