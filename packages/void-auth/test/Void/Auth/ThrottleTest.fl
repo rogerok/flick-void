@@ -1,0 +1,1066 @@
+/// Deterministic unit tests for `Void.Auth.Throttle` across Flick VM, Go, JS `rt`,
+/// and JS `effect`.
+module Void.Auth.ThrottleTest
+
+import Bytes
+import Crypto
+import Fail
+import Float
+import Int
+import Ref
+import Test exposing (expect, to)
+import Void.Auth.Throttle as Throttle exposing (
+  AccountKey,
+  BucketPolicy,
+  BucketStateError(..),
+  ClientKey,
+  GuardedLoginOutcome(..),
+  MaxEntries,
+  ThrottleConfigError(..),
+  ThrottleDecision(..),
+  ThrottleKeyError(..),
+  ThrottleKeys,
+  ThrottlePolicy,
+  ThrottleStore,
+  ThrottleTimeError(..),
+)
+
+type alias Account = { id : Int; email : String }
+
+alice : Account
+let alice = { id = 1; email = "alice@example.com" }
+
+bob : Account
+let bob = { id = 2; email = "bob@example.com" }
+
+must_client_ip : String ->{; Test.AssertionFailed} ClientKey
+let rec must_client_ip raw =
+  match Throttle.parse_client_ip raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid client IP \{raw}, got \{show err}" false)
+    must_client_ip "127.0.0.1"
+
+must_client_key : String ->{; Test.AssertionFailed} ClientKey
+let must_client_key raw =
+  match Throttle.parse_client_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid client key \{raw}, got \{show err}" false)
+    must_client_ip "127.0.0.1"
+
+must_account_key : String ->{; Test.AssertionFailed} AccountKey
+let rec must_account_key raw =
+  match Throttle.parse_account_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid account key \{raw}, got \{show err}" false)
+    must_account_key "fallback-account"
+
+must_bucket_policy : Throttle.BucketPolicyConfig ->{; Test.AssertionFailed} BucketPolicy
+let must_bucket_policy cfg =
+  match Throttle.bucket_policy cfg with
+  | Ok bp -> bp
+  | Err err ->
+    Test.check (Test.is_true "expected valid BucketPolicy, got \{show err}" false)
+    Throttle.policy_pair_bucket Throttle.default_policy
+
+must_max_entries : Int ->{; Test.AssertionFailed} MaxEntries
+let rec must_max_entries limit =
+  match Throttle.max_entries limit with
+  | Ok bound -> bound
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxEntries, got \{show err}" false)
+    must_max_entries 1
+
+failing_crypto : Layer none none {Crypto.Crypto}
+let failing_crypto =
+  Layer.succeed Crypto.Crypto {
+    random_bytes = fun _ -> Fail.fail (Crypto.CryptoError "simulated random outage")
+    digest = fun _ _ -> Fail.fail (Crypto.CryptoError "simulated digest outage")
+    random = fun () -> 0.0
+    random_boolean = fun () -> false
+    random_int = fun () -> 0
+    random_between = fun lo _ -> lo
+    random_int_between = fun lo _ -> lo
+    random_shuffle = identity
+    random_uuid_v4 = fun () -> Fail.fail (Crypto.CryptoError "simulated uuid outage")
+    random_uuid_v7 = fun () -> Fail.fail (Crypto.CryptoError "simulated uuid outage")
+    random_ulid = fun () -> Fail.fail (Crypto.CryptoError "simulated ulid outage")
+  }
+
+make_instrumented_store :
+  MaxEntries ->{Alloc}
+  {
+    store : ThrottleStore {State}
+    entry_count : Unit ->{State} Int
+    purge_expired : Float ->{State} Unit
+    get_calls : Unit ->{State} Int
+    put_calls : Unit ->{State} Int
+    delete_calls : Unit ->{State} Int
+    stored_key_texts : Unit ->{State} List String
+    reset_counts : Unit ->{State} Unit
+  }
+let make_instrumented_store capacity =
+  let mem = Throttle.new_in_memory_store capacity
+  let gets = Ref.make 0
+  let puts = Ref.make 0
+  let deletes = Ref.make 0
+  let seen_keys : Ref (List String) = Ref.make []
+  let get key =
+    Ref.update gets (+ 1)
+    mem.store.get key
+  let put key state =
+    Ref.update puts (+ 1)
+    Ref.update seen_keys (++ [Throttle.bucket_key_text key])
+    mem.store.put key state
+  let delete key =
+    Ref.update deletes (+ 1)
+    mem.store.delete key
+  let reset_counts () =
+    Ref.set gets 0
+    Ref.set puts 0
+    Ref.set deletes 0
+  {
+    store = { get; put; delete }
+    entry_count = mem.entry_count
+    purge_expired = mem.purge_expired
+    get_calls = fun () -> Ref.get gets
+    put_calls = fun () -> Ref.get puts
+    delete_calls = fun () -> Ref.get deletes
+    stored_key_texts = fun () -> Ref.get seen_keys
+    reset_counts
+  }
+
+repeat_failures :
+  ThrottlePolicy ->
+  ThrottleStore {State} ->
+  ThrottleKeys ->
+  { count : Int; now : Float } ->{State; Test.AssertionFailed}
+  Unit
+let rec repeat_failures policy store keys spec =
+  if spec.count <= 0 then
+    ()
+  else
+    match Throttle.record_failure policy store keys spec.now with
+    | Ok _ -> repeat_failures policy store keys { count = spec.count - 1; now = spec.now }
+    | Err err -> Test.check (Test.is_true "unexpected failure error: \{show err}" false)
+
+suite "Void.Auth.Throttle keys, IPv6 /64 normalization & redaction" {
+  test "parse_client_ip validates IPv4 verbatim and rejects malformed addresses, ports, and CIDR" {
+    let ip_a = must_client_ip "192.0.2.1"
+    let ip_a_trimmed = must_client_ip "  192.0.2.1 \t"
+    let ip_b = must_client_ip "198.51.100.2"
+    let ip_zero = must_client_ip "0.0.0.0"
+    let ip_max = must_client_ip "255.255.255.255"
+
+    expect ip_a |> to.equal ip_a_trimmed
+    expect (ip_a == ip_b) |> to.equal false
+    expect (ip_zero == ip_max) |> to.equal false
+    expect (show ip_a) |> to.equal "<redacted>"
+
+    expect (Throttle.parse_client_ip "") |> to.equal (Err BlankKey)
+    expect (Throttle.parse_client_ip "   \t\n") |> to.equal (Err BlankKey)
+    List.each
+      (fun bad -> expect (Throttle.parse_client_ip bad) |> to.equal (Err InvalidClientIp))
+      [
+        "192.0.2",
+        "192.0.2.1.5",
+        "256.0.0.1",
+        "192.0.02.1",
+        "192.0.2.1:8080",
+        "192.0.2.1/24",
+        "-1.0.0.1",
+        "192.0.2.a",
+        "192.0.2.1 trailing",
+        "not-an-ip",
+      ]
+  }
+
+  test "parse_client_ip collapses IPv6 to canonical /64 prefix, unmaps IPv4-mapped IPv6, and rejects zone IDs" {
+    let v6_a = must_client_ip "2001:db8:abcd:1::1"
+    let v6_b = must_client_ip "2001:0DB8:ABCD:0001:0000:0000:0000:0002"
+    let v6_c = must_client_ip "2001:db8:abcd:1:ffff:ffff:ffff:ffff"
+    let v6_embedded = must_client_ip "2001:db8:abcd:1::192.0.2.99"
+    let v6_full_embedded = must_client_ip "2001:db8:abcd:1:0:0:192.0.2.99"
+    let v6_other_prefix = must_client_ip "2001:db8:abcd:2::1"
+
+    expect v6_a |> to.equal v6_b
+    expect v6_a |> to.equal v6_c
+    expect v6_a |> to.equal v6_embedded
+    expect v6_a |> to.equal v6_full_embedded
+    expect (v6_a == v6_other_prefix) |> to.equal false
+    expect (show v6_a) |> to.equal "<redacted>"
+
+    let loopback = must_client_ip "::1"
+    let zero_v6 = must_client_ip "::"
+    let leading_nonzero_w3 = must_client_ip "::1:2:3:4:5"
+    expect loopback |> to.equal zero_v6
+    expect (loopback == leading_nonzero_w3) |> to.equal false
+
+    let trailing_zero = must_client_ip "2001:db8::"
+    let trailing_host = must_client_ip "2001:db8:0:0:1234:5678:9abc:def0"
+    expect trailing_zero |> to.equal trailing_host
+
+    let nat64_a = must_client_ip "64:ff9b::192.0.2.1"
+    let nat64_b = must_client_ip "64:ff9b::198.51.100.9"
+    let nat64_other = must_client_ip "64:ff9c::192.0.2.1"
+    expect nat64_a |> to.equal nat64_b
+    expect (nat64_a == nat64_other) |> to.equal false
+
+    // RFC 4291 IPv4-mapped IPv6 unmaps to the corresponding IPv4 ClientKey so
+    // distinct dual-stack IPv4 clients never collapse into ::/64.
+    let v4_plain = must_client_ip "192.0.2.1"
+    let v4_mapped_dot = must_client_ip "::ffff:192.0.2.1"
+    let v4_mapped_hex = must_client_ip "0:0:0:0:0:FFFF:c000:0201"
+    let v4_mapped_other = must_client_ip "::ffff:198.51.100.2"
+    expect v4_mapped_dot |> to.equal v4_plain
+    expect v4_mapped_hex |> to.equal v4_plain
+    expect (v4_mapped_dot == v4_mapped_other) |> to.equal false
+
+    List.each
+      (fun bad -> expect (Throttle.parse_client_ip bad) |> to.equal (Err InvalidClientIp))
+      [
+        "fe80::1%eth0",
+        "fe80::1%25eth0",
+        "[2001:db8::1]",
+        "[2001:db8::1]:443",
+        "2001:db8::1/64",
+        "2001:::1",
+        "2001::db8::1",
+        ":2001:db8:0:0:0:0:1",
+        "2001:db8:0:0:0:0:1:",
+        "2001:db8:1:2:3:4:5",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4::5:6:7:8",
+        "2001:db8:0:1:0:0:0:192.0.2.1",
+        "2001:0db80::1",
+        "2001:db8g::1",
+        "192.0.2.1::1",
+        "::ffff:256.0.0.1",
+      ]
+  }
+
+  test "parse_client_key trims, ASCII-lowercases, redacts Show, and stays disjoint from IP keys" {
+    let k1 = must_client_key "  Tenant-Alpha  "
+    let k2 = must_client_key "tenant-alpha"
+    let k_ip_like = must_client_key "192.0.2.1"
+    let real_ip = must_client_ip "192.0.2.1"
+
+    expect k1 |> to.equal k2
+    expect (k_ip_like == real_ip) |> to.equal false
+    expect (show k1) |> to.equal "<redacted>"
+    expect (Throttle.parse_client_key "") |> to.equal (Err BlankKey)
+    expect (Throttle.parse_client_key "   ") |> to.equal (Err BlankKey)
+  }
+
+  test "derive_account_key hashes trimmed ASCII-lowercased identifier with SHA-256 base64url and masks PII" {
+    provide Crypto.system {
+      match
+        (
+          Throttle.derive_account_key "  Alice@Example.COM \n",
+          Throttle.derive_account_key "alice@example.com",
+        )
+      with
+      | (Ok a1, Ok a2) ->
+        expect a1 |> to.equal a2
+        expect (show a1) |> to.equal "<redacted>"
+
+        let digest_res =
+          try Ok (Bytes.to_base64url (Crypto.digest Crypto.Sha256 (Bytes.from_string "alice@example.com"))) with
+          | Crypto.CryptoError _ -> Err "digest failed"
+        match digest_res with
+        | Err msg -> Test.check (Test.is_true msg false)
+        | Ok expected_digest ->
+          expect (Throttle.parse_account_key expected_digest) |> to.equal (Ok a1)
+          let client = must_client_ip "192.0.2.10"
+          let bk_pair = Throttle.pair_bucket_key client a1
+          let bk_client = Throttle.client_bucket_key client
+          let bk_account = Throttle.account_bucket_key a1
+          expect (show bk_pair) |> to.equal "<redacted>"
+          expect (show bk_client) |> to.equal "<redacted>"
+          expect (show bk_account) |> to.equal "<redacted>"
+          expect (String.contains "alice@example.com" (Throttle.bucket_key_text bk_pair))
+            |> to.equal false
+          expect (String.contains "alice@example.com" (Throttle.bucket_key_text bk_account))
+            |> to.equal false
+      | _ -> Test.check (Test.is_true "expected Ok derived account keys" false)
+
+      expect (Throttle.derive_account_key "   ") |> to.equal (Err BlankKey)
+    }
+
+    provide failing_crypto {
+      expect (Throttle.derive_account_key "alice@example.com") |> to.equal (Err KeyCryptoFailure)
+    }
+  }
+
+  test "parse_account_key preserves case for pre-hashed digests and BucketKey encoding is injective" {
+    let upper = must_account_key "AbCdEf"
+    let lower = must_account_key "abcdef"
+    expect (upper == lower) |> to.equal false
+    expect (show upper) |> to.equal "<redacted>"
+    expect (Throttle.parse_account_key "") |> to.equal (Err BlankKey)
+    expect (Throttle.parse_account_key " \t ") |> to.equal (Err BlankKey)
+
+    let c1 = must_client_key "a:b"
+    let a1 = must_account_key "c"
+    let c2 = must_client_key "a"
+    let a2 = must_account_key "b:c"
+    expect
+      (Throttle.bucket_key_text (Throttle.pair_bucket_key c1 a1)
+        == Throttle.bucket_key_text (Throttle.pair_bucket_key c2 a2))
+      |> to.equal false
+  }
+}
+
+suite "Void.Auth.Throttle policy, config & state validation" {
+  test "BucketPolicy and MaxEntries reject invalid bounds and default_policy enables all 3 contours" {
+    expect
+      (Throttle.bucket_policy {
+        free_attempts = 0
+        window_seconds = 60.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 60.0
+      })
+      |> to.equal (Err NonPositiveFreeAttempts)
+
+    List.each
+      (fun bad_window ->
+        expect
+          (Throttle.bucket_policy {
+            free_attempts = 5
+            window_seconds = bad_window
+            base_backoff_seconds = 5.0
+            max_backoff_seconds = 60.0
+          })
+          |> to.equal (Err InvalidWindowSeconds)
+      )
+      [0.0, -10.0, Float.nan, Float.infinity, 0.0 - Float.infinity]
+
+    expect
+      (Throttle.bucket_policy {
+        free_attempts = 5
+        window_seconds = 60.0
+        base_backoff_seconds = 0.0
+        max_backoff_seconds = 60.0
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect
+      (Throttle.bucket_policy {
+        free_attempts = 5
+        window_seconds = 60.0
+        base_backoff_seconds = 61.0
+        max_backoff_seconds = 60.0
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect
+      (Throttle.bucket_policy {
+        free_attempts = 5
+        window_seconds = 60.0
+        base_backoff_seconds = Float.nan
+        max_backoff_seconds = 60.0
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+    expect
+      (Throttle.bucket_policy {
+        free_attempts = 5
+        window_seconds = 60.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = Float.infinity
+      })
+      |> to.equal (Err InvalidBackoffBounds)
+
+    expect (Throttle.max_entries 0) |> to.equal (Err NonPositiveMaxEntries)
+    expect (Throttle.max_entries (-5)) |> to.equal (Err NonPositiveMaxEntries)
+    let cap = must_max_entries 256
+    expect (Throttle.max_entries_value cap) |> to.equal 256
+
+    let pair_p = Throttle.policy_pair_bucket Throttle.default_policy
+    expect (Throttle.bucket_free_attempts pair_p) |> to.equal 5
+    expect (Option.is_some (Throttle.policy_client_bucket Throttle.default_policy)) |> to.be_true
+    match Throttle.policy_account_bucket Throttle.default_policy with
+    | None -> Test.check (Test.is_true "expected soft account bucket enabled in default_policy" false)
+    | Some acct_p ->
+      expect (Throttle.bucket_free_attempts acct_p > Throttle.bucket_free_attempts pair_p)
+        |> to.be_true
+      expect (Throttle.bucket_max_backoff_seconds acct_p <= 60.0) |> to.be_true
+  }
+
+  test "BucketState snapshot round-trips and rejects malformed persisted states" {
+    let valid_snap = {
+      failures = 3
+      last_failed_at = 1000.0
+      blocked_until = Some 1005.0
+      expires_at = 1060.0
+    }
+    match Throttle.parse_bucket_state valid_snap with
+    | Ok st -> expect (Throttle.bucket_state_snapshot st) |> to.equal valid_snap
+    | Err err -> Test.check (Test.is_true "expected valid BucketState, got \{show err}" false)
+
+    List.each
+      (fun bad -> expect (Throttle.parse_bucket_state bad) |> to.equal (Err InvalidBucketState))
+      [
+        { failures = 0; last_failed_at = 100.0; blocked_until = None; expires_at = 160.0 },
+        { failures = 1; last_failed_at = Float.nan; blocked_until = None; expires_at = 160.0 },
+        { failures = 1; last_failed_at = 100.0; blocked_until = Some Float.infinity; expires_at = 160.0 },
+        { failures = 1; last_failed_at = 100.0; blocked_until = None; expires_at = 99.0 },
+        { failures = 1; last_failed_at = 100.0; blocked_until = Some 50.0; expires_at = 160.0 },
+        { failures = 1; last_failed_at = 100.0; blocked_until = Some 200.0; expires_at = 160.0 },
+      ]
+  }
+}
+
+suite "Void.Auth.Throttle decaying window, exponential backoff & numeric boundaries" {
+  test "enforces exact free_attempts boundary, exponential doubling, cap, and decaying window reset" {
+    let pair_bp =
+      must_bucket_policy {
+        free_attempts = 5
+        window_seconds = 60.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 40.0
+      }
+    let policy = Throttle.throttle_policy pair_bp
+    let store = Throttle.in_memory_store (must_max_entries 32)
+    let keys = { client = must_client_ip "192.0.2.1"; account = must_account_key "acct-alice" }
+
+    expect (Throttle.check policy store keys 100.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 100.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 100.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 100.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 100.0) |> to.equal (Ok Allow)
+    expect (Throttle.check policy store keys 100.0) |> to.equal (Ok Allow)
+
+    // 5th failure triggers base backoff (5s).
+    expect (Throttle.record_failure policy store keys 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (Throttle.check policy store keys 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (Throttle.check policy store keys 102.5)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 2.5 }))
+    expect (Throttle.check policy store keys 105.0) |> to.equal (Ok Allow)
+
+    // 6th, 7th, 8th, 9th failures double (10s, 20s, 40s, capped 40s).
+    expect (Throttle.record_failure policy store keys 105.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 10.0 }))
+    expect (Throttle.record_failure policy store keys 115.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 20.0 }))
+    expect (Throttle.record_failure policy store keys 135.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 40.0 }))
+    expect (Throttle.record_failure policy store keys 175.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 40.0 }))
+
+    // Still inside 60s window after cooldown at t=215.0 (215 - 175 = 40 < 60).
+    expect (Throttle.check policy store keys 215.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 215.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 40.0 }))
+
+    // After full 60s window decay from last_failed_at=215.0 -> t=275.0 starts fresh at 1.
+    expect (Throttle.check policy store keys 275.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 275.0) |> to.equal (Ok Allow)
+  }
+
+  test "active backoff outlives shorter window and expires cleanly once cooldown ends" {
+    let bp =
+      must_bucket_policy {
+        free_attempts = 1
+        window_seconds = 5.0
+        base_backoff_seconds = 20.0
+        max_backoff_seconds = 60.0
+      }
+    let policy = Throttle.throttle_policy bp
+    let store = Throttle.in_memory_store (must_max_entries 8)
+    let keys = { client = must_client_ip "192.0.2.2"; account = must_account_key "acct-bob" }
+
+    expect (Throttle.record_failure policy store keys 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 20.0 }))
+    expect (Throttle.check policy store keys 110.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 10.0 }))
+    expect (Throttle.check policy store keys 120.0) |> to.equal (Ok Allow)
+    // At t=120.0, cooldown ended AND 120 - 100 >= 5s window, so streak restarts at 1 (20s, not 40s).
+    expect (Throttle.record_failure policy store keys 120.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 20.0 }))
+  }
+
+  test "returns maximum retry_after_seconds across active buckets" {
+    let pair_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 60.0
+      }
+    let client_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 30.0
+        max_backoff_seconds = 120.0
+      }
+    let policy =
+      Throttle.throttle_policy pair_bp |> Throttle.with_client_bucket (Some client_bp)
+    let store = Throttle.in_memory_store (must_max_entries 16)
+    let keys = { client = must_client_ip "192.0.2.3"; account = must_account_key "acct-1" }
+
+    expect (Throttle.record_failure policy store keys 100.0) |> to.equal (Ok Allow)
+    expect (Throttle.record_failure policy store keys 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 30.0 }))
+    expect (Throttle.check policy store keys 105.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 25.0 }))
+  }
+
+  test "rejects non-finite and overflowing timestamps cleanly and saturates Int.max_value failures" {
+    let bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 60.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 30.0
+      }
+    let policy = Throttle.throttle_policy bp
+    let inst = make_instrumented_store (must_max_entries 16)
+    let keys = { client = must_client_ip "192.0.2.4"; account = must_account_key "acct-num" }
+
+    List.each
+      (fun bad_now ->
+        expect (Throttle.check policy inst.store keys bad_now) |> to.equal (Err InvalidTime)
+        expect (Throttle.record_failure policy inst.store keys bad_now)
+          |> to.equal (Err InvalidTime)
+      )
+      [Float.nan, Float.infinity, 0.0 - Float.infinity]
+    expect (inst.get_calls ()) |> to.equal 0
+    expect (inst.put_calls ()) |> to.equal 0
+
+    // Overflowing timestamp (1e308 + 60.0 -> non-advancing / Infinity) fails cleanly.
+    expect (Throttle.record_failure policy inst.store keys 1.0e308) |> to.equal (Err InvalidTime)
+    expect (inst.put_calls ()) |> to.equal 0
+
+    // Multi-bucket overflow in a later contour writes zero partial updates to earlier contours:
+    // pair (1e308 + 1e307 = 1.1e308, finite & advancing) succeeds, while client (1e308 + 1e308 = Infinity) fails.
+    let advancing_pair_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 1.0e307
+        base_backoff_seconds = 1.0e307
+        max_backoff_seconds = 1.0e307
+      }
+    let overflowing_client_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 1.0e308
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 30.0
+      }
+    let mixed_policy =
+      Throttle.throttle_policy advancing_pair_bp
+      |> Throttle.with_client_bucket (Some overflowing_client_bp)
+    expect (Throttle.record_failure mixed_policy inst.store keys 1.0e308)
+      |> to.equal (Err InvalidTime)
+    expect (inst.put_calls ()) |> to.equal 0
+
+    // Backwards clock skew on an unblocked bucket must NOT falsely throttle.
+    expect (Throttle.record_failure policy inst.store keys 1000.0) |> to.equal (Ok Allow)
+    expect (Throttle.check policy inst.store keys 999.0) |> to.equal (Ok Allow)
+
+    // Pre-seed a state at Int.max_value failures: saturates without Int wraparound or Float Infinity.
+    let pair_key = Throttle.pair_bucket_key keys.client keys.account
+    match
+      Throttle.parse_bucket_state {
+        failures = Int.max_value
+        last_failed_at = 2000.0
+        blocked_until = Some 2010.0
+        expires_at = 2060.0
+      }
+    with
+    | Err err -> Test.check (Test.is_true "expected valid extreme state, got \{show err}" false)
+    | Ok extreme_state ->
+      inst.store.put pair_key extreme_state
+      expect (Throttle.record_failure policy inst.store keys 2015.0)
+        |> to.equal (Ok (Throttled { retry_after_seconds = 30.0 }))
+      match inst.store.get pair_key with
+      | Some updated ->
+        expect (Throttle.bucket_state_snapshot updated).failures |> to.equal Int.max_value
+      | None -> Test.check (Test.is_true "expected updated extreme state in store" false)
+  }
+}
+
+suite "Void.Auth.Throttle three-contour security & success reset" {
+  test "lockout-DoS isolation: attacking one IP throttles that IP without blocking legitimate owner on another IP" {
+    let store = Throttle.in_memory_store (must_max_entries 64)
+    let attacker_ip = must_client_ip "198.51.100.10"
+    let owner_ip = must_client_ip "203.0.113.20"
+    let acct = must_account_key "alice-hash"
+
+    repeat_failures
+      Throttle.default_policy
+      store
+      { client = attacker_ip; account = acct }
+      { count = 5; now = 1000.0 }
+    expect (Throttle.check Throttle.default_policy store { client = attacker_ip; account = acct } 1000.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (Throttle.check Throttle.default_policy store { client = owner_ip; account = acct } 1000.0)
+      |> to.equal (Ok Allow)
+  }
+
+  test "IPv6 host-bit rotation within the same /64 prefix shares the throttle bucket" {
+    let store = Throttle.in_memory_store (must_max_entries 64)
+    let acct = must_account_key "ipv6-victim"
+    List.each
+      (fun host ->
+        let keys = { client = must_client_ip host; account = acct }
+        match Throttle.record_failure Throttle.default_policy store keys 1000.0 with
+        | Ok _ -> ()
+        | Err err -> Test.check (Test.is_true "unexpected error: \{show err}" false)
+      )
+      [
+        "2001:db8:cafe:1::1",
+        "2001:db8:cafe:1::2",
+        "2001:db8:cafe:1::3",
+        "2001:db8:cafe:1::4",
+        "2001:db8:cafe:1::5",
+      ]
+
+    let rotated_keys = { client = must_client_ip "2001:db8:cafe:1:dead:beef::6"; account = acct }
+    expect (Throttle.check Throttle.default_policy store rotated_keys 1000.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+
+    let other_subnet = { client = must_client_ip "2001:db8:cafe:2::1"; account = acct }
+    expect (Throttle.check Throttle.default_policy store other_subnet 1000.0) |> to.equal (Ok Allow)
+  }
+
+  test "dynamic-IP rotation triggers default_policy soft account cap without long lockout, and can be disabled" {
+    let store = Throttle.in_memory_store (must_max_entries 128)
+    let acct = must_account_key "dynamic-ip-target"
+
+    let rec attack_from_ips i =
+      if i > 15 then
+        ()
+      else
+        let ip = must_client_ip "198.51.100.\{show i}"
+        match Throttle.record_failure Throttle.default_policy store { client = ip; account = acct } 1000.0 with
+        | Ok _ -> attack_from_ips (i + 1)
+        | Err err -> Test.check (Test.is_true "unexpected error: \{show err}" false)
+    attack_from_ips 1
+
+    // 16th fresh IP is caught by soft account bucket (short base backoff = 2.0s).
+    let fresh_ip = must_client_ip "203.0.113.99"
+    expect (Throttle.check Throttle.default_policy store { client = fresh_ip; account = acct } 1000.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 2.0 }))
+
+    // When account bucket is explicitly disabled (`None`), fresh IPs are never throttled.
+    let no_account_policy = Throttle.default_policy |> Throttle.with_account_bucket None
+    let store2 = Throttle.in_memory_store (must_max_entries 128)
+    let rec attack_disabled i =
+      if i > 20 then
+        ()
+      else
+        let ip = must_client_ip "198.51.100.\{show i}"
+        match Throttle.record_failure no_account_policy store2 { client = ip; account = acct } 1000.0 with
+        | Ok _ -> attack_disabled (i + 1)
+        | Err err -> Test.check (Test.is_true "unexpected error: \{show err}" false)
+    attack_disabled 1
+    expect (Throttle.check no_account_policy store2 { client = fresh_ip; account = acct } 1000.0)
+      |> to.equal (Ok Allow)
+  }
+
+  test "record_success resets (ClientKey, AccountKey) and AccountKey but NEVER resets ClientKey spraying bucket" {
+    let pair_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 10.0
+        max_backoff_seconds = 60.0
+      }
+    let client_bp =
+      must_bucket_policy {
+        free_attempts = 5
+        window_seconds = 300.0
+        base_backoff_seconds = 25.0
+        max_backoff_seconds = 60.0
+      }
+    let account_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 15.0
+        max_backoff_seconds = 60.0
+      }
+    let policy =
+      Throttle.throttle_policy pair_bp
+      |> Throttle.with_client_bucket (Some client_bp)
+      |> Throttle.with_account_bucket (Some account_bp)
+
+    let store = Throttle.in_memory_store (must_max_entries 64)
+    let attacker_ip = must_client_ip "198.51.100.77"
+    let attacker_acct = must_account_key "attacker-own-acct"
+    let own_keys = { client = attacker_ip; account = attacker_acct }
+
+    // Attacker sprays 2 victim accounts and fails once on their own account (client count = 3 of 5).
+    List.each
+      (fun name ->
+        let keys = { client = attacker_ip; account = must_account_key name }
+        expect (Throttle.record_failure policy store keys 1000.0) |> to.equal (Ok Allow)
+      )
+      ["victim-1", "victim-2"]
+    expect (Throttle.record_failure policy store own_keys 1000.0) |> to.equal (Ok Allow)
+
+    // Attacker now succeeds on their own account from attacker_ip.
+    Throttle.record_success policy store own_keys
+
+    // Both pair(attacker_ip, attacker_acct) and account(attacker_acct) were reset:
+    // failing again on own_keys starts fresh at 1 (Allow instead of 10s pair or 15s account backoff),
+    // while client(attacker_ip) advances from 3 -> 4.
+    expect (Throttle.record_failure policy store own_keys 1001.0) |> to.equal (Ok Allow)
+
+    // ClientKey bucket on attacker_ip was NEVER reset: 5th attempt triggers 25.0s client backoff!
+    let victim3 = { client = attacker_ip; account = must_account_key "victim-3" }
+    expect (Throttle.record_failure policy store victim3 1001.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 25.0 }))
+    let victim4 = { client = attacker_ip; account = must_account_key "victim-4" }
+    expect (Throttle.check policy store victim4 1001.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 25.0 }))
+  }
+}
+
+suite "Void.Auth.Throttle anti-enumeration login guard" {
+  test "existing account (wrong password) and missing account produce identical outcomes, thresholds, retry_after, and zero lookup/verify while throttled" {
+    let pair_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 20.0
+      }
+    let policy = Throttle.throttle_policy pair_bp
+
+    let run_trace candidate =
+      let store = Throttle.in_memory_store (must_max_entries 16)
+      let lookups = Ref.make 0
+      let verifies = Ref.make 0
+      let verifier = {
+        verify = fun pw stored ->
+          Ref.update verifies (+ 1)
+          stored == "hash:" ++ pw
+        dummy_hash = "hash:$dummy$"
+      }
+      let keys = { client = must_client_ip "192.0.2.50"; account = must_account_key "probe-acct" }
+      let step now =
+        let before_l = Ref.get lookups
+        let before_v = Ref.get verifies
+        let out =
+          Throttle.guard_login_with
+            policy
+            store
+            verifier
+            {
+              keys
+              now
+              password = "wrong-password"
+              load_candidate = fun () ->
+                Ref.update lookups (+ 1)
+                candidate
+            }
+        (out, Ref.get lookups - before_l, Ref.get verifies - before_v)
+      [step 100.0, step 100.0, step 101.0, step 105.0, step 106.0]
+
+    let existing_trace = run_trace (Some (alice, "hash:correct-password"))
+    let missing_trace = run_trace (None : Option (Account, String))
+
+    expect existing_trace
+      |> to.equal
+        [
+          (InvalidCredentials, 1, 1),
+          (InvalidCredentials, 1, 1),
+          (RateLimited { retry_after_seconds = 4.0 }, 0, 0),
+          (InvalidCredentials, 1, 1),
+          (RateLimited { retry_after_seconds = 9.0 }, 0, 0),
+        ]
+    expect missing_trace |> to.equal existing_trace
+  }
+
+  test "guard_login_with signs in on valid password, resets pair/account buckets, catches CryptoError without penalizing, and rejects non-finite now" {
+    let pair_bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 20.0
+      }
+    let policy = Throttle.throttle_policy pair_bp
+    let inst = make_instrumented_store (must_max_entries 16)
+    let keys = { client = must_client_ip "192.0.2.51"; account = must_account_key "alice-acct" }
+    let lookups = Ref.make 0
+
+    let verifier = {
+      verify = fun pw stored ->
+        if stored == "corrupt-hash" then
+          Fail.fail (Crypto.CryptoError "invalid hash format")
+        else
+          stored == "hash:" ++ pw
+      dummy_hash = "hash:$dummy$"
+    }
+
+    // Non-finite now returns InvalidTimestamp with zero store or lookup calls.
+    let bad_time =
+      Throttle.guard_login_with
+        policy
+        inst.store
+        verifier
+        {
+          keys
+          now = Float.nan
+          password = "pw"
+          load_candidate = fun () ->
+            Ref.update lookups (+ 1)
+            Some (alice, "hash:pw")
+        }
+    expect bad_time |> to.equal InvalidTimestamp
+    expect (inst.get_calls ()) |> to.equal 0
+    expect (inst.put_calls ()) |> to.equal 0
+    expect (Ref.get lookups) |> to.equal 0
+
+    // CryptoError returns VerifierFailure and performs zero put calls.
+    let broken =
+      Throttle.guard_login_with
+        policy
+        inst.store
+        verifier
+        {
+          keys
+          now = 100.0
+          password = "pw"
+          load_candidate = fun () -> Some (alice, "corrupt-hash")
+        }
+    expect broken |> to.equal VerifierFailure
+    expect (inst.put_calls ()) |> to.equal 0
+
+    // One failure, then valid login -> SignedIn alice and pair bucket reset.
+    let fail_once =
+      Throttle.guard_login_with
+        policy
+        inst.store
+        verifier
+        {
+          keys
+          now = 100.0
+          password = "wrong"
+          load_candidate = fun () -> Some (alice, "hash:right")
+        }
+    expect fail_once |> to.equal InvalidCredentials
+    expect (inst.put_calls ()) |> to.equal 1
+
+    let ok_login =
+      Throttle.guard_login_with
+        policy
+        inst.store
+        verifier
+        {
+          keys
+          now = 101.0
+          password = "right"
+          load_candidate = fun () -> Some (alice, "hash:right")
+        }
+    expect ok_login |> to.equal (SignedIn alice)
+    expect (Throttle.check policy inst.store keys 101.0) |> to.equal (Ok Allow)
+
+    // Subsequent single failure stays Allow (proving previous failure count was reset).
+    let fail_after_reset =
+      Throttle.guard_login_with
+        policy
+        inst.store
+        verifier
+        {
+          keys
+          now = 102.0
+          password = "wrong"
+          load_candidate = fun () -> Some (alice, "hash:right")
+        }
+    expect fail_after_reset |> to.equal InvalidCredentials
+    expect (Throttle.check policy inst.store keys 102.0) |> to.equal (Ok Allow)
+  }
+
+  test "guard_password_login composes with Void.Auth.Password under Crypto.system" {
+    provide Crypto.system {
+      let hashed =
+        try Ok (Crypto.hash_password "correct-horse") with
+        | Crypto.CryptoError _ -> Err "hash failed"
+      match hashed with
+      | Err msg -> Test.check (Test.is_true msg false)
+      | Ok stored_hash ->
+        let pair_bp =
+          must_bucket_policy {
+            free_attempts = 1
+            window_seconds = 60.0
+            base_backoff_seconds = 10.0
+            max_backoff_seconds = 30.0
+          }
+        let policy = Throttle.throttle_policy pair_bp
+        let store = Throttle.in_memory_store (must_max_entries 16)
+        let client = must_client_ip "192.0.2.60"
+        match (Throttle.derive_account_key "alice@example.com", Throttle.derive_account_key "missing@example.com") with
+        | (Ok alice_key, Ok missing_key) ->
+          expect
+            (Throttle.guard_password_login
+              policy
+              store
+              {
+                keys = { client; account = alice_key }
+                now = 1000.0
+                password = "correct-horse"
+                load_candidate = fun () -> Some (alice, stored_hash)
+              })
+            |> to.equal (SignedIn alice)
+
+          expect
+            (Throttle.guard_password_login
+              policy
+              store
+              {
+                keys = { client; account = missing_key }
+                now = 1000.0
+                password = "guess"
+                load_candidate = fun () -> (None : Option (Account, String))
+              })
+            |> to.equal InvalidCredentials
+
+          let lookup_called = Ref.make 0
+          expect
+            (Throttle.guard_password_login
+              policy
+              store
+              {
+                keys = { client; account = missing_key }
+                now = 1002.0
+                password = "guess"
+                load_candidate = fun () ->
+                  Ref.update lookup_called (+ 1)
+                  (None : Option (Account, String))
+              })
+            |> to.equal (RateLimited { retry_after_seconds = 8.0 })
+          expect (Ref.get lookup_called) |> to.equal 0
+
+          expect
+            (Throttle.guard_password_login
+              policy
+              store
+              {
+                keys = { client; account = alice_key }
+                now = 1000.0
+                password = "any"
+                load_candidate = fun () -> Some (bob, "malformed-hash")
+              })
+            |> to.equal VerifierFailure
+        | _ -> Test.check (Test.is_true "expected Ok derived account keys" false)
+    }
+  }
+}
+
+suite "Void.Auth.Throttle bounded in_memory_store eviction" {
+  test "enforces MaxEntries under a cardinality flood of unique keys" {
+    let bp =
+      must_bucket_policy {
+        free_attempts = 2
+        window_seconds = 300.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 30.0
+      }
+    let policy = Throttle.throttle_policy bp
+    let mem = Throttle.new_in_memory_store (must_max_entries 10)
+    let client = must_client_ip "192.0.2.90"
+
+    let rec flood i =
+      if i > 100 then
+        ()
+      else
+        let keys = { client; account = must_account_key "flood-\{show i}" }
+        match Throttle.record_failure policy mem.store keys (1000.0 + Int.to_float i) with
+        | Ok _ ->
+          expect (mem.entry_count () <= 10) |> to.be_true
+          flood (i + 1)
+        | Err err -> Test.check (Test.is_true "unexpected error during flood: \{show err}" false)
+    flood 1
+    expect (mem.entry_count ()) |> to.equal 10
+  }
+
+  test "purges expired entries before evicting live entries and evicts oldest live entry when full" {
+    let bp =
+      must_bucket_policy {
+        free_attempts = 1
+        window_seconds = 10.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 20.0
+      }
+    let policy = Throttle.throttle_policy bp
+    let mem = Throttle.new_in_memory_store (must_max_entries 2)
+    let client = must_client_ip "192.0.2.91"
+
+    let k1 = { client; account = must_account_key "k1" }
+    let k2 = { client; account = must_account_key "k2" }
+    let k3 = { client; account = must_account_key "k3" }
+    let k4 = { client; account = must_account_key "k4" }
+
+    // k1 fails at t=100 (expires at 110), k2 fails at t=106 (expires at 116).
+    expect (Throttle.record_failure policy mem.store k1 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (Throttle.record_failure policy mem.store k2 106.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (mem.entry_count ()) |> to.equal 2
+
+    // At t=111, k1 is expired (110 <= 111) while k2 is still live (116 > 111).
+    // Inserting k3 purges expired k1 and keeps live k2!
+    expect (Throttle.record_failure policy mem.store k3 111.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (mem.entry_count ()) |> to.equal 2
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k2.client k2.account)))
+      |> to.be_true
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k1.client k1.account)))
+      |> to.equal false
+
+    // Updating existing key k2 at capacity does not evict k3.
+    expect (Throttle.record_failure policy mem.store k2 112.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 10.0 }))
+    expect (mem.entry_count ()) |> to.equal 2
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k3.client k3.account)))
+      |> to.be_true
+
+    // Now k3 has last_seen=111 and k2 has last_seen=112 (both live).
+    // Inserting k4 at t=113 evicts oldest live entry k3, keeping k2 and k4!
+    expect (Throttle.record_failure policy mem.store k4 113.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (mem.entry_count ()) |> to.equal 2
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k3.client k3.account)))
+      |> to.equal false
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k2.client k2.account)))
+      |> to.be_true
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k4.client k4.account)))
+      |> to.be_true
+
+    // Explicit purge_expired clears expired entries cleanly.
+    mem.purge_expired 200.0
+    expect (mem.entry_count ()) |> to.equal 0
+  }
+
+  test "works at minimum capacity MaxEntries = 1 with deterministic oldest eviction on timestamp ties" {
+    let bp =
+      must_bucket_policy {
+        free_attempts = 1
+        window_seconds = 60.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 20.0
+      }
+    let policy = Throttle.throttle_policy bp
+    let mem = Throttle.new_in_memory_store (must_max_entries 1)
+    let client = must_client_ip "192.0.2.92"
+    let k1 = { client; account = must_account_key "tie-1" }
+    let k2 = { client; account = must_account_key "tie-2" }
+
+    expect (Throttle.record_failure policy mem.store k1 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (Throttle.record_failure policy mem.store k2 100.0)
+      |> to.equal (Ok (Throttled { retry_after_seconds = 5.0 }))
+    expect (mem.entry_count ()) |> to.equal 1
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k1.client k1.account)))
+      |> to.equal false
+    expect (Option.is_some (mem.store.get (Throttle.pair_bucket_key k2.client k2.account)))
+      |> to.be_true
+  }
+}
