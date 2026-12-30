@@ -1,0 +1,37 @@
+@when "go"
+module Void.Auth.Throttle.Pg
+
+import Crypto
+import Redacted
+import Test exposing (expect, to)
+import Void.Auth.Secret as Secret
+import Void.Auth.Throttle as T
+
+suite "persistence boundary" {
+  test "only a keyed digest of the canonical client can reach SQL" {
+    let input = Redacted.make "fixture-only-independent-secret-1234"
+    match (Secret.from_redacted_string input, T.parse_client_ip "::ffff:192.0.2.41") with
+    | (Ok secret, Ok client) ->
+      provide Crypto.system {
+        let addr = address secret (T.client_bucket_key client)
+        expect addr.id |> to.equal "3cM3Ld1V8rL38gnSA6HJbnUBgaHF65s0NZg3HdHwSGo"
+      }
+    | _ -> Test.check (Test.is_true "fixture key rejected" false)
+  }
+
+  test "inconsistent cooldown is a typed failure rather than a missing bucket" {
+    match (T.max_entries 1, T.parse_client_ip "192.0.2.41") with
+    | (Ok limit, Ok client) ->
+      let store = T.in_memory_store limit
+      let addr = { key = T.client_bucket_key client; id = "digest" }
+      let row = {
+        bucket = addr.id
+        failures = 1
+        last_failed_at = 10.25
+        blocked_until = Some 20.5
+        expires_at = 20.25
+      }
+      expect (restore store [addr] [row]) |> to.equal (Err CorruptState)
+    | _ -> Test.check (Test.is_true "fixture key rejected" false)
+  }
+}

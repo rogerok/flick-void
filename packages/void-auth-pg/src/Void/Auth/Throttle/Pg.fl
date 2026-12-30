@@ -1,0 +1,372 @@
+/// PostgreSQL 17 password throttling. A login borrows one connection and
+/// serializes all enabled buckets through lookup, verification and settlement.
+/// Never expose the transaction-local `ThrottleStore` or retry a failed login.
+@when "go"
+module Void.Auth.Throttle.Pg exposing (
+  StoreError(..),
+  LoginAttempt,
+  PasswordVerifier,
+  PurgeRequest,
+  migration,
+  guard_login_with,
+  guard_password_login,
+  purge_request,
+  purge_expired,
+)
+
+import Bytes
+import Crypto
+import Database exposing (Database)
+import Database.Migrate exposing (Migration)
+import Duration
+import Effect
+import Float
+import Sql exposing (DbError, DecodeError, EncodeError, Pg)
+import Void.Auth.Password as Password
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Auth.Throttle as T exposing (
+  BucketKey,
+  BucketState,
+  GuardedLoginOutcome,
+  ThrottlePolicy,
+)
+import Void.Db.Pg as Db
+
+/// Every `Err` denies login. A lost commit reply or deadline may follow a
+/// durable change: neither permits a retry. No driver detail leaves the store.
+type StoreError =
+  | BackendFailure
+  | CommitUnknown
+  | DeadlineExceeded
+  | DigestFailure
+  | CorruptState
+  | InvalidPurge
+  deriving Eq, Show
+
+/// Load through the provided `Database`, using `None` only for an absent
+/// account. Raised SQL and codec errors abort the transaction before hashing.
+type alias LoginAttempt account r = {
+  keys : T.ThrottleKeys
+  now : Float
+  password : String
+  load_candidate : (Unit ->{r; DbError, DecodeError, EncodeError} Option (account, String))^{}
+}
+
+/// Like the core password verifier, with sendable callbacks for the timeout
+/// fiber. Use a valid dummy hash with the same cost as stored hashes.
+type alias PasswordVerifier r = {
+  verify : (String -> (String ->{r; Crypto.CryptoError} Bool)^{})^{}
+  dummy_hash : String
+}
+
+/// Validated, finite Unix-seconds cutoff and bounded deletion count.
+opaque type PurgeRequest = PurgeRequest Float Int
+  deriving Eq, Show
+
+/// Validate a single purge batch of 1..1000 rows before borrowing a connection.
+purge_request : Float -> Int -> Result StoreError PurgeRequest
+let purge_request now count =
+  if Float.is_finite now && count >= 1 && count <= 1000 then
+    Ok (PurgeRequest now count)
+  else
+    Err InvalidPurge
+
+// Order the actual advisory lock IDs, not their inputs. Even a hash collision
+// only serializes additional callers; full HMACs identify the stored rows.
+lock_function : String
+let lock_function = """
+CREATE FUNCTION void_auth_throttle_acquire() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  ids text[] := string_to_array(NEW.buckets, ',');
+  prior_timeout text := current_setting('lock_timeout');
+  lock_id bigint;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'throttle needs read committed';
+  END IF;
+  IF prior_timeout::interval = interval '0' OR prior_timeout::interval > interval '3 seconds' THEN
+    SET LOCAL lock_timeout = '3s';
+  END IF;
+  FOR lock_id IN SELECT DISTINCT hashtextextended(id, 73911) FROM unnest(ids) AS t(id) ORDER BY 1 LOOP
+    PERFORM pg_advisory_xact_lock(lock_id);
+  END LOOP;
+  PERFORM 1 FROM void_auth_throttle_buckets WHERE bucket = ANY(ids) FOR UPDATE;
+  PERFORM set_config('lock_timeout', prior_timeout, true);
+  RETURN NEW;
+END $$
+"""
+
+purge_function : String
+let purge_function = """
+CREATE FUNCTION void_auth_throttle_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.batch_size NOT BETWEEN 1 AND 1000 OR NEW.batch_size IS NULL THEN
+    RAISE EXCEPTION 'invalid batch';
+  END IF;
+  DELETE FROM void_auth_throttle_buckets AS b USING (
+    SELECT bucket FROM void_auth_throttle_buckets WHERE expires_at <= NEW.cutoff
+    ORDER BY expires_at, bucket LIMIT NEW.batch_size FOR UPDATE SKIP LOCKED
+  ) AS expired WHERE b.bucket = expired.bucket;
+  GET DIAGNOSTICS NEW.removed = ROW_COUNT;
+  RETURN NEW;
+END $$
+"""
+
+/// Assign an application version and include this step in `Void.Db.Pg.migrate`.
+/// The command views permit checked, bound statements for locking and sweeping.
+migration : Int -> Migration
+let migration version = {
+  version
+  name = "void_auth_throttle_v1"
+  statements = [
+    """
+    CREATE TABLE void_auth_throttle_buckets (
+      bucket text COLLATE "C" PRIMARY KEY CHECK (bucket ~ '^[A-Za-z0-9_-]{43}$'),
+      failures integer NOT NULL CHECK (failures > 0),
+      last_failed_at double precision NOT NULL,
+      blocked_until double precision,
+      expires_at double precision NOT NULL,
+      CHECK (last_failed_at > '-Infinity' AND last_failed_at <= expires_at AND expires_at < 'Infinity'),
+      CHECK (blocked_until BETWEEN last_failed_at AND expires_at)
+    )
+    """,
+    "CREATE INDEX void_auth_throttle_expiry ON void_auth_throttle_buckets (expires_at, bucket)",
+    "CREATE VIEW void_auth_throttle_lock AS SELECT NULL::text AS buckets WHERE false",
+    lock_function,
+    """
+    CREATE TRIGGER void_auth_throttle_lock_keys INSTEAD OF INSERT ON void_auth_throttle_lock
+    FOR EACH ROW EXECUTE FUNCTION void_auth_throttle_acquire()
+    """,
+    """
+    CREATE VIEW void_auth_throttle_purge AS
+    SELECT NULL::float8 AS cutoff, NULL::integer AS batch_size, NULL::integer AS removed WHERE false
+    """,
+    purge_function,
+    """
+    CREATE TRIGGER void_auth_throttle_purge_rows INSTEAD OF INSERT ON void_auth_throttle_purge
+    FOR EACH ROW EXECUTE FUNCTION void_auth_throttle_sweep()
+    """,
+  ]
+}
+
+sql table Buckets "void_auth_throttle_buckets" {
+  bucket : text primary key as String
+  failures : integer not null as Int
+  last_failed_at : float8 not null as Float
+  blocked_until : float8 as Float
+  expires_at : float8 not null as Float
+}
+
+sql table Locks "void_auth_throttle_lock" {
+  buckets : text not null as String
+}
+
+sql table Purges "void_auth_throttle_purge" {
+  cutoff : float8 not null as Float
+  batch_size : integer not null as Int
+  removed : integer not null generated always as Int
+}
+
+type alias Row = {
+  bucket : String
+  failures : Int
+  last_failed_at : Float
+  blocked_until : Option Float
+  expires_at : Float
+}
+
+lock_keys : String -> Sql.Template Pg {} {}
+let lock_keys ids = sql {
+  insert_into Locks
+  values { buckets = $ids }
+}
+
+load_rows : List String -> Sql.Template Pg {} Row
+let load_rows ids = sql {
+  from b in Buckets
+  where in_list b.bucket $ids
+  select {
+    bucket = b.bucket
+    failures = b.failures
+    last_failed_at = b.last_failed_at
+    blocked_until = b.blocked_until
+    expires_at = b.expires_at
+  }
+}
+
+insert_row : Sql.Template Pg Row {}
+let insert_row = sql p {
+  insert_into Buckets
+  values {
+    bucket = p.bucket
+    failures = p.failures
+    last_failed_at = p.last_failed_at
+    blocked_until = p.blocked_until
+    expires_at = p.expires_at
+  }
+}
+
+update_row : Sql.Template Pg Row {}
+let update_row = sql p {
+  update Buckets
+  set {
+    failures = p.failures
+    last_failed_at = p.last_failed_at
+    blocked_until = p.blocked_until
+    expires_at = p.expires_at
+  }
+  where Buckets.bucket == p.bucket
+}
+
+delete_row : String -> Sql.Template Pg {} {}
+let delete_row id = sql {
+  delete_from Buckets
+  where Buckets.bucket == $id
+}
+
+purge_rows : Float -> Int -> Sql.Template Pg {} { removed : Int }
+let purge_rows now size = sql {
+  insert_into Purges
+  values { cutoff = $now; batch_size = $size }
+  returning { removed = Purges.removed }
+}
+
+// The deadline covers pool acquisition even with Database.config's unbounded
+// defaults, lock waits, and the callback. Flick masks an in-flight COMMIT.
+run :
+  (Detached r, Send a) =>
+  (Unit ->{Async, Database | r; DbError, DecodeError, EncodeError} Result StoreError a)^{} ->{Async, Database | r}
+  Result StoreError a
+let run body =
+  let deadline = Result.with_default Duration.zero (Duration.seconds 15.0)
+  Effect.timeout_or_else
+    deadline
+    (task { Err DeadlineExceeded })
+    (task {
+      match Db.transaction body with
+      | Ok value -> Ok value
+      | Err (Db.Aborted reason) -> Err reason
+      | Err Db.CommitUnknown -> Err CommitUnknown
+      | Err _ -> Err BackendFailure
+    })
+
+/// Remove at most one batch, skipping rows locked by active logins or sweeps.
+/// Returns the actual number deleted. Schedule independently of login traffic.
+purge_expired : PurgeRequest ->{Async, Database} Result StoreError Int
+let purge_expired (PurgeRequest now size) =
+  run (fun () ->
+    match Database.query (Sql.bind (purge_rows now size) {}) with
+    | [row] -> Ok row.removed
+    | _ -> Err BackendFailure
+  )
+
+type alias Address = { key : BucketKey; id : String }
+
+address : SigningKey -> BucketKey ->{Async, Crypto.Crypto; Crypto.CryptoError} Address
+let address secret key =
+  let bytes = Bytes.from_string (T.bucket_key_text key)
+  let digest = Secret.with_bytes secret (Crypto.hmac Crypto.Sha256 _ bytes)
+  { key; id = Bytes.to_base64url digest }
+
+snapshot : Row -> T.BucketStateSnapshot
+let snapshot row = {
+  failures = row.failures
+  last_failed_at = row.last_failed_at
+  blocked_until = row.blocked_until
+  expires_at = row.expires_at
+}
+
+// Only validated snapshots enter the infallible core port. The working set
+// fits exactly, so the in-memory store cannot evict an active contour.
+restore : T.ThrottleStore {State} -> List Address -> List Row ->{State} Result StoreError Unit
+let rec restore store addresses rows =
+  match rows with
+  | [] -> Ok ()
+  | [row, ...rest] ->
+    match (List.find (_.id == row.bucket) addresses, T.parse_bucket_state (snapshot row)) with
+    | (Some addr, Ok state) ->
+      store.put addr.key state
+      restore store addresses rest
+    | _ -> Err CorruptState
+
+write : String -> Option Row -> Option BucketState ->{Async, Database; DbError, EncodeError} Int
+let write bucket before after =
+  match (before, after) with
+  | (None, None) -> 0
+  | (Some _, None) -> Database.execute (Sql.bind (delete_row bucket) {})
+  | (_, Some state) ->
+    let fields = T.bucket_state_snapshot state
+    let query = if Option.is_some before then update_row else insert_row
+    Database.execute (Sql.bind query { ...fields; bucket })
+
+flush :
+  T.ThrottleStore {State} ->
+  List Row ->
+  List Address ->{Async, Database, State; DbError, EncodeError}
+  Result StoreError Unit
+let rec flush store rows addresses =
+  match addresses with
+  | [] -> Ok ()
+  | [addr, ...rest] ->
+    let before = List.find (_.bucket == addr.id) rows
+    let after = store.get addr.key
+    if Option.map snapshot before == Option.map T.bucket_state_snapshot after then
+      flush store rows rest
+    else if write addr.id before after == 1 then
+      flush store rows rest
+    else
+      Err BackendFailure
+
+with_locked_store :
+  List Address ->
+  (T.ThrottleStore {State} ->{r; DbError, DecodeError, EncodeError} a) ->{Async, Database, Alloc, State | r; DbError, DecodeError, EncodeError}
+  Result StoreError a
+let with_locked_store addresses guard =
+  let ids = List.map .id addresses
+  // Fixed-width base64url digests cannot contain the command's delimiter.
+  let acquired = Database.execute (Sql.bind (lock_keys (String.join "," ids)) {})
+  if acquired != 1 then
+    Err BackendFailure
+  else
+    let rows = Database.query (Sql.bind (load_rows ids) {})
+    match T.max_entries (List.length ids) with
+    | Err _ -> Err CorruptState
+    | Ok limit ->
+      let store = T.in_memory_store limit
+      match restore store addresses rows with
+      | Err err -> Err err
+      | Ok () ->
+        let result = guard store
+        Result.map (fun () -> result) (flush store rows addresses)
+
+/// Use one dedicated, stable high-entropy signing key across all replicas.
+/// The verifier runs under all enabled locks. Provide bounded, read-only
+/// callbacks; neither candidate absence nor a cooldown is a backend failure.
+guard_login_with :
+  (Detached r, Send account) =>
+  SigningKey ->
+  ThrottlePolicy ->
+  PasswordVerifier {Async, Database, State | r} ->
+  LoginAttempt account {Async, Database, State | r} ->{Async, Crypto.Crypto, Database, Alloc, State | r}
+  Result StoreError (GuardedLoginOutcome account)
+let guard_login_with secret policy verifier attempt =
+  try
+    let addresses = List.map (address secret) (T.active_bucket_keys policy attempt.keys)
+    run (fun () -> with_locked_store addresses (T.guard_login_with policy _ verifier attempt))
+  with
+  | Crypto.CryptoError _ -> Err DigestFailure
+
+/// The same atomic guard with Flick's real password verifier and Void's
+/// matching dummy hash. Act on `SignedIn` only after outermost commit.
+guard_password_login :
+  (Detached r, Send account) =>
+  SigningKey ->
+  ThrottlePolicy ->
+  LoginAttempt account {Async, Database, State | r} ->{Async, Crypto.Crypto, Database, Alloc, State | r}
+  Result StoreError (GuardedLoginOutcome account)
+let guard_password_login secret policy attempt =
+  guard_login_with
+    secret
+    policy
+    { verify = Crypto.verify_password; dummy_hash = Password.default_dummy_hash }
+    attempt

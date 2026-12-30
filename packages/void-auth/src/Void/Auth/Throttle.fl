@@ -37,6 +37,8 @@ module Void.Auth.Throttle exposing (
   InMemoryThrottleStore,
   PasswordVerifier,
   PasswordLoginAttempt,
+  FallibleLoginAttempt,
+  active_bucket_keys,
   parse_client_ip,
   parse_client_key,
   derive_account_key,
@@ -230,11 +232,15 @@ type alias PasswordVerifier r = {
 ///
 /// `load_candidate` is invoked **only** when `check` returns `Allow`, avoiding
 /// database lookups and PBKDF2 hashing while a client or account is throttled.
-type alias PasswordLoginAttempt account r = {
+type alias PasswordLoginAttempt account r = FallibleLoginAttempt account r none
+
+/// A lookup failure leaves the guard through its own error channel, never as
+/// `None` (an unknown account). Transactional stores can roll back on failure.
+type alias FallibleLoginAttempt account r e = {
   keys : ThrottleKeys
   now : Float
   password : String
-  load_candidate : Unit ->{r} Option (account, String)
+  load_candidate : Unit ->{r; e} Option (account, String)
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +753,11 @@ let active_buckets (ThrottlePolicy policy) keys =
     | Some bp -> [(account_bucket_key keys.account, bp)]
   pair_item ++ client_item ++ account_item
 
+/// All keys a guard may read or settle, including keys without stored state.
+/// Transactional adapters must serialize the complete set before checking it.
+active_bucket_keys : ThrottlePolicy -> ThrottleKeys -> List BucketKey
+let active_bucket_keys policy keys = List.map (fun (key, _) -> key) (active_buckets policy keys)
+
 remaining_block_seconds : Float -> BucketState -> Option Float
 let remaining_block_seconds now (BucketState state) =
   match state.blocked_until with
@@ -980,7 +991,7 @@ type VerifiedResult account = VerifiedOk account | VerifiedBadPassword | Verifie
 settle_login :
   ThrottlePolicy ->
   ThrottleStore r ->
-  PasswordLoginAttempt account r ->
+  FallibleLoginAttempt account r e ->
   VerifiedResult account ->{r}
   GuardedLoginOutcome account
 let settle_login policy store attempt result =
@@ -1001,7 +1012,7 @@ guard_login_with :
   ThrottlePolicy ->
   ThrottleStore r ->
   PasswordVerifier r ->
-  PasswordLoginAttempt account r ->{r}
+  FallibleLoginAttempt account r e ->{r; e}
   GuardedLoginOutcome account
 let guard_login_with policy store verifier attempt =
   match check policy store attempt.keys attempt.now with
