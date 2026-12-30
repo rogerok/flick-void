@@ -1,0 +1,134 @@
+/// In-process HTTP `Handler` transport for `Void.Scenario` (`@when "go || js"`).
+///
+/// Adapts any real `Http.Middleware.Handler` via `Http.ClientRequest` and
+/// `Http.ServerRequest.from_client_request` without opening TCP sockets or
+/// sleeping, preserving method, path+query, headers, request body, response
+/// status, all response headers (including repeated `Set-Cookie`), and response
+/// body text while catching `HttpServerError` cleanly.
+@when "go || js"
+module Void.Scenario.InProcess exposing (
+  from_handler,
+  from_handler_with_layer,
+  to_http_method,
+  normalize_path,
+  build_client_request,
+  build_server_request,
+  merge_set_cookie_headers,
+  from_server_response,
+)
+
+import Http.Body
+import Http.ClientRequest
+import Http.Cookies
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Void.Scenario exposing (ScenarioTransport)
+import Void.Scenario.Types exposing (
+  ScenarioMethod(..),
+  ScenarioRequest,
+  ScenarioResponse,
+  TransportKind(..),
+)
+
+/// Maps a portable `ScenarioMethod` to Flick's `Http.Method.Method`.
+to_http_method : ScenarioMethod -> Http.Method.Method
+let to_http_method method =
+  match method with
+  | Get -> Http.Method.GET
+  | Post -> Http.Method.POST
+  | Put -> Http.Method.PUT
+  | Patch -> Http.Method.PATCH
+  | Delete -> Http.Method.DELETE
+  | Head -> Http.Method.HEAD
+  | Options -> Http.Method.OPTIONS
+
+/// Ensures a relative scenario request path begins with `/`.
+normalize_path : String -> String
+let normalize_path path =
+  if path == "" then "/" else if String.starts_with "/" path then path else "/" ++ path
+
+/// Builds an `Http.ClientRequest` from `full_url` and `req`, preserving method,
+/// optional body/content-type, and all outbound headers.
+build_client_request : String -> ScenarioRequest -> Http.ClientRequest.ClientRequest
+let build_client_request full_url req =
+  let base_req =
+    Http.ClientRequest.make (to_http_method req.method) full_url Http.ClientRequest.defaults
+  let with_body_req =
+    match req.body with
+    | None -> base_req
+    | Some body_text -> Http.ClientRequest.body_text body_text req.content_type base_req
+  Http.ClientRequest.set_headers req.headers with_body_req
+
+/// Builds an `Http.ServerRequest` targeting `http://scenario.local` for
+/// in-process handler execution.
+build_server_request : ScenarioRequest -> Http.ServerRequest.ServerRequest
+let build_server_request req =
+  build_client_request ("http://scenario.local" ++ normalize_path req.path) req
+  |> Http.ServerRequest.from_client_request
+
+has_set_cookie_value : String -> List (String, String) -> Bool
+let has_set_cookie_value target headers =
+  List.any (fun (name, value) -> String.to_lower name == "set-cookie" && value == target) headers
+
+/// Appends any `Set-Cookie` headers serialized from `Http.Cookies.Cookies` that
+/// are not already present in `raw_headers`, preserving multiple cookies.
+merge_set_cookie_headers : List (String, String) -> List String -> List (String, String)
+let merge_set_cookie_headers raw_headers cookie_headers =
+  let extras =
+    List.filter_map
+      (fun val -> if has_set_cookie_value val raw_headers then None else Some ("set-cookie", val))
+      cookie_headers
+  List.append raw_headers extras
+
+/// Converts an `Http.ServerResponse` into a portable `ScenarioResponse`,
+/// capturing status, headers (including `Set-Cookie` from both headers and
+/// structured `Http.Cookies`), and text body.
+from_server_response : Http.ServerResponse.ServerResponse -> ScenarioResponse
+let from_server_response resp =
+  let raw_headers = Http.Headers.to_list (Http.ServerResponse.headers resp)
+  let cookie_headers = Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies resp)
+  let headers = merge_set_cookie_headers raw_headers cookie_headers
+  let body = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
+  { status = Http.ServerResponse.status resp; headers; body }
+
+/// Adapts a real `Http.Middleware.Handler` into an `InProcess`
+/// `ScenarioTransport`.
+///
+/// Catches `Http.ServerError.HttpServerError` (such as `RouteNotFound` -> `404`
+/// or `RequestParseError` -> `400`) and translates it into the corresponding
+/// HTTP status response, matching `Http.Server` status semantics.
+///
+/// ```flick
+/// import Http.ServerResponse
+/// import Void.Scenario as Scenario
+/// import Void.Scenario.InProcess as InProcess
+///
+/// transport : Scenario.ScenarioTransport
+/// let transport =
+///   InProcess.from_handler (fun _req ->
+///     Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+///   )
+/// ```
+from_handler : Handler {IO, Async, State} {Http.ServerError.HttpServerError} -> ScenarioTransport
+let from_handler handler = {
+  transport = InProcess
+  execute = fun req ->
+    let server_req = build_server_request req
+    try Ok (from_server_response (handler server_req)) with
+    | Http.ServerError.HttpServerError reason ->
+      let err = Http.ServerError.HttpServerError reason
+      Ok { status = Http.ServerError.status err; headers = []; body = show reason }
+}
+
+/// Adapts a handler requiring custom service layers `r` (such as `Database`,
+/// `Crypto`, or `CurrentRequestId`) by providing `layers` around each request.
+from_handler_with_layer :
+  Layer {IO, Async, State} none r ->
+  Handler {IO, Async, State | r} {Http.ServerError.HttpServerError} ->
+  ScenarioTransport
+let from_handler_with_layer layers handler =
+  from_handler (fun req -> provide layers { handler req })

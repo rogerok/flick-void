@@ -1,0 +1,181 @@
+/// Transport parity and ephemeral loopback HTTP lifecycle tests (`@when "go || js"`).
+///
+/// Runs the exact same multi-actor scenario (`ParitySupport.run_multi_actor_resource_story`)
+/// over `Void.Scenario.InProcess` and `Void.Scenario.Http` (`with_ephemeral_server`),
+/// and proves clean ephemeral server teardown even when a scenario fails.
+@when "go || js"
+module Void.Scenario.HttpParityTest
+
+import Http.FetchClient
+import Http.Middleware
+import Http.Server
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Layer
+import Ref
+import Test exposing (expect, to)
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Http as ScenarioHttp
+import Void.Scenario.InProcess as InProcess
+import Void.Scenario.ParitySupport as Parity
+import Void.Scenario.Types as Types exposing (
+  ScenarioOutcome(..),
+  TransportKind(..),
+)
+
+must_actor_id : String ->{; Test.AssertionFailed} Types.ActorId
+let rec must_actor_id raw =
+  match Types.parse_actor_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid ActorId '\{raw}', got \{show err}" false)
+    must_actor_id "fallback"
+
+must_step_name : String ->{; Test.AssertionFailed} Types.StepName
+let rec must_step_name raw =
+  match Types.parse_step_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid StepName '\{raw}', got \{show err}" false)
+    must_step_name "fallback"
+
+service GreetingBanner =
+  value : Unit -> String
+
+layered_banner_app :
+  Http.ServerRequest.ServerRequest ->{GreetingBanner} Http.ServerResponse.ServerResponse
+let layered_banner_app _req =
+  Http.ServerResponse.text (GreetingBanner.value ()) {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+  }
+
+suite "Void.Scenario InProcess and LiveHttp transport parity" {
+  test "runs the exact same multi-actor scenario over InProcess handler transport" {
+    let app = Parity.make_parity_app false
+    handler : Http.Middleware.Handler {Async} {Http.ServerError.HttpServerError}
+    let handler req =
+      try app req with
+      | Parity.BoomError ->
+        Http.ServerResponse.text "boom" { ...Http.ServerResponse.defaults; status = Some 500 }
+    let report =
+      Scenario.run (InProcess.from_handler handler) Parity.run_multi_actor_resource_story
+      |> Scenario.assert_ok
+    Parity.assert_parity_report InProcess report
+
+    // InProcess catches RouteNotFound and maps it to HTTP 404, and supports custom layers.
+    let banner_layer = Layer.succeed GreetingBanner { value = fun () -> "from-layer" }
+    let layered_report =
+      Scenario.run (InProcess.from_handler_with_layer banner_layer layered_banner_app) (fun sc ->
+        let st = Scenario.step sc (must_step_name "layered ping") (Actor.guest (must_actor_id "g"))
+        let resp = Scenario.step_send st (Scenario.get "/banner")
+        Scenario.expect_status st 200 resp
+        Scenario.expect_body_contains st "from-layer" resp
+        resp.body
+      )
+      |> Scenario.assert_ok
+    expect layered_report.value |> to.equal "from-layer"
+
+    let missing_report =
+      Scenario.run (InProcess.from_handler handler) (fun sc ->
+        let st = Scenario.step sc (must_step_name "unmatched route") (Actor.guest (must_actor_id "g"))
+        let resp = Scenario.step_send st (Scenario.get "/does-not-exist")
+        Scenario.expect_status st 404 resp
+        resp.status
+      )
+      |> Scenario.assert_ok
+    expect missing_report.value |> to.equal 404
+  }
+
+  test "runs the exact same multi-actor scenario over LiveHttp ephemeral loopback server" {
+    let app = Parity.make_parity_app false
+    let report =
+      try
+        ScenarioHttp.with_ephemeral_server
+          app
+          (Scenario.run _ Parity.run_multi_actor_resource_story)
+        |> Scenario.assert_ok
+      with
+      | Http.ServerError.ServeError msg ->
+        Test.check (Test.is_true "ephemeral server failed to start: \{msg}" false)
+        {
+          transport = LiveHttp
+          value = ""
+          transcript = { transport = LiveHttp; entries = [] }
+        }
+    Parity.assert_parity_report LiveHttp report
+  }
+
+  test "ephemeral server shuts down cleanly on scenario failure and rejects subsequent probes" {
+    let captured_base : Ref (Option Types.BaseUrl) = Ref.make None
+    let app _req =
+      Http.ServerResponse.text "alive" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+    let failed_outcome =
+      try
+        scope {
+          let server =
+            Http.Server.serve
+              { host = "127.0.0.1"; port = 0.0; gracefulShutdownTimeout = None }
+              app
+          let formatted = Http.Server.format_address (Http.Server.address server)
+          match Types.parse_base_url formatted with
+          | Err err ->
+            Test.check (Test.is_true "failed to parse server url '\{formatted}': \{show err}" false)
+            ScenarioPassed {
+              transport = LiveHttp
+              value = ()
+              transcript = { transport = LiveHttp; entries = [] }
+            }
+          | Ok base_url ->
+            Ref.set captured_base (Some base_url)
+            provide Http.FetchClient.layer {
+              let transport = ScenarioHttp.from_base_url base_url
+              Scenario.run transport (fun sc ->
+                let st = Scenario.step sc (must_step_name "intentional mismatch") (Actor.guest (must_actor_id "probe"))
+                let resp = Scenario.step_send st (Scenario.get "/health")
+                Scenario.expect_status st 201 resp
+              )
+            }
+        }
+      with
+      | Http.ServerError.ServeError msg ->
+        Test.check (Test.is_true "ephemeral server failed to start: \{msg}" false)
+        ScenarioPassed {
+          transport = LiveHttp
+          value = ()
+          transcript = { transport = LiveHttp; entries = [] }
+        }
+
+    match failed_outcome with
+    | ScenarioErrored failure ->
+      expect failure.transport |> to.equal LiveHttp
+      Test.check
+        (Test.is_true
+          "expected status mismatch reason"
+          (String.contains "expected HTTP status 201, got 200" failure.reason))
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected ScenarioErrored on status mismatch" false)
+
+    // After scope exit, the closed port must fail cleanly with StepTransportFailed.
+    match Ref.get captured_base with
+    | None -> Test.check (Test.is_true "expected captured ephemeral BaseUrl" false)
+    | Some closed_base ->
+      let probe_outcome =
+        provide Http.FetchClient.layer {
+          Scenario.run (ScenarioHttp.from_base_url closed_base) (fun sc ->
+            let actor = Actor.guest (must_actor_id "after_close")
+            Scenario.send sc (must_step_name "probe after shutdown") actor (Scenario.get "/health")
+          )
+        }
+      match probe_outcome with
+      | ScenarioErrored failure ->
+        Test.check
+          (Test.is_true
+            "expected transport error after server shutdown, got: \{failure.reason}"
+            (String.contains "transport error:" failure.reason))
+      | ScenarioPassed _ ->
+        Test.check (Test.is_true "ephemeral server still responded after scope exit" false)
+  }
+}

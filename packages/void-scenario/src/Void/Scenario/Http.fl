@@ -1,0 +1,154 @@
+/// Live HTTP and scoped ephemeral loopback server transports for `Void.Scenario`
+/// (`@when "go || js"`).
+///
+/// Drives the exact same scenario script against either an external `BaseUrl`
+/// (`from_base_url`) or an OS-assigned `127.0.0.1:0` server started inside a
+/// `scope` (`with_ephemeral_server`). Binding is synchronous with zero `sleep`,
+/// and server shutdown is guaranteed when the scope exits on success, failure,
+/// or interruption.
+@when "go || js"
+module Void.Scenario.Http exposing (
+  from_client,
+  from_base_url,
+  with_ephemeral_server,
+  with_ephemeral_server_options,
+)
+
+import Duration
+import Http.Client
+import Http.ClientError
+import Http.ClientResponse
+import Http.Cookies
+import Http.FetchClient
+import Http.Headers
+import Http.Middleware exposing (Handler)
+import Http.Server
+import Http.ServerError
+import Void.Scenario exposing (ScenarioTransport)
+import Void.Scenario.InProcess as InProcess
+import Void.Scenario.Types as Types exposing (
+  BaseUrl,
+  ScenarioMethod(..),
+  ScenarioResponse,
+  TransportKind(..),
+)
+
+read_client_body :
+  ScenarioMethod ->
+  Int ->
+  Http.ClientResponse.ClientResponse ->{Async; Http.ClientError.HttpClientError}
+  String
+let read_client_body method status resp =
+  if method == Head || status == 204 || status == 304 then
+    ""
+  else
+    try Http.ClientResponse.text resp with
+    | Http.ClientError.HttpClientError (Http.ClientError.EmptyBodyError _) -> ""
+
+to_scenario_response :
+  ScenarioMethod ->
+  Http.ClientResponse.ClientResponse ->{Async; Http.ClientError.HttpClientError}
+  ScenarioResponse
+let to_scenario_response method resp =
+  let status = Http.ClientResponse.status resp
+  let raw_headers = Http.Headers.to_list (Http.ClientResponse.headers resp)
+  let cookie_headers = Http.Cookies.to_set_cookie_headers (Http.ClientResponse.cookies resp)
+  let headers = InProcess.merge_set_cookie_headers raw_headers cookie_headers
+  let body = read_client_body method status resp
+  { status; headers; body }
+
+/// Builds a `LiveHttp` `ScenarioTransport` targeting a validated `BaseUrl` over
+/// an explicit `Http.Client.Client`.
+from_client :
+  Http.Client.Client none {Http.ClientError.HttpClientError} -> BaseUrl -> ScenarioTransport
+let from_client client base_url = {
+  transport = LiveHttp
+  execute = fun req ->
+    let full_url = Types.join_base_url base_url (InProcess.normalize_path req.path)
+    let client_req = InProcess.build_client_request full_url req
+    try
+      let resp = Http.Client.execute_with client client_req
+      Ok (to_scenario_response req.method resp)
+    with
+    | Http.ClientError.HttpClientError err -> Err (show err)
+}
+
+/// Builds a `LiveHttp` `ScenarioTransport` targeting a validated `BaseUrl` over
+/// the active `Http.Client.HttpClient` service (e.g. `Http.FetchClient.layer`).
+///
+/// ```flick
+/// import Http.Client
+/// import Void.Scenario as Scenario
+/// import Void.Scenario.Http as ScenarioHttp
+/// import Void.Scenario.Types as Types
+///
+/// make_live : Unit ->{Http.Client.HttpClient} Option Scenario.ScenarioTransport
+/// let make_live () =
+///   match Types.parse_base_url "http://127.0.0.1:8080" with
+///   | Ok base_url -> Some (ScenarioHttp.from_base_url base_url)
+///   | Err _ -> None
+/// ```
+from_base_url : BaseUrl ->{Http.Client.HttpClient} ScenarioTransport
+let from_base_url base_url = from_client (Http.Client.current ()) base_url
+
+default_ephemeral_options : Http.Server.ServeOptions
+let default_ephemeral_options = {
+  host = "127.0.0.1"
+  port = 0.0
+  gracefulShutdownTimeout =
+    match Duration.millis 2000.0 with
+    | Ok duration -> Some duration
+    | Err _ -> None
+}
+
+parse_server_base_url : Http.Server.Address ->{; Http.ServerError.ServeError} BaseUrl
+let parse_server_base_url address =
+  let formatted = Http.Server.format_address address
+  match Types.parse_base_url formatted with
+  | Ok base_url -> base_url
+  | Err err ->
+    Fail.fail
+      (Http.ServerError.ServeError
+        ("ephemeral server bound to non-HTTP address '\{formatted}': \{show err}"))
+
+/// Starts an ephemeral loopback HTTP server with custom `ServeOptions` inside a
+/// `scope` (synchronous bind, zero `sleep`), provides `Http.FetchClient.layer`,
+/// runs `run_fn` with the live `ScenarioTransport`, and guarantees clean server
+/// teardown when the scope closes.
+with_ephemeral_server_options :
+  Detached r =>
+  Http.Server.ServeOptions ->
+  (Handler r e)^c ->
+  (ScenarioTransport ->{IO, Async, State, Http.Client.HttpClient | r; e2} a) ->{IO, Async, State | r; Http.ServerError.ServeError | e2}
+  a
+let with_ephemeral_server_options opts handler run_fn = scope {
+  let server = Http.Server.serve opts handler
+  let base_url = parse_server_base_url (Http.Server.address server)
+  provide Http.FetchClient.layer { run_fn (from_base_url base_url) }
+}
+
+/// Starts an ephemeral `127.0.0.1:0` HTTP server inside a `scope` (synchronous
+/// bind, zero `sleep`), provides `Http.FetchClient.layer`, runs `run_fn` with a
+/// `LiveHttp` `ScenarioTransport`, and guarantees clean server teardown even on
+/// scenario failure or interruption.
+///
+/// ```flick
+/// import Http.ServerError
+/// import Http.ServerResponse
+/// import Void.Scenario as Scenario
+/// import Void.Scenario.Http as ScenarioHttp
+/// import Void.Scenario.Types as Types
+///
+/// run_live : Unit ->{IO, Async, State; Http.ServerError.ServeError} Types.ScenarioOutcome Int
+/// let run_live () =
+///   let app _req =
+///     Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+///   ScenarioHttp.with_ephemeral_server app (Scenario.run _ (fun _sc -> 200))
+/// ```
+with_ephemeral_server :
+  Detached r =>
+  (Handler r e)^c ->
+  (ScenarioTransport ->{IO, Async, State, Http.Client.HttpClient | r; e2} a) ->{IO, Async, State | r; Http.ServerError.ServeError | e2}
+  a
+let with_ephemeral_server handler run_fn =
+  with_ephemeral_server_options default_ephemeral_options handler run_fn

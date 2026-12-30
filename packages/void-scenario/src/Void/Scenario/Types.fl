@@ -1,0 +1,491 @@
+/// Core opaque identifiers, explicit lifecycle/transport ADTs, and
+/// secret-redacted transcript types for `Void.Scenario` (`std`-only, portable
+/// across Flick VM, Go, JS `rt`, and JS `effect`).
+///
+/// Follows ADR-0001 (opaque validated boundaries), `VOID-04` (automatic redaction
+/// of credentials and sensitive HTTP headers in `Show` and failure transcripts),
+/// and `VOID-06` (explicit ADTs instead of nullable/boolean flag bags).
+module Void.Scenario.Types exposing (
+  ActorIdError(..),
+  StepNameError(..),
+  BaseUrlError(..),
+  ActorId,
+  StepName,
+  BaseUrl,
+  TransportKind(..),
+  ScenarioMethod(..),
+  ActorAuth(..),
+  ScenarioRequest,
+  ScenarioResponse,
+  StepOutcome(..),
+  TranscriptEntry,
+  Transcript,
+  ScenarioFailure,
+  ScenarioFailed(..),
+  ScenarioReport,
+  ScenarioOutcome(..),
+  max_actor_id_bytes,
+  max_step_name_bytes,
+  redacted_placeholder,
+  parse_actor_id,
+  actor_id_text,
+  parse_step_name,
+  step_name_text,
+  parse_base_url,
+  base_url_text,
+  join_base_url,
+  method_text,
+  is_sensitive_header,
+  redact_header,
+  redact_headers,
+  format_entry,
+  format_transcript,
+  format_failure,
+  outcome_to_result,
+)
+
+import Bytes
+import Redacted
+
+/// Maximum allowed UTF-8 byte length of an `ActorId` (`64`).
+max_actor_id_bytes : Int
+let max_actor_id_bytes = 64
+
+/// Maximum allowed UTF-8 byte length of a `StepName` (`128`).
+max_step_name_bytes : Int
+let max_step_name_bytes = 128
+
+/// Canonical placeholder substituted for redacted header values and secrets.
+redacted_placeholder : String
+let redacted_placeholder = "<redacted>"
+
+/// Failure when parsing an untrusted `ActorId` string.
+type ActorIdError = EmptyActorId | ActorIdTooLong | InvalidActorIdChar
+  deriving Eq, Show
+
+/// Failure when parsing an untrusted `StepName` string.
+type StepNameError = EmptyStepName | StepNameTooLong | InvalidStepNameChar
+  deriving Eq, Show
+
+/// Failure when parsing an untrusted `BaseUrl` string.
+type BaseUrlError =
+  | EmptyBaseUrl
+  | InvalidBaseUrlScheme
+  | InvalidBaseUrlAuthority
+  | InvalidBaseUrlPath
+  deriving Eq, Show
+
+/// Opaque validated actor identifier (`1..=64` ASCII `[A-Za-z0-9._-]`).
+///
+/// Intentionally non-secret (`Show` displays the actor name for scenario
+/// diagnostics); never embed credentials or tokens in an `ActorId` (`VOID-04`).
+opaque unboxed type ActorId = ActorId String
+  deriving Eq, Show
+
+/// Opaque validated scenario step label (`1..=128` printable ASCII bytes,
+/// non-blank, no CR/LF or control characters).
+opaque unboxed type StepName = StepName String
+  deriving Eq, Show
+
+/// Opaque validated HTTP/HTTPS base URL (`http://host[:port][/prefix]` or
+/// `https://host[:port][/prefix]`), normalized with lowercase scheme/host,
+/// no trailing `/`, and no query, fragment, whitespace, or userinfo.
+opaque unboxed type BaseUrl = BaseUrl String
+  deriving Eq, Show
+
+/// Execution transport driving a scenario (`VOID-06`).
+type TransportKind = InMemory | InProcess | InProcessHandled | LiveHttp
+  deriving Eq, Show
+
+/// HTTP request method supported by `Void.Scenario`.
+type ScenarioMethod = Get | Post | Put | Patch | Delete | Head | Options
+  deriving Eq, Show
+
+/// Explicit authentication strategy owned by an actor (`VOID-06`).
+///
+/// Its `Show` instance always masks `Redacted String` credentials (`VOID-04`).
+type ActorAuth =
+  | Guest
+  | Bearer (Redacted String)
+  | Token (Redacted String)
+  | CustomScheme String (Redacted String)
+
+instance Show ActorAuth =
+  let show auth =
+    match auth with
+    | Guest -> "Guest"
+    | Bearer _ -> "Bearer(\{redacted_placeholder})"
+    | Token _ -> "Token(\{redacted_placeholder})"
+    | CustomScheme scheme _ -> "CustomScheme(\{scheme}, \{redacted_placeholder})"
+
+/// Transport-independent HTTP request passed to a `ScenarioTransport`.
+type alias ScenarioRequest = {
+  method : ScenarioMethod
+  path : String
+  headers : List (String, String)
+  body : Option String
+  content_type : Option String
+}
+
+/// Transport-independent HTTP response returned by a `ScenarioTransport`.
+type alias ScenarioResponse = {
+  status : Int
+  headers : List (String, String)
+  body : String
+}
+
+/// Explicit outcome recorded for one scenario step (`VOID-06`).
+type StepOutcome =
+  | StepSucceeded { status : Int }
+  | StepTransportFailed String
+  | StepAssertionFailed String
+  deriving Eq, Show
+
+/// One redacted step record in a scenario `Transcript`.
+///
+/// Both `request_headers` and `response_headers` have sensitive header values
+/// replaced with `"<redacted>"` before entering the transcript (`VOID-04`).
+type alias TranscriptEntry = {
+  step_index : Int
+  step_name : StepName
+  actor : ActorId
+  method : ScenarioMethod
+  path : String
+  status : Option Int
+  request_headers : List (String, String)
+  response_headers : List (String, String)
+  outcome : StepOutcome
+}
+
+/// Ordered sequence of redacted step records for one scenario run.
+type alias Transcript = {
+  transport : TransportKind
+  entries : List TranscriptEntry
+}
+
+/// Structured failure context captured when a scenario step or assertion fails.
+type alias ScenarioFailure = {
+  transport : TransportKind
+  step_index : Int
+  step_name : StepName
+  actor : ActorId
+  reason : String
+  transcript : Transcript
+}
+
+/// Typed Flick error raised inside a scenario body when a transport call or
+/// assertion fails.
+type error ScenarioFailed = ScenarioFailed ScenarioFailure
+  deriving Eq, Show
+
+/// Result payload returned when a scenario completes without failure.
+type alias ScenarioReport a = {
+  transport : TransportKind
+  value : a
+  transcript : Transcript
+}
+
+/// Explicit top-level outcome of running a scenario (`VOID-06`).
+type ScenarioOutcome a = ScenarioPassed (ScenarioReport a) | ScenarioErrored ScenarioFailure
+  deriving Eq, Show
+
+is_ascii_alpha : Int -> Bool
+let is_ascii_alpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit b = b >= 48 && b <= 57
+
+is_actor_id_byte : Int -> Bool
+let is_actor_id_byte b = is_ascii_alpha b || is_ascii_digit b || b == 45 || b == 46 || b == 95
+
+is_printable_ascii_byte : Int -> Bool
+let is_printable_ascii_byte b = b >= 32 && b <= 126
+
+/// Parses a validated `ActorId` (`1..=64` ASCII `[A-Za-z0-9._-]`).
+///
+/// ```flick
+/// import Void.Scenario.Types as Types
+///
+/// parsed : Result Types.ActorIdError String
+/// let parsed = Result.map Types.actor_id_text (Types.parse_actor_id "alice_1")
+/// ```
+parse_actor_id : String -> Result ActorIdError ActorId
+let parse_actor_id raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyActorId
+  else if len > max_actor_id_bytes then
+    Err ActorIdTooLong
+  else if List.all is_actor_id_byte bytes then
+    Ok (ActorId raw)
+  else
+    Err InvalidActorIdChar
+
+/// Extracts the validated string value of an `ActorId`.
+actor_id_text : ActorId -> String
+let actor_id_text (ActorId raw) = raw
+
+/// Parses a validated `StepName` (`1..=128` printable ASCII bytes, non-blank,
+/// without CR/LF or control characters).
+///
+/// ```flick
+/// import Void.Scenario.Types as Types
+///
+/// parsed : Result Types.StepNameError String
+/// let parsed = Result.map Types.step_name_text (Types.parse_step_name "alice creates article")
+/// ```
+parse_step_name : String -> Result StepNameError StepName
+let parse_step_name raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 || String.trim raw == "" then
+    Err EmptyStepName
+  else if len > max_step_name_bytes then
+    Err StepNameTooLong
+  else if List.all is_printable_ascii_byte bytes then
+    Ok (StepName raw)
+  else
+    Err InvalidStepNameChar
+
+/// Extracts the validated string value of a `StepName`.
+step_name_text : StepName -> String
+let step_name_text (StepName raw) = raw
+
+is_hex_byte : Int -> Bool
+let is_hex_byte b = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+is_host_byte : Int -> Bool
+let is_host_byte b = is_ascii_alpha b || is_ascii_digit b || b == 45 || b == 46
+
+is_valid_hostname : String -> Bool
+let is_valid_hostname host =
+  let bytes = Bytes.from_string host
+  not (List.is_empty bytes)
+    && List.all is_host_byte bytes
+    && not (String.starts_with "." host)
+    && not (String.ends_with "." host)
+    && not (String.contains ".." host)
+
+parse_port_digits : List Int -> Int -> Option Int
+let rec parse_port_digits digits acc =
+  match digits with
+  | [] -> if acc >= 1 && acc <= 65535 then Some acc else None
+  | [b, ...rest] ->
+    let next = acc * 10 + (b - 48)
+    if next > 65535 then None else parse_port_digits rest next
+
+parse_port : String -> Option Int
+let parse_port raw =
+  let bytes = Bytes.from_string raw
+  if List.is_empty bytes || String.starts_with "0" raw || not (List.all is_ascii_digit bytes) then
+    None
+  else
+    parse_port_digits bytes 0
+
+is_ipv6_inner_byte : Int -> Bool
+let is_ipv6_inner_byte b = is_hex_byte b || b == 58 || b == 46
+
+parse_ipv6_authority : String -> Option String
+let parse_ipv6_authority raw =
+  match String.index_of "]" raw with
+  | None -> None
+  | Some close_idx ->
+    let inner = String.slice 1 close_idx raw
+    let rest = String.slice (close_idx + 1) (String.length raw) raw
+    let inner_bytes = Bytes.from_string inner
+    let valid_inner =
+      not (List.is_empty inner_bytes)
+        && String.contains ":" inner
+        && List.all is_ipv6_inner_byte inner_bytes
+    if not valid_inner then
+      None
+    else
+      let host_lower = String.to_lower (String.slice 0 (close_idx + 1) raw)
+      if rest == "" then
+        Some host_lower
+      else if String.starts_with ":" rest then
+        Option.map
+          (fun p -> host_lower ++ ":" ++ show p)
+          (parse_port (String.slice 1 (String.length rest) rest))
+      else
+        None
+
+parse_host_authority : String -> Option String
+let parse_host_authority raw =
+  match String.index_of ":" raw with
+  | None -> if is_valid_hostname raw then Some (String.to_lower raw) else None
+  | Some colon ->
+    let host_part = String.slice 0 colon raw
+    let port_part = String.slice (colon + 1) (String.length raw) raw
+    if String.last_index_of ":" raw != Some colon || not (is_valid_hostname host_part) then
+      None
+    else
+      Option.map (fun p -> String.to_lower host_part ++ ":" ++ show p) (parse_port port_part)
+
+normalize_authority : String -> Option String
+let normalize_authority raw =
+  if raw == "" || String.contains "@" raw then
+    None
+  else if String.starts_with "[" raw then
+    parse_ipv6_authority raw
+  else
+    parse_host_authority raw
+
+is_clean_url_byte : Int -> Bool
+let is_clean_url_byte b = b >= 33 && b <= 126 && b != 63 && b != 35
+
+strip_trailing_slashes : String -> String
+let rec strip_trailing_slashes text =
+  if String.ends_with "/" text then
+    strip_trailing_slashes (String.slice 0 (String.length text - 1) text)
+  else
+    text
+
+split_authority_and_path : String -> (String, String)
+let split_authority_and_path after_scheme =
+  match String.index_of "/" after_scheme with
+  | None -> (after_scheme, "")
+  | Some slash -> (
+    String.slice 0 slash after_scheme,
+    String.slice slash (String.length after_scheme) after_scheme,
+  )
+
+parse_scheme_prefix : String -> Option (String, String)
+let parse_scheme_prefix raw =
+  match String.index_of "://" raw with
+  | None -> None
+  | Some sep ->
+    let scheme = String.to_lower (String.slice 0 sep raw)
+    let rest = String.slice (sep + 3) (String.length raw) raw
+    if scheme == "http" || scheme == "https" then Some (scheme, rest) else None
+
+/// Parses and normalizes an `http://` or `https://` `BaseUrl`.
+///
+/// Rejects empty strings, non-HTTP(S) schemes, whitespace, control characters,
+/// `?` queries, `#` fragments, userinfo (`@`), and empty/invalid hostnames or
+/// ports. Strips trailing `/` so path joins stay canonical.
+///
+/// ```flick
+/// import Void.Scenario.Types as Types
+///
+/// parsed : Result Types.BaseUrlError String
+/// let parsed = Result.map Types.base_url_text (Types.parse_base_url "HTTP://127.0.0.1:8080/")
+/// ```
+parse_base_url : String -> Result BaseUrlError BaseUrl
+let parse_base_url raw =
+  let bytes = Bytes.from_string raw
+  if List.is_empty bytes then
+    Err EmptyBaseUrl
+  else if not (List.all is_clean_url_byte bytes) then
+    Err InvalidBaseUrlPath
+  else
+    match parse_scheme_prefix raw with
+    | None -> Err InvalidBaseUrlScheme
+    | Some (scheme, rest) ->
+      let (raw_authority, raw_path) = split_authority_and_path rest
+      match normalize_authority raw_authority with
+      | None -> Err InvalidBaseUrlAuthority
+      | Some authority ->
+        let clean_path = strip_trailing_slashes raw_path
+        Ok (BaseUrl (scheme ++ "://" ++ authority ++ clean_path))
+
+/// Extracts the normalized string representation of a `BaseUrl`.
+base_url_text : BaseUrl -> String
+let base_url_text (BaseUrl raw) = raw
+
+/// Joins a `BaseUrl` with a request path (preserving any query string on `path`).
+join_base_url : BaseUrl -> String -> String
+let join_base_url base path =
+  let prefix = base_url_text base
+  if path == "" then
+    prefix
+  else if String.starts_with "/" path then
+    prefix ++ path
+  else
+    prefix ++ "/" ++ path
+
+/// Returns the canonical uppercase HTTP verb for a `ScenarioMethod`.
+method_text : ScenarioMethod -> String
+let method_text method =
+  match method with
+  | Get -> "GET"
+  | Post -> "POST"
+  | Put -> "PUT"
+  | Patch -> "PATCH"
+  | Delete -> "DELETE"
+  | Head -> "HEAD"
+  | Options -> "OPTIONS"
+
+/// Returns `true` when `name` (case-insensitive) is a sensitive HTTP header
+/// whose value must be redacted in scenario transcripts (`VOID-04`).
+is_sensitive_header : String -> Bool
+let is_sensitive_header name =
+  let lower = String.to_lower (String.trim name)
+  lower == "authorization"
+    || lower == "proxy-authorization"
+    || lower == "cookie"
+    || lower == "set-cookie"
+    || lower == "x-api-key"
+
+/// Redacts a single `(name, value)` HTTP header pair if `name` is sensitive.
+redact_header : (String, String) -> (String, String)
+let redact_header (name, value) =
+  if is_sensitive_header name then (name, redacted_placeholder) else (name, value)
+
+/// Redacts every sensitive header pair in a list while preserving order.
+redact_headers : List (String, String) -> List (String, String)
+let redact_headers headers = List.map redact_header headers
+
+format_header_pair : (String, String) -> String
+let format_header_pair (name, value) = name ++ ": " ++ value
+
+format_header_summary : String -> List (String, String) -> String
+let format_header_summary label headers =
+  match headers with
+  | [] -> ""
+  | _ -> " " ++ label ++ "=[" ++ String.join ", " (List.map format_header_pair headers) ++ "]"
+
+format_outcome : StepOutcome -> String
+let format_outcome outcome =
+  match outcome with
+  | StepSucceeded { status } -> "ok(\{show status})"
+  | StepTransportFailed reason -> "transport-error(\{reason})"
+  | StepAssertionFailed reason -> "assertion-failed(\{reason})"
+
+/// Formats one redacted `TranscriptEntry` into a single diagnostic line.
+format_entry : TranscriptEntry -> String
+let format_entry entry =
+  let status_part =
+    match entry.status with
+    | Some code -> " -> \{show code}"
+    | None -> ""
+  let req_hdrs = format_header_summary "req" entry.request_headers
+  let resp_hdrs = format_header_summary "resp" entry.response_headers
+  "  #\{show entry.step_index} [\{actor_id_text entry.actor}] \{step_name_text entry.step_name}: "
+    ++ "\{method_text entry.method} \{entry.path}\{status_part} "
+    ++ "(\{format_outcome entry.outcome})\{req_hdrs}\{resp_hdrs}"
+
+/// Formats an entire redacted `Transcript` for readable failure diagnostics.
+format_transcript : Transcript -> String
+let format_transcript transcript =
+  let header = "Transcript (transport=\{show transcript.transport}):"
+  match transcript.entries with
+  | [] -> header ++ "\n  (no steps recorded)"
+  | entries -> header ++ "\n" ++ String.join "\n" (List.map format_entry entries)
+
+/// Formats a `ScenarioFailure` together with its full redacted `Transcript`.
+format_failure : ScenarioFailure -> String
+let format_failure failure =
+  "Scenario failed on \{show failure.transport} at step #\{show failure.step_index} "
+    ++ "('\{step_name_text failure.step_name}', actor=\{actor_id_text failure.actor}): "
+    ++ failure.reason
+    ++ "\n"
+    ++ format_transcript failure.transcript
+
+/// Converts a `ScenarioOutcome a` into a standard `Result`.
+outcome_to_result : ScenarioOutcome a -> Result ScenarioFailure (ScenarioReport a)
+let outcome_to_result outcome =
+  match outcome with
+  | ScenarioPassed report -> Ok report
+  | ScenarioErrored failure -> Err failure

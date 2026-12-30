@@ -1,0 +1,381 @@
+/// Shared real HTTP `Handler` and canonical multi-actor scenario script reused
+/// unchanged across `Void.Scenario.InProcess`, `Void.Scenario.InProcessHandled`,
+/// and `Void.Scenario.Http` (`with_ephemeral_server`).
+@when "go || js"
+module Void.Scenario.ParitySupport exposing (
+  BoomError(..),
+  ResourceCreateInput,
+  ResourceView,
+  alice_token_canary,
+  bob_token_canary,
+  alice_cookie_canary,
+  bob_cookie_canary,
+  all_canaries,
+  make_parity_app,
+  run_multi_actor_resource_story,
+  assert_parity_report,
+)
+
+import Codec
+import Fail
+import Http.Cookies
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.Router
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Json
+import Redacted
+import SynchronizedRef
+import Test exposing (expect, to)
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Types as Types exposing (
+  ActorId,
+  ScenarioFailed,
+  ScenarioReport,
+  StepName,
+  TransportKind,
+)
+
+/// Synthetic handler error used to verify `InProcessHandled` pre-response
+/// security headers on `500` error responses.
+type error BoomError = BoomError
+  deriving Eq, Show
+
+/// Typed JSON input for `POST /resources`.
+type alias ResourceCreateInput = {
+  title : String
+} deriving Schema
+
+/// Typed JSON response returned by `POST /resources` and `GET /resources/:id`.
+type alias ResourceView = {
+  id : String
+  owner : String
+  title : String
+  saw_cookie : Bool
+} deriving Schema
+
+type alias StoredResource = {
+  id : String
+  owner : String
+  title : String
+}
+
+create_input_codec : PureCodec Json ResourceCreateInput
+let create_input_codec = Codec.json ResourceCreateInput.schema
+
+resource_view_codec : PureCodec Json ResourceView
+let resource_view_codec = Codec.json ResourceView.schema
+
+alice_token_canary : String
+let alice_token_canary = "ALICE_PARITY_BEARER_SECRET_001"
+
+bob_token_canary : String
+let bob_token_canary = "BOB_PARITY_BEARER_SECRET_002"
+
+alice_cookie_canary : String
+let alice_cookie_canary = "ALICE_PARITY_COOKIE_SECRET_003"
+
+bob_cookie_canary : String
+let bob_cookie_canary = "BOB_PARITY_COOKIE_SECRET_004"
+
+all_canaries : List String
+let all_canaries = [
+  alice_token_canary,
+  bob_token_canary,
+  alice_cookie_canary,
+  bob_cookie_canary,
+]
+
+must_actor_id : String ->{; Test.AssertionFailed} ActorId
+let rec must_actor_id raw =
+  match Types.parse_actor_id raw with
+  | Ok id -> id
+  | Err err ->
+    Test.check (Test.is_true "expected valid ActorId '\{raw}', got \{show err}" false)
+    must_actor_id "fallback"
+
+must_step_name : String ->{; Test.AssertionFailed} StepName
+let rec must_step_name raw =
+  match Types.parse_step_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid StepName '\{raw}', got \{show err}" false)
+    must_step_name "fallback"
+
+with_inline_security_headers :
+  Http.ServerResponse.ServerResponse -> Http.ServerResponse.ServerResponse
+let with_inline_security_headers resp =
+  resp
+  |> Http.ServerResponse.set_header "x-content-type-options" "nosniff"
+  |> Http.ServerResponse.set_header "x-frame-options" "DENY"
+
+resolve_bearer_owner : Http.ServerRequest.ServerRequest -> Option String
+let resolve_bearer_owner req =
+  match Http.Headers.get "authorization" (Http.ServerRequest.headers req) with
+  | Some value ->
+    if value == "Bearer " ++ alice_token_canary then
+      Some "alice"
+    else if value == "Bearer " ++ bob_token_canary then
+      Some "bob"
+    else
+      None
+  | None -> None
+
+has_sid_cookie : Http.ServerRequest.ServerRequest -> Bool
+let has_sid_cookie req =
+  match Http.Headers.get "cookie" (Http.ServerRequest.headers req) with
+  | Some raw -> String.contains "sid=" raw
+  | None -> false
+
+owner_cookie_value : String -> String
+let owner_cookie_value owner = if owner == "alice" then alice_cookie_canary else bob_cookie_canary
+
+json_response : Int -> PureCodec Json a -> a -> Http.ServerResponse.ServerResponse
+let json_response status codec value =
+  let text =
+    match Codec.encode_result codec value with
+    | Ok encoded -> Json.stringify encoded
+    | Err _ -> "{}"
+  Http.ServerResponse.text text {
+    ...Http.ServerResponse.defaults
+    status = Some status
+    contentType = Some "application/json"
+  }
+  |> with_inline_security_headers
+
+handle_create :
+  SynchronizedRef.SynchronizedRef (List StoredResource) ->
+  Http.ServerRequest.ServerRequest ->{Async; Http.ServerError.HttpServerError}
+  Http.ServerResponse.ServerResponse
+let handle_create store req =
+  match resolve_bearer_owner req with
+  | None ->
+    Http.ServerResponse.text "Unauthorized" { ...Http.ServerResponse.defaults; status = Some 401 }
+    |> with_inline_security_headers
+  | Some owner ->
+    let raw_body = Http.ServerRequest.text req
+    match Json.parse raw_body with
+    | Err _ ->
+      Http.ServerResponse.text "Bad Request" { ...Http.ServerResponse.defaults; status = Some 400 }
+      |> with_inline_security_headers
+    | Ok parsed_json ->
+      match Codec.decode_result create_input_codec parsed_json with
+      | Err _ ->
+        Http.ServerResponse.text "Unprocessable" {
+          ...Http.ServerResponse.defaults
+          status = Some 422
+        }
+        |> with_inline_security_headers
+      | Ok input ->
+        let created =
+          SynchronizedRef.modify
+            (fun items ->
+              let next_id = "res-" ++ show (List.length items + 1)
+              let item = { id = next_id; owner; title = input.title }
+              (item, List.append items [item])
+            )
+            store
+        let view : ResourceView = {
+          id = created.id
+          owner = created.owner
+          title = created.title
+          saw_cookie = has_sid_cookie req
+        }
+        let resp = json_response 201 resource_view_codec view
+        let attrs = { ...Http.Cookies.attributes; httpOnly = true; path = Some "/" }
+        try
+          Http.ServerResponse.set_cookie "sid" (Redacted.make (owner_cookie_value owner)) attrs resp
+        with
+        | Http.Cookies.CookiesError _ -> resp
+
+handle_get :
+  SynchronizedRef.SynchronizedRef (List StoredResource) ->
+  Http.ServerRequest.ServerRequest ->{Async, Http.Router.RouteContext}
+  Http.ServerResponse.ServerResponse
+let handle_get store req =
+  let target_id = Option.with_default "" (Http.Router.param "id")
+  let found = List.find (_.id == target_id) (SynchronizedRef.get store)
+  match found with
+  | None ->
+    Http.ServerResponse.text "Not Found" { ...Http.ServerResponse.defaults; status = Some 404 }
+    |> with_inline_security_headers
+  | Some item ->
+    json_response 200 resource_view_codec {
+      id = item.id
+      owner = item.owner
+      title = item.title
+      saw_cookie = has_sid_cookie req
+    }
+
+remove_owned_resource : String -> String -> List StoredResource -> (Int, List StoredResource)
+let remove_owned_resource caller target_id items =
+  match List.find (_.id == target_id) items with
+  | None -> (404, items)
+  | Some item ->
+    if item.owner != caller then (403, items) else (204, List.filter (_.id != target_id) items)
+
+handle_delete :
+  SynchronizedRef.SynchronizedRef (List StoredResource) ->
+  Http.ServerRequest.ServerRequest ->{Async, Http.Router.RouteContext}
+  Http.ServerResponse.ServerResponse
+let handle_delete store req =
+  match resolve_bearer_owner req with
+  | None ->
+    Http.ServerResponse.text "Unauthorized" { ...Http.ServerResponse.defaults; status = Some 401 }
+    |> with_inline_security_headers
+  | Some caller ->
+    let target_id = Option.with_default "" (Http.Router.param "id")
+    let outcome = SynchronizedRef.modify (remove_owned_resource caller target_id) store
+    if outcome == 204 then
+      Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 204 }
+      |> with_inline_security_headers
+    else if outcome == 403 then
+      Http.ServerResponse.text "Forbidden" { ...Http.ServerResponse.defaults; status = Some 403 }
+      |> with_inline_security_headers
+    else
+      Http.ServerResponse.text "Not Found" { ...Http.ServerResponse.defaults; status = Some 404 }
+      |> with_inline_security_headers
+
+handle_logout : Http.ServerRequest.ServerRequest -> Http.ServerResponse.ServerResponse
+let handle_logout _req =
+  Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 204 }
+  |> Http.ServerResponse.set_header "set-cookie" "sid=; Max-Age=0; Path=/"
+  |> with_inline_security_headers
+
+/// Constructs a fresh real HTTP router `Handler` with isolated state and
+/// pre-response security headers for parity testing across transports.
+make_parity_app : Bool ->{Alloc} Handler {Async} {Http.ServerError.HttpServerError, BoomError}
+let make_parity_app include_boom =
+  let store : SynchronizedRef.SynchronizedRef (List StoredResource) = SynchronizedRef.make []
+  let base_routes = [
+    Http.Router.route (Some Http.Method.POST) "/resources" (handle_create store),
+    Http.Router.route (Some Http.Method.GET) "/resources/:id" (handle_get store),
+    Http.Router.route (Some Http.Method.DELETE) "/resources/:id" (handle_delete store),
+    Http.Router.route (Some Http.Method.POST) "/logout" handle_logout,
+  ]
+  let routes =
+    if include_boom then
+      List.append base_routes [
+        Http.Router.route (Some Http.Method.GET) "/boom" (fun _req -> Fail.fail BoomError),
+      ]
+    else
+      base_routes
+  Http.Router.router Http.Router.config routes
+
+run_guest_and_alice_create :
+  Scenario.Scenario ->
+  Actor.Actor ->
+  Actor.Actor ->
+  Redacted String ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
+  String
+let run_guest_and_alice_create sc guest alice alice_secret =
+  // 1. Guest is rejected with 401 and baseline security headers.
+  let s1 = Scenario.step sc (must_step_name "guest create denied") guest
+  let r1 =
+    Scenario.send_json create_input_codec { title = "Blocked" } s1 (Scenario.post "/resources")
+  Scenario.expect_status s1 401 r1
+  Scenario.expect_header s1 "x-frame-options" "DENY" r1
+  Scenario.expect_no_cookie s1 "sid"
+
+  // 2. Alice creates a resource, receives Set-Cookie + security headers.
+  let s2 = Scenario.step sc (must_step_name "alice creates resource") alice
+  let r2 =
+    Scenario.send_json create_input_codec { title = "Shared Spec" } s2 (Scenario.post "/resources")
+  Scenario.expect_status s2 201 r2
+  Scenario.expect_header s2 "x-content-type-options" "nosniff" r2
+  Scenario.expect_header s2 "x-frame-options" "DENY" r2
+  Scenario.expect_cookie s2 "sid"
+  Scenario.expect_no_secret_in_body s2 alice_secret r2
+  let created = Scenario.expect_json resource_view_codec s2 r2
+  expect created.owner |> to.equal "alice"
+  expect created.title |> to.equal "Shared Spec"
+  expect created.saw_cookie |> to.equal false
+
+  // 3. Alice fetches her resource and the server observes her isolated cookie.
+  let s3 = Scenario.step sc (must_step_name "alice reads with cookie") alice
+  let r3 = Scenario.step_send s3 (Scenario.get ("/resources/" ++ created.id))
+  Scenario.expect_status s3 200 r3
+  let alice_view = Scenario.expect_json resource_view_codec s3 r3
+  expect alice_view.saw_cookie |> to.equal true
+  created.id
+
+run_bob_isolation_and_delete :
+  Scenario.Scenario ->
+  Actor.Actor ->
+  Actor.Actor ->
+  String ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
+  Unit
+let run_bob_isolation_and_delete sc alice bob resource_id =
+  let bob_secret = Redacted.make bob_token_canary
+  // 4. Bob fetches Alice's resource: Alice's cookie must NEVER leak to Bob.
+  let s4 = Scenario.step sc (must_step_name "bob reads without alice cookie") bob
+  let r4 = Scenario.step_send s4 (Scenario.get ("/resources/" ++ resource_id))
+  Scenario.expect_status s4 200 r4
+  Scenario.expect_no_cookie s4 "sid"
+  let bob_view = Scenario.expect_json resource_view_codec s4 r4
+  expect bob_view.saw_cookie |> to.equal false
+
+  // 5. Bob tries to delete Alice's resource -> 403 Forbidden.
+  let s5 = Scenario.step sc (must_step_name "bob delete forbidden") bob
+  let r5 = Scenario.step_send s5 (Scenario.delete ("/resources/" ++ resource_id))
+  Scenario.expect_status s5 403 r5
+  Scenario.expect_no_secret_in_body s5 bob_secret r5
+
+  // 6. Alice deletes her own resource -> 204 No Content.
+  let s6 = Scenario.step sc (must_step_name "alice deletes resource") alice
+  let r6 = Scenario.step_send s6 (Scenario.delete ("/resources/" ++ resource_id))
+  Scenario.expect_status s6 204 r6
+
+  // 7. Repeated delete by Alice -> 404 Not Found.
+  let s7 = Scenario.step sc (must_step_name "alice repeated delete 404") alice
+  let r7 = Scenario.step_send s7 (Scenario.delete ("/resources/" ++ resource_id))
+  Scenario.expect_status s7 404 r7
+
+  // 8. Alice logs out -> Max-Age=0 clears her cookie jar.
+  let s8 = Scenario.step sc (must_step_name "alice logout clears cookie") alice
+  let r8 = Scenario.step_send s8 (Scenario.post "/logout")
+  Scenario.expect_status s8 204 r8
+  Scenario.expect_no_cookie s8 "sid"
+
+/// Canonical multi-actor e2e scenario executed identically across `InProcess`,
+/// `InProcessHandled`, and `LiveHttp` (`with_ephemeral_server`).
+run_multi_actor_resource_story :
+  Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed, Test.AssertionFailed}
+  String
+let run_multi_actor_resource_story sc =
+  let guest = Actor.guest (must_actor_id "guest")
+  let alice_secret = Redacted.make alice_token_canary
+  let alice = Actor.with_bearer (must_actor_id "alice") alice_secret
+  let bob = Actor.with_bearer (must_actor_id "bob") (Redacted.make bob_token_canary)
+  let resource_id = run_guest_and_alice_create sc guest alice alice_secret
+  run_bob_isolation_and_delete sc alice bob resource_id
+  resource_id
+
+assert_no_canaries : TransportKind -> List String -> String ->{; Test.AssertionFailed} Unit
+let rec assert_no_canaries expected_kind canaries rendered =
+  match canaries with
+  | [] -> ()
+  | [canary, ...rest] ->
+    Test.check
+      (Test.is_true
+        "transcript leaked canary '\{canary}' on \{show expected_kind}"
+        (not (String.contains canary rendered)))
+    assert_no_canaries expected_kind rest rendered
+
+/// Verifies uniform scenario outcomes and secret redaction across every
+/// transport.
+assert_parity_report : TransportKind -> ScenarioReport String ->{; Test.AssertionFailed} Unit
+let assert_parity_report expected_kind report =
+  expect report.transport |> to.equal expected_kind
+  expect report.value |> to.equal "res-1"
+  expect (List.length report.transcript.entries) |> to.equal 8
+  let rendered = Types.format_transcript report.transcript
+  Test.check
+    (Test.is_true
+      "expected <redacted> in transcript"
+      (String.contains Types.redacted_placeholder rendered))
+  assert_no_canaries expected_kind all_canaries rendered
