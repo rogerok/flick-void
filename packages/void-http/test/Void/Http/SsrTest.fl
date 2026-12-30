@@ -1,0 +1,419 @@
+/// Portable `Void.Http.Ssr` tests (two-stage `load`/`render`, buffered &
+/// streaming HTML, viewer-aware cache headers, and `mount_ui_prefix` SPA
+/// isolation with `HEAD` → `GET` preservation) across Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.Http.SsrTest
+
+import Effect
+import Http.Body
+import Http.ClientRequest
+import Http.ClientResponse
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Ref
+import Stream
+import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Viewer(..))
+import Void.Http.Problem as Problem
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId
+import Void.Http.Ssr as Ssr exposing (SsrLoadOutcome(..), SsrRendered(..))
+import Void.Http.SsrModel as SsrModel exposing (
+  PublicModel,
+  RedirectStatus(..),
+  SsrCachePolicy(..),
+)
+
+type TestMethod = SessionCookie
+  deriving Eq, Show
+
+type alias TestUser = { id : Int; name : String }
+
+type alias OrderView = { title : String; count : Int }
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "req-ssr-fallback"
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+extract_test_user : ServerRequest -> Option TestUser
+let extract_test_user req =
+  match Http.Headers.get "x-test-user" (Http.ServerRequest.headers req) with
+  | Some name -> Some { id = 1; name }
+  | None -> None
+
+resolve_test_viewer : ServerRequest -> Viewer TestMethod TestUser
+let resolve_test_viewer req =
+  let method = Auth.with_method SessionCookie extract_test_user Ok
+  match Auth.resolve_optional [method] req with
+  | Ok v -> v
+  | Err _ -> Guest
+
+render_order_html : PublicModel OrderView -> SsrRendered {}
+let render_order_html pub =
+  let view = SsrModel.unwrap_public_model pub
+  RenderedHtml {
+    status = 200
+    html = "<!doctype html><h1>" ++ view.title ++ ":" ++ show view.count ++ "</h1>"
+    headers = [("x-ssr-bridge", "ok")]
+  }
+
+async_chunk : String ->{Async} String
+let async_chunk text =
+  Effect.yield_now ()
+  text
+
+io_async_chunk : String ->{IO, Async} String
+let io_async_chunk text =
+  Effect.yield_now ()
+  let _ = Effect.fiber_id ()
+  text
+
+render_order_stream_async : PublicModel OrderView -> SsrRendered {}
+let render_order_stream_async pub =
+  let view = SsrModel.unwrap_public_model pub
+  RenderedStreamAsync {
+    status = 200
+    chunks =
+      Stream.from_list ["<!doctype html>", "<main>", view.title, "</main>"]
+      |> Stream.map_effect async_chunk
+    headers = [("x-stream-kind", "async")]
+  }
+
+render_order_stream_io : PublicModel OrderView -> SsrRendered {}
+let render_order_stream_io pub =
+  let view = SsrModel.unwrap_public_model pub
+  RenderedStreamIo {
+    status = 200
+    chunks =
+      Stream.from_list ["<!doctype html>", "<section>", view.title, "</section>"]
+      |> Stream.map_effect io_async_chunk
+    headers = [("x-stream-kind", "io")]
+  }
+
+read_streamed_text : ServerRequest -> ServerResponse ->{Async; Test.AssertionFailed} String
+let read_streamed_text req resp =
+  let client_req = Http.ServerRequest.to_client_request req
+  let client_resp = Http.ServerResponse.to_client_response client_req resp
+  try Http.ClientResponse.text client_resp with
+  | err ->
+    Test.check (Test.is_true "expected streamed response body, got \{show err}" false)
+    ""
+
+spa_fallback_handler : ServerRequest -> ServerResponse
+let spa_fallback_handler _req =
+  Http.ServerResponse.text "spa-index" {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+    contentType = Some Ssr.html_content_type
+  }
+
+orders_index_handler : ServerRequest ->{Http.Router.RouteContext} ServerResponse
+let orders_index_handler _req =
+  Http.ServerResponse.text "orders-index" {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+    contentType = Some Ssr.html_content_type
+  }
+
+order_detail_handler : ServerRequest ->{Http.Router.RouteContext} ServerResponse
+let order_detail_handler _req =
+  let id = Option.with_default "none" (Http.Router.param "id")
+  Http.ServerResponse.text ("order:" ++ id) {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+    contentType = Some Ssr.html_content_type
+  }
+
+order_cancel_handler : ServerRequest ->{Http.Router.RouteContext} ServerResponse
+let order_cancel_handler _req =
+  let id = Option.with_default "none" (Http.Router.param "id")
+  Http.ServerResponse.text ("cancelled:" ++ id) {
+    ...Http.ServerResponse.defaults
+    status = Some 200
+  }
+
+order_boom_handler : ServerRequest ->{Http.Router.RouteContext} ServerResponse
+let order_boom_handler _req = Problem.internal_error "SSR failure" |> ProblemResponse.to_response
+
+order_missing_handler : ServerRequest ->{Http.Router.RouteContext} ServerResponse
+let order_missing_handler _req = Problem.not_found "Order missing" |> ProblemResponse.to_response
+
+suite "Void.Http.Ssr two-stage load -> render isolation and cache headers" {
+  test "short-circuits Redirect, FailProblem, and Respond before render is ever called" {
+    let rid = must_request_id "req-ssr-short"
+    let render_calls = Ref.make 0
+    let page = {
+      viewer = resolve_test_viewer
+      load = fun _ctx req ->
+        match Http.ServerRequest.url req with
+        | "/redirect-303" -> Redirect { status = SeeOther; location = "/login" }
+        | "/redirect-301" -> Redirect { status = MovedPermanently; location = "/canonical" }
+        | "/problem" -> FailProblem (Problem.forbidden "Denied")
+        | _ ->
+          Respond
+            (Http.ServerResponse.text "custom" {
+              ...Http.ServerResponse.defaults
+              status = Some 202
+            })
+      render = fun pub ->
+        let _ = Ref.modify render_calls (_1, _1 + 1)
+        render_order_html pub
+      cache_policy = SsrModel.default_cache_policy
+    }
+
+    let app = Ssr.handle page
+    let (r303, r301, r403, r202) =
+      RequestId.with_service
+        rid
+        (task {
+          let a = app (make_req Http.Method.GET "/redirect-303" [])
+          let b = app (make_req Http.Method.GET "/redirect-301" [])
+          let c = app (make_req Http.Method.GET "/problem" [])
+          let d = app (make_req Http.Method.GET "/custom" [])
+          (a, b, c, d)
+        })
+
+    expect (Ref.get render_calls) |> to.equal 0
+
+    expect (Http.ServerResponse.status r303) |> to.equal 303
+    expect (Http.Headers.get "location" (Http.ServerResponse.headers r303))
+      |> to.equal (Some "/login")
+
+    expect (Http.ServerResponse.status r301) |> to.equal 301
+    expect (Http.Headers.get "location" (Http.ServerResponse.headers r301))
+      |> to.equal (Some "/canonical")
+
+    expect (Http.ServerResponse.status r403) |> to.equal 403
+    expect (Http.Body.content_type (Http.ServerResponse.body r403))
+      |> to.equal (Some ProblemResponse.content_type)
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers r403))
+      |> to.equal (Some "req-ssr-short")
+
+    expect (Http.ServerResponse.status r202) |> to.equal 202
+    expect (Http.Body.to_text (Http.ServerResponse.body r202)) |> to.equal (Some "custom")
+  }
+
+  test "renders buffered HTML and enforces PrivateNoStore for Authenticated vs PublicRevalidate for Guest" {
+    let rid = must_request_id "req-ssr-html"
+    let page = {
+      viewer = resolve_test_viewer
+      load = fun ctx _req ->
+        let title =
+          match Auth.viewer_subject ctx.viewer with
+          | Some user -> "Welcome " ++ user.name
+          | None -> "Public Catalog"
+        RenderPublic (SsrModel.public_model { title; count = 3 })
+      render = render_order_html
+      cache_policy = fun _ -> PublicRevalidate "public, max-age=60, stale-while-revalidate=300"
+    }
+    let app = Ssr.handle page
+
+    let (guest_resp, authed_resp) =
+      RequestId.with_service
+        rid
+        (task {
+          let g = app (make_req Http.Method.GET "/orders" [])
+          let a = app (make_req Http.Method.GET "/orders" [("x-test-user", "alice")])
+          (g, a)
+        })
+
+    expect (Http.ServerResponse.status guest_resp) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body guest_resp))
+      |> to.equal (Some Ssr.html_content_type)
+    expect (Http.Body.to_text (Http.ServerResponse.body guest_resp))
+      |> to.equal (Some "<!doctype html><h1>Public Catalog:3</h1>")
+    let gh = Http.ServerResponse.headers guest_resp
+    expect (Http.Headers.get "x-ssr-bridge" gh) |> to.equal (Some "ok")
+    expect (Http.Headers.get "cache-control" gh)
+      |> to.equal (Some "public, max-age=60, stale-while-revalidate=300")
+    expect (Http.Headers.get "vary" gh) |> to.equal (Some "Cookie, Authorization")
+
+    expect (Http.ServerResponse.status authed_resp) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body authed_resp))
+      |> to.equal (Some "<!doctype html><h1>Welcome alice:3</h1>")
+    let ah = Http.ServerResponse.headers authed_resp
+    expect (Http.Headers.get "cache-control" ah) |> to.equal (Some "private, no-store")
+    expect (Http.Headers.get "vary" ah) |> to.equal (Some "Cookie, Authorization")
+  }
+
+  test "supports streaming HTML via RenderedStreamAsync and RenderedStreamIo plus RenderProblem" {
+    let rid = must_request_id "req-ssr-stream"
+    let async_page = {
+      viewer = resolve_test_viewer
+      load = fun _ctx _req -> RenderPublic (SsrModel.public_model { title = "stream-async"; count = 1 })
+      render = render_order_stream_async
+      cache_policy = SsrModel.default_cache_policy
+    }
+    let io_page = {
+      viewer = resolve_test_viewer
+      load = fun _ctx _req -> RenderPublic (SsrModel.public_model { title = "stream-io"; count = 2 })
+      render = render_order_stream_io
+      cache_policy = SsrModel.default_cache_policy
+    }
+    let fail_render_page = {
+      viewer = resolve_test_viewer
+      load = fun _ctx _req -> RenderPublic (SsrModel.public_model { title = "broken"; count = 0 })
+      render = fun _pub -> RenderProblem (Problem.internal_error "Template failed")
+      cache_policy = SsrModel.default_cache_policy
+    }
+
+    let req = make_req Http.Method.GET "/stream" [("x-test-user", "alice")]
+    let (async_resp, io_resp, prob_resp) =
+      RequestId.with_service
+        rid
+        (task {
+          let a = Ssr.handle async_page req
+          let b = Ssr.handle io_page req
+          let c = Ssr.handle fail_render_page req
+          (a, b, c)
+        })
+
+    expect (Http.ServerResponse.status async_resp) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body async_resp))
+      |> to.equal (Some Ssr.html_content_type)
+    expect (Http.Headers.get "cache-control" (Http.ServerResponse.headers async_resp))
+      |> to.equal (Some "private, no-store")
+    expect (Http.Headers.get "x-stream-kind" (Http.ServerResponse.headers async_resp))
+      |> to.equal (Some "async")
+    expect (read_streamed_text req async_resp)
+      |> to.equal "<!doctype html><main>stream-async</main>"
+
+    expect (Http.ServerResponse.status io_resp) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body io_resp))
+      |> to.equal (Some Ssr.html_content_type)
+    expect (Http.Headers.get "x-stream-kind" (Http.ServerResponse.headers io_resp))
+      |> to.equal (Some "io")
+    expect (read_streamed_text req io_resp)
+      |> to.equal "<!doctype html><section>stream-io</section>"
+
+    expect (Http.ServerResponse.status prob_resp) |> to.equal 500
+    expect (Http.Body.content_type (Http.ServerResponse.body prob_resp))
+      |> to.equal (Some ProblemResponse.content_type)
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers prob_resp))
+      |> to.equal (Some "req-ssr-stream")
+  }
+}
+
+suite "Void.Http.Ssr mount_ui_prefix SPA isolation and HEAD fallback" {
+  test "isolates UI errors, 404 subpaths, and 405 methods from SPA fallback while preserving HEAD -> GET" {
+    let ui =
+      Ssr.mount_ui_prefix
+        "/orders"
+        [
+          Ssr.ui_get "/" orders_index_handler,
+          Ssr.ui_get "/boom" order_boom_handler,
+          Ssr.ui_get "/missing" order_missing_handler,
+          Ssr.ui_get "/:id" order_detail_handler,
+          Ssr.ui_route Http.Method.POST "/:id/cancel" order_cancel_handler,
+        ]
+    let client = [Http.Router.route (Some Http.Method.GET) "/*" spa_fallback_handler]
+    let app = Http.Router.router Http.Router.config (ui ++ client)
+
+    // GET and HEAD on index and parameterized UI routes
+    let r_get = app (make_req Http.Method.GET "/orders" [])
+    expect (Http.ServerResponse.status r_get) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_get)) |> to.equal (Some "orders-index")
+
+    let r_head = app (make_req Http.Method.HEAD "/orders" [])
+    expect (Http.ServerResponse.status r_head) |> to.equal 200
+
+    let r_detail = app (make_req Http.Method.GET "/orders/42" [])
+    expect (Http.ServerResponse.status r_detail) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_detail)) |> to.equal (Some "order:42")
+
+    let r_detail_head = app (make_req Http.Method.HEAD "/orders/42" [])
+    expect (Http.ServerResponse.status r_detail_head) |> to.equal 200
+
+    // Supported POST action works; unsupported GET/HEAD on POST-only path return 405 with Allow: POST
+    let r_cancel = app (make_req Http.Method.POST "/orders/42/cancel" [])
+    expect (Http.ServerResponse.status r_cancel) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_cancel)) |> to.equal (Some "cancelled:42")
+
+    let r_cancel_get = app (make_req Http.Method.GET "/orders/42/cancel" [])
+    expect (Http.ServerResponse.status r_cancel_get) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers r_cancel_get))
+      |> to.equal (Some "POST")
+    expect (Http.Body.content_type (Http.ServerResponse.body r_cancel_get))
+      |> to.equal (Some ProblemResponse.content_type)
+
+    let r_cancel_head = app (make_req Http.Method.HEAD "/orders/42/cancel" [])
+    expect (Http.ServerResponse.status r_cancel_head) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers r_cancel_head))
+      |> to.equal (Some "POST")
+
+    // Unsupported POST on GET route returns 405 Problem with Allow: GET, HEAD (never SPA 200)
+    let r_post_index = app (make_req Http.Method.POST "/orders" [])
+    expect (Http.ServerResponse.status r_post_index) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers r_post_index))
+      |> to.equal (Some "GET, HEAD")
+    expect (Http.Body.content_type (Http.ServerResponse.body r_post_index))
+      |> to.equal (Some ProblemResponse.content_type)
+
+    // UI handler 500 and 404 errors are never swallowed by SPA fallback
+    let r_boom = app (make_req Http.Method.GET "/orders/boom" [])
+    expect (Http.ServerResponse.status r_boom) |> to.equal 500
+    expect (Http.Body.content_type (Http.ServerResponse.body r_boom))
+      |> to.equal (Some ProblemResponse.content_type)
+
+    let r_missing = app (make_req Http.Method.GET "/orders/missing" [])
+    expect (Http.ServerResponse.status r_missing) |> to.equal 404
+    expect (Http.Body.content_type (Http.ServerResponse.body r_missing))
+      |> to.equal (Some ProblemResponse.content_type)
+
+    // Unknown subpath under /orders/* returns 404 Problem (never SPA 200)
+    let r_unknown = app (make_req Http.Method.GET "/orders/42/unknown" [])
+    expect (Http.ServerResponse.status r_unknown) |> to.equal 404
+    expect (Http.Body.content_type (Http.ServerResponse.body r_unknown))
+      |> to.equal (Some ProblemResponse.content_type)
+
+    let r_unknown_head = app (make_req Http.Method.HEAD "/orders/42/unknown" [])
+    expect (Http.ServerResponse.status r_unknown_head) |> to.equal 404
+
+    // Non-UI paths and sibling prefixes fall through cleanly to SPA fallback
+    let r_spa = app (make_req Http.Method.GET "/dashboard" [])
+    expect (Http.ServerResponse.status r_spa) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_spa)) |> to.equal (Some "spa-index")
+
+    let r_sibling = app (make_req Http.Method.GET "/orders-other" [])
+    expect (Http.ServerResponse.status r_sibling) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body r_sibling)) |> to.equal (Some "spa-index")
+  }
+
+  test "strips query strings and fragments from Problem instance on 404 and 405 responses (VOID-04)" {
+    let ui = Ssr.mount_ui_prefix "/orders" [Ssr.ui_get "/" orders_index_handler]
+    let client = [Http.Router.route (Some Http.Method.GET) "/*" spa_fallback_handler]
+    let app = Http.Router.router Http.Router.config (ui ++ client)
+
+    let r_405 = app (make_req Http.Method.POST "/orders?token=secret-value" [])
+    expect (Http.ServerResponse.status r_405) |> to.equal 405
+    match Http.Body.to_text (Http.ServerResponse.body r_405) with
+    | None -> Test.check (Test.is_true "expected 405 Problem JSON body" false)
+    | Some body ->
+      expect (String.contains "\"instance\":\"/orders\"" body) |> to.be_true
+      expect (String.contains "secret-value" body) |> to.equal false
+      expect (String.contains "token=" body) |> to.equal false
+
+    let r_404 = app (make_req Http.Method.GET "/orders/missing?token=secret-value#frag" [])
+    expect (Http.ServerResponse.status r_404) |> to.equal 404
+    match Http.Body.to_text (Http.ServerResponse.body r_404) with
+    | None -> Test.check (Test.is_true "expected 404 Problem JSON body" false)
+    | Some body ->
+      expect (String.contains "\"instance\":\"/orders/missing\"" body) |> to.be_true
+      expect (String.contains "secret-value" body) |> to.equal false
+      expect (String.contains "token=" body) |> to.equal false
+      expect (String.contains "#frag" body) |> to.equal false
+  }
+}

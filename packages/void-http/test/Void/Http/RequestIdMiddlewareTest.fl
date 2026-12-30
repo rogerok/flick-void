@@ -1,0 +1,164 @@
+/// Pre-response `Void.Http.RequestIdMiddleware` tests across Go and JS `effect`.
+///
+/// The `Http.Router.router []` 404 subcase lives in
+/// `Void.Http.RequestIdMiddlewareRouterTest` (`@when "go"`) because
+/// `@flick-lang/effect-ts@0.5.0` maps `RouteNotFound` into `500` before
+/// `HttpEffect.toHandled` inspects `causeResponse`.
+@when "go || (js && (effect || effect-adapter))"
+module Void.Http.RequestIdMiddlewareTest
+
+import Fail
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse
+import Ref
+import References
+import Test exposing (expect, to)
+import Void.Http.HandledTestSupport exposing (
+  HandledResult(..),
+  describe_handled_result,
+  run_handled,
+)
+import Void.Http.RequestId as RequestId exposing (IncomingPolicy(..))
+import Void.Http.RequestIdContext as RequestIdContext
+import Void.Http.RequestIdHandler as RequestIdHandler
+import Void.Http.RequestIdMiddleware as RequestIdMiddleware
+
+type error BoomError = BoomError
+  deriving Eq, Show
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "req-mw-fallback"
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+inspecting_handler : Handler {RequestId.CurrentRequestId, IO} {}
+let inspecting_handler _req =
+  let svc = RequestId.to_string (RequestId.current ())
+  let opt =
+    match RequestIdContext.current_optional () with
+    | Some rid -> RequestId.to_string rid
+    | None -> "none"
+  let has_log = List.any (== ("request_id", svc)) (References.current_log_annotations ())
+  let has_span = List.any (== ("request_id", svc)) (References.span_annotations ())
+  let body = svc ++ "|" ++ opt ++ "|" ++ show has_log ++ "|" ++ show has_span
+  Http.ServerResponse.text body { ...Http.ServerResponse.defaults; status = Some 200 }
+
+failing_handler : Handler {RequestId.CurrentRequestId} {BoomError}
+let failing_handler _req =
+  let _ = RequestId.current ()
+  Fail.fail BoomError
+
+upgrade_or_ok_handler : Handler {RequestId.CurrentRequestId} {}
+let upgrade_or_ok_handler req =
+  let rid = RequestId.to_string (RequestId.current ())
+  if RequestIdHandler.is_websocket_upgrade req then
+    Http.ServerResponse.empty {
+      ...Http.ServerResponse.defaults
+      status = Some 101
+      headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
+    }
+  else
+    Http.ServerResponse.text rid { ...Http.ServerResponse.defaults; status = Some 200 }
+
+suite "Void.Http.RequestIdMiddleware pre-response propagation and 101 pass-through" {
+  test "binds CurrentRequestId, Context.Reference, log/span annotations and attaches header on 200" {
+    let generated = must_request_id "gen-mw-1"
+    let cfg = {
+      header = RequestId.default_header
+      policy = TrustValidHeader
+      generate = fun () -> generated
+    }
+    let app = inspecting_handler |> RequestIdMiddleware.with_request_id cfg
+
+    match run_handled app (make_req Http.Method.GET "/ok" [("x-request-id", "inbound-77")]) with
+    | HandledOk resp ->
+      expect (Http.ServerResponse.status resp) |> to.equal 200
+      expect (Http.Body.to_text (Http.ServerResponse.body resp))
+        |> to.equal (Some "inbound-77|inbound-77|true|true")
+      expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers resp))
+        |> to.equal (Some "inbound-77")
+    | other ->
+      Test.check
+        (Test.is_true "expected HandledOk 200, got \{describe_handled_result other}" false)
+  }
+
+  test "attaches exact resolved RequestId header on failing handler 500 responses without changing error row" {
+    let generated = must_request_id "gen-fail-500"
+    let seen_calls = Ref.make 0
+    let cfg = {
+      header = RequestId.default_header
+      policy = TrustValidHeader
+      generate = fun () ->
+        let _ = Ref.modify seen_calls (_1, _1 + 1)
+        generated
+    }
+    let app = failing_handler |> RequestIdMiddleware.with_request_id cfg
+
+    match run_handled app (make_req Http.Method.GET "/fail" []) with
+    | HandledAfterFailure err_resp ->
+      expect (Http.ServerResponse.status err_resp) |> to.equal 500
+      expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers err_resp))
+        |> to.equal (Some "gen-fail-500")
+      expect (Ref.get seen_calls) |> to.equal 1
+    | other ->
+      Test.check
+        (Test.is_true
+          "expected HandledAfterFailure 500, got \{describe_handled_result other}"
+          false)
+  }
+
+  test "skips 101 Switching Protocols mutation and composes with skip_websocket_upgrade + cors" {
+    let generated = must_request_id "gen-ws-1"
+    let cfg = {
+      header = RequestId.default_header
+      policy = AlwaysGenerate
+      generate = fun () -> generated
+    }
+    let app =
+      upgrade_or_ok_handler
+      |> RequestIdHandler.skip_websocket_upgrade (Http.Middleware.cors Http.Middleware.cors_options)
+      |> RequestIdMiddleware.with_request_id cfg
+
+    // Normal request gets both CORS and X-Request-Id
+    match run_handled app (make_req Http.Method.GET "/api" [("host", "app.example")]) with
+    | HandledOk ok_resp ->
+      let h = Http.ServerResponse.headers ok_resp
+      expect (Http.ServerResponse.status ok_resp) |> to.equal 200
+      expect (Http.Headers.get "access-control-allow-origin" h) |> to.equal (Some "*")
+      expect (Http.Headers.get "x-request-id" h) |> to.equal (Some "gen-ws-1")
+    | other ->
+      Test.check
+        (Test.is_true "expected HandledOk 200, got \{describe_handled_result other}" false)
+
+    // WebSocket upgrade passes 101 through untouched by both cors and RequestIdMiddleware
+    let ws_req =
+      make_req
+        Http.Method.GET
+        "/live"
+        [("host", "app.example"), ("upgrade", "websocket"), ("connection", "Upgrade")]
+    match run_handled app ws_req with
+    | HandledOk ws_resp ->
+      let wh = Http.ServerResponse.headers ws_resp
+      expect (Http.ServerResponse.status ws_resp) |> to.equal 101
+      expect (Http.Headers.get "upgrade" wh) |> to.equal (Some "websocket")
+      expect (Http.Headers.has "access-control-allow-origin" wh) |> to.equal false
+      expect (Http.Headers.has "x-request-id" wh) |> to.equal false
+    | other ->
+      Test.check
+        (Test.is_true "expected HandledOk 101, got \{describe_handled_result other}" false)
+  }
+}

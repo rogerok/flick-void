@@ -1,0 +1,224 @@
+/// Portable `Void.Http.RequestIdHandler` and `skip_websocket_upgrade` tests
+/// across Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.Http.RequestIdHandlerTest
+
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse
+import Ref
+import Test exposing (expect, to)
+import Void.Http.RequestId as RequestId exposing (IncomingPolicy(..))
+import Void.Http.RequestIdHandler as RequestIdHandler
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "req-fallback"
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+echo_rid_handler : Handler {RequestId.CurrentRequestId} {}
+let echo_rid_handler _req =
+  let rid = RequestId.to_string (RequestId.current ())
+  Http.ServerResponse.text rid { ...Http.ServerResponse.defaults; status = Some 200 }
+
+upgrade_101_handler : Handler {RequestId.CurrentRequestId} {}
+let upgrade_101_handler _req =
+  let _ = RequestId.current ()
+  Http.ServerResponse.empty {
+    ...Http.ServerResponse.defaults
+    status = Some 101
+    headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
+  }
+
+ws_or_ok_handler : Handler {State} {}
+let ws_or_ok_handler req =
+  if RequestIdHandler.is_websocket_upgrade req then
+    Http.ServerResponse.empty {
+      ...Http.ServerResponse.defaults
+      status = Some 101
+      headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
+    }
+  else
+    Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+suite "Void.Http.RequestIdHandler portable request ID middleware" {
+  test "TrustValidHeader preserves valid incoming ID, binds service, and sets response header" {
+    let generated = must_request_id "gen-unused"
+    let gen_calls = Ref.make 0
+    let cfg = {
+      header = RequestId.default_header
+      policy = TrustValidHeader
+      generate = fun () ->
+        let _ = Ref.modify gen_calls (_1, _1 + 1)
+        generated
+    }
+    let app = echo_rid_handler |> RequestIdHandler.with_request_id cfg
+    let resp = app (make_req Http.Method.GET "/orders" [("x-request-id", "trace-inbound-1")])
+
+    expect (Http.ServerResponse.status resp) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body resp)) |> to.equal (Some "trace-inbound-1")
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers resp))
+      |> to.equal (Some "trace-inbound-1")
+    expect (Ref.get gen_calls) |> to.equal 0
+  }
+
+  test "TrustValidHeader silently regenerates absent or malformed incoming headers" {
+    let generated = must_request_id "gen-safe-2"
+    let gen_calls = Ref.make 0
+    let cfg = {
+      header = RequestId.default_header
+      policy = TrustValidHeader
+      generate = fun () ->
+        let _ = Ref.modify gen_calls (_1, _1 + 1)
+        generated
+    }
+    let app = echo_rid_handler |> RequestIdHandler.with_request_id cfg
+
+    let absent_resp = app (make_req Http.Method.GET "/orders" [])
+    expect (Http.ServerResponse.status absent_resp) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body absent_resp))
+      |> to.equal (Some "gen-safe-2")
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers absent_resp))
+      |> to.equal (Some "gen-safe-2")
+
+    let bad_resp = app (make_req Http.Method.GET "/orders" [("x-request-id", "bad value/evil")])
+    expect (Http.ServerResponse.status bad_resp) |> to.equal 200
+    expect (Http.Body.to_text (Http.ServerResponse.body bad_resp)) |> to.equal (Some "gen-safe-2")
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers bad_resp))
+      |> to.equal (Some "gen-safe-2")
+    expect (Ref.get gen_calls) |> to.equal 2
+  }
+
+  test "AlwaysGenerate ignores incoming header and skips 101 Switching Protocols mutation" {
+    let generated = must_request_id "gen-always-3"
+    let cfg = {
+      header = RequestId.default_header
+      policy = AlwaysGenerate
+      generate = fun () -> generated
+    }
+
+    let ok_app = echo_rid_handler |> RequestIdHandler.with_request_id cfg
+    let ok_resp = ok_app (make_req Http.Method.GET "/orders" [("x-request-id", "client-1")])
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers ok_resp))
+      |> to.equal (Some "gen-always-3")
+
+    // `101 Switching Protocols` must pass through untouched (`bondiano/flick-lang#2859`).
+    let ws_app = upgrade_101_handler |> RequestIdHandler.with_request_id cfg
+    let ws_resp =
+      ws_app
+        (make_req
+          Http.Method.GET
+          "/live"
+          [("upgrade", "websocket"), ("connection", "Upgrade")])
+    expect (Http.ServerResponse.status ws_resp) |> to.equal 101
+    expect (Http.Headers.has "x-request-id" (Http.ServerResponse.headers ws_resp))
+      |> to.equal false
+  }
+
+  test "attach_response_header preserves matching header, overwrites mismatch, and skips 101" {
+    let rid = must_request_id "req-expected-1"
+    let base_ok = Http.ServerResponse.text "ok" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+    let matching =
+      base_ok
+      |> Http.ServerResponse.set_header "x-request-id" "req-expected-1"
+      |> RequestIdHandler.attach_response_header RequestId.default_header rid
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers matching))
+      |> to.equal (Some "req-expected-1")
+
+    let mismatched =
+      base_ok
+      |> Http.ServerResponse.set_header "x-request-id" "stale-other-id"
+      |> RequestIdHandler.attach_response_header RequestId.default_header rid
+    expect (Http.Headers.get "x-request-id" (Http.ServerResponse.headers mismatched))
+      |> to.equal (Some "req-expected-1")
+
+    let upgrade =
+      Http.ServerResponse.empty {
+        ...Http.ServerResponse.defaults
+        status = Some 101
+        headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
+      }
+      |> RequestIdHandler.attach_response_header RequestId.default_header rid
+    expect (Http.ServerResponse.status upgrade) |> to.equal 101
+    expect (Http.Headers.has "x-request-id" (Http.ServerResponse.headers upgrade)) |> to.equal false
+  }
+}
+
+suite "Void.Http.RequestIdHandler WebSocket upgrade detection and skip_websocket_upgrade" {
+  test "is_websocket_upgrade checks case-insensitive comma-separated token lists" {
+    expect
+      (RequestIdHandler.is_websocket_upgrade
+        (make_req Http.Method.GET "/live" [("upgrade", "websocket"), ("connection", "Upgrade")]))
+      |> to.be_true
+    expect
+      (RequestIdHandler.is_websocket_upgrade
+        (make_req
+          Http.Method.GET
+          "/live"
+          [("upgrade", "h2c, WebSocket"), ("connection", "keep-alive, Upgrade")]))
+      |> to.be_true
+
+    expect (RequestIdHandler.is_websocket_upgrade (make_req Http.Method.GET "/live" []))
+      |> to.equal false
+    expect
+      (RequestIdHandler.is_websocket_upgrade
+        (make_req Http.Method.GET "/live" [("upgrade", "websocket")]))
+      |> to.equal false
+    expect
+      (RequestIdHandler.is_websocket_upgrade
+        (make_req Http.Method.GET "/live" [("connection", "Upgrade")]))
+      |> to.equal false
+    expect
+      (RequestIdHandler.is_websocket_upgrade
+        (make_req
+          Http.Method.GET
+          "/live"
+          [("upgrade", "not-websocket"), ("connection", "Upgrade")]))
+      |> to.equal false
+    expect
+      (RequestIdHandler.is_websocket_upgrade
+        (make_req Http.Method.GET "/live" [("upgrade", "websocket"), ("connection", "downgrade")]))
+      |> to.equal false
+  }
+
+  test "skip_websocket_upgrade bypasses response-mutating middleware on upgrades only" {
+    let mw_calls = Ref.make 0
+    fake_cors : Handler {State} {} -> Handler {State} {}
+    let fake_cors inner req =
+      let _ = Ref.modify mw_calls (_1, _1 + 1)
+      inner req |> Http.ServerResponse.set_header "access-control-allow-origin" "*"
+
+    let app = ws_or_ok_handler |> RequestIdHandler.skip_websocket_upgrade fake_cors
+
+    let normal_resp = app (make_req Http.Method.GET "/api" [])
+    expect (Http.ServerResponse.status normal_resp) |> to.equal 200
+    expect (Http.Headers.get "access-control-allow-origin" (Http.ServerResponse.headers normal_resp))
+      |> to.equal (Some "*")
+    expect (Ref.get mw_calls) |> to.equal 1
+
+    let ws_resp =
+      app
+        (make_req
+          Http.Method.GET
+          "/live"
+          [("upgrade", "websocket"), ("connection", "keep-alive, Upgrade")])
+    expect (Http.ServerResponse.status ws_resp) |> to.equal 101
+    expect (Http.Headers.has "access-control-allow-origin" (Http.ServerResponse.headers ws_resp))
+      |> to.equal false
+    expect (Ref.get mw_calls) |> to.equal 1
+  }
+}

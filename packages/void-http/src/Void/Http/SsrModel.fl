@@ -1,0 +1,104 @@
+/// Pure, `std`-only SSR request context, public view-model boundary, redirect
+/// status ADT, and viewer-aware cache policy portable across Flick VM, Go,
+/// JS `rt`, and JS `effect` (ADR-0004, `bondiano/flick-ui#40`).
+///
+/// Decoupled from `http` and `flick-ui` so applications can share SSR view
+/// models and caching decisions in pure code without coupling to server runtimes.
+module Void.Http.SsrModel exposing (
+  SsrContext,
+  PublicModel,
+  RedirectStatus(..),
+  SsrCachePolicy(..),
+  public_model,
+  unwrap_public_model,
+  redirect_status_code,
+  default_cache_policy,
+  resolve_cache_policy,
+  cache_headers,
+)
+
+import Void.Auth exposing (Viewer(..))
+import Void.Http.RequestId exposing (RequestId)
+
+/// Request-scoped SSR loader context pairing the correlation `RequestId` with
+/// the typed `Void.Auth.Viewer`.
+///
+/// Passed only to the SSR `load` stage — never to `render`, so rendering logic
+/// cannot read raw `Identity`, tokens, or request headers.
+type alias SsrContext method subject = {
+  request_id : RequestId
+  viewer : Viewer method subject
+}
+
+/// Opaque compile-time boundary marking a view model that has been explicitly
+/// projected for public SSR HTML/hydration output (`VOID-03`, `VOID-04`).
+///
+/// Construct `PublicModel` only from sanitized public view projections; never
+/// place raw `Identity`, `Redacted`, session handles, or credentials inside `a`.
+opaque type PublicModel a = PublicModel a
+  deriving Eq, Show
+
+/// Explicitly wraps a sanitized SSR view model inside the `PublicModel` boundary.
+///
+/// ```flick
+/// import Void.Http.SsrModel as SsrModel exposing (PublicModel)
+///
+/// type alias OrderSummary = { order_id : String; total_cents : Int }
+///
+/// project_public : OrderSummary -> PublicModel OrderSummary
+/// let project_public summary = SsrModel.public_model summary
+/// ```
+public_model : a -> PublicModel a
+let public_model value = PublicModel value
+
+/// Unwraps the sanitized view model inside a `PublicModel` at the `render` boundary.
+unwrap_public_model : PublicModel a -> a
+let unwrap_public_model (PublicModel value) = value
+
+/// Closed HTTP redirect status ADT covering both PRG (`303`) and SEO canonical
+/// (`301`/`308`) or temporary (`302`/`307`) redirects (`VOID-06`).
+type RedirectStatus = MovedPermanently | Found | SeeOther | TemporaryRedirect | PermanentRedirect
+  deriving Eq, Show
+
+/// Converts a `RedirectStatus` to its RFC 9110 numeric HTTP status code.
+redirect_status_code : RedirectStatus -> Int
+let redirect_status_code status =
+  match status with
+  | MovedPermanently -> 301
+  | Found -> 302
+  | SeeOther -> 303
+  | TemporaryRedirect -> 307
+  | PermanentRedirect -> 308
+
+/// Explicit HTTP cache policy for SSR HTML responses (`VOID-06`).
+///
+/// `Authenticated` viewers always resolve to `PrivateNoStore` (`Cache-Control:
+/// private, no-store`, `Vary: Cookie, Authorization`) to prevent shared proxies
+/// or CDNs from caching personalized HTML.
+type SsrCachePolicy = PrivateNoStore | PublicRevalidate String
+  deriving Eq, Show
+
+/// Safe default cache policy for any viewer (`PrivateNoStore`).
+default_cache_policy : Viewer method subject -> SsrCachePolicy
+let default_cache_policy _viewer = PrivateNoStore
+
+/// Enforces `PrivateNoStore` for `Authenticated` viewers and validates
+/// non-blank `PublicRevalidate` directives for `Guest` viewers.
+resolve_cache_policy : Viewer method subject -> SsrCachePolicy -> SsrCachePolicy
+let resolve_cache_policy viewer requested =
+  match viewer with
+  | Authenticated _ -> PrivateNoStore
+  | Guest ->
+    match requested with
+    | PrivateNoStore -> PrivateNoStore
+    | PublicRevalidate directive ->
+      let trimmed = String.trim directive
+      if trimmed == "" then PrivateNoStore else PublicRevalidate trimmed
+
+/// Produces canonical lowercase `(header, value)` pairs for an SSR response
+/// given the request `Viewer` and requested `SsrCachePolicy`.
+cache_headers : Viewer method subject -> SsrCachePolicy -> List (String, String)
+let cache_headers viewer requested =
+  match resolve_cache_policy viewer requested with
+  | PrivateNoStore -> [("cache-control", "private, no-store"), ("vary", "Cookie, Authorization")]
+  | PublicRevalidate directive -> [("cache-control", directive), ("vary", "Cookie, Authorization")]

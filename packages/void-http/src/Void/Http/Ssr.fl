@@ -1,0 +1,348 @@
+/// Thin server-side bridge for `flick-ui` SSR (`ADR-0004`, `bondiano/flick-ui#40`),
+/// verified across Go, JS `rt`, and JS `effect`.
+///
+/// Void intentionally performs **zero** HTML rendering or escaping and does not
+/// wrap `Http.Router.router` (`#53`). Instead this module enforces three server
+/// boundaries:
+/// 1. Two-stage `load` → `render` isolation: `load` receives `SsrContext` +
+///    `ServerRequest` and may short-circuit with `Redirect`, `FailProblem`, or
+///    `Respond` before rendering; `render` receives **only** `PublicModel model`
+///    and supports both buffered HTML (`Ui.Web.Root.render`) and streaming HTML
+///    (`Stream` / `Root.state` + `Root.markup`).
+/// 2. Viewer-aware cache headers: `Authenticated` pages always emit
+///    `Cache-Control: private, no-store` and `Vary: Cookie, Authorization`.
+/// 3. Prefix isolation via `mount_ui_prefix`: returns plain
+///    `List (Http.Router.Route ...)` for direct splicing into
+///    `Http.Router.router Http.Router.config ([api] ++ ui ++ [live] ++ client)`
+///    so UI errors (`4xx`/`5xx`), unknown UI subpaths (`404 Problem`), and
+///    unsupported methods (`405 Problem` with `Allow`) are never swallowed by an
+///    SPA `GET /*` fallback while preserving `HEAD` → `GET` routing.
+@when "go || js"
+module Void.Http.Ssr exposing (
+  SsrLoadOutcome(..),
+  SsrRendered(..),
+  SsrPage,
+  UiRoute,
+  html_content_type,
+  handle,
+  ui_route,
+  ui_get,
+  mount_ui_prefix,
+)
+
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.Router
+import Http.ServerError
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Stream.Core exposing (Stream)
+import Void.Auth exposing (Viewer)
+import Void.Http.Problem as Problem exposing (Problem)
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId, RequestId)
+import Void.Http.SsrModel as SsrModel exposing (
+  PublicModel,
+  RedirectStatus,
+  SsrCachePolicy,
+  SsrContext,
+)
+
+/// Canonical HTML media type with UTF-8 charset.
+html_content_type : String
+let html_content_type = "text/html; charset=utf-8"
+
+/// Outcome of the SSR `load` stage, allowing redirects and typed errors before
+/// rendering runs (`bondiano/flick-ui#40`, `VOID-06`).
+type SsrLoadOutcome model =
+  | RenderPublic (PublicModel model)
+  | Redirect { status : RedirectStatus; location : String }
+  | FailProblem Problem
+  | Respond ServerResponse
+
+/// Output of the isolated SSR `render` stage supporting buffered HTML, async or
+/// IO HTML streams, or a typed `Problem` (`VOID-06`).
+type SsrRendered (e : ErrorRow) =
+  | RenderedHtml { status : Int; html : String; headers : Http.Headers.Input }
+  | RenderedStreamAsync {
+    status : Int
+    chunks : Stream {Async} e String
+    headers : Http.Headers.Input
+  }
+  | RenderedStreamIo {
+    status : Int
+    chunks : Stream {IO, Async} e String
+    headers : Http.Headers.Input
+  }
+  | RenderProblem Problem
+
+/// Two-stage SSR page specification separating privileged `load` from isolated
+/// `PublicModel`-only `render`.
+type alias SsrPage (r_load : ServiceRow) (r_render : ServiceRow) (e : ErrorRow) (se : ErrorRow) method subject model = {
+  viewer : ServerRequest ->{r_load; e} Viewer method subject
+  load : SsrContext method subject -> ServerRequest ->{r_load; e} SsrLoadOutcome model
+  render : PublicModel model ->{r_render; e} SsrRendered se
+  cache_policy : Viewer method subject -> SsrCachePolicy
+}
+
+/// Relative UI route entry mounted under a prefix by `mount_ui_prefix`.
+type alias UiRoute (r : ServiceRow) (e : ErrorRow) = {
+  method : Http.Method.Method
+  path : String
+  handler : ServerRequest ->{Http.Router.RouteContext | r; e} ServerResponse
+}
+
+attach_problem_request_id : RequestId -> Problem -> Problem
+let attach_problem_request_id rid problem =
+  match Problem.request_id problem with
+  | Some _ -> problem
+  | None -> Problem.with_request_id rid problem
+
+apply_cache_headers : Viewer method subject -> SsrCachePolicy -> ServerResponse -> ServerResponse
+let apply_cache_headers viewer policy resp =
+  Http.ServerResponse.set_headers (SsrModel.cache_headers viewer policy) resp
+
+build_rendered_response :
+  RequestId -> Viewer method subject -> SsrCachePolicy -> SsrRendered se -> ServerResponse
+let build_rendered_response rid viewer policy rendered =
+  match rendered with
+  | RenderProblem problem -> attach_problem_request_id rid problem |> ProblemResponse.to_response
+  | RenderedHtml page ->
+    Http.ServerResponse.text page.html {
+      ...Http.ServerResponse.defaults
+      status = Some page.status
+      contentType = Some html_content_type
+      headers = Some page.headers
+    }
+    |> apply_cache_headers viewer policy
+  | RenderedStreamAsync page ->
+    Http.ServerResponse.stream_text_async page.chunks {
+      ...Http.ServerResponse.defaults
+      status = Some page.status
+      contentType = Some html_content_type
+      headers = Some page.headers
+    }
+    |> apply_cache_headers viewer policy
+  | RenderedStreamIo page ->
+    Http.ServerResponse.stream_text_io page.chunks {
+      ...Http.ServerResponse.defaults
+      status = Some page.status
+      contentType = Some html_content_type
+      headers = Some page.headers
+    }
+    |> apply_cache_headers viewer policy
+
+/// Executes a two-stage `SsrPage` handler requiring `CurrentRequestId` at
+/// compile time (`FLICK-E002`).
+///
+/// `load` receives `SsrContext` (`request_id` + `viewer`) and `ServerRequest`;
+/// `Redirect`, `FailProblem`, and `Respond` short-circuit before `render` is
+/// ever called. `render` receives only `PublicModel model` and never sees raw
+/// `ServerRequest`, cookies, `Authorization`, or `Identity`.
+handle :
+  SsrPage r_load r_render e se method subject model ->
+  Handler {CurrentRequestId | r_load + r_render} e
+let handle page req =
+  let rid = RequestId.current ()
+  let viewer = page.viewer req
+  let ctx : SsrContext method subject = { request_id = rid; viewer }
+  match page.load ctx req with
+  | Redirect target ->
+    Http.ServerResponse.redirect target.location {
+      ...Http.ServerResponse.defaults
+      status = Some (SsrModel.redirect_status_code target.status)
+    }
+  | FailProblem problem -> attach_problem_request_id rid problem |> ProblemResponse.to_response
+  | Respond resp -> resp
+  | RenderPublic pub ->
+    let policy = page.cache_policy viewer
+    build_rendered_response rid viewer policy (page.render pub)
+
+/// Declares a typed relative `UiRoute` for mounting via `mount_ui_prefix`.
+ui_route :
+  Http.Method.Method ->
+  String ->
+  (ServerRequest ->{Http.Router.RouteContext | r; e} ServerResponse) ->
+  UiRoute r e
+let ui_route method path handler = { method; path; handler }
+
+/// Convenience constructor for a `GET` UI route (with automatic `HEAD` → `GET`
+/// support when mounted via `mount_ui_prefix`).
+ui_get : String -> (ServerRequest ->{Http.Router.RouteContext | r; e} ServerResponse) -> UiRoute r e
+let ui_get path handler = ui_route Http.Method.GET path handler
+
+trim_trailing_slashes : String -> String
+let rec trim_trailing_slashes text =
+  let len = String.length text
+  if len > 1 && String.ends_with "/" text then
+    trim_trailing_slashes (String.slice 0 (len - 1) text)
+  else
+    text
+
+normalize_prefix : String -> String
+let normalize_prefix raw =
+  let trimmed = String.trim raw
+  if trimmed == "" || trimmed == "/" then
+    ""
+  else
+    let with_leading = if String.starts_with "/" trimmed then trimmed else "/" ++ trimmed
+    trim_trailing_slashes with_leading
+
+normalize_relative_path : String -> String
+let normalize_relative_path raw =
+  let trimmed = String.trim raw
+  if trimmed == "" || trimmed == "/" then
+    "/"
+  else if String.starts_with "/" trimmed then
+    trimmed
+  else
+    "/" ++ trimmed
+
+collect_unique_paths_acc : List (UiRoute r e) -> List String -> List String
+let rec collect_unique_paths_acc routes acc =
+  match routes with
+  | [] -> acc
+  | [item, ...rest] ->
+    let path = normalize_relative_path item.path
+    let next = if List.any (== path) acc then acc else acc ++ [path]
+    collect_unique_paths_acc rest next
+
+collect_unique_paths : List (UiRoute r e) -> List String
+let collect_unique_paths = collect_unique_paths_acc _ []
+
+explicit_methods_for_path :
+  String -> List (UiRoute r e) -> List Http.Method.Method -> List Http.Method.Method
+let rec explicit_methods_for_path target routes acc =
+  match routes with
+  | [] -> acc
+  | [item, ...rest] ->
+    let same_path = normalize_relative_path item.path == target
+    let next =
+      if same_path && not (List.any (== item.method) acc) then acc ++ [item.method] else acc
+    explicit_methods_for_path target rest next
+
+methods_for_path : String -> List (UiRoute r e) -> List Http.Method.Method
+let methods_for_path target routes =
+  let explicit = explicit_methods_for_path target routes []
+  if List.any (== Http.Method.GET) explicit && not (List.any (== Http.Method.HEAD) explicit) then
+    explicit ++ [Http.Method.HEAD]
+  else
+    explicit
+
+strip_after : String -> String -> String
+let strip_after delimiter text =
+  match String.index_of delimiter text with
+  | Some idx -> String.slice 0 idx text
+  | None -> text
+
+strip_origin : String -> String
+let strip_origin url =
+  match String.index_of "://" url with
+  | None -> url
+  | Some scheme_end ->
+    let after_scheme = String.slice (scheme_end + 3) (String.length url) url
+    match String.index_of "/" after_scheme with
+    | Some path_start -> String.slice path_start (String.length after_scheme) after_scheme
+    | None -> "/"
+
+request_path : ServerRequest -> String
+let request_path req =
+  let path =
+    Http.ServerRequest.original_url req |> strip_after "?" |> strip_after "#" |> strip_origin
+  if path == "" then "/" else path
+
+method_not_allowed_response : String -> ServerRequest -> ServerResponse
+let method_not_allowed_response allow_header req =
+  Problem.method_not_allowed "Method Not Allowed"
+  |> Problem.with_instance (request_path req)
+  |> ProblemResponse.to_response
+  |> Http.ServerResponse.set_header "allow" allow_header
+
+build_method_guards_for_methods :
+  String -> String -> List Http.Method.Method -> List (Http.Router.Route r e)
+let rec build_method_guards_for_methods path allow_header methods =
+  match methods with
+  | [] -> []
+  | [m, ...rest] ->
+    let route : Http.Router.Route r e =
+      Http.Router.route (Some m) path (method_not_allowed_response allow_header)
+    [route] ++ build_method_guards_for_methods path allow_header rest
+
+build_method_guards_for_path : String -> List (UiRoute r e) -> List (Http.Router.Route r e)
+let build_method_guards_for_path path routes =
+  let allowed = methods_for_path path routes
+  let allow_header = String.join ", " (List.map Http.Method.to_string allowed)
+  let disallowed = List.filter (fun m -> not (List.any (== m) allowed)) Http.Method.all
+  build_method_guards_for_methods path allow_header disallowed
+
+build_all_method_guards : List String -> List (UiRoute r e) -> List (Http.Router.Route r e)
+let rec build_all_method_guards paths routes =
+  match paths with
+  | [] -> []
+  | [path, ...rest] ->
+    build_method_guards_for_path path routes ++ build_all_method_guards rest routes
+
+build_direct_routes : List (UiRoute r e) -> List (Http.Router.Route r e)
+let rec build_direct_routes routes =
+  match routes with
+  | [] -> []
+  | [item, ...rest] ->
+    let route =
+      Http.Router.route (Some item.method) (normalize_relative_path item.path) item.handler
+    [route] ++ build_direct_routes rest
+
+build_inner_routes : List (UiRoute r e) -> List (Http.Router.Route r e)
+let build_inner_routes routes =
+  build_direct_routes routes ++ build_all_method_guards (collect_unique_paths routes) routes
+
+map_router_error : Http.ServerError.ServerErrorReason -> ServerRequest -> ServerResponse
+let map_router_error reason req =
+  let uri = request_path req
+  let problem =
+    match reason with
+    | Http.ServerError.RouteNotFound _ -> Problem.not_found "Not Found"
+    | Http.ServerError.RequestParseError _ -> Problem.bad_request "Bad Request"
+    | _ -> Problem.internal_error "Internal Server Error"
+  problem |> Problem.with_instance uri |> ProblemResponse.to_response
+
+/// Mounts a list of relative `UiRoute` handlers under `prefix` and returns plain
+/// `List (Http.Router.Route r e)` for direct splicing into
+/// `Http.Router.router Http.Router.config ([api] ++ ui ++ [live] ++ client)`.
+///
+/// Guarantees:
+/// - UI handler errors (`4xx`/`5xx`) and redirects return directly, never
+///   falling through to an SPA `GET /*` fallback;
+/// - unmatched subpaths under `prefix` return `404` `application/problem+json`;
+/// - unsupported methods on matched UI paths return `405`
+///   `application/problem+json` with an accurate `Allow` header;
+/// - `HEAD` requests on `GET` UI routes fall back to the `GET` handler cleanly
+///   (never intercepted by a wildcard `None` method guard).
+///
+/// ```flick
+/// import Http.Method
+/// import Http.Router
+/// import Http.ServerError exposing (HttpServerError)
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Http.ServerResponse exposing (ServerResponse)
+/// import Void.Http.Ssr as Ssr
+///
+/// mount_orders_router :
+///   (ServerRequest ->{Http.Router.RouteContext} ServerResponse) ->
+///   (ServerRequest ->{Http.Router.RouteContext} ServerResponse) ->{Alloc}
+///   ServerRequest ->{; HttpServerError}
+///   ServerResponse
+/// let mount_orders_router orders_index spa_index =
+///   let ui = Ssr.mount_ui_prefix "/orders" [Ssr.ui_get "/" orders_index]
+///   let client = [Http.Router.route (Some Http.Method.GET) "/*" spa_index]
+///   Http.Router.router Http.Router.config (ui ++ client)
+/// ```
+mount_ui_prefix : String -> List (UiRoute r e) ->{Alloc} List (Http.Router.Route r e)
+let mount_ui_prefix prefix routes =
+  let inner = Http.Router.router Http.Router.config (build_inner_routes routes)
+  let guarded req =
+    try inner req with
+    | Http.ServerError.HttpServerError reason -> map_router_error reason req
+  let norm = normalize_prefix prefix
+  let base_route = Http.Router.route None "/*" guarded
+  if norm == "" then [base_route] else [Http.Router.prefix_route norm base_route]

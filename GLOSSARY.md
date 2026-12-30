@@ -181,3 +181,25 @@ _Avoid_: Global auth check, implicit cookie guess, hardcoded route list
 **Security Headers Policy**:
 An opaque, configurable baseline of defensive HTTP response headers attached to server responses without disrupting CORS or application-specific overrides.
 _Avoid_: Raw header map, hardcoded headers, CORS policy
+
+## HTTP Correlation, Problems & SSR Bridge
+
+**Request ID**:
+An opaque, non-secret correlation identifier propagated or generated per HTTP request and carried through structured logs, trace spans, problem responses, and response headers to link end-to-end diagnostics.
+_Avoid_: Trace token, session ID, raw header string
+
+**Problem Code**:
+An opaque, stable machine-readable error code distinguishing distinct domain failure causes that share the same HTTP status code without coupling wire contracts to internal type names.
+_Avoid_: Error message, exception name, status number
+
+**Problem Document**:
+A portable RFC 9457 error payload pairing an HTTP error status, a stable problem code, a human summary, and optional detail, instance reference, request ID, and field issues without exposing internal traces or secrets.
+_Avoid_: Raw JSON map, exception dump, RealWorld envelope
+
+**Public Model**:
+An opaque compile-time boundary marking a view model explicitly projected for server-side HTML rendering and hydration so raw identities, redacted secrets, or request headers cannot reach rendering functions.
+_Avoid_: Raw view struct, server state, session payload
+
+**SSR Cache Policy**:
+An explicit HTTP caching rule for server-rendered pages that defaults authenticated responses to private non-cacheable delivery while allowing guest pages to opt into public revalidation.
+_Avoid_: Cache flag, CDN header string, static TTL

@@ -1,0 +1,70 @@
+/// Ambient `RequestIdContext` tests (`Context.Reference` + `Effect.annotate_logs`
+/// + `Effect.annotate_spans`) across VM, Go, and JS `effect`.
+@when "vm || go || (js && (effect || effect-adapter))"
+module Void.Http.RequestIdContextTest
+
+import References
+import Test exposing (expect, to)
+import Void.Http.RequestId as RequestId
+import Void.Http.RequestIdContext as RequestIdContext
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok rid -> rid
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "fallback-id"
+
+suite "Void.Http.RequestIdContext ambient ref, log annotations, and span annotations" {
+  test "with_context binds CurrentRequestId, Context.Reference, log annotations, and span annotations" {
+    let outer = must_request_id "req-outer-1"
+    let inner = must_request_id "req-inner-2"
+
+    expect (RequestIdContext.current_optional ()) |> to.equal None
+
+    let observed =
+      RequestIdContext.with_context
+        outer
+        (task {
+          let svc_outer = RequestId.current ()
+          let opt_outer = RequestIdContext.current_optional ()
+          let logs_outer = References.current_log_annotations ()
+          let spans_outer = References.span_annotations ()
+          let nested =
+            RequestIdContext.with_context
+              inner
+              (task {
+                let svc_inner = RequestId.current ()
+                let opt_inner = RequestIdContext.current_optional ()
+                let logs_inner = References.current_log_annotations ()
+                let spans_inner = References.span_annotations ()
+                (svc_inner, opt_inner, logs_inner, spans_inner)
+              })
+          let after_nested_opt = RequestIdContext.current_optional ()
+          (svc_outer, opt_outer, logs_outer, spans_outer, nested, after_nested_opt)
+        })
+
+    let (
+      svc_outer,
+      opt_outer,
+      logs_outer,
+      spans_outer,
+      (svc_inner, opt_inner, logs_inner, spans_inner),
+      after_nested_opt,
+    ) = observed
+
+    expect svc_outer |> to.equal outer
+    expect opt_outer |> to.equal (Some outer)
+    expect logs_outer |> to.contain ("request_id", "req-outer-1")
+    expect spans_outer |> to.contain ("request_id", "req-outer-1")
+
+    expect svc_inner |> to.equal inner
+    expect opt_inner |> to.equal (Some inner)
+    expect logs_inner |> to.contain ("request_id", "req-inner-2")
+    expect spans_inner |> to.contain ("request_id", "req-inner-2")
+
+    expect after_nested_opt |> to.equal (Some outer)
+    expect (RequestIdContext.current_optional ()) |> to.equal None
+  }
+}

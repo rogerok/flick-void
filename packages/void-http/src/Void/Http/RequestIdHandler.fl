@@ -1,0 +1,125 @@
+/// Portable `RequestId` HTTP handler middleware and WebSocket upgrade bypass
+/// helper (`bondiano/flick-lang#2859`), verified across Go, JS `rt`, and JS
+/// `effect`.
+///
+/// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
+/// `flick:http/*` bindings (`FLICK-P012`). For pre-response header attachment
+/// on framework-rendered `404`/`500` error responses plus ambient
+/// `Effect.annotate_logs`/`annotate_spans`, use `Void.Http.RequestIdMiddleware`
+/// (`@when "go || (js && (effect || effect-adapter))"`).
+@when "go || js"
+module Void.Http.RequestIdHandler exposing (
+  RequestIdConfig,
+  default_config,
+  resolve_request_id,
+  attach_response_header,
+  with_request_id,
+  is_websocket_upgrade,
+  skip_websocket_upgrade,
+)
+
+import Crypto
+import Http.Headers
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Void.Http.RequestId as RequestId exposing (
+  CurrentRequestId,
+  IncomingPolicy(..),
+  RequestId,
+  RequestIdHeader,
+  RequestIdOrigin,
+)
+
+/// Configuration for resolving and attaching HTTP correlation identifiers.
+type alias RequestIdConfig (r : ServiceRow) = {
+  header : RequestIdHeader
+  policy : IncomingPolicy
+  generate : Unit ->{r} RequestId
+}
+
+/// Default configuration: `"x-request-id"`, `TrustValidHeader`, and
+/// `RequestId.crypto_generator`.
+default_config : RequestIdConfig {Crypto.Crypto}
+let default_config = {
+  header = RequestId.default_header
+  policy = TrustValidHeader
+  generate = RequestId.crypto_generator
+}
+
+/// Resolves the request's `RequestId` and `RequestIdOrigin` from `ServerRequest`
+/// headers according to `config`.
+resolve_request_id : RequestIdConfig r -> ServerRequest ->{r} (RequestId, RequestIdOrigin)
+let resolve_request_id config req =
+  let incoming =
+    Http.Headers.get (RequestId.header_name config.header) (Http.ServerRequest.headers req)
+  RequestId.resolve config.policy incoming config.generate
+
+/// Attaches the `RequestId` response header unless the response is
+/// `101 Switching Protocols` (`bondiano/flick-lang#2859`) or already carries
+/// the exact resolved header value.
+attach_response_header : RequestIdHeader -> RequestId -> ServerResponse -> ServerResponse
+let attach_response_header header rid resp =
+  // Never mutate a `101 Switching Protocols` response (`bondiano/flick-lang#2859`):
+  // in Flick 0.5.0 Go, `set_header` rebuilds `ServerResponse` and drops `r.upgrade`.
+  if Http.ServerResponse.status resp == 101 then
+    resp
+  else
+    let name = RequestId.header_name header
+    let value = RequestId.to_string rid
+    if Http.Headers.get name (Http.ServerResponse.headers resp) == Some value then
+      resp
+    else
+      Http.ServerResponse.set_header name value resp
+
+/// Direct portable middleware that resolves `RequestId`, binds
+/// `CurrentRequestId` before invoking `handler`, and attaches the response
+/// header (skipping `status == 101`).
+///
+/// ```flick
+/// import Crypto
+/// import Http.Middleware exposing (Handler)
+/// import Http.ServerResponse
+/// import Void.Http.RequestId as RequestId
+/// import Void.Http.RequestIdHandler as RequestIdHandler
+///
+/// echo_handler : Handler {RequestId.CurrentRequestId} {}
+/// let echo_handler _req =
+///   let rid = RequestId.to_string (RequestId.current ())
+///   Http.ServerResponse.text rid Http.ServerResponse.defaults
+///
+/// wrapped_handler : Handler {Crypto.Crypto} {}
+/// let wrapped_handler =
+///   RequestIdHandler.with_request_id RequestIdHandler.default_config echo_handler
+/// ```
+with_request_id : RequestIdConfig r1 -> Handler {CurrentRequestId | r2} e -> Handler (r1 + r2) e
+let with_request_id config handler req =
+  let (rid, _origin) = resolve_request_id config req
+  let resp = RequestId.with_service rid (task { handler req })
+  attach_response_header config.header rid resp
+
+header_contains_token : String -> String -> Http.Headers.Headers -> Bool
+let header_contains_token name expected headers =
+  match Http.Headers.get name headers with
+  | None -> false
+  | Some raw ->
+    let tokens = String.split "," raw
+    List.any (fun part -> String.to_lower (String.trim part) == expected) tokens
+
+/// Reports whether `req` carries RFC 6455 WebSocket upgrade headers
+/// (`Upgrade` token list contains `websocket` and `Connection` token list
+/// contains `upgrade`, case-insensitively).
+is_websocket_upgrade : ServerRequest -> Bool
+let is_websocket_upgrade req =
+  let headers = Http.ServerRequest.headers req
+  header_contains_token "upgrade" "websocket" headers
+    && header_contains_token "connection" "upgrade" headers
+
+/// Bypasses a response-mutating middleware (such as `Http.Middleware.cors`) for
+/// WebSocket upgrade requests as a workaround for `bondiano/flick-lang#2859` on
+/// Flick `0.5.0` Go, where `set_header`/`set_headers` on a `101` response drops
+/// the upgrade hijacker.
+skip_websocket_upgrade : (Handler r e -> Handler r e) -> Handler r e -> Handler r e
+let skip_websocket_upgrade middleware handler =
+  let wrapped = middleware handler
+  fun req -> if is_websocket_upgrade req then handler req else wrapped req

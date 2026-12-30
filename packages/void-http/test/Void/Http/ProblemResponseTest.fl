@@ -1,0 +1,72 @@
+/// Portable `Void.Http.ProblemResponse` tests across Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.Http.ProblemResponseTest
+
+import Http.Body
+import Http.Headers
+import Http.ServerResponse
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId
+
+must_code : String ->{; Test.AssertionFailed} Problem.ProblemCode
+let rec must_code raw =
+  match Problem.parse_code raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ProblemCode, got \{show err}" false)
+    must_code "fallback.code"
+
+must_request_id : String ->{; Test.AssertionFailed} RequestId.RequestId
+let rec must_request_id raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_request_id "req-fallback"
+
+suite "Void.Http.ProblemResponse RFC 9457 HTTP adapter" {
+  test "renders application/problem+json with status, body, and optional x-request-id" {
+    let rid = must_request_id "req-problem-9"
+    let err_code = must_code "order.not_found"
+    let problem =
+      Problem.not_found "Order not found"
+      |> Problem.with_code err_code
+      |> Problem.with_detail "No order with id 9"
+      |> Problem.with_instance "/orders/9"
+      |> Problem.with_request_id rid
+
+    let resp = ProblemResponse.to_response problem
+    let h = Http.ServerResponse.headers resp
+    let body = Http.ServerResponse.body resp
+
+    expect (Http.ServerResponse.status resp) |> to.equal 404
+    expect (Http.Body.content_type body) |> to.equal (Some ProblemResponse.content_type)
+    expect (Http.Headers.get "x-request-id" h) |> to.equal (Some "req-problem-9")
+    expect (Http.Body.to_text body)
+      |> to.equal
+        (Some
+          "{\"status\":404,\"code\":\"order.not_found\",\"title\":\"Order not found\",\"detail\":\"No order with id 9\",\"instance\":\"/orders/9\",\"request_id\":\"req-problem-9\"}")
+  }
+
+  test "omits x-request-id when absent and respects custom RequestIdHeader" {
+    let plain_resp = ProblemResponse.to_response (Problem.forbidden "Forbidden")
+    expect (Http.ServerResponse.status plain_resp) |> to.equal 403
+    expect (Http.Headers.has "x-request-id" (Http.ServerResponse.headers plain_resp))
+      |> to.equal false
+
+    let rid = must_request_id "corr-77"
+    match RequestId.parse_header "X-Correlation-Id" with
+    | Err err -> Test.check (Test.is_true "expected valid header, got \{show err}" false)
+    | Ok header ->
+      let custom_resp =
+        Problem.conflict "Already exists"
+        |> Problem.with_request_id rid
+        |> ProblemResponse.to_response_with_header header
+      let h = Http.ServerResponse.headers custom_resp
+      expect (Http.ServerResponse.status custom_resp) |> to.equal 409
+      expect (Http.Headers.get "x-correlation-id" h) |> to.equal (Some "corr-77")
+      expect (Http.Headers.has "x-request-id" h) |> to.equal false
+  }
+}

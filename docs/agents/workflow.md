@@ -8,7 +8,8 @@ Before writing code for a GitHub issue (especially `S0`–`S6` or any contract/a
 
 - Read the issue's **English specification** (`<!-- lang:en:start -->` … `<!-- lang:en:end -->`), the referenced `docs/submit/` or `docs/decisions/` sections, [GLOSSARY.md](../../GLOSSARY.md), and existing ADRs in [docs/adr/](../adr/).
 - When designing APIs, CLI ergonomics, test harnesses, or module shapes, actively draw on our prior-art references in `AGENTS.md` (**Loco.rs**, **Lustre (Gleam)**, **Phoenix**, **Ecto**, **Laravel**, old **Void**) rather than inventing unfamiliar abstractions from scratch.
-- Verify assumptions against the actual checkout and the pinned Flick 0.5.0 revision (`f3d9be1`) instead of guessing APIs.
+- Audit the pinned Flick `0.5.0` stdlib/runtime (`f3d9be1`) and `flick-ui` first before designing any abstraction so native primitives (`Stream`, `Queue`, `Effect.annotate_*`, `Layer`, `Scope`, `Http.*`) are reused and runtime gaps or upstream bugs are caught upfront.
+- Do not wrap Flick primitives solely to rename them (`#53`); add a Void layer only when it enforces a missing domain, security, or isolation invariant while preserving concrete providers and exact `FLICK-E002`/`FLICK-E004` diagnostics.
 - Walk through every unresolved design branch one question at a time (public signatures, error boundaries, target differences across JS/Go/VM, host limitations, and non-happy paths).
 - Challenge ambiguous or overloaded terms against `GLOSSARY.md`.
 - **Do not write implementation code while material design branches remain open.** Record settled decisions back into the issue (keeping both EN and collapsed RU sections in sync) and, if warranted, into a new ADR.

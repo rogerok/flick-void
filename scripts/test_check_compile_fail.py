@@ -729,8 +729,10 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "Duplicate compile-fail case names")
         t003_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T003"]
         t001_cases = [c for c in runner.CASES if c.expected_code == "FLICK-T001"]
-        self.assertEqual(len(t003_cases), 43)
-        self.assertEqual(len(t001_cases), 23)
+        e002_cases = [c for c in runner.CASES if c.expected_code == "FLICK-E002"]
+        self.assertEqual(len(t003_cases), 49)
+        self.assertEqual(len(t001_cases), 28)
+        self.assertEqual(len(e002_cases), 1)
 
 
 if __name__ == "__main__":
