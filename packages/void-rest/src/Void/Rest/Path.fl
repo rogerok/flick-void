@@ -1,0 +1,391 @@
+/// Pure, `std`-only URL path template parsing, specificity ordering (№9),
+/// pure path matching with safe percent-decoding, and route-tree derivation
+/// of reserved path segments (№114).
+///
+/// Portable across Flick VM, Go, JS `rt`, and JS `effect` with zero `Http.*`
+/// or `foreign` dependencies.
+module Void.Rest.Path exposing (
+  ParamNameError(..),
+  ParamName,
+  PathSegment(..),
+  PathTemplateError(..),
+  PathTemplate,
+  max_param_name_length,
+  parse_param_name,
+  param_name_to_string,
+  parse_path,
+  segments,
+  param_names,
+  to_router_pattern,
+  to_openapi_path,
+  match_path,
+  compare_specificity,
+  reserved_segments,
+  is_reserved_segment,
+)
+
+import Bytes
+
+/// Failure when parsing a validated route parameter name.
+type ParamNameError = EmptyParamName | ParamNameTooLong | InvalidParamName
+  deriving Eq, Show
+
+/// Opaque validated route parameter name (`1..64` ASCII `[a-z][a-z0-9_]*`).
+opaque unboxed type ParamName = ParamName String
+  deriving Eq, Ord, Show
+
+/// One segment of a validated `PathTemplate`.
+type PathSegment = StaticSegment String | ParamSegment ParamName
+  deriving Eq, Show
+
+/// Failure when parsing a `PathTemplate`.
+type PathTemplateError =
+  | EmptyPath
+  | MissingLeadingSlash
+  | EmptySegment
+  | WildcardNotAllowed
+  | InvalidPathChar
+  | InvalidSegmentParam ParamNameError
+  | DuplicateParamName ParamName
+  deriving Eq, Show
+
+/// Opaque validated REST path template containing only static and `:param`
+/// segments with unique parameter names (`VOID-03`, `VOID-06`).
+opaque type PathTemplate = PathTemplate (List PathSegment)
+  deriving Eq, Show
+
+/// Maximum accepted `ParamName` length (`64` ASCII bytes).
+max_param_name_length : Int
+let max_param_name_length = 64
+
+is_lower_alpha : Int -> Bool
+let is_lower_alpha b = b >= 97 && b <= 122
+
+is_param_rest_byte : Int -> Bool
+let is_param_rest_byte b = is_lower_alpha b || (b >= 48 && b <= 57) || b == 95
+
+/// Parses a validated `ParamName` (`1..64` ASCII `[a-z][a-z0-9_]*`).
+///
+/// ```flick
+/// import Void.Rest.Path as Path
+///
+/// parsed_param : Result Path.ParamNameError String
+/// let parsed_param =
+///   match Path.parse_param_name "comment_id" with
+///   | Ok name -> Ok (Path.param_name_to_string name)
+///   | Err err -> Err err
+/// ```
+parse_param_name : String -> Result ParamNameError ParamName
+let parse_param_name raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyParamName
+  else if len > max_param_name_length then
+    Err ParamNameTooLong
+  else
+    match bytes with
+    | [first, ...rest] ->
+      if is_lower_alpha first && List.all is_param_rest_byte rest then
+        Ok (ParamName raw)
+      else
+        Err InvalidParamName
+    | [] -> Err EmptyParamName
+
+/// Extracts the string name of a validated `ParamName`.
+param_name_to_string : ParamName -> String
+let param_name_to_string (ParamName raw) = raw
+
+is_forbidden_path_byte : Int -> Bool
+let is_forbidden_path_byte b = List.any (== b) [34, 35, 37, 60, 62, 63, 92, 94, 96, 123, 124, 125]
+
+is_valid_static_byte : Int -> Bool
+let is_valid_static_byte b = b >= 33 && b <= 126 && b != 58 && not (is_forbidden_path_byte b)
+
+is_valid_param_raw_byte : Int -> Bool
+let is_valid_param_raw_byte b = b >= 33 && b <= 126 && not (is_forbidden_path_byte b)
+
+parse_segment : String -> Result PathTemplateError PathSegment
+let parse_segment seg =
+  if seg == "" then
+    Err EmptySegment
+  else if String.contains "*" seg then
+    Err WildcardNotAllowed
+  else if String.starts_with ":" seg then
+    let rest_raw = String.slice 1 (String.length seg) seg
+    if not (List.all is_valid_param_raw_byte (Bytes.from_string rest_raw)) then
+      Err InvalidPathChar
+    else
+      match parse_param_name rest_raw with
+      | Ok name -> Ok (ParamSegment name)
+      | Err err -> Err (InvalidSegmentParam err)
+  else if List.all is_valid_static_byte (Bytes.from_string seg) then
+    Ok (StaticSegment seg)
+  else
+    Err InvalidPathChar
+
+parse_segments_acc :
+  List String -> List ParamName -> List PathSegment -> Result PathTemplateError (List PathSegment)
+let rec parse_segments_acc remaining seen acc =
+  match remaining with
+  | [] -> Ok (List.reverse acc)
+  | [raw_seg, ...rest] ->
+    match parse_segment raw_seg with
+    | Err err -> Err err
+    | Ok (StaticSegment s) -> parse_segments_acc rest seen ([StaticSegment s] ++ acc)
+    | Ok (ParamSegment pname) ->
+      if List.any (== pname) seen then
+        Err (DuplicateParamName pname)
+      else
+        parse_segments_acc rest ([pname] ++ seen) ([ParamSegment pname] ++ acc)
+
+/// Parses a validated `PathTemplate` such as `"/"`, `"/articles/feed"`, or
+/// `"/articles/:slug/comments/:comment_id"`.
+///
+/// Rejects empty strings, missing leading `/`, double slashes `//`, trailing
+/// slashes (except `"/"`), wildcards `*`, query/fragment markers `?`/`#`,
+/// whitespace/control characters, invalid `:param` names, and duplicate
+/// parameter names.
+///
+/// ```flick
+/// import Void.Rest.Path as Path
+///
+/// openapi_example : Result Path.PathTemplateError String
+/// let openapi_example =
+///   match Path.parse_path "/articles/:slug/comments/:comment_id" with
+///   | Ok tmpl -> Ok (Path.to_openapi_path tmpl)
+///   | Err err -> Err err
+/// ```
+parse_path : String -> Result PathTemplateError PathTemplate
+let parse_path raw =
+  if raw == "" then
+    Err EmptyPath
+  else if not (String.starts_with "/" raw) then
+    Err MissingLeadingSlash
+  else if raw == "/" then
+    Ok (PathTemplate [])
+  else
+    let trimmed = String.slice 1 (String.length raw) raw
+    match parse_segments_acc (String.split "/" trimmed) [] [] with
+    | Ok segs -> Ok (PathTemplate segs)
+    | Err err -> Err err
+
+/// Returns the parsed `PathSegment` sequence of a `PathTemplate`.
+segments : PathTemplate -> List PathSegment
+let segments (PathTemplate segs) = segs
+
+/// Returns the `ParamName`s declared in a `PathTemplate`, in segment order.
+param_names : PathTemplate -> List ParamName
+let param_names (PathTemplate segs) =
+  List.filter_map
+    (fun seg ->
+      match seg with
+      | StaticSegment _ -> None
+      | ParamSegment name -> Some name
+    )
+    segs
+
+format_router_segment : PathSegment -> String
+let format_router_segment seg =
+  match seg with
+  | StaticSegment text -> text
+  | ParamSegment name -> ":" ++ param_name_to_string name
+
+/// Formats a `PathTemplate` into a Flick `Http.Router` pattern
+/// (e.g. `"/articles/:slug/comments/:comment_id"`).
+to_router_pattern : PathTemplate -> String
+let to_router_pattern (PathTemplate segs) =
+  if List.is_empty segs then "/" else "/" ++ String.join "/" (List.map format_router_segment segs)
+
+format_openapi_segment : PathSegment -> String
+let format_openapi_segment seg =
+  match seg with
+  | StaticSegment text -> text
+  | ParamSegment name -> "{" ++ param_name_to_string name ++ "}"
+
+/// Formats a `PathTemplate` into an OpenAPI 3.1 path string
+/// (e.g. `"/articles/{slug}/comments/{comment_id}"`).
+to_openapi_path : PathTemplate -> String
+let to_openapi_path (PathTemplate segs) =
+  if List.is_empty segs then "/" else "/" ++ String.join "/" (List.map format_openapi_segment segs)
+
+hex_nibble : Int -> Option Int
+let hex_nibble b =
+  if b >= 48 && b <= 57 then
+    Some (b - 48)
+  else if b >= 65 && b <= 70 then
+    Some (b - 55)
+  else if b >= 97 && b <= 102 then
+    Some (b - 87)
+  else
+    None
+
+decode_percent_pair : Int -> Int -> Option Int
+let decode_percent_pair hi lo =
+  match (hex_nibble hi, hex_nibble lo) with
+  | (Some h, Some l) ->
+    let value = h * 16 + l
+    if value == 0 then None else Some value
+  | _ -> None
+
+decode_percent_bytes : List Int -> List Int -> Option (List Int)
+let rec decode_percent_bytes remaining acc =
+  match remaining with
+  | [] -> Some (List.reverse acc)
+  | [37, hi, lo, ...rest] ->
+    match decode_percent_pair hi lo with
+    | Some decoded -> decode_percent_bytes rest ([decoded] ++ acc)
+    | None -> None
+  | [37, ..._] -> None
+  | [b, ...rest] -> decode_percent_bytes rest ([b] ++ acc)
+
+percent_decode_segment : String -> Option String
+let percent_decode_segment raw =
+  match decode_percent_bytes (Bytes.from_string raw) [] with
+  | None -> None
+  | Some decoded_bytes -> Bytes.to_string decoded_bytes
+
+match_segments_acc :
+  List PathSegment -> List String -> List (ParamName, String) -> Option (List (ParamName, String))
+let rec match_segments_acc tmpl_segs raw_segs acc =
+  match (tmpl_segs, raw_segs) with
+  | ([], []) -> Some (List.reverse acc)
+  | ([StaticSegment expected, ...t_rest], [raw_seg, ...r_rest]) ->
+    if raw_seg == expected then match_segments_acc t_rest r_rest acc else None
+  | ([ParamSegment pname, ...t_rest], [raw_seg, ...r_rest]) ->
+    if raw_seg == "" then
+      None
+    else
+      match percent_decode_segment raw_seg with
+      | Some decoded -> match_segments_acc t_rest r_rest ([(pname, decoded)] ++ acc)
+      | None -> None
+  | _ -> None
+
+/// Matches a raw URL path (without query string or fragment) against a
+/// `PathTemplate`, percent-decoding captured parameter segments safely and
+/// rejecting malformed `%` escapes or invalid UTF-8 sequences.
+match_path : PathTemplate -> String -> Option (List (ParamName, String))
+let match_path (PathTemplate segs) raw_path =
+  if not (String.starts_with "/" raw_path) then
+    None
+  else if String.contains "?" raw_path || String.contains "#" raw_path then
+    None
+  else if raw_path == "/" then
+    if List.is_empty segs then Some [] else None
+  else
+    let parts = String.split "/" (String.slice 1 (String.length raw_path) raw_path)
+    match_segments_acc segs parts []
+
+segment_kind_rank : PathSegment -> Int
+let segment_kind_rank seg =
+  match seg with
+  | StaticSegment _ -> 0
+  | ParamSegment _ -> 1
+
+compare_segment_kinds : List PathSegment -> List PathSegment -> Ordering
+let rec compare_segment_kinds left right =
+  match (left, right) with
+  | ([], []) -> EQ
+  | ([], _) -> LT
+  | (_, []) -> GT
+  | ([a, ...a_rest], [b, ...b_rest]) ->
+    match compare (segment_kind_rank a) (segment_kind_rank b) with
+    | EQ -> compare_segment_kinds a_rest b_rest
+    | other -> other
+
+segment_label : PathSegment -> String
+let segment_label seg =
+  match seg with
+  | StaticSegment text -> text
+  | ParamSegment pname -> param_name_to_string pname
+
+compare_segment_labels : List PathSegment -> List PathSegment -> Ordering
+let rec compare_segment_labels left right =
+  match (left, right) with
+  | ([], []) -> EQ
+  | ([], _) -> LT
+  | (_, []) -> GT
+  | ([a, ...a_rest], [b, ...b_rest]) ->
+    match compare (segment_label a) (segment_label b) with
+    | EQ -> compare_segment_labels a_rest b_rest
+    | other -> other
+
+/// Compares two `PathTemplate`s by routing specificity (№9).
+///
+/// Static segments strictly outrank parameter segments (`LT` sorts before `GT`)
+/// segment-by-segment regardless of declaration order, forming a deterministic
+/// total order.
+compare_specificity : PathTemplate -> PathTemplate -> Ordering
+let compare_specificity (PathTemplate left) (PathTemplate right) =
+  match compare_segment_kinds left right with
+  | EQ -> compare_segment_labels left right
+  | other -> other
+
+static_siblings_at : List PathSegment -> Int -> List PathTemplate -> List String
+let static_siblings_at prefix idx templates =
+  List.filter_map
+    (fun (PathTemplate segs) ->
+      if List.length segs > idx && List.take idx segs == prefix then
+        match List.get idx segs with
+        | Some (StaticSegment text) -> Some text
+        | _ -> None
+      else
+        None
+    )
+    templates
+
+param_conflicts_for_template : List PathTemplate -> PathTemplate -> List (ParamName, String)
+let param_conflicts_for_template templates (PathTemplate segs) =
+  let indexed = List.map_indexed (fun idx seg -> (idx, seg)) segs
+  List.flat_map
+    (fun (idx, seg) ->
+      match seg with
+      | StaticSegment _ -> []
+      | ParamSegment pname ->
+        let prefix = List.take idx segs
+        let siblings = static_siblings_at prefix idx templates
+        List.map (pname, _) siblings
+    )
+    indexed
+
+collect_unique_param_names : List (ParamName, String) -> List ParamName
+let collect_unique_param_names pairs =
+  pairs |> List.map (fun (p, _) -> p) |> List.sort |> List.dedupe
+
+values_for_param : ParamName -> List (ParamName, String) -> List String
+let values_for_param target pairs =
+  pairs
+  |> List.filter_map (fun (p, s) -> if p == target then Some s else None)
+  |> List.sort
+  |> List.dedupe
+
+/// Derives conflicting static sibling segments for every parameter position
+/// across a route table where two templates share the exact same prefix of
+/// segments up to that position (№114).
+///
+/// The returned list is deterministically sorted by `ParamName` and each
+/// segment list is deduplicated and sorted lexicographically.
+///
+/// ```flick
+/// import Void.Rest.Path as Path
+///
+/// derive_reserved : Result Path.PathTemplateError (List (Path.ParamName, List String))
+/// let derive_reserved =
+///   match (Path.parse_path "/articles/feed", Path.parse_path "/articles/:slug") with
+///   | (Ok feed_path, Ok slug_path) -> Ok (Path.reserved_segments [feed_path, slug_path])
+///   | (Err err, _) -> Err err
+///   | (_, Err err) -> Err err
+/// ```
+reserved_segments : List PathTemplate -> List (ParamName, List String)
+let reserved_segments templates =
+  let pairs = List.flat_map (param_conflicts_for_template templates) templates
+  let names = collect_unique_param_names pairs
+  List.map (fun pname -> (pname, values_for_param pname pairs)) names
+
+/// Reports whether `candidate` collides with a static sibling segment reserved
+/// for `param` in `templates` (№114).
+is_reserved_segment : List PathTemplate -> ParamName -> String -> Bool
+let is_reserved_segment templates param candidate =
+  match List.find (fun (p, _) -> p == param) (reserved_segments templates) with
+  | Some (_, reserved) -> List.any (== candidate) reserved
+  | None -> false

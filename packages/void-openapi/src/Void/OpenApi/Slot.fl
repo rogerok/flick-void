@@ -1,0 +1,158 @@
+/// Pure, `std`-only `Void.Core` extension slot for opt-in OpenAPI
+/// `Publication` contributions (№88–89, №111, №116).
+///
+/// Independent feature packages contribute `Publication` entries into
+/// `publication_slot` across ordered stages (`core`, `feature`, `extension`)
+/// without editing a central sum type. The application resolves contributions
+/// deterministically at its composition root via `resolve_publications` or
+/// `resolve_publication_set`.
+///
+/// Contains zero `Http.*`, `HttpApi.*`, or `foreign` dependencies so it
+/// compiles and runs cleanly on Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.Slot exposing (
+  PublicationSlotTag(..),
+  core_stage,
+  feature_stage,
+  extension_stage,
+  publication_slot,
+  PublicationContribution,
+  contribute_publication,
+  resolve_publications,
+  resolve_publication_set,
+)
+
+import Void.Core as Core exposing (
+  Constraint,
+  Contribution,
+  ContributionId,
+  ResolveError,
+  Slot,
+  SlotId,
+  StageId,
+)
+import Void.OpenApi.Publish as Publish exposing (Publication, PublicationSet)
+
+/// Nominal tag identifying the `void-openapi` publication extension slot.
+type PublicationSlotTag = PublicationSlotTag
+
+static_slot_id : String -> SlotId
+let rec static_slot_id raw =
+  match Core.parse_slot_id raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_slot_id "void.openapi.publications"
+
+static_stage_id : String -> StageId
+let rec static_stage_id raw =
+  match Core.parse_stage_id raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_stage_id "core"
+
+/// Ordered stage `"core"` for foundational application operations.
+core_stage : StageId
+let core_stage = static_stage_id "core"
+
+/// Ordered stage `"feature"` for domain feature package operations.
+feature_stage : StageId
+let feature_stage = static_stage_id "feature"
+
+/// Ordered stage `"extension"` for additive extension package operations.
+extension_stage : StageId
+let extension_stage = static_stage_id "extension"
+
+build_slot : SlotId -> List StageId -> Slot PublicationSlotTag Publication
+let rec build_slot sid stages =
+  match Core.slot sid stages with
+  | Ok defined -> defined
+  | Err _ -> build_slot sid [core_stage]
+
+/// Canonical `Void.Core.Slot` (`"void.openapi.publications"`) with stages
+/// `["core", "feature", "extension"]`.
+publication_slot : Slot PublicationSlotTag Publication
+let publication_slot =
+  build_slot (static_slot_id "void.openapi.publications") [
+    core_stage,
+    feature_stage,
+    extension_stage,
+  ]
+
+/// Specification for contributing one `Publication` into `publication_slot`.
+type alias PublicationContribution = {
+  id : ContributionId
+  stage : StageId
+  constraints : List Constraint
+  publication : Publication
+}
+
+/// Contributes a `Publication` into `publication_slot` with explicit stage and
+/// intra-stage ordering constraints.
+///
+/// ```flick
+/// import Void.Core as Core
+/// import Void.OpenApi.Publish as Publish exposing (PublicationAccess(..))
+/// import Void.OpenApi.Slot as Slot
+/// import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..))
+/// import Void.Rest.Path as Path
+///
+/// contributed_count : Result String Int
+/// let contributed_count =
+///   match
+///     (
+///       Path.parse_path "/ping",
+///       Publish.parse_operation_id "system.ping",
+///       Core.parse_contribution_id "system.ping",
+///     )
+///   with
+///   | (Ok path, Ok op_id, Ok cid) ->
+///     let spec = Operation.operation_spec Get path Public
+///     let opts = {
+///       id = op_id
+///       sets = [Publish.public_set]
+///       access = PublicAccess
+///       summary = None
+///       description = None
+///       tags = []
+///       deprecated = false
+///       extra_rules = []
+///     }
+///     match Publish.publish spec opts with
+///     | Err _ -> Err "publish failed"
+///     | Ok pub ->
+///       let contrib =
+///         Slot.contribute_publication {
+///           id = cid
+///           stage = Slot.core_stage
+///           constraints = []
+///           publication = pub
+///         }
+///       match Slot.resolve_publication_set Publish.public_set [contrib] with
+///       | Ok pubs -> Ok (List.length pubs)
+///       | Err _ -> Err "resolve failed"
+///   | _ -> Err "invalid ids"
+/// ```
+contribute_publication : PublicationContribution -> Contribution PublicationSlotTag Publication
+let contribute_publication spec =
+  Core.contribute publication_slot {
+    id = spec.id
+    stage = spec.stage
+    constraints = spec.constraints
+    value = spec.publication
+  }
+
+/// Deterministically resolves all `Publication` contributions in stage and
+/// topological order.
+resolve_publications :
+  List (Contribution PublicationSlotTag Publication) -> Result ResolveError (List Publication)
+let resolve_publications contributions =
+  Result.map Core.resolved_items (Core.resolve publication_slot contributions)
+
+/// Deterministically resolves all `Publication` contributions first (catching
+/// duplicates, unknown stages, cross-stage constraints, and cycles globally),
+/// then filters the ordered result to `target_set`.
+resolve_publication_set :
+  PublicationSet ->
+  List (Contribution PublicationSlotTag Publication) ->
+  Result ResolveError (List Publication)
+let resolve_publication_set target_set contributions =
+  Result.map
+    (List.filter (Publish.publication_in_set target_set))
+    (resolve_publications contributions)

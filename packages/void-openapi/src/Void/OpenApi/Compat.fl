@@ -1,0 +1,586 @@
+/// Pure, `std`-only structured contract snapshots and deterministic
+/// compatibility diffing for published OpenAPI contracts (№129).
+///
+/// Compares two validated `ContractSnapshot`s and classifies every external
+/// change as `Compatible`, `Additive`, or `Breaking`.
+///
+/// Contains zero `Http.*`, `HttpApi.*`, or `foreign` dependencies so it
+/// compiles and runs cleanly on Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.Compat exposing (
+  ContractSnapshot,
+  CompatibilityLevel(..),
+  ContractChange(..),
+  CompatibilityReport,
+  snapshot,
+  snapshot_set,
+  snapshot_operation_ids,
+  is_breaking,
+  diff,
+)
+
+import Codec
+import Void.Http.Problem as Problem exposing (ProblemCode)
+import Void.OpenApi.Export as Export exposing (ExportConfig, ExportFailure(..))
+import Void.OpenApi.JsonDoc as JsonDoc
+import Void.OpenApi.Publish as Publish exposing (
+  OperationId,
+  Publication,
+  PublicationAccess(..),
+  PublicationSet,
+  SecurityRequirement,
+  SecurityScheme,
+)
+import Void.Rest.Operation as Operation exposing (DomainRule(..), HttpMethod, OperationSpec)
+import Void.Rest.Path as Path
+import Void.Rest.Query exposing (
+  QueryCardinality,
+  QueryParamSpec,
+  QueryPresence(..),
+  UnknownFieldPolicy(..),
+)
+
+type alias QueryParamSnapshot = {
+  name : String
+  cardinality : QueryCardinality
+  presence : QueryPresence
+}
+
+type ResponseBodySnapshot = NoResponseBody | JsonResponseBody String
+  deriving Eq, Show
+
+type alias OperationSnapshot = {
+  id : OperationId
+  method : HttpMethod
+  path : String
+  access : PublicationAccess
+  deprecated : Bool
+  query_params : List QueryParamSnapshot
+  unknown_query_policy : UnknownFieldPolicy
+  success_status : Int
+  request_schema : Option String
+  response_body : ResponseBodySnapshot
+  response_header_names : List String
+  error_codes : List (Int, ProblemCode)
+  domain_rules : List DomainRule
+}
+
+/// Opaque normalized snapshot of a published contract set, constructible ONLY
+/// via `snapshot` (`FLICK-T001`, №129).
+opaque type ContractSnapshot =
+  | ContractSnapshot {
+    set : PublicationSet
+    security_schemes : List SecurityScheme
+    operations : List OperationSnapshot
+  }
+  deriving Eq, Show
+
+/// Overall compatibility classification between two `ContractSnapshot`s.
+type CompatibilityLevel = Compatible | Additive | Breaking
+  deriving Eq, Show
+
+/// Individual normalized change detected between two `ContractSnapshot`s.
+///
+/// Classification notes:
+/// - `QueryParamCardinalityChanged` is conservatively `Breaking` because
+///   OpenAPI changes the parameter schema between `string` and `array<string>`,
+///   breaking generated typed SDK clients.
+/// - `DomainRuleAdded` / `DomainRuleRemoved` compare full `DomainRule` values
+///   because `DomainRule` carries no separate semantic rule identifier; editing
+///   a rule's constraint description therefore surfaces conservatively as
+///   removal + addition (`Breaking`).
+type ContractChange =
+  | PublicationSetChanged { before : PublicationSet; after : PublicationSet }
+  | SecuritySchemeChanged {
+    scheme_name : String
+    before : SecurityScheme
+    after : SecurityScheme
+  }
+  | OperationRemoved OperationId
+  | OperationAdded OperationId
+  | OperationDeprecated OperationId
+  | OperationUndeprecated OperationId
+  | MethodOrPathChanged { operation_id : OperationId; before : String; after : String }
+  | AccessRequirementChanged {
+    operation_id : OperationId
+    before : PublicationAccess
+    after : PublicationAccess
+    breaking : Bool
+  }
+  | QueryParamRemoved { operation_id : OperationId; name : String }
+  | RequiredQueryParamAdded { operation_id : OperationId; name : String }
+  | OptionalQueryParamAdded { operation_id : OperationId; name : String }
+  | QueryParamTightened { operation_id : OperationId; name : String }
+  | QueryParamRelaxed { operation_id : OperationId; name : String }
+  | QueryParamCardinalityChanged { operation_id : OperationId; name : String }
+  | UnknownQueryPolicyTightened OperationId
+  | UnknownQueryPolicyRelaxed OperationId
+  | SuccessStatusChanged { operation_id : OperationId; before : Int; after : Int }
+  | RequestSchemaChanged OperationId
+  | ResponseSchemaChanged OperationId
+  | ResponseHeaderRemoved { operation_id : OperationId; name : String }
+  | ResponseHeaderAdded { operation_id : OperationId; name : String }
+  | ProblemCodeRemoved { operation_id : OperationId; status : Int; code : ProblemCode }
+  | ProblemCodeAdded { operation_id : OperationId; status : Int; code : ProblemCode }
+  | DomainRuleAdded { operation_id : OperationId; field : String }
+  | DomainRuleRemoved { operation_id : OperationId; field : String }
+  deriving Eq, Show
+
+/// Structured compatibility report produced by `diff`.
+type alias CompatibilityReport = {
+  level : CompatibilityLevel
+  changes : List ContractChange
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot construction
+// ---------------------------------------------------------------------------
+
+canonical_schema_string :
+  OperationId -> String -> String -> Operation.SchemaExporter -> Result ExportFailure String
+let canonical_schema_string op_id part root_name exporter =
+  match exporter root_name with
+  | Err (Codec.ExportError reason) ->
+    Err (SchemaExportFailed { operation_id = op_id; part; reason })
+  | Ok raw ->
+    match JsonDoc.parse raw with
+    | Err reason -> Err (SchemaExportFailed { operation_id = op_id; part; reason })
+    | Ok parsed -> Ok (JsonDoc.canonical_stringify (JsonDoc.strip_meta_schema parsed))
+
+snapshot_optional_schema :
+  OperationId ->
+  String ->
+  String ->
+  Option Operation.SchemaExporter ->
+  Result ExportFailure (Option String)
+let snapshot_optional_schema op_id part root_name maybe_exporter =
+  match maybe_exporter with
+  | None -> Ok None
+  | Some exporter -> Result.map Some (canonical_schema_string op_id part root_name exporter)
+
+compare_query_param : QueryParamSnapshot -> QueryParamSnapshot -> Ordering
+let compare_query_param a b = compare a.name b.name
+
+normalize_query_params : List QueryParamSpec -> List QueryParamSnapshot
+let normalize_query_params params =
+  params
+  |> List.map (fun p -> { name = p.name; cardinality = p.cardinality; presence = p.presence })
+  |> List.sort_by compare_query_param
+
+compare_error_code_pair : (Int, ProblemCode) -> (Int, ProblemCode) -> Ordering
+let compare_error_code_pair (s1, c1) (s2, c2) =
+  match compare s1 s2 with
+  | EQ -> compare (Problem.code_to_string c1) (Problem.code_to_string c2)
+  | other -> other
+
+normalize_error_codes : OperationSpec -> List (Int, ProblemCode)
+let normalize_error_codes spec =
+  spec.declared_errors
+  |> List.map (fun e -> (Problem.status_code e.status, e.code))
+  |> List.sort_by compare_error_code_pair
+  |> List.dedupe
+
+domain_rule_field : DomainRule -> String
+let domain_rule_field rule =
+  match rule with
+  | RequiredAfterWireOptional info -> info.field
+  | CustomRule info -> info.field
+  | UndocumentedCustomRule info -> info.field
+
+domain_rule_sort_key : DomainRule -> String
+let domain_rule_sort_key rule =
+  match rule with
+  | RequiredAfterWireOptional info -> "0:" ++ info.field ++ ":" ++ info.description
+  | CustomRule info -> "1:" ++ info.field ++ ":" ++ info.description
+  | UndocumentedCustomRule info -> "2:" ++ info.field
+
+compare_domain_rule : DomainRule -> DomainRule -> Ordering
+let compare_domain_rule a b = compare (domain_rule_sort_key a) (domain_rule_sort_key b)
+
+normalize_domain_rules : List DomainRule -> List DomainRule
+let normalize_domain_rules rules = rules |> List.sort_by compare_domain_rule |> List.dedupe
+
+snapshot_response_body :
+  OperationId -> String -> OperationSpec -> Result ExportFailure ResponseBodySnapshot
+let snapshot_response_body op_id root_name spec =
+  if not spec.has_response_body then
+    Ok NoResponseBody
+  else
+    match spec.response_schema with
+    | None ->
+      Err
+        (SchemaExportFailed {
+          operation_id = op_id
+          part = "response"
+          reason = "missing response schema exporter"
+        })
+    | Some exporter ->
+      Result.map JsonResponseBody (canonical_schema_string op_id "response" root_name exporter)
+
+snapshot_one : Publication -> Result ExportFailure OperationSnapshot
+let snapshot_one pub =
+  let op_id = Publish.publication_id pub
+  let op_str = Publish.operation_id_to_string op_id
+  let spec = Publish.publication_spec pub
+  match snapshot_optional_schema op_id "request" (op_str ++ "Request") spec.payload_schema with
+  | Err err -> Err err
+  | Ok req_schema ->
+    match snapshot_response_body op_id (op_str ++ "Response") spec with
+    | Err err -> Err err
+    | Ok res_body ->
+      Ok {
+        id = op_id
+        method = spec.method
+        path = Path.to_openapi_path spec.path
+        access = Publish.publication_access pub
+        deprecated = Publish.publication_deprecated pub
+        query_params = normalize_query_params spec.query_params
+        unknown_query_policy = spec.unknown_query_policy
+        success_status = spec.success_status
+        request_schema = req_schema
+        response_body = res_body
+        response_header_names = spec.response_header_names |> List.sort |> List.dedupe
+        error_codes = normalize_error_codes spec
+        domain_rules = normalize_domain_rules (Publish.publication_rules pub)
+      }
+
+snapshot_all_loop :
+  List Publication -> List OperationSnapshot -> Result ExportFailure (List OperationSnapshot)
+let rec snapshot_all_loop remaining acc =
+  match remaining with
+  | [] -> Ok acc
+  | [pub, ...rest] ->
+    match snapshot_one pub with
+    | Err err -> Err err
+    | Ok op_snap -> snapshot_all_loop rest ([op_snap] ++ acc)
+
+compare_op_snapshot : OperationSnapshot -> OperationSnapshot -> Ordering
+let compare_op_snapshot a b = compare a.id b.id
+
+referenced_scheme_names : List OperationSnapshot -> List String
+let referenced_scheme_names ops =
+  ops
+  |> List.flat_map (fun op ->
+    match op.access with
+    | PublicAccess -> []
+    | OptionalSecurity reqs -> List.map .scheme_name reqs
+    | RequiredSecurity reqs -> List.map .scheme_name reqs
+  )
+  |> List.sort
+  |> List.dedupe
+
+dedupe_security_schemes : List SecurityScheme -> List SecurityScheme
+let dedupe_security_schemes schemes =
+  List.fold_left
+    (fun acc s ->
+      let name = Publish.security_scheme_name s
+      if List.any (fun prev -> Publish.security_scheme_name prev == name) acc then
+        acc
+      else
+        acc ++ [s]
+    )
+    []
+    schemes
+
+compare_security_scheme : SecurityScheme -> SecurityScheme -> Ordering
+let compare_security_scheme a b =
+  compare (Publish.security_scheme_name a) (Publish.security_scheme_name b)
+
+normalize_referenced_schemes : List SecurityScheme -> List OperationSnapshot -> List SecurityScheme
+let normalize_referenced_schemes declared ops =
+  let used_names = referenced_scheme_names ops
+  declared
+  |> dedupe_security_schemes
+  |> List.filter (fun s -> List.any (== Publish.security_scheme_name s) used_names)
+  |> List.sort_by compare_security_scheme
+
+/// Validates `publications` for `target_set` using the exact same rules as
+/// `Void.OpenApi.Export.export_document`, then produces a deterministic
+/// `ContractSnapshot` for compatibility diffing (№129).
+snapshot :
+  ExportConfig -> PublicationSet -> List Publication -> Result ExportFailure ContractSnapshot
+let snapshot config target_set publications =
+  match Export.export_document config target_set publications with
+  | Err err -> Err err
+  | Ok _ ->
+    let selected = List.filter (Publish.publication_in_set target_set) publications
+    match snapshot_all_loop selected [] with
+    | Err err -> Err err
+    | Ok ops ->
+      let sorted_ops = List.sort_by compare_op_snapshot ops
+      let used_schemes = normalize_referenced_schemes config.security_schemes sorted_ops
+      Ok
+        (ContractSnapshot {
+          set = target_set
+          security_schemes = used_schemes
+          operations = sorted_ops
+        })
+
+/// Returns the `PublicationSet` captured in a `ContractSnapshot`.
+snapshot_set : ContractSnapshot -> PublicationSet
+let snapshot_set (ContractSnapshot inner) = inner.set
+
+/// Returns the sorted `OperationId`s captured in a `ContractSnapshot`.
+snapshot_operation_ids : ContractSnapshot -> List OperationId
+let snapshot_operation_ids (ContractSnapshot inner) = List.map .id inner.operations
+
+// ---------------------------------------------------------------------------
+// Compatibility classification & diffing
+// ---------------------------------------------------------------------------
+
+/// Reports whether a single `ContractChange` is breaking for existing clients.
+is_breaking : ContractChange -> Bool
+let is_breaking change =
+  match change with
+  | OperationAdded _ -> false
+  | OperationDeprecated _ -> false
+  | OperationUndeprecated _ -> false
+  | OptionalQueryParamAdded _ -> false
+  | QueryParamRelaxed _ -> false
+  | UnknownQueryPolicyRelaxed _ -> false
+  | ResponseHeaderAdded _ -> false
+  | ProblemCodeAdded _ -> false
+  | DomainRuleRemoved _ -> false
+  | AccessRequirementChanged info -> info.breaking
+  | PublicationSetChanged _ -> true
+  | SecuritySchemeChanged _ -> true
+  | OperationRemoved _ -> true
+  | MethodOrPathChanged _ -> true
+  | QueryParamRemoved _ -> true
+  | RequiredQueryParamAdded _ -> true
+  | QueryParamTightened _ -> true
+  | QueryParamCardinalityChanged _ -> true
+  | UnknownQueryPolicyTightened _ -> true
+  | SuccessStatusChanged _ -> true
+  | RequestSchemaChanged _ -> true
+  | ResponseSchemaChanged _ -> true
+  | ResponseHeaderRemoved _ -> true
+  | ProblemCodeRemoved _ -> true
+  | DomainRuleAdded _ -> true
+
+scopes_satisfied : List String -> List String -> Bool
+let scopes_satisfied before_scopes after_scopes =
+  List.all (fun needed -> List.any (== needed) before_scopes) after_scopes
+
+requirement_still_accepted : List SecurityRequirement -> SecurityRequirement -> Bool
+let requirement_still_accepted after_reqs before_req =
+  List.any
+    (fun after_req ->
+      after_req.scheme_name == before_req.scheme_name
+        && scopes_satisfied before_req.scopes after_req.scopes
+    )
+    after_reqs
+
+all_requirements_still_accepted : List SecurityRequirement -> List SecurityRequirement -> Bool
+let all_requirements_still_accepted before_reqs after_reqs =
+  List.all (requirement_still_accepted after_reqs) before_reqs
+
+is_access_change_breaking : PublicationAccess -> PublicationAccess -> Bool
+let is_access_change_breaking before after =
+  match (before, after) with
+  | (_, PublicAccess) -> false
+  | (PublicAccess, OptionalSecurity _) -> false
+  | (PublicAccess, RequiredSecurity _) -> true
+  | (OptionalSecurity _, RequiredSecurity _) -> true
+  | (OptionalSecurity reqs_b, OptionalSecurity reqs_a) ->
+    not (all_requirements_still_accepted reqs_b reqs_a)
+  | (RequiredSecurity reqs_b, OptionalSecurity reqs_a) ->
+    not (all_requirements_still_accepted reqs_b reqs_a)
+  | (RequiredSecurity reqs_b, RequiredSecurity reqs_a) ->
+    not (all_requirements_still_accepted reqs_b reqs_a)
+
+diff_method_or_path : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_method_or_path before after =
+  let b_str = Operation.method_to_string before.method ++ " " ++ before.path
+  let a_str = Operation.method_to_string after.method ++ " " ++ after.path
+  if b_str == a_str then
+    []
+  else
+    [MethodOrPathChanged { operation_id = before.id; before = b_str; after = a_str }]
+
+diff_access : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_access before after =
+  if before.access == after.access then
+    []
+  else
+    [
+      AccessRequirementChanged {
+        operation_id = before.id
+        before = before.access
+        after = after.access
+        breaking = is_access_change_breaking before.access after.access
+      },
+    ]
+
+diff_existing_query_param :
+  OperationId -> List QueryParamSnapshot -> QueryParamSnapshot -> List ContractChange
+let diff_existing_query_param op_id after_params before_p =
+  match List.find (_.name == before_p.name) after_params with
+  | None -> [QueryParamRemoved { operation_id = op_id; name = before_p.name }]
+  | Some after_p ->
+    let card_change =
+      if before_p.cardinality == after_p.cardinality then
+        []
+      else
+        [QueryParamCardinalityChanged { operation_id = op_id; name = before_p.name }]
+    let pres_change =
+      match (before_p.presence, after_p.presence) with
+      | (OptionalParam, RequiredParam) -> [
+        QueryParamTightened { operation_id = op_id; name = before_p.name },
+      ]
+      | (RequiredParam, OptionalParam) -> [
+        QueryParamRelaxed { operation_id = op_id; name = before_p.name },
+      ]
+      | _ -> []
+    card_change ++ pres_change
+
+diff_added_query_param :
+  OperationId -> List QueryParamSnapshot -> QueryParamSnapshot -> List ContractChange
+let diff_added_query_param op_id before_params after_p =
+  if List.any (_.name == after_p.name) before_params then
+    []
+  else
+    match after_p.presence with
+    | RequiredParam -> [RequiredQueryParamAdded { operation_id = op_id; name = after_p.name }]
+    | OptionalParam -> [OptionalQueryParamAdded { operation_id = op_id; name = after_p.name }]
+
+diff_query_params : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_query_params before after =
+  let existing =
+    List.flat_map (diff_existing_query_param before.id after.query_params) before.query_params
+  let added =
+    List.flat_map (diff_added_query_param before.id before.query_params) after.query_params
+  existing ++ added
+
+diff_unknown_policy : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_unknown_policy before after =
+  match (before.unknown_query_policy, after.unknown_query_policy) with
+  | (IgnoreUnknown, StrictUnknown) -> [UnknownQueryPolicyTightened before.id]
+  | (StrictUnknown, IgnoreUnknown) -> [UnknownQueryPolicyRelaxed before.id]
+  | _ -> []
+
+diff_status_and_schemas : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_status_and_schemas before after =
+  let status_changes =
+    if before.success_status == after.success_status then
+      []
+    else
+      [
+        SuccessStatusChanged {
+          operation_id = before.id
+          before = before.success_status
+          after = after.success_status
+        },
+      ]
+  let req_changes =
+    if before.request_schema == after.request_schema then [] else [RequestSchemaChanged before.id]
+  let res_changes =
+    if before.response_body == after.response_body then [] else [ResponseSchemaChanged before.id]
+  status_changes ++ req_changes ++ res_changes
+
+diff_headers : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_headers before after =
+  let removed = [
+    for name <- before.response_header_names if not (List.any (== name) after.response_header_names) yield ResponseHeaderRemoved
+      { operation_id = before.id; name },
+  ]
+  let added = [
+    for name <- after.response_header_names if not (List.any (== name) before.response_header_names) yield ResponseHeaderAdded
+      { operation_id = before.id; name },
+  ]
+  removed ++ added
+
+diff_error_codes : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_error_codes before after =
+  let removed = [
+    for (status, code) <- before.error_codes if not (List.any (== (status, code)) after.error_codes) yield ProblemCodeRemoved
+      { operation_id = before.id; status; code },
+  ]
+  let added = [
+    for (status, code) <- after.error_codes if not (List.any (== (status, code)) before.error_codes) yield ProblemCodeAdded
+      { operation_id = before.id; status; code },
+  ]
+  removed ++ added
+
+diff_domain_rules : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_domain_rules before after =
+  let removed = [
+    for r <- before.domain_rules if not (List.any (== r) after.domain_rules) yield DomainRuleRemoved
+      { operation_id = before.id; field = domain_rule_field r },
+  ]
+  let added = [
+    for r <- after.domain_rules if not (List.any (== r) before.domain_rules) yield DomainRuleAdded {
+      operation_id = before.id
+      field = domain_rule_field r
+    },
+  ]
+  removed ++ added
+
+diff_deprecation : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_deprecation before after =
+  match (before.deprecated, after.deprecated) with
+  | (false, true) -> [OperationDeprecated before.id]
+  | (true, false) -> [OperationUndeprecated before.id]
+  | _ -> []
+
+diff_security_schemes : List SecurityScheme -> List SecurityScheme -> List ContractChange
+let diff_security_schemes before_schemes after_schemes =
+  List.flat_map
+    (fun b_scheme ->
+      let name = Publish.security_scheme_name b_scheme
+      match List.find (fun a -> Publish.security_scheme_name a == name) after_schemes with
+      | None -> []
+      | Some a_scheme ->
+        if b_scheme == a_scheme then
+          []
+        else
+          [SecuritySchemeChanged { scheme_name = name; before = b_scheme; after = a_scheme }]
+    )
+    before_schemes
+
+diff_operation : OperationSnapshot -> OperationSnapshot -> List ContractChange
+let diff_operation before after =
+  diff_method_or_path before after
+    ++ diff_deprecation before after
+    ++ diff_access before after
+    ++ diff_query_params before after
+    ++ diff_unknown_policy before after
+    ++ diff_status_and_schemas before after
+    ++ diff_headers before after
+    ++ diff_error_codes before after
+    ++ diff_domain_rules before after
+
+/// Deterministically compares `before` and `after` `ContractSnapshot`s and
+/// classifies the overall change as `Compatible`, `Additive`, or `Breaking` (№129).
+diff : ContractSnapshot -> ContractSnapshot -> CompatibilityReport
+let diff (ContractSnapshot before) (ContractSnapshot after) =
+  let set_changes =
+    if before.set == after.set then
+      []
+    else
+      [PublicationSetChanged { before = before.set; after = after.set }]
+  let scheme_changes = diff_security_schemes before.security_schemes after.security_schemes
+  let removed = [
+    for b <- before.operations if not (List.any (_.id == b.id) after.operations) yield OperationRemoved
+      b.id,
+  ]
+  let added = [
+    for a <- after.operations if not (List.any (_.id == a.id) before.operations) yield OperationAdded
+      a.id,
+  ]
+  let modified =
+    List.flat_map
+      (fun b ->
+        match List.find (_.id == b.id) after.operations with
+        | None -> []
+        | Some a -> diff_operation b a
+      )
+      before.operations
+  let changes = set_changes ++ scheme_changes ++ removed ++ added ++ modified
+  let level =
+    if List.is_empty changes then
+      Compatible
+    else if List.any is_breaking changes then
+      Breaking
+    else
+      Additive
+  { level; changes }

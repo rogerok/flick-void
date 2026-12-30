@@ -1,0 +1,186 @@
+/// Pure unit tests for `Void.Rest.Path` across Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Rest.PathTest
+
+import Test exposing (expect, to)
+import Void.Rest.Path as Path exposing (
+  ParamName,
+  ParamNameError(..),
+  PathSegment(..),
+  PathTemplate,
+  PathTemplateError(..),
+)
+
+must_param : String ->{; Test.AssertionFailed} ParamName
+let rec must_param raw =
+  match Path.parse_param_name raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ParamName \{raw}, got \{show err}" false)
+    must_param "fallback"
+
+must_path : String ->{; Test.AssertionFailed} PathTemplate
+let rec must_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid PathTemplate \{raw}, got \{show err}" false)
+    must_path "/"
+
+suite "Void.Rest.Path ParamName validation" {
+  test "accepts lowercase ASCII identifiers up to 64 bytes" {
+    let p1 = must_param "a"
+    let p2 = must_param "comment_id_2"
+    let long64 = "a" ++ String.join "" (List.repeat 63 "b")
+    let p3 = must_param long64
+    expect (Path.param_name_to_string p1) |> to.equal "a"
+    expect (Path.param_name_to_string p2) |> to.equal "comment_id_2"
+    expect (Path.param_name_to_string p3) |> to.equal long64
+  }
+
+  test "rejects empty, oversized, and non-matching parameter names" {
+    let long65 = "a" ++ String.join "" (List.repeat 64 "b")
+    expect (Path.parse_param_name "") |> to.equal (Err EmptyParamName)
+    expect (Path.parse_param_name long65) |> to.equal (Err ParamNameTooLong)
+    expect (Path.parse_param_name "Slug") |> to.equal (Err InvalidParamName)
+    expect (Path.parse_param_name "1id") |> to.equal (Err InvalidParamName)
+    expect (Path.parse_param_name "_id") |> to.equal (Err InvalidParamName)
+    expect (Path.parse_param_name "comment-id") |> to.equal (Err InvalidParamName)
+  }
+}
+
+suite "Void.Rest.Path PathTemplate parsing and formatting" {
+  test "parses root, static, and multi-parameter templates and formats router/OpenAPI paths" {
+    let root = must_path "/"
+    expect (Path.segments root) |> to.equal []
+    expect (Path.param_names root) |> to.equal []
+    expect (Path.to_router_pattern root) |> to.equal "/"
+    expect (Path.to_openapi_path root) |> to.equal "/"
+
+    let feed = must_path "/articles/feed"
+    expect (Path.segments feed) |> to.equal [StaticSegment "articles", StaticSegment "feed"]
+    expect (Path.param_names feed) |> to.equal []
+    expect (Path.to_router_pattern feed) |> to.equal "/articles/feed"
+    expect (Path.to_openapi_path feed) |> to.equal "/articles/feed"
+
+    let comment = must_path "/articles/:slug/comments/:comment_id"
+    let slug = must_param "slug"
+    let comment_id = must_param "comment_id"
+    expect (Path.segments comment)
+      |> to.equal [
+        StaticSegment "articles",
+        ParamSegment slug,
+        StaticSegment "comments",
+        ParamSegment comment_id,
+      ]
+    expect (Path.param_names comment) |> to.equal [slug, comment_id]
+    expect (Path.to_router_pattern comment) |> to.equal "/articles/:slug/comments/:comment_id"
+    expect (Path.to_openapi_path comment) |> to.equal "/articles/{slug}/comments/{comment_id}"
+  }
+
+  test "rejects malformed path templates with exact error variants" {
+    let slug = must_param "slug"
+    expect (Path.parse_path "") |> to.equal (Err EmptyPath)
+    expect (Path.parse_path "articles") |> to.equal (Err MissingLeadingSlash)
+    expect (Path.parse_path "/articles/") |> to.equal (Err EmptySegment)
+    expect (Path.parse_path "/articles//feed") |> to.equal (Err EmptySegment)
+    expect (Path.parse_path "/files/*") |> to.equal (Err WildcardNotAllowed)
+    expect (Path.parse_path "/files/a*b") |> to.equal (Err WildcardNotAllowed)
+    expect (Path.parse_path "/articles?limit=10") |> to.equal (Err InvalidPathChar)
+    expect (Path.parse_path "/articles#top") |> to.equal (Err InvalidPathChar)
+    expect (Path.parse_path "/articles/with space") |> to.equal (Err InvalidPathChar)
+    expect (Path.parse_path "/articles/:slug?x=1") |> to.equal (Err InvalidPathChar)
+    expect (Path.parse_path "/articles/:") |> to.equal (Err (InvalidSegmentParam EmptyParamName))
+    expect (Path.parse_path "/articles/:Slug")
+      |> to.equal (Err (InvalidSegmentParam InvalidParamName))
+    expect (Path.parse_path "/articles/:slug/revisions/:slug")
+      |> to.equal (Err (DuplicateParamName slug))
+  }
+}
+
+suite "Void.Rest.Path pure matching and percent-decoding" {
+  test "matches static and parameterized paths and safely percent-decodes captures" {
+    let root = must_path "/"
+    let comment = must_path "/articles/:slug/comments/:comment_id"
+    let slug = must_param "slug"
+    let comment_id = must_param "comment_id"
+
+    expect (Path.match_path root "/") |> to.equal (Some [])
+    expect (Path.match_path root "/articles") |> to.equal None
+
+    expect (Path.match_path comment "/articles/hello%20world+1/comments/42")
+      |> to.equal (Some [(slug, "hello world+1"), (comment_id, "42")])
+    expect (Path.match_path comment "/articles/caf%C3%A9/comments/9")
+      |> to.equal (Some [(slug, "café"), (comment_id, "9")])
+    expect (Path.match_path comment "/articles/a%2Fb/comments/7")
+      |> to.equal (Some [(slug, "a/b"), (comment_id, "7")])
+  }
+
+  test "rejects malformed percent escapes, NUL bytes, invalid UTF-8, trailing slash, and query strings" {
+    let article = must_path "/articles/:slug"
+    expect (Path.match_path article "/articles/bad%2") |> to.equal None
+    expect (Path.match_path article "/articles/bad%ZZ") |> to.equal None
+    expect (Path.match_path article "/articles/bad%") |> to.equal None
+    expect (Path.match_path article "/articles/nul%00byte") |> to.equal None
+    expect (Path.match_path article "/articles/bad%FF%FE") |> to.equal None
+    expect (Path.match_path article "/articles/hello/") |> to.equal None
+    expect (Path.match_path article "/articles/hello?x=1") |> to.equal None
+    expect (Path.match_path article "/articles/hello#frag") |> to.equal None
+    expect (Path.match_path article "articles/hello") |> to.equal None
+  }
+}
+
+suite "Void.Rest.Path specificity ordering (№9) and reserved segments (№114)" {
+  test "ranks static segments strictly ahead of parameter segments regardless of declaration order" {
+    let feed = must_path "/articles/feed"
+    let slug = must_path "/articles/:slug"
+    let comments = must_path "/articles/:slug/comments"
+    let action = must_path "/articles/:slug/:action"
+
+    expect (Path.compare_specificity feed slug) |> to.equal LT
+    expect (Path.compare_specificity slug feed) |> to.equal GT
+    expect (Path.compare_specificity feed feed) |> to.equal EQ
+    expect (Path.compare_specificity comments action) |> to.equal LT
+    expect (Path.compare_specificity action comments) |> to.equal GT
+
+    let sorted_a = List.sort_by Path.compare_specificity [action, slug, comments, feed]
+    let sorted_b = List.sort_by Path.compare_specificity [feed, comments, slug, action]
+    expect sorted_a |> to.equal [feed, slug, comments, action]
+    expect sorted_b |> to.equal [feed, slug, comments, action]
+  }
+
+  test "derives deterministic, deduplicated, sorted reserved segments per parameter position" {
+    let feed = must_path "/articles/feed"
+    let trending = must_path "/articles/trending"
+    let slug_path = must_path "/articles/:slug"
+    let comments = must_path "/articles/:slug/comments"
+    let favorite = must_path "/articles/:slug/favorite"
+    let action_path = must_path "/articles/:slug/:action"
+    let unrelated = must_path "/users/feed"
+
+    let slug = must_param "slug"
+    let action = must_param "action"
+
+    let routes_a = [slug_path, trending, feed, feed, action_path, favorite, comments, unrelated]
+    let routes_b = [unrelated, comments, favorite, action_path, feed, trending, slug_path]
+    let expected = [(action, ["comments", "favorite"]), (slug, ["feed", "trending"])]
+
+    expect (Path.reserved_segments routes_a) |> to.equal expected
+    expect (Path.reserved_segments routes_b) |> to.equal expected
+
+    expect (Path.is_reserved_segment routes_a slug "feed") |> to.be_true
+    expect (Path.is_reserved_segment routes_a slug "trending") |> to.be_true
+    expect (Path.is_reserved_segment routes_a slug "my-article") |> to.equal false
+    expect (Path.is_reserved_segment routes_a action "favorite") |> to.be_true
+    expect (Path.is_reserved_segment routes_a action "feed") |> to.equal false
+  }
+
+  test "returns empty reserved segments when no static sibling collides" {
+    let index = must_path "/articles"
+    let detail = must_path "/articles/:slug"
+    let users_feed = must_path "/users/feed"
+    let slug = must_param "slug"
+
+    expect (Path.reserved_segments [index, detail, users_feed]) |> to.equal []
+    expect (Path.is_reserved_segment [index, detail, users_feed] slug "feed") |> to.equal false
+  }
+}

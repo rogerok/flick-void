@@ -1,0 +1,96 @@
+/// Portable `Void.Rest.HttpApiBridge` tests across Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.Rest.HttpApiBridgeTest
+
+import Codec
+import HttpApi
+import Json
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Http.RequestId as RequestId exposing (RequestId)
+import Void.Rest.HttpApiBridge as Bridge
+import Void.Rest.Operation as Operation exposing (HttpMethod(..))
+
+type error AppDenied = AppDenied String
+  deriving Eq, Show
+
+must_rid : String ->{; Test.AssertionFailed} RequestId
+let rec must_rid raw =
+  match RequestId.parse raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
+    must_rid "req-bridge-fallback"
+
+suite "Void.Rest.HttpApiBridge" {
+  test "round-trips Problem through problem_wire_codec and rejects invalid wire payloads" {
+    let rid = must_rid "req-bridge-01"
+    let base =
+      Problem.conflict "Duplicate slug"
+      |> Problem.with_detail "Slug already exists"
+      |> Problem.with_request_id rid
+      |> Problem.with_issues [{ field = "slug"; message = "taken"; code = None }]
+
+    match Codec.encode_result Bridge.problem_wire_codec base with
+    | Err err -> Test.check (Test.is_true "encode failed: \{show err}" false)
+    | Ok encoded ->
+      match Codec.decode_result Bridge.problem_wire_codec (Json.to_unknown encoded) with
+      | Ok decoded -> expect decoded |> to.equal base
+      | Err err -> Test.check (Test.is_true "decode failed: \{show err}" false)
+
+    match Json.parse "{\"status\":200,\"code\":\"http.ok\",\"title\":\"Not an error\"}" with
+    | Ok raw ->
+      match Codec.decode_result Bridge.problem_wire_codec raw with
+      | Err _ -> ()
+      | Ok _ -> Test.check (Test.is_true "expected status 200 to be rejected" false)
+    | Err _ -> Test.check (Test.is_true "expected valid JSON" false)
+
+    match Json.parse "{\"status\":400,\"code\":\"BAD CODE\",\"title\":\"Bad\"}" with
+    | Ok raw ->
+      match Codec.decode_result Bridge.problem_wire_codec raw with
+      | Err _ -> ()
+      | Ok _ -> Test.check (Test.is_true "expected invalid ProblemCode to be rejected" false)
+    | Err _ -> Test.check (Test.is_true "expected valid JSON" false)
+  }
+
+  test "maps HttpMethod to HttpApi.Method and bridges OperationOutcome into typed error channels" {
+    expect (Bridge.to_httpapi_method Get) |> to.equal HttpApi.Get
+    expect (Bridge.to_httpapi_method Post) |> to.equal HttpApi.Post
+    expect (Bridge.to_httpapi_method Put) |> to.equal HttpApi.Put
+    expect (Bridge.to_httpapi_method Patch) |> to.equal HttpApi.Patch
+    expect (Bridge.to_httpapi_method Delete) |> to.equal HttpApi.Delete
+
+    let ok_val =
+      try Bridge.run_in_httpapi (fun p -> Fail.fail (AppDenied (Problem.title p))) (Operation.ok "ok")
+      with
+      | AppDenied msg -> "err:" ++ msg
+    expect ok_val |> to.equal "ok"
+
+    let denied_val =
+      try
+        Bridge.run_in_httpapi
+          (fun p -> Fail.fail (AppDenied (Problem.title p)))
+          (Err (Problem.forbidden "No access"))
+      with
+      | AppDenied msg -> "err:" ++ msg
+    expect denied_val |> to.equal "err:No access"
+  }
+
+  test "attaches CurrentRequestId in run_in_httpapi_with_request_id and run_in_httpapi_default" {
+    let rid = must_rid "req-bridge-02"
+    let outcome =
+      RequestId.with_service
+        rid
+        (task {
+          try
+            let _ = Bridge.run_in_httpapi_default (Err (Problem.not_found "Missing order"))
+            "ok"
+          with
+          | HttpApi.HttpError err -> show err.status ++ "|" ++ err.message
+        })
+
+    expect (String.starts_with "404|" outcome) |> to.be_true
+    expect (String.contains "\"request_id\":\"req-bridge-02\"" outcome) |> to.be_true
+    expect (String.contains "\"title\":\"Missing order\"" outcome) |> to.be_true
+  }
+}

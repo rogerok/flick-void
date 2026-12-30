@@ -1,0 +1,75 @@
+/// Portable `Void.OpenApi.Server` tests verifying `PublicSpec`, `GuardedSpec`,
+/// content type, non-leakage on guard rejection, and direct `Http.Router.router`
+/// splicing across Go, JS `rt`, and JS `effect`.
+@when "go || js"
+module Void.OpenApi.ServerTest
+
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Ref
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.OpenApi.Server as OpenApiServer exposing (OpenApiAccessGuard(..))
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  let base =
+    Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  let with_headers =
+    List.fold_left (fun req (k, v) -> Http.ClientRequest.set_header k v req) base headers
+  Http.ServerRequest.from_client_request with_headers
+
+suite "Void.OpenApi.Server openapi_route and access guards (#53)" {
+  test "serves PublicSpec with 200 and enforces GuardedSpec without leaking document" {
+    let public_json = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Public\",\"version\":\"1.0.0\"},\"paths\":{}}"
+    let admin_json = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"AdminSecret\",\"version\":\"1.0.0\"},\"paths\":{\"/internal/reindex\":{}}}"
+    let guard_calls = Ref.make 0
+
+    admin_guard : ServerRequest ->{State} Result ServerResponse Unit
+    let admin_guard req =
+      let _ = Ref.modify guard_calls (_1, _1 + 1)
+      match Http.Headers.get "x-admin-token" (Http.ServerRequest.headers req) with
+      | Some "top-secret-admin" -> Ok ()
+      | _ -> Err (ProblemResponse.to_response (Problem.forbidden "Admin credentials required"))
+
+    let public_route = OpenApiServer.openapi_route "/openapi.json" PublicSpec public_json
+    let admin_route =
+      OpenApiServer.openapi_route "/admin/openapi.json" (GuardedSpec admin_guard) admin_json
+    let app = Http.Router.router Http.Router.config [public_route, admin_route]
+
+    // 1. Public OpenAPI document served directly
+    let pub_resp = app (make_req Http.Method.GET "/openapi.json" [])
+    expect (Http.ServerResponse.status pub_resp) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body pub_resp))
+      |> to.equal (Some OpenApiServer.openapi_content_type)
+    expect (Http.Body.to_text (Http.ServerResponse.body pub_resp)) |> to.equal (Some public_json)
+
+    // 2. Unauthenticated request to guarded admin OpenAPI doc -> 403 Problem, zero leak
+    let denied_resp = app (make_req Http.Method.GET "/admin/openapi.json" [])
+    expect (Http.ServerResponse.status denied_resp) |> to.equal 403
+    expect (Http.Body.content_type (Http.ServerResponse.body denied_resp))
+      |> to.equal (Some ProblemResponse.content_type)
+    match Http.Body.to_text (Http.ServerResponse.body denied_resp) with
+    | Some body ->
+      expect (String.contains "Admin credentials required" body) |> to.be_true
+      expect (String.contains "AdminSecret" body) |> to.equal false
+      expect (String.contains "/internal/reindex" body) |> to.equal false
+    | None -> Test.check (Test.is_true "expected 403 Problem JSON body" false)
+
+    // 3. Authenticated admin request -> 200 with admin OpenAPI document
+    let allowed_resp =
+      app (make_req Http.Method.GET "/admin/openapi.json" [("x-admin-token", "top-secret-admin")])
+    expect (Http.ServerResponse.status allowed_resp) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body allowed_resp))
+      |> to.equal (Some OpenApiServer.openapi_content_type)
+    expect (Http.Body.to_text (Http.ServerResponse.body allowed_resp)) |> to.equal (Some admin_json)
+
+    expect (Ref.get guard_calls) |> to.equal 2
+  }
+}

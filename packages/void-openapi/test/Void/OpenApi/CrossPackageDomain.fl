@@ -1,0 +1,276 @@
+/// Shared neutral "articles & comments" domain types, codecs, policies, and
+/// custom app-owned `Void.Core.Slot` used by cross-package integration tests
+/// (zero Conduit imports, strictly pure `std` + `void-*`).
+module Void.OpenApi.CrossPackageDomain exposing (
+  AuthKind(..),
+  Actor,
+  ArticleRecord,
+  CommentRecord,
+  ArticleDto,
+  FeedDto,
+  CommentInputWire,
+  CommentDto,
+  ReindexDto,
+  HealthDto,
+  CommentDenyReason(..),
+  RouteSlotTag(..),
+  RouteEntry,
+  route_stage_articles,
+  route_stage_comments,
+  route_stage_admin,
+  app_route_slot,
+  article_dto_codec,
+  feed_dto_codec,
+  comment_input_codec,
+  comment_dto_codec,
+  reindex_dto_codec,
+  health_dto_codec,
+  comment_author_policy,
+  bearer_scheme,
+  admin_key_scheme,
+  bearer_req,
+  admin_key_req,
+  api_export_config,
+  static_path,
+  static_op_id,
+  static_cid,
+  static_status,
+  static_code,
+  static_publish,
+  authenticate_token,
+)
+
+import Codec
+import Int
+import Std.Base exposing (field, optional_field)
+import Void.Auth as Auth exposing (Viewer(..))
+import Void.Core as Core exposing (ContributionId, Slot, SlotId, StageId)
+import Void.Http.Problem as Problem exposing (ErrorStatus, ProblemCode)
+import Void.OpenApi.Export exposing (ExportConfig, RuleDocPolicy(..))
+import Void.OpenApi.Publish as Publish exposing (
+  OperationId,
+  Publication,
+  PublicationAccess(..),
+  PublishOptions,
+  SecurityRequirement,
+  SecurityScheme(..),
+)
+import Void.Policy as Policy exposing (Policy)
+import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..), OperationSpec)
+import Void.Rest.Path as Path exposing (PathTemplate)
+
+type AuthKind = BearerToken
+  deriving Eq, Show
+
+type alias Actor = {
+  id : Int
+  handle : String
+  is_admin : Bool
+}
+
+type alias ArticleRecord = {
+  slug : String
+  title : String
+  author_id : Int
+}
+
+type alias CommentRecord = {
+  id : Int
+  article_slug : String
+  author_id : Int
+  body : String
+}
+
+type alias ArticleDto = {
+  slug : String
+  title : String
+} deriving Schema
+
+type alias FeedDto = {
+  articles : List ArticleDto
+  count : Int
+} deriving Schema
+
+type alias CommentInputWire = {
+  body : Option String
+} deriving Schema
+
+type alias CommentDto = {
+  id : Int
+  slug : String
+  body : String
+} deriving Schema
+
+type alias ReindexDto = {
+  reindexed : Int
+} deriving Schema
+
+type alias HealthDto = {
+  status : String
+} deriving Schema
+
+type CommentDenyReason = NotCommentAuthor
+  deriving Eq, Show
+
+/// App-owned nominal slot tag proving independent modules can contribute
+/// routes into a custom `Void.Core.Slot` alongside `OpenApi.publication_slot`.
+type RouteSlotTag = RouteSlotTag
+
+type alias RouteEntry = {
+  name : String
+  spec : OperationSpec
+}
+
+article_dto_codec : PureCodec Json ArticleDto
+let article_dto_codec = codec ArticleDto.schema {
+  slug = field "slug" String.json
+  title = field "title" String.json
+}
+
+feed_dto_codec : PureCodec Json FeedDto
+let feed_dto_codec = codec FeedDto.schema {
+  articles = field "articles" (Codec.list article_dto_codec)
+  count = field "count" Int.json
+}
+
+comment_input_codec : PureCodec Json CommentInputWire
+let comment_input_codec = codec CommentInputWire.schema {
+  body = optional_field "body" String.json
+}
+
+comment_dto_codec : PureCodec Json CommentDto
+let comment_dto_codec = codec CommentDto.schema {
+  id = field "id" Int.json
+  slug = field "slug" String.json
+  body = field "body" String.json
+}
+
+reindex_dto_codec : PureCodec Json ReindexDto
+let reindex_dto_codec = codec ReindexDto.schema { reindexed = field "reindexed" Int.json }
+
+health_dto_codec : PureCodec Json HealthDto
+let health_dto_codec = codec HealthDto.schema { status = field "status" String.json }
+
+comment_author_policy : Policy Actor CommentRecord CommentDenyReason
+let comment_author_policy = Policy.owner .id .author_id NotCommentAuthor
+
+bearer_scheme : SecurityScheme
+let bearer_scheme = HttpBearer { name = "bearerAuth"; bearer_format = Some "JWT" }
+
+admin_key_scheme : SecurityScheme
+let admin_key_scheme = ApiKeyHeader { name = "adminKey"; header_name = "X-Admin-Key" }
+
+bearer_req : SecurityRequirement
+let bearer_req = { scheme_name = "bearerAuth"; scopes = [] }
+
+admin_key_req : SecurityRequirement
+let admin_key_req = { scheme_name = "adminKey"; scopes = [] }
+
+api_export_config : ExportConfig
+let api_export_config = {
+  info = {
+    title = "Articles & Comments Neutral API"
+    version = "1.0.0"
+    description = Some "Cross-package integration contract"
+    servers = ["https://neutral.example.test/api"]
+  }
+  security_schemes = [bearer_scheme, admin_key_scheme]
+  rule_policy = RejectUndocumented
+}
+
+static_slot_id : String -> SlotId
+let rec static_slot_id raw =
+  match Core.parse_slot_id raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_slot_id "app.routes"
+
+static_stage_id : String -> StageId
+let rec static_stage_id raw =
+  match Core.parse_stage_id raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_stage_id "articles"
+
+route_stage_articles : StageId
+let route_stage_articles = static_stage_id "articles"
+
+route_stage_comments : StageId
+let route_stage_comments = static_stage_id "comments"
+
+route_stage_admin : StageId
+let route_stage_admin = static_stage_id "admin"
+
+build_route_slot : SlotId -> List StageId -> Slot RouteSlotTag RouteEntry
+let rec build_route_slot sid stages =
+  match Core.slot sid stages with
+  | Ok s -> s
+  | Err _ -> build_route_slot sid [route_stage_articles]
+
+app_route_slot : Slot RouteSlotTag RouteEntry
+let app_route_slot =
+  build_route_slot (static_slot_id "neutral.app.routes") [
+    route_stage_articles,
+    route_stage_comments,
+    route_stage_admin,
+  ]
+
+static_path : String -> PathTemplate
+let rec static_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_path "/"
+
+static_op_id : String -> OperationId
+let rec static_op_id raw =
+  match Publish.parse_operation_id raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_op_id "fallback.op"
+
+static_cid : String -> ContributionId
+let rec static_cid raw =
+  match Core.parse_contribution_id raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_cid "fallback"
+
+static_status : Int -> ErrorStatus
+let rec static_status code =
+  match Problem.parse_status code with
+  | Ok parsed -> parsed
+  | Err _ -> static_status 400
+
+static_code : String -> ProblemCode
+let rec static_code raw =
+  match Problem.parse_code raw with
+  | Ok parsed -> parsed
+  | Err _ -> static_code "neutral.fallback"
+
+static_publish : OperationSpec -> PublishOptions -> Publication
+let rec static_publish spec opts =
+  match Publish.publish spec opts with
+  | Ok pub -> pub
+  | Err _ ->
+    static_publish (Operation.operation_spec Get (static_path "/") Public) {
+      id = static_op_id "fallback"
+      sets = [Publish.public_set]
+      access = PublicAccess
+      summary = None
+      description = None
+      tags = []
+      deprecated = false
+      extra_rules = []
+    }
+
+verify_bearer : String -> Result String Actor
+let verify_bearer raw =
+  if raw == "Bearer alice-token" then
+    Ok { id = 1; handle = "alice"; is_admin = false }
+  else if raw == "Bearer bob-token" then
+    Ok { id = 2; handle = "bob"; is_admin = false }
+  else if raw == "Bearer admin-token" then
+    Ok { id = 99; handle = "admin"; is_admin = true }
+  else
+    Err "invalid_token"
+
+authenticate_token : Option String -> Result String (Viewer AuthKind Actor)
+let authenticate_token raw_header =
+  let method = Auth.with_method BearerToken identity verify_bearer
+  Auth.resolve_optional [method] raw_header

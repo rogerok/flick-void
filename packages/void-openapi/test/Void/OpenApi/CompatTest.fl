@@ -1,0 +1,452 @@
+/// Pure unit tests for `Void.OpenApi.Compat` compatibility snapshots and
+/// diff classification (`Compatible`, `Additive`, `Breaking`, №129) across
+/// Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.OpenApi.CompatTest
+
+import Codec
+import Int
+import Std.Base exposing (field)
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.OpenApi.Compat as Compat exposing (
+  CompatibilityLevel(..),
+  ContractChange(..),
+  ContractSnapshot,
+)
+import Void.OpenApi.Export exposing (ExportConfig, ExportFailure(..), RuleDocPolicy(..))
+import Void.OpenApi.Publish as Publish exposing (
+  OperationId,
+  Publication,
+  PublicationAccess(..),
+  SecurityRequirement,
+  SecurityScheme(..),
+)
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  BodyStatus(..),
+  DomainRule(..),
+  HttpMethod(..),
+  OperationSpec,
+  SuccessKind(..),
+)
+import Void.Rest.Path as Path exposing (PathTemplate)
+import Void.Rest.Query exposing (QueryCardinality(..), QueryPresence(..), UnknownFieldPolicy(..))
+
+type alias PayloadV1 = { title : String }
+  deriving Schema
+
+type alias PayloadV2 = { title : String; subtitle : String }
+  deriving Schema
+
+payload_v1_codec : PureCodec Json PayloadV1
+let payload_v1_codec = codec PayloadV1.schema { title = field "title" String.json }
+
+payload_v2_codec : PureCodec Json PayloadV2
+let payload_v2_codec = codec PayloadV2.schema {
+  title = field "title" String.json
+  subtitle = field "subtitle" String.json
+}
+
+must_path : String ->{; Test.AssertionFailed} PathTemplate
+let rec must_path raw =
+  match Path.parse_path raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid path \{raw}, got \{show err}" false)
+    must_path "/"
+
+must_op_id : String ->{; Test.AssertionFailed} OperationId
+let rec must_op_id raw =
+  match Publish.parse_operation_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid OperationId \{raw}, got \{show err}" false)
+    must_op_id "fallback.op"
+
+must_status : Int ->{; Test.AssertionFailed} Problem.ErrorStatus
+let rec must_status code =
+  match Problem.parse_status code with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ErrorStatus, got \{show err}" false)
+    must_status 400
+
+must_code : String ->{; Test.AssertionFailed} Problem.ProblemCode
+let rec must_code raw =
+  match Problem.parse_code raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ProblemCode \{raw}, got \{show err}" false)
+    must_code "fallback.code"
+
+must_publish : OperationSpec -> Publish.PublishOptions ->{; Test.AssertionFailed} Publication
+let rec must_publish spec opts =
+  match Publish.publish spec opts with
+  | Ok pub -> pub
+  | Err err ->
+    Test.check (Test.is_true "expected valid publication, got \{show err}" false)
+    must_publish (Operation.operation_spec Get (must_path "/") Public) {
+      id = must_op_id "fallback"
+      sets = [Publish.public_set]
+      access = PublicAccess
+      summary = None
+      description = None
+      tags = []
+      deprecated = false
+      extra_rules = []
+    }
+
+bearer_req : SecurityRequirement
+let bearer_req = { scheme_name = "bearerAuth"; scopes = [] }
+
+api_key_req : SecurityRequirement
+let api_key_req = { scheme_name = "apiKey"; scopes = [] }
+
+compat_config : ExportConfig
+let compat_config = {
+  info = { title = "Compat Test"; version = "1.0.0"; description = None; servers = [] }
+  security_schemes = [
+    HttpBearer { name = "bearerAuth"; bearer_format = Some "JWT" },
+    ApiKeyHeader { name = "apiKey"; header_name = "X-Api-Key" },
+  ]
+  rule_policy = WarnUndocumented
+}
+
+must_snapshot : List Publication ->{; Test.AssertionFailed} ContractSnapshot
+let rec must_snapshot pubs =
+  match Compat.snapshot compat_config Publish.public_set pubs with
+  | Ok snap -> snap
+  | Err err ->
+    Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
+    must_snapshot []
+
+make_pub : String -> OperationSpec -> PublicationAccess ->{; Test.AssertionFailed} Publication
+let make_pub id_raw spec access =
+  must_publish spec {
+    id = must_op_id id_raw
+    sets = [Publish.public_set]
+    access
+    summary = None
+    description = None
+    tags = []
+    deprecated = false
+    extra_rules = []
+  }
+
+nested_exp_v1 : Operation.SchemaExporter
+let nested_exp_v1 _ =
+  Ok
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"Inner\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}},\"$ref\":\"#/$defs/Inner\"}"
+
+nested_exp_v2 : Operation.SchemaExporter
+let nested_exp_v2 _ =
+  Ok
+    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"Inner\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}},\"$ref\":\"#/$defs/Inner\"}"
+
+suite "Void.OpenApi.Compat Compatible and Additive changes (№129)" {
+  test "identical contracts (independent of publication list order) classify as Compatible" {
+    let spec_a =
+      Operation.operation_spec Get (must_path "/a") Public
+      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
+    let spec_b =
+      Operation.operation_spec Post (must_path "/b") RequireAuth
+      |> Operation.with_payload_codec payload_v1_codec
+      |> Operation.with_success_kind NoContentSuccess
+
+    let pub_a = make_pub "op.a" spec_a PublicAccess
+    let pub_b = make_pub "op.b" spec_b (RequiredSecurity [bearer_req])
+
+    let s1 = must_snapshot [pub_a, pub_b]
+    let s2 = must_snapshot [pub_b, pub_a]
+    expect (Compat.snapshot_operation_ids s1) |> to.equal [must_op_id "op.a", must_op_id "op.b"]
+    expect (Compat.diff s1 s2) |> to.equal { level = Compatible; changes = [] }
+  }
+
+  test "classifies all non-breaking additions and relaxations as Additive" {
+    let op_id = must_op_id "articles.create"
+    let rule_v1 = CustomRule { field = "title"; description = "No emojis" }
+    let spec_v1 =
+      Operation.operation_spec Post (must_path "/articles") Public
+      |> Operation.with_query_params
+        StrictUnknown
+        [{ name = "req_q"; cardinality = Scalar; presence = RequiredParam; description = None }]
+      |> Operation.with_payload_codec payload_v1_codec
+      |> Operation.with_success_kind (JsonSuccess Created201 payload_v1_codec)
+      |> Operation.with_domain_rule rule_v1
+
+    let spec_v2 =
+      Operation.operation_spec Post (must_path "/articles") Public
+      |> Operation.with_query_params
+        IgnoreUnknown
+        [
+          { name = "req_q"; cardinality = Scalar; presence = OptionalParam; description = None },
+          { name = "opt_q"; cardinality = RepeatedList; presence = OptionalParam; description = None },
+        ]
+      |> Operation.with_payload_codec payload_v1_codec
+      |> Operation.with_success_kind (JsonSuccess Created201 payload_v1_codec)
+      |> Operation.with_response_headers ["etag"]
+      |> Operation.with_error_spec {
+        status = must_status 409
+        code = must_code "article.conflict"
+        description = "Conflict"
+      }
+
+    let extra_op =
+      make_pub
+        "articles.extra"
+        (Operation.operation_spec Get (must_path "/articles/extra") Public |> Operation.with_success_kind NoContentSuccess)
+        PublicAccess
+
+    let s1 = must_snapshot [make_pub "articles.create" spec_v1 (RequiredSecurity [bearer_req])]
+    let s2 =
+      must_snapshot [
+        make_pub "articles.create" spec_v2 (OptionalSecurity [bearer_req, api_key_req]),
+        extra_op,
+      ]
+
+    let report = Compat.diff s1 s2
+    expect report.level |> to.equal Additive
+    expect (List.all (fun c -> not (Compat.is_breaking c)) report.changes) |> to.be_true
+    expect report.changes |> to.contain (OperationAdded (must_op_id "articles.extra"))
+    expect report.changes
+      |> to.contain
+        (AccessRequirementChanged {
+          operation_id = op_id
+          before = RequiredSecurity [bearer_req]
+          after = OptionalSecurity [bearer_req, api_key_req]
+          breaking = false
+        })
+    expect report.changes |> to.contain (QueryParamRelaxed { operation_id = op_id; name = "req_q" })
+    expect report.changes |> to.contain (OptionalQueryParamAdded { operation_id = op_id; name = "opt_q" })
+    expect report.changes |> to.contain (UnknownQueryPolicyRelaxed op_id)
+    expect report.changes |> to.contain (ResponseHeaderAdded { operation_id = op_id; name = "etag" })
+    expect report.changes
+      |> to.contain
+        (ProblemCodeAdded { operation_id = op_id; status = 409; code = must_code "article.conflict" })
+    expect report.changes |> to.contain (DomainRuleRemoved { operation_id = op_id; field = "title" })
+  }
+}
+
+suite "Void.OpenApi.Compat Breaking changes (№129)" {
+  test "detects OperationRemoved, MethodOrPathChanged, access tightening, query tightening, status, headers, errors, rules, and schema changes" {
+    let op_id = must_op_id "articles.update"
+    let gone_id = must_op_id "articles.legacy"
+
+    let spec_v1 =
+      Operation.operation_spec Put (must_path "/articles/:slug") Public
+      |> Operation.with_query_params
+        IgnoreUnknown
+        [
+          { name = "old_q"; cardinality = Scalar; presence = OptionalParam; description = None },
+          { name = "opt_q"; cardinality = Scalar; presence = OptionalParam; description = None },
+          { name = "tag"; cardinality = Scalar; presence = OptionalParam; description = None },
+        ]
+      |> Operation.with_payload_codec payload_v1_codec
+      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
+      |> Operation.with_response_headers ["etag"]
+      |> Operation.with_error_spec {
+        status = must_status 409
+        code = must_code "article.stale"
+        description = "Stale version"
+      }
+
+    let spec_v2 =
+      Operation.operation_spec Patch (must_path "/v2/articles/:slug") RequireAuth
+      |> Operation.with_query_params
+        StrictUnknown
+        [
+          { name = "opt_q"; cardinality = Scalar; presence = RequiredParam; description = None },
+          { name = "tag"; cardinality = RepeatedList; presence = OptionalParam; description = None },
+          { name = "must_q"; cardinality = Scalar; presence = RequiredParam; description = None },
+        ]
+      |> Operation.with_payload_codec payload_v2_codec
+      |> Operation.with_success_kind (JsonSuccess Accepted202 payload_v2_codec)
+      |> Operation.with_domain_rule (CustomRule { field = "title"; description = "Trimmed" })
+
+    let gone_pub =
+      make_pub
+        "articles.legacy"
+        (Operation.operation_spec Get (must_path "/legacy") Public |> Operation.with_success_kind NoContentSuccess)
+        PublicAccess
+
+    let s1 = must_snapshot [make_pub "articles.update" spec_v1 PublicAccess, gone_pub]
+    let s2 = must_snapshot [make_pub "articles.update" spec_v2 (RequiredSecurity [bearer_req])]
+
+    let report = Compat.diff s1 s2
+    expect report.level |> to.equal Breaking
+    expect (List.all Compat.is_breaking report.changes) |> to.be_true
+    expect report.changes |> to.contain (OperationRemoved gone_id)
+    expect report.changes
+      |> to.contain
+        (MethodOrPathChanged {
+          operation_id = op_id
+          before = "PUT /articles/{slug}"
+          after = "PATCH /v2/articles/{slug}"
+        })
+    expect report.changes
+      |> to.contain
+        (AccessRequirementChanged {
+          operation_id = op_id
+          before = PublicAccess
+          after = RequiredSecurity [bearer_req]
+          breaking = true
+        })
+    expect report.changes |> to.contain (QueryParamRemoved { operation_id = op_id; name = "old_q" })
+    expect report.changes |> to.contain (QueryParamTightened { operation_id = op_id; name = "opt_q" })
+    expect report.changes |> to.contain (QueryParamCardinalityChanged { operation_id = op_id; name = "tag" })
+    expect report.changes |> to.contain (RequiredQueryParamAdded { operation_id = op_id; name = "must_q" })
+    expect report.changes |> to.contain (UnknownQueryPolicyTightened op_id)
+    expect report.changes
+      |> to.contain (SuccessStatusChanged { operation_id = op_id; before = 200; after = 202 })
+    expect report.changes |> to.contain (RequestSchemaChanged op_id)
+    expect report.changes |> to.contain (ResponseSchemaChanged op_id)
+    expect report.changes |> to.contain (ResponseHeaderRemoved { operation_id = op_id; name = "etag" })
+    expect report.changes
+      |> to.contain
+        (ProblemCodeRemoved { operation_id = op_id; status = 409; code = must_code "article.stale" })
+    expect report.changes |> to.contain (DomainRuleAdded { operation_id = op_id; field = "title" })
+  }
+
+  test "detects nested $defs schema changes and access scheme swaps as Breaking" {
+    let op_id = must_op_id "items.nested"
+    let base_spec = Operation.operation_spec Post (must_path "/nested") RequireAuth
+    let spec1 = { ...base_spec; payload_schema = Some nested_exp_v1; response_schema = Some nested_exp_v1 }
+    let spec2 = { ...base_spec; payload_schema = Some nested_exp_v2; response_schema = Some nested_exp_v1 }
+
+    let s1 = must_snapshot [make_pub "items.nested" spec1 (RequiredSecurity [bearer_req])]
+    let s2 = must_snapshot [make_pub "items.nested" spec2 (RequiredSecurity [api_key_req])]
+    let report = Compat.diff s1 s2
+
+    expect report.level |> to.equal Breaking
+    expect report.changes |> to.contain (RequestSchemaChanged op_id)
+    expect report.changes
+      |> to.contain
+        (AccessRequirementChanged {
+          operation_id = op_id
+          before = RequiredSecurity [bearer_req]
+          after = RequiredSecurity [api_key_req]
+          breaking = true
+        })
+  }
+
+  test "snapshot propagates ExportFailure on invalid sets" {
+    let broken =
+      make_pub
+        "broken.op"
+        (Operation.operation_spec Get (must_path "/broken") Public)
+        PublicAccess
+    expect (Compat.snapshot compat_config Publish.public_set [broken])
+      |> to.equal
+        (Err
+          (SchemaExportFailed {
+            operation_id = must_op_id "broken.op"
+            part = "response"
+            reason = "missing response schema exporter"
+          }))
+  }
+
+  test "detects PublicationSetChanged, SecuritySchemeChanged, deprecation lifecycle, and response body presence" {
+    let op_id = must_op_id "items.read"
+    let base_spec =
+      Operation.operation_spec Get (must_path "/items") RequireAuth
+      |> Operation.with_success_kind NoContentSuccess
+
+    let pub_public = make_pub "items.read" base_spec (RequiredSecurity [api_key_req])
+    let pub_admin =
+      must_publish base_spec {
+        id = op_id
+        sets = [Publish.admin_set]
+        access = RequiredSecurity [api_key_req]
+        summary = None
+        description = None
+        tags = []
+        deprecated = false
+        extra_rules = []
+      }
+    let pub_deprecated =
+      must_publish base_spec {
+        id = op_id
+        sets = [Publish.public_set]
+        access = RequiredSecurity [api_key_req]
+        summary = None
+        description = None
+        tags = []
+        deprecated = true
+        extra_rules = []
+      }
+
+    // 1. Different PublicationSets with identical operations -> Breaking PublicationSetChanged
+    let s_pub = must_snapshot [pub_public]
+    let s_adm =
+      match Compat.snapshot compat_config Publish.admin_set [pub_admin] with
+      | Ok snap -> snap
+      | Err err ->
+        Test.check (Test.is_true "expected valid admin snapshot, got \{show err}" false)
+        must_snapshot []
+    expect (Compat.snapshot_set s_pub) |> to.equal Publish.public_set
+    expect (Compat.snapshot_set s_adm) |> to.equal Publish.admin_set
+    let set_report = Compat.diff s_pub s_adm
+    expect set_report.level |> to.equal Breaking
+    expect set_report.changes
+      |> to.contain (PublicationSetChanged { before = Publish.public_set; after = Publish.admin_set })
+
+    // 2. Referenced SecurityScheme definition change -> Breaking SecuritySchemeChanged
+    let changed_scheme = ApiKeyHeader { name = "apiKey"; header_name = "X-New-Api-Key" }
+    let cfg_changed = {
+      ...compat_config
+      security_schemes = [
+        HttpBearer { name = "bearerAuth"; bearer_format = Some "JWT" },
+        changed_scheme,
+      ]
+    }
+    let s_scheme_changed =
+      match Compat.snapshot cfg_changed Publish.public_set [pub_public] with
+      | Ok snap -> snap
+      | Err err ->
+        Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
+        must_snapshot []
+    let scheme_report = Compat.diff s_pub s_scheme_changed
+    expect scheme_report.level |> to.equal Breaking
+    expect scheme_report.changes
+      |> to.contain
+        (SecuritySchemeChanged {
+          scheme_name = "apiKey"
+          before = ApiKeyHeader { name = "apiKey"; header_name = "X-Api-Key" }
+          after = changed_scheme
+        })
+
+    // Unreferenced SecurityScheme change stays Compatible
+    let cfg_unreferenced = {
+      ...compat_config
+      security_schemes = [
+        HttpBearer { name = "bearerAuth"; bearer_format = Some "Opaque" },
+        ApiKeyHeader { name = "apiKey"; header_name = "X-Api-Key" },
+      ]
+    }
+    let s_unref =
+      match Compat.snapshot cfg_unreferenced Publish.public_set [pub_public] with
+      | Ok snap -> snap
+      | Err err ->
+        Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
+        must_snapshot []
+    expect (Compat.diff s_pub s_unref) |> to.equal { level = Compatible; changes = [] }
+
+    // 3. Deprecation / undeprecation classify as Additive (non-breaking)
+    let s_dep = must_snapshot [pub_deprecated]
+    let dep_report = Compat.diff s_pub s_dep
+    expect dep_report.level |> to.equal Additive
+    expect dep_report.changes |> to.equal [OperationDeprecated op_id]
+    let undep_report = Compat.diff s_dep s_pub
+    expect undep_report.level |> to.equal Additive
+    expect undep_report.changes |> to.equal [OperationUndeprecated op_id]
+
+    // 4. Response body added (NoResponseBody -> JsonResponseBody) triggers ResponseSchemaChanged
+    let spec_with_body =
+      Operation.operation_spec Get (must_path "/items") RequireAuth
+      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
+    let s_body = must_snapshot [make_pub "items.read" spec_with_body (RequiredSecurity [api_key_req])]
+    let body_report = Compat.diff s_pub s_body
+    expect body_report.level |> to.equal Breaking
+    expect body_report.changes |> to.contain (ResponseSchemaChanged op_id)
+  }
+}

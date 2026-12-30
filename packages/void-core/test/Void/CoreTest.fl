@@ -1,0 +1,484 @@
+module Void.CoreTest
+
+import Test exposing (expect, to)
+import Void.Core as Core exposing (
+  Constraint(..),
+  Contribution,
+  ContributionId,
+  IdentifierError(..),
+  ResolveError(..),
+  Slot,
+  SlotConfigError(..),
+  SlotId,
+  StageId,
+)
+import Void.CoreExampleAudit as Audit
+import Void.CoreExampleHost as Host exposing (Hook)
+import Void.CoreExampleMetrics as Metrics
+
+type TestTag = TestTag
+
+type SharedTag = SharedTag
+
+make_slot_id : String ->{; Test.AssertionFailed} SlotId
+let rec make_slot_id raw =
+  match Core.parse_slot_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid SlotId \{raw}, got \{show err}" false)
+    make_slot_id "fallback"
+
+make_stage_id : String ->{; Test.AssertionFailed} StageId
+let rec make_stage_id raw =
+  match Core.parse_stage_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid StageId \{raw}, got \{show err}" false)
+    make_stage_id "fallback"
+
+make_contrib_id : String ->{; Test.AssertionFailed} ContributionId
+let rec make_contrib_id raw =
+  match Core.parse_contribution_id raw with
+  | Ok parsed -> parsed
+  | Err err ->
+    Test.check (Test.is_true "expected valid ContributionId \{raw}, got \{show err}" false)
+    make_contrib_id "fallback"
+
+make_slot : String -> List String ->{; Test.AssertionFailed} Slot TestTag String
+let rec make_slot raw_id raw_stages =
+  let sid = make_slot_id raw_id
+  let stages = List.map make_stage_id raw_stages
+  match Core.slot sid stages with
+  | Ok defined -> defined
+  | Err err ->
+    Test.check (Test.is_true "expected valid Slot \{raw_id}, got \{show err}" false)
+    make_slot "fallback" ["default"]
+
+make_contrib :
+  Slot TestTag String ->
+  String ->
+  String ->
+  List Constraint ->{; Test.AssertionFailed}
+  Contribution TestTag String
+let make_contrib target raw_id raw_stage constraints =
+  Core.contribute target {
+    id = make_contrib_id raw_id
+    stage = make_stage_id raw_stage
+    constraints
+    value = raw_id
+  }
+
+resolve_items_result :
+  Slot TestTag String -> List (Contribution TestTag String) -> Result ResolveError (List String)
+let resolve_items_result target items = Result.map Core.resolved_items (Core.resolve target items)
+
+id_64 : String
+let id_64 = "a0123456789._-abcdefghijklmnopqrstuvwxyz0123456789._-abcdefghijk"
+
+id_65 : String
+let id_65 = "a0123456789._-abcdefghijklmnopqrstuvwxyz0123456789._-abcdefghijkl"
+
+invalid_identifier_cases : List String
+let invalid_identifier_cases = [
+  "Slot",
+  "aB",
+  "a b",
+  " a",
+  "a ",
+  "-lead",
+  ".lead",
+  "_lead",
+  "a\nb",
+  "a\tb",
+  "a\rb",
+  "a:b",
+  "a/b",
+  "café",
+  "слот",
+]
+
+suite "identifier parsing" {
+  test "max_identifier_length is 64" {
+    expect Core.max_identifier_length |> to.equal 64
+  }
+
+  test "accepts 1-char and 64-char valid identifiers across all three types" {
+    let valid_cases = ["a", "0", "z", "9", "app.slot_1-beta", "0-._", id_64]
+    let slot_roundtrips =
+      List.map (fun raw -> Result.map Core.slot_id_to_string (Core.parse_slot_id raw)) valid_cases
+    let stage_roundtrips =
+      List.map
+        (fun raw -> Result.map Core.stage_id_to_string (Core.parse_stage_id raw))
+        valid_cases
+    let contrib_roundtrips =
+      List.map
+        (fun raw -> Result.map Core.contribution_id_to_string (Core.parse_contribution_id raw))
+        valid_cases
+    let expected = List.map Ok valid_cases
+    expect (slot_roundtrips, stage_roundtrips, contrib_roundtrips)
+      |> to.equal (expected, expected, expected)
+  }
+
+  test "rejects empty and 65-char identifiers across all three types" {
+    let empty_results = (
+      Core.parse_slot_id "",
+      Core.parse_stage_id "",
+      Core.parse_contribution_id "",
+    )
+    let too_long_results = (
+      Core.parse_slot_id id_65,
+      Core.parse_stage_id id_65,
+      Core.parse_contribution_id id_65,
+    )
+    expect empty_results |> to.equal (Err EmptyIdentifier, Err EmptyIdentifier, Err EmptyIdentifier)
+    expect too_long_results
+      |> to.equal (Err IdentifierTooLong, Err IdentifierTooLong, Err IdentifierTooLong)
+  }
+
+  test.each invalid_identifier_cases "rejects invalid identifier {0}" (raw) {
+    expect (Core.parse_slot_id raw, Core.parse_stage_id raw, Core.parse_contribution_id raw)
+      |> to.equal (Err InvalidIdentifierChar, Err InvalidIdentifierChar, Err InvalidIdentifierChar)
+  }
+
+  test "derived Ord compares identifiers lexicographically" {
+    expect (make_slot_id "a.1" < make_slot_id "a.2") |> to.be_true
+    expect (make_stage_id "alpha" < make_stage_id "beta") |> to.be_true
+    expect (make_contrib_id "0-first" < make_contrib_id "a-second") |> to.be_true
+    expect (make_contrib_id "a-1" < make_contrib_id "a.1") |> to.be_true
+    expect (make_contrib_id "a.1" < make_contrib_id "a_1") |> to.be_true
+  }
+}
+
+suite "slot configuration and accessors" {
+  test "rejects empty stages" {
+    let result : Result SlotConfigError (Slot TestTag String) = Core.slot (make_slot_id "app.s") []
+    let outcome : Result SlotConfigError Unit =
+      match result with
+      | Ok _ -> Ok ()
+      | Err err -> Err err
+    expect outcome |> to.equal (Err EmptyStages)
+  }
+
+  test "rejects duplicate stage names" {
+    let s1 = make_stage_id "init"
+    let s2 = make_stage_id "run"
+    let result : Result SlotConfigError (Slot TestTag String) =
+      Core.slot (make_slot_id "app.s") [s1, s2, s1]
+    let outcome : Result SlotConfigError Unit =
+      match result with
+      | Ok _ -> Ok ()
+      | Err err -> Err err
+    expect outcome |> to.equal (Err (DuplicateStage s1))
+  }
+
+  test "preserves slot_id, slot_stages, and contribution accessors" {
+    let sid = make_slot_id "app.hooks"
+    let s1 = make_stage_id "prepare"
+    let s2 = make_stage_id "execute"
+    let cid = make_contrib_id "audit.hook"
+    let target_cid = make_contrib_id "other.hook"
+    match Core.slot sid [s1, s2] with
+    | Err err -> expect (Err err) |> to.equal (Ok ())
+    | Ok defined ->
+      let contrib : Contribution TestTag Int =
+        Core.contribute
+          defined
+          { id = cid; stage = s2; constraints = [Before target_cid]; value = 42 }
+      expect (Core.slot_id defined) |> to.equal sid
+      expect (Core.slot_stages defined) |> to.equal [s1, s2]
+      expect (Core.contribution_id contrib) |> to.equal cid
+      expect (Core.contribution_slot_id contrib) |> to.equal sid
+      expect (Core.contribution_stage contrib) |> to.equal s2
+      expect (Core.contribution_constraints contrib) |> to.equal [Before target_cid]
+      expect (Core.contribution_value contrib) |> to.equal 42
+  }
+}
+
+suite "deterministic staged resolution" {
+  test "resolves empty contribution list cleanly" {
+    let target = make_slot "app.empty" ["init", "run"]
+    match Core.resolve target [] with
+    | Err err -> expect (Err err) |> to.equal (Ok ())
+    | Ok resolved ->
+      expect (Core.resolved_slot_id resolved) |> to.equal (make_slot_id "app.empty")
+      expect (Core.resolved_entries resolved) |> to.equal []
+      expect (Core.resolved_items resolved) |> to.equal []
+      expect (Core.stage_items (make_stage_id "init") resolved) |> to.equal []
+  }
+
+  test "orders stages strictly in declared order independent of input order" {
+    let target = make_slot "app.stages" ["first", "second", "third"]
+    let c_first = make_contrib target "z.first" "first" []
+    let c_third = make_contrib target "a.third" "third" []
+    let c_second = make_contrib target "m.second" "second" []
+    let order_1 = Core.resolve target [c_third, c_second, c_first]
+    let order_2 = Core.resolve target [c_second, c_first, c_third]
+    match (order_1, order_2) with
+    | (Ok r1, Ok r2) ->
+      expect (Core.resolved_items r1) |> to.equal ["z.first", "m.second", "a.third"]
+      expect (Core.resolved_items r2) |> to.equal ["z.first", "m.second", "a.third"]
+      expect (Core.stage_items (make_stage_id "first") r1) |> to.equal ["z.first"]
+      expect (Core.stage_items (make_stage_id "second") r1) |> to.equal ["m.second"]
+      expect (Core.stage_items (make_stage_id "third") r1) |> to.equal ["a.third"]
+      expect (Core.stage_items (make_stage_id "other") r1) |> to.equal []
+      expect (Core.resolved_entries r1)
+        |> to.equal [
+          { id = make_contrib_id "z.first"; stage = make_stage_id "first"; value = "z.first" },
+          { id = make_contrib_id "m.second"; stage = make_stage_id "second"; value = "m.second" },
+          { id = make_contrib_id "a.third"; stage = make_stage_id "third"; value = "a.third" },
+        ]
+    | _ -> expect false |> to.be_true
+  }
+
+  test "respects Before, After, and redundant duplicate constraints" {
+    let target = make_slot "app.constraints" ["run"]
+    let a = make_contrib target "a" "run" [After (make_contrib_id "z"), After (make_contrib_id "z")]
+    let m = make_contrib target "m" "run" [After (make_contrib_id "a"), Before (make_contrib_id "b")]
+    let b = make_contrib target "b" "run" [After (make_contrib_id "m")]
+    let z = make_contrib target "z" "run" [Before (make_contrib_id "a")]
+    expect (resolve_items_result target [b, m, a, z]) |> to.equal (Ok ["z", "a", "m", "b"])
+    expect (resolve_items_result target [z, a, m, b]) |> to.equal (Ok ["z", "a", "m", "b"])
+  }
+
+  test "deterministic lexicographical tie-break across diamond permutations" {
+    let target = make_slot "app.diamond" ["run"]
+    let root = make_contrib target "root" "run" [Before (make_contrib_id "z"), Before (make_contrib_id "m")]
+    let z = make_contrib target "z" "run" [Before (make_contrib_id "leaf")]
+    let m = make_contrib target "m" "run" [Before (make_contrib_id "leaf")]
+    let leaf = make_contrib target "leaf" "run" []
+    let expected = Ok ["root", "m", "z", "leaf"]
+    expect (resolve_items_result target [root, z, m, leaf]) |> to.equal expected
+    expect (resolve_items_result target [leaf, z, m, root]) |> to.equal expected
+    expect (resolve_items_result target [m, leaf, root, z]) |> to.equal expected
+    expect (resolve_items_result target [z, root, leaf, m]) |> to.equal expected
+  }
+
+  test "newly ready lexicographically smaller node beats earlier ready node across all permutations" {
+    let target = make_slot "app.pq" ["run"]
+    let a = make_contrib target "a" "run" []
+    let b = make_contrib target "b" "run" [Before (make_contrib_id "a")]
+    let c = make_contrib target "c" "run" []
+    let expected = Ok ["b", "a", "c"]
+    expect (resolve_items_result target [a, b, c]) |> to.equal expected
+    expect (resolve_items_result target [a, c, b]) |> to.equal expected
+    expect (resolve_items_result target [b, a, c]) |> to.equal expected
+    expect (resolve_items_result target [b, c, a]) |> to.equal expected
+    expect (resolve_items_result target [c, a, b]) |> to.equal expected
+    expect (resolve_items_result target [c, b, a]) |> to.equal expected
+  }
+}
+
+suite "resolution errors" {
+  test "SlotMismatch rejects contribution from another slot sharing the same nominal tag" {
+    let alpha_id = make_slot_id "slot.alpha"
+    let beta_id = make_slot_id "slot.beta"
+    let s1 = make_stage_id "run"
+    let cid = make_contrib_id "foreign.item"
+    let slot_alpha_res : Result SlotConfigError (Slot SharedTag String) = Core.slot alpha_id [s1]
+    let slot_beta_res : Result SlotConfigError (Slot SharedTag String) = Core.slot beta_id [s1]
+    match (slot_alpha_res, slot_beta_res) with
+    | (Ok slot_alpha, Ok slot_beta) ->
+      let contrib = Core.contribute slot_beta { id = cid; stage = s1; constraints = []; value = "x" }
+      let outcome = Result.map Core.resolved_items (Core.resolve slot_alpha [contrib])
+      expect outcome
+        |> to.equal (Err (SlotMismatch { expected = alpha_id; actual = beta_id; contribution = cid }))
+    | _ -> expect false |> to.be_true
+  }
+
+  test "DuplicateContribution rejects repeated ids even across stages" {
+    let target = make_slot "app.dup" ["s1", "s2"]
+    let c1 = make_contrib target "dup.id" "s1" []
+    let c2 = make_contrib target "dup.id" "s2" []
+    expect (resolve_items_result target [c1, c2])
+      |> to.equal (Err (DuplicateContribution (make_contrib_id "dup.id")))
+  }
+
+  test "UnknownStage rejects undeclared stage" {
+    let target = make_slot "app.stage" ["declared"]
+    let bad = make_contrib target "item.1" "undeclared" []
+    expect (resolve_items_result target [bad])
+      |> to.equal
+        (Err
+          (UnknownStage {
+            contribution = make_contrib_id "item.1"
+            stage = make_stage_id "undeclared"
+          }))
+  }
+
+  test "SelfConstraint rejects Before and After self edges" {
+    let target = make_slot "app.self" ["run"]
+    let self_before = make_contrib target "self.b" "run" [Before (make_contrib_id "self.b")]
+    let self_after = make_contrib target "self.a" "run" [After (make_contrib_id "self.a")]
+    expect (resolve_items_result target [self_before])
+      |> to.equal (Err (SelfConstraint (make_contrib_id "self.b")))
+    expect (resolve_items_result target [self_after])
+      |> to.equal (Err (SelfConstraint (make_contrib_id "self.a")))
+  }
+
+  test "UnknownConstraintTarget rejects missing Before and After targets" {
+    let target = make_slot "app.missing" ["run"]
+    let c_before = make_contrib target "a" "run" [Before (make_contrib_id "ghost")]
+    let c_after = make_contrib target "b" "run" [After (make_contrib_id "phantom")]
+    expect (resolve_items_result target [c_before])
+      |> to.equal
+        (Err
+          (UnknownConstraintTarget {
+            contribution = make_contrib_id "a"
+            target = make_contrib_id "ghost"
+          }))
+    expect (resolve_items_result target [c_after])
+      |> to.equal
+        (Err
+          (UnknownConstraintTarget {
+            contribution = make_contrib_id "b"
+            target = make_contrib_id "phantom"
+          }))
+  }
+
+  test "CrossStageConstraint rejects Before and After across different stages" {
+    let target = make_slot "app.cross" ["early", "late"]
+    let early = make_contrib target "early.c" "early" [Before (make_contrib_id "late.c")]
+    let late = make_contrib target "late.c" "late" []
+    expect (resolve_items_result target [early, late])
+      |> to.equal
+        (Err
+          (CrossStageConstraint {
+            contribution = make_contrib_id "early.c"
+            target = make_contrib_id "late.c"
+            contribution_stage = make_stage_id "early"
+            target_stage = make_stage_id "late"
+          }))
+
+    let early_plain = make_contrib target "early.c" "early" []
+    let late_after = make_contrib target "late.c" "late" [After (make_contrib_id "early.c")]
+    expect (resolve_items_result target [early_plain, late_after])
+      |> to.equal
+        (Err
+          (CrossStageConstraint {
+            contribution = make_contrib_id "late.c"
+            target = make_contrib_id "early.c"
+            contribution_stage = make_stage_id "late"
+            target_stage = make_stage_id "early"
+          }))
+  }
+
+  test "CycleDetected on 2-node cycle excludes acyclic prefix and suffix and sorts participants" {
+    let target = make_slot "app.cycle2" ["run"]
+    let prefix = make_contrib target "0-prefix" "run" [Before (make_contrib_id "z-node")]
+    let z_node = make_contrib target "z-node" "run" [Before (make_contrib_id "a-node")]
+    let a_node = make_contrib target "a-node" "run" [Before (make_contrib_id "z-node")]
+    let suffix = make_contrib target "suffix" "run" [After (make_contrib_id "a-node")]
+    let expected =
+      Err
+        (CycleDetected {
+          stage = make_stage_id "run"
+          participants = [make_contrib_id "a-node", make_contrib_id "z-node"]
+        })
+    expect (resolve_items_result target [prefix, z_node, a_node, suffix]) |> to.equal expected
+    expect (resolve_items_result target [suffix, a_node, z_node, prefix]) |> to.equal expected
+  }
+
+  test "CycleDetected on 3-node cycle excludes acyclic prefix and unrelated node" {
+    let target = make_slot "app.cycle3" ["prepare", "run"]
+    let ok_prepare = make_contrib target "prep" "prepare" []
+    let init = make_contrib target "init" "run" [Before (make_contrib_id "c")]
+    let solo = make_contrib target "solo" "run" []
+    let c = make_contrib target "c" "run" [Before (make_contrib_id "a")]
+    let a = make_contrib target "a" "run" [Before (make_contrib_id "b")]
+    let b = make_contrib target "b" "run" [Before (make_contrib_id "c")]
+    let expected =
+      Err
+        (CycleDetected {
+          stage = make_stage_id "run"
+          participants = [make_contrib_id "a", make_contrib_id "b", make_contrib_id "c"]
+        })
+    expect (resolve_items_result target [ok_prepare, init, solo, c, a, b]) |> to.equal expected
+    expect (resolve_items_result target [b, a, c, solo, init, ok_prepare]) |> to.equal expected
+  }
+
+  test "CycleDetected handles Before+After mutual cycle and excludes bridge between two cycles" {
+    let target = make_slot "app.cycle_mixed" ["run"]
+    let x = make_contrib target "x" "run" [Before (make_contrib_id "y"), After (make_contrib_id "y")]
+    let y = make_contrib target "y" "run" []
+    expect (resolve_items_result target [y, x])
+      |> to.equal
+        (Err
+          (CycleDetected {
+            stage = make_stage_id "run"
+            participants = [make_contrib_id "x", make_contrib_id "y"]
+          }))
+
+    let c1_a = make_contrib target "a" "run" [Before (make_contrib_id "b")]
+    let c1_b =
+      make_contrib target "b" "run" [Before (make_contrib_id "a"), Before (make_contrib_id "m")]
+    let bridge = make_contrib target "m" "run" [Before (make_contrib_id "c")]
+    let c2_c = make_contrib target "c" "run" [Before (make_contrib_id "d")]
+    let c2_d = make_contrib target "d" "run" [Before (make_contrib_id "c")]
+    expect (resolve_items_result target [c2_d, bridge, c1_b, c2_c, c1_a])
+      |> to.equal
+        (Err
+          (CycleDetected {
+            stage = make_stage_id "run"
+            participants = [
+              make_contrib_id "a",
+              make_contrib_id "b",
+              make_contrib_id "c",
+              make_contrib_id "d",
+            ]
+          }))
+  }
+
+  test "CycleDetected reports earliest declared stage cycle regardless of input order" {
+    let target = make_slot "app.multistage_cycle" ["first", "second"]
+    let f1 = make_contrib target "f1" "first" [Before (make_contrib_id "f2")]
+    let f2 = make_contrib target "f2" "first" [Before (make_contrib_id "f1")]
+    let s1 = make_contrib target "s1" "second" [Before (make_contrib_id "s2")]
+    let s2 = make_contrib target "s2" "second" [Before (make_contrib_id "s1")]
+    let expected =
+      Err
+        (CycleDetected {
+          stage = make_stage_id "first"
+          participants = [make_contrib_id "f1", make_contrib_id "f2"]
+        })
+    expect (resolve_items_result target [s2, s1, f2, f1]) |> to.equal expected
+    expect (resolve_items_result target [f1, f2, s1, s2]) |> to.equal expected
+  }
+}
+
+run_hooks : List Hook -> Int -> Int
+let run_hooks hooks seed = List.fold_left (fun acc hook -> hook.apply acc) seed hooks
+
+suite "multi-module neutral contribution example" {
+  test "separate modules contribute into one host slot without a central enum" {
+    match Host.pipeline_slot with
+    | Err _ -> expect false |> to.be_true
+    | Ok target ->
+      match
+        (
+          Audit.audit_contribution target,
+          Metrics.metrics_prepare_contribution target,
+          Metrics.metrics_run_contribution target,
+          Host.stage_run,
+        )
+      with
+      | (Ok audit, Ok metrics_prep, Ok metrics_run, Ok run_stage) ->
+        match
+          (
+            Core.resolve target [audit, metrics_run, metrics_prep],
+            Core.resolve target [metrics_prep, audit, metrics_run],
+          )
+        with
+        | (Ok r1, Ok r2) ->
+          let labels_1 = List.map .label (Core.resolved_items r1)
+          let labels_2 = List.map .label (Core.resolved_items r2)
+          let run_labels = List.map .label (Core.stage_items run_stage r1)
+          let trace_value = run_hooks (Core.resolved_items r1) 0
+          expect labels_1 |> to.equal ["metrics-prepare", "metrics-run", "audit"]
+          expect labels_2 |> to.equal ["metrics-prepare", "metrics-run", "audit"]
+          expect run_labels |> to.equal ["metrics-run", "audit"]
+          // 0 -> *10+1 = 1 -> *10+3 = 13 -> *10+2 = 132
+          expect trace_value |> to.equal 132
+        | _ -> expect false |> to.be_true
+      | _ -> expect false |> to.be_true
+  }
+}

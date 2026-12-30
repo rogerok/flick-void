@@ -1,0 +1,507 @@
+/// Portable `Http.Router.Route` adapter for transport-independent
+/// `Void.Rest.Operation` handlers (`#53`, №9, №107–109, №121–128), verified
+/// across Go, JS `rt`, and JS `effect`.
+///
+/// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
+/// `flick:http/*` bindings (`FLICK-P012`). Intentionally NEVER wraps
+/// `Http.Router.router`, `Layer.merge`, `provide`, `scope`, or
+/// `Http.Server.serve`: `mount_routes` returns plain
+/// `List (Http.Router.Route ...)` for direct splicing into an application's
+/// `Http.Router.router Http.Router.config ([api] ++ rest ++ ui ++ [live] ++ client)`.
+@when "go || js"
+module Void.Rest.Server exposing (
+  ProblemEncoder,
+  RouteInput,
+  RouteSpec,
+  MountedRoute,
+  json_content_type,
+  default_problem_encoder,
+  to_http_method,
+  route_spec,
+  simple_route_spec,
+  path_param,
+  path_param_by_name,
+  route_no_body,
+  route_json_body,
+  mount_routes,
+)
+
+import Codec
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerError
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Json
+import Void.Http.Problem as Problem exposing (FieldIssue, Problem)
+import Void.Http.ProblemResponse as ProblemResponse
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId, RequestId)
+import Void.Rest.Operation as Operation exposing (
+  EncodedSuccess(..),
+  HttpMethod(..),
+  OperationOutcome,
+  OperationSpec,
+  ResponseHeader,
+  SuccessKind,
+)
+import Void.Rest.Path as Path exposing (ParamName, PathSegment(..), PathTemplate)
+import Void.Rest.Query as Query exposing (ParsedQuery, QueryParamSpec, UnknownFieldPolicy(..))
+
+/// Canonical JSON media type with UTF-8 charset for REST success bodies.
+json_content_type : String
+let json_content_type = "application/json; charset=utf-8"
+
+/// Explicit HTTP boundary mapping a portable `Problem` into a `ServerResponse`.
+type alias ProblemEncoder = Problem -> ServerResponse
+
+/// Default RFC 9457 `application/problem+json; charset=utf-8` problem encoder.
+default_problem_encoder : ProblemEncoder
+let default_problem_encoder = ProblemResponse.to_response
+
+/// Parsed request inputs delivered to a mounted REST operation handler.
+type alias RouteInput payload = {
+  path_params : List (ParamName, String)
+  query : ParsedQuery
+  payload : payload
+  request : ServerRequest
+}
+
+/// Route matching and query specification combining method, validated
+/// `PathTemplate`, and strict query settings.
+type alias RouteSpec = {
+  method : HttpMethod
+  path : PathTemplate
+  query_params : List QueryParamSpec
+  unknown_query_policy : UnknownFieldPolicy
+}
+
+/// A REST route ready to be mounted via `mount_routes` without wrapping
+/// `Http.Router.router`.
+opaque type MountedRoute (r : ServiceRow) (e : ErrorRow) =
+  | MountedRoute {
+    method : Http.Method.Method
+    path : PathTemplate
+    run : ProblemEncoder ->
+      List (ParamName, String) ->
+      ServerRequest ->{CurrentRequestId | r; e}
+      ServerResponse
+  }
+
+/// Converts a pure `Void.Rest.Operation.HttpMethod` to `Http.Method.Method`.
+to_http_method : HttpMethod -> Http.Method.Method
+let to_http_method m =
+  match m with
+  | Get -> Http.Method.GET
+  | Post -> Http.Method.POST
+  | Put -> Http.Method.PUT
+  | Patch -> Http.Method.PATCH
+  | Delete -> Http.Method.DELETE
+
+/// Derives a `RouteSpec` from a shared `OperationSpec`.
+route_spec : OperationSpec -> RouteSpec
+let route_spec spec = {
+  method = spec.method
+  path = spec.path
+  query_params = spec.query_params
+  unknown_query_policy = spec.unknown_query_policy
+}
+
+/// Builds a `RouteSpec` with no query parameters and `StrictUnknown` query policy.
+simple_route_spec : HttpMethod -> PathTemplate -> RouteSpec
+let simple_route_spec method path = {
+  method
+  path
+  query_params = []
+  unknown_query_policy = StrictUnknown
+}
+
+/// Looks up a captured path parameter by validated `ParamName`.
+path_param : ParamName -> RouteInput payload -> Option String
+let path_param target input =
+  match List.find (fun (k, _) -> k == target) input.path_params with
+  | Some (_, value) -> Some value
+  | None -> None
+
+/// Looks up a captured path parameter by raw string name.
+path_param_by_name : String -> RouteInput payload -> Option String
+let path_param_by_name target input =
+  match List.find (fun (k, _) -> Path.param_name_to_string k == target) input.path_params with
+  | Some (_, value) -> Some value
+  | None -> None
+
+strip_after : String -> String -> String
+let strip_after delimiter text =
+  match String.index_of delimiter text with
+  | Some idx -> String.slice 0 idx text
+  | None -> text
+
+strip_origin : String -> String
+let strip_origin url =
+  match String.index_of "://" url with
+  | None -> url
+  | Some scheme_end ->
+    let after_scheme = String.slice (scheme_end + 3) (String.length url) url
+    match String.index_of "/" after_scheme with
+    | Some path_start -> String.slice path_start (String.length after_scheme) after_scheme
+    | None -> "/"
+
+extract_relative_path : ServerRequest -> String
+let extract_relative_path req =
+  let path = Http.ServerRequest.url req |> strip_after "#" |> strip_after "?" |> strip_origin
+  if path == "" then "/" else path
+
+extract_instance_path : ServerRequest -> String
+let extract_instance_path req =
+  let path =
+    Http.ServerRequest.original_url req |> strip_after "#" |> strip_after "?" |> strip_origin
+  if path == "" then "/" else path
+
+extract_raw_query : ServerRequest -> String
+let extract_raw_query req =
+  let without_fragment = strip_after "#" (Http.ServerRequest.url req)
+  match String.index_of "?" without_fragment with
+  | Some idx -> String.slice (idx + 1) (String.length without_fragment) without_fragment
+  | None -> ""
+
+attach_problem_request_id : RequestId -> Problem -> Problem
+let attach_problem_request_id rid problem =
+  match Problem.request_id problem with
+  | Some _ -> problem
+  | None -> Problem.with_request_id rid problem
+
+attach_problem_instance : ServerRequest -> Problem -> Problem
+let attach_problem_instance req problem =
+  match Problem.instance_uri problem with
+  | Some _ -> problem
+  | None ->
+    match Problem.parse_instance (extract_instance_path req) with
+    | Ok uri -> Problem.with_instance uri problem
+    | Err _ -> problem
+
+encode_problem : ProblemEncoder -> RequestId -> ServerRequest -> Problem -> ServerResponse
+let encode_problem encoder rid req problem =
+  problem |> attach_problem_request_id rid |> attach_problem_instance req |> encoder
+
+problem_with_code : String -> Problem -> Problem
+let problem_with_code raw_code base =
+  match Problem.parse_code raw_code with
+  | Ok parsed -> Problem.with_code parsed base
+  | Err _ -> base
+
+schema_error_to_issues : String -> SchemaError -> List FieldIssue
+let schema_error_to_issues raw_code (SchemaError raw_issues) =
+  let parsed_code =
+    match Problem.parse_code raw_code with
+    | Ok c -> Some c
+    | Err _ -> None
+  List.map
+    (fun item -> { field = item.path; message = item.message; code = parsed_code })
+    raw_issues
+
+bad_body_problem : String -> String -> SchemaError -> Problem
+let bad_body_problem raw_code summary err =
+  Problem.bad_request summary
+  |> problem_with_code raw_code
+  |> Problem.with_issues (schema_error_to_issues raw_code err)
+
+apply_response_headers : List ResponseHeader -> ServerResponse -> ServerResponse
+let apply_response_headers headers resp =
+  if List.is_empty headers then
+    resp
+  else
+    Http.ServerResponse.set_headers (List.map Operation.header_pair headers) resp
+
+render_encoded_success : EncodedSuccess -> ServerResponse
+let render_encoded_success encoded =
+  match encoded with
+  | EncodedJson payload ->
+    Http.ServerResponse.text payload.body {
+      ...Http.ServerResponse.defaults
+      status = Some payload.status
+      contentType = Some json_content_type
+    }
+    |> apply_response_headers payload.headers
+  | EncodedNoContent headers ->
+    Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 204 }
+    |> apply_response_headers headers
+  | EncodedSeeOther target ->
+    Http.ServerResponse.redirect target.location {
+      ...Http.ServerResponse.defaults
+      status = Some 303
+    }
+    |> apply_response_headers target.headers
+
+render_outcome :
+  ProblemEncoder ->
+  SuccessKind body ->
+  ServerRequest ->
+  OperationOutcome body ->{CurrentRequestId}
+  ServerResponse
+let render_outcome encoder success req outcome =
+  let rid = RequestId.current ()
+  match outcome with
+  | Err problem -> encode_problem encoder rid req problem
+  | Ok op_reply ->
+    match Operation.encode_success success op_reply with
+    | Ok encoded -> render_encoded_success encoded
+    | Err _ ->
+      Problem.internal_error "Failed to encode response"
+      |> problem_with_code "rest.response_encode_error"
+      |> encode_problem encoder rid req
+
+parse_route_query : RouteSpec -> ServerRequest -> Result Problem ParsedQuery
+let parse_route_query spec req =
+  let raw_query = extract_raw_query req
+  match Query.parse_query_string spec.unknown_query_policy spec.query_params raw_query with
+  | Ok parsed -> Ok parsed
+  | Err qerr -> Err (Query.query_error_to_problem qerr)
+
+/// Builds a `MountedRoute` for an operation without a JSON request body.
+///
+/// Query parameters are strictly validated via `Void.Rest.Query` before
+/// `handler` is ever called; `CurrentRequestId` is attached to all `Problem`
+/// responses automatically.
+route_no_body :
+  RouteSpec ->
+  SuccessKind body ->
+  (RouteInput Unit ->{CurrentRequestId | r; e} OperationOutcome body) ->
+  MountedRoute r e
+let route_no_body spec success handler =
+  let run encoder params req =
+    let rid = RequestId.current ()
+    match parse_route_query spec req with
+    | Err problem -> encode_problem encoder rid req problem
+    | Ok parsed_query ->
+      let input : RouteInput Unit = {
+        path_params = params
+        query = parsed_query
+        payload = ()
+        request = req
+      }
+      render_outcome encoder success req (handler input)
+  MountedRoute { method = to_http_method spec.method; path = spec.path; run }
+
+decode_json_payload : PureCodec Json payload -> ServerRequest ->{Async} Result Problem payload
+let decode_json_payload wire_codec req =
+  let raw_result =
+    try Ok (Http.ServerRequest.text req) with
+    | Http.ServerError.HttpServerError _ ->
+      Err
+        (Problem.bad_request "Failed to read request body"
+          |> problem_with_code "rest.invalid_body")
+  match raw_result with
+  | Err problem -> Err problem
+  | Ok raw_text ->
+    match Json.parse raw_text with
+    | Err err -> Err (bad_body_problem "rest.invalid_json" "Invalid JSON body" err)
+    | Ok unknown_json ->
+      match Codec.decode_result wire_codec unknown_json with
+      | Err err -> Err (bad_body_problem "rest.invalid_payload" "Invalid request payload" err)
+      | Ok decoded -> Ok decoded
+
+/// Builds a `MountedRoute` for an operation accepting a JSON request payload
+/// decoded by `wire_codec`.
+///
+/// Query validation runs before body decoding, and malformed JSON or schema
+/// mismatches return `400 Problem` via `ProblemEncoder` before `handler` runs.
+route_json_body :
+  RouteSpec ->
+  PureCodec Json payload ->
+  SuccessKind body ->
+  (RouteInput payload ->{CurrentRequestId, Async | r; e} OperationOutcome body) ->
+  MountedRoute {Async | r} e
+let route_json_body spec wire_codec success handler =
+  let run encoder params req =
+    let rid = RequestId.current ()
+    match parse_route_query spec req with
+    | Err problem -> encode_problem encoder rid req problem
+    | Ok parsed_query ->
+      match decode_json_payload wire_codec req with
+      | Err problem -> encode_problem encoder rid req problem
+      | Ok decoded ->
+        let input : RouteInput payload = {
+          path_params = params
+          query = parsed_query
+          payload = decoded
+          request = req
+        }
+        render_outcome encoder success req (handler input)
+  MountedRoute { method = to_http_method spec.method; path = spec.path; run }
+
+compare_mounted_routes : MountedRoute r e -> MountedRoute r e -> Ordering
+let compare_mounted_routes (MountedRoute left) (MountedRoute right) =
+  match Path.compare_specificity left.path right.path with
+  | EQ -> compare (Http.Method.to_string left.method) (Http.Method.to_string right.method)
+  | other -> other
+
+collect_unique_templates_acc : List (MountedRoute r e) -> List PathTemplate -> List PathTemplate
+let rec collect_unique_templates_acc routes acc =
+  match routes with
+  | [] -> acc
+  | [MountedRoute item, ...rest] ->
+    let next = if List.any (== item.path) acc then acc else acc ++ [item.path]
+    collect_unique_templates_acc rest next
+
+structurally_matches_segments : List PathSegment -> List String -> Bool
+let rec structurally_matches_segments tmpl_segs raw_segs =
+  match (tmpl_segs, raw_segs) with
+  | ([], []) -> true
+  | ([StaticSegment expected, ...t_rest], [raw_seg, ...r_rest]) ->
+    raw_seg == expected && structurally_matches_segments t_rest r_rest
+  | ([ParamSegment _, ...t_rest], [raw_seg, ...r_rest]) ->
+    raw_seg != "" && structurally_matches_segments t_rest r_rest
+  | _ -> false
+
+structurally_matches_path : PathTemplate -> String -> Bool
+let structurally_matches_path tmpl raw_path =
+  let segs = Path.segments tmpl
+  if not (String.starts_with "/" raw_path) then
+    false
+  else if raw_path == "/" then
+    List.is_empty segs
+  else
+    let parts = String.split "/" (String.slice 1 (String.length raw_path) raw_path)
+    structurally_matches_segments segs parts
+
+type PathLookup =
+  | MatchedPath { template : PathTemplate; params : List (ParamName, String) }
+  | MalformedPathEscape
+  | UnmatchedPath
+
+find_matching_template : List PathTemplate -> String -> PathLookup
+let rec find_matching_template templates rel_path =
+  match templates with
+  | [] -> UnmatchedPath
+  | [tmpl, ...rest] ->
+    match Path.match_path tmpl rel_path with
+    | Some params -> MatchedPath { template = tmpl; params }
+    | None ->
+      if structurally_matches_path tmpl rel_path then
+        MalformedPathEscape
+      else
+        find_matching_template rest rel_path
+
+routes_for_template : PathTemplate -> List (MountedRoute r e) -> List (MountedRoute r e)
+let routes_for_template target routes =
+  List.filter (fun (MountedRoute item) -> item.path == target) routes
+
+allowed_methods_for_routes : List (MountedRoute r e) -> List Http.Method.Method
+let allowed_methods_for_routes matching =
+  let explicit =
+    List.fold_left
+      (fun acc (MountedRoute item) ->
+        if List.any (== item.method) acc then acc else acc ++ [item.method]
+      )
+      []
+      matching
+  if List.any (== Http.Method.GET) explicit && not (List.any (== Http.Method.HEAD) explicit) then
+    explicit ++ [Http.Method.HEAD]
+  else
+    explicit
+
+find_route_for_method : Http.Method.Method -> List (MountedRoute r e) -> Option (MountedRoute r e)
+let find_route_for_method req_method matching =
+  match List.find (fun (MountedRoute item) -> item.method == req_method) matching with
+  | Some found -> Some found
+  | None ->
+    if req_method == Http.Method.HEAD then
+      List.find (fun (MountedRoute item) -> item.method == Http.Method.GET) matching
+    else
+      None
+
+method_not_allowed_response :
+  ProblemEncoder -> RequestId -> List Http.Method.Method -> ServerRequest -> ServerResponse
+let method_not_allowed_response encoder rid allowed req =
+  let allow_header = String.join ", " (List.map Http.Method.to_string allowed)
+  Problem.method_not_allowed "Method Not Allowed"
+  |> encode_problem encoder rid req
+  |> Http.ServerResponse.set_header "allow" allow_header
+
+trim_trailing_slashes : String -> String
+let rec trim_trailing_slashes text =
+  let len = String.length text
+  if len > 1 && String.ends_with "/" text then
+    trim_trailing_slashes (String.slice 0 (len - 1) text)
+  else
+    text
+
+normalize_prefix : String -> String
+let normalize_prefix raw =
+  let trimmed = String.trim raw
+  if trimmed == "" || trimmed == "/" then
+    ""
+  else
+    let with_leading = if String.starts_with "/" trimmed then trimmed else "/" ++ trimmed
+    trim_trailing_slashes with_leading
+
+dispatch_mounted :
+  ProblemEncoder ->
+  List PathTemplate ->
+  List (MountedRoute r e) ->
+  ServerRequest ->{CurrentRequestId | r; e}
+  ServerResponse
+let dispatch_mounted encoder templates sorted_routes req =
+  let rid = RequestId.current ()
+  let rel_path = extract_relative_path req
+  match find_matching_template templates rel_path with
+  | UnmatchedPath -> Problem.not_found "Not Found" |> encode_problem encoder rid req
+  | MalformedPathEscape ->
+    Problem.bad_request "Malformed percent-encoding in URL path"
+    |> problem_with_code "rest.malformed_path"
+    |> encode_problem encoder rid req
+  | MatchedPath matched ->
+    let matching_routes = routes_for_template matched.template sorted_routes
+    let req_method = Http.ServerRequest.method req
+    match find_route_for_method req_method matching_routes with
+    | Some (MountedRoute route_item) -> route_item.run encoder matched.params req
+    | None ->
+      let allowed = allowed_methods_for_routes matching_routes
+      method_not_allowed_response encoder rid allowed req
+
+/// Mounts `MountedRoute`s under `prefix` and returns plain
+/// `List (Http.Router.Route {CurrentRequestId | r} e)` for direct splicing into
+/// `Http.Router.router Http.Router.config ([api] ++ rest ++ ui ++ [live] ++ client)`.
+///
+/// Guarantees:
+/// - routes are sorted by `Void.Rest.Path.compare_specificity` so static
+///   segments always win over `:param` regardless of declaration order (№9);
+/// - raw query strings are validated via `Void.Rest.Query` before invoking any
+///   operation handler (`400 Problem` on duplicate scalar or unknown param);
+/// - wrong HTTP methods on a matched path return `405 Problem` with an accurate
+///   `Allow` header (including `HEAD` whenever `GET` is registered);
+/// - unmatched subpaths under `prefix` return `404 Problem`;
+/// - every `Problem` carries `CurrentRequestId` and is rendered via `encoder`.
+///
+/// ```flick
+/// import Http.Router
+/// import Http.ServerError exposing (HttpServerError)
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Http.ServerResponse exposing (ServerResponse)
+/// import Void.Http.RequestId exposing (CurrentRequestId)
+/// import Void.Rest.Operation as Operation exposing (BodyStatus(..), HttpMethod(..), SuccessKind(..))
+/// import Void.Rest.Path as Path
+/// import Void.Rest.Server as Server
+///
+/// mount_health_router :
+///   Path.PathTemplate ->{Alloc}
+///   ServerRequest ->{CurrentRequestId; HttpServerError}
+///   ServerResponse
+/// let mount_health_router health_path =
+///   let spec = Server.simple_route_spec Get health_path
+///   let route = Server.route_no_body spec (JsonSuccess Ok200 String.json) (fun _input -> Operation.ok "ok")
+///   let rest = Server.mount_routes "/api" Server.default_problem_encoder [route]
+///   Http.Router.router Http.Router.config rest
+/// ```
+mount_routes :
+  String ->
+  ProblemEncoder ->
+  List (MountedRoute r e) ->{Alloc}
+  List (Http.Router.Route {CurrentRequestId | r} e)
+let mount_routes prefix encoder routes =
+  let sorted = List.sort_by compare_mounted_routes routes
+  let templates = collect_unique_templates_acc sorted []
+  let handler = dispatch_mounted encoder templates sorted
+  let base_route = Http.Router.route None "/*" handler
+  let norm = normalize_prefix prefix
+  if norm == "" then [base_route] else [Http.Router.prefix_route norm base_route]

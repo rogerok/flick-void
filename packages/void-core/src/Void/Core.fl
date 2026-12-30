@@ -1,0 +1,668 @@
+/// Strictly `std`-only typed extension slots, named extension stages, and
+/// deterministic topological contribution ordering (№86, №88, №89), portable
+/// across Flick VM, Go, JS `rt`, and JS `effect`.
+///
+/// A host package defines a nominal tag type and constructs a typed
+/// `Slot tag item` with a validated `SlotId` and an ordered sequence of unique
+/// `StageId` values. Independent packages contribute typed values into that
+/// slot via `contribute` without editing a central sum type, and the
+/// application resolves all explicitly wired contributions at its composition
+/// root via `resolve`.
+///
+/// Within each stage, explicit `Before` and `After` constraints are resolved
+/// via Kahn's topological sort with deterministic lexicographical tie-breaking
+/// on `ContributionId`, so resolution order never depends on input list order.
+/// Cycles fail explicitly with `CycleDetected`, naming only the sorted
+/// cycle participants rather than already-resolved acyclic prefixes.
+///
+/// `Void.Core` intentionally does not wrap Flick `Layer.merge`, `provide`, or
+/// `scope` (`#53`).
+///
+/// ```flick
+/// import Void.Core as Core exposing (Constraint(..), Contribution, Slot)
+///
+/// // Host package owns the nominal tag and slot definition:
+/// type PipelineSlotTag = PipelineSlotTag
+///
+/// type alias PipelineStep = String
+///
+/// pipeline_slot : Result String (Slot PipelineSlotTag PipelineStep)
+/// let pipeline_slot =
+///   match
+///     (
+///       Core.parse_slot_id "app.pipeline",
+///       Core.parse_stage_id "prepare",
+///       Core.parse_stage_id "execute",
+///     )
+///   with
+///   | (Ok sid, Ok prepare, Ok execute) ->
+///     match Core.slot sid [prepare, execute] with
+///     | Ok defined -> Ok defined
+///     | Err _ -> Err "invalid slot"
+///   | _ -> Err "invalid id"
+///
+/// // Independent modules contribute into the host slot without editing a central enum:
+/// audit_contribution : Slot PipelineSlotTag PipelineStep -> Result String (Contribution PipelineSlotTag PipelineStep)
+/// let audit_contribution target =
+///   match (Core.parse_contribution_id "audit.log", Core.parse_stage_id "execute") with
+///   | (Ok cid, Ok execute) ->
+///     Ok (Core.contribute target { id = cid; stage = execute; constraints = []; value = "audit" })
+///   | _ -> Err "invalid audit id"
+///
+/// metrics_contribution : Slot PipelineSlotTag PipelineStep -> Result String (Contribution PipelineSlotTag PipelineStep)
+/// let metrics_contribution target =
+///   match
+///     (
+///       Core.parse_contribution_id "metrics.timer",
+///       Core.parse_contribution_id "audit.log",
+///       Core.parse_stage_id "execute",
+///     )
+///   with
+///   | (Ok cid, Ok audit_id, Ok execute) ->
+///     Ok
+///       (Core.contribute
+///         target
+///         {
+///           id = cid
+///           stage = execute
+///           constraints = [Before audit_id]
+///           value = "metrics"
+///         })
+///   | _ -> Err "invalid metrics id"
+///
+/// // Application wires and resolves explicitly at the composition root:
+/// resolved_order : Result String (List PipelineStep)
+/// let resolved_order =
+///   match pipeline_slot with
+///   | Err err -> Err err
+///   | Ok target ->
+///     match (audit_contribution target, metrics_contribution target) with
+///     | (Ok audit, Ok metrics) ->
+///       match Core.resolve target [audit, metrics] with
+///       | Ok resolved -> Ok (Core.resolved_items resolved)
+///       | Err _ -> Err "resolve failed"
+///     | _ -> Err "contribution failed"
+///
+/// let matches : Bool = resolved_order == Ok ["metrics", "audit"]
+/// ```
+module Void.Core exposing (
+  IdentifierError(..),
+  SlotId,
+  StageId,
+  ContributionId,
+  max_identifier_length,
+  parse_slot_id,
+  slot_id_to_string,
+  parse_stage_id,
+  stage_id_to_string,
+  parse_contribution_id,
+  contribution_id_to_string,
+  SlotConfigError(..),
+  Slot,
+  slot,
+  slot_id,
+  slot_stages,
+  Constraint(..),
+  ContributionSpec,
+  Contribution,
+  contribute,
+  contribution_id,
+  contribution_slot_id,
+  contribution_stage,
+  contribution_constraints,
+  contribution_value,
+  ResolvedEntry,
+  Resolved,
+  ResolveError(..),
+  resolve,
+  resolved_slot_id,
+  resolved_entries,
+  resolved_items,
+  stage_items,
+)
+
+import Bytes
+import EqHash
+import HashMap
+import HashSet
+
+/// Failure when parsing a `SlotId`, `StageId`, or `ContributionId`.
+type IdentifierError = EmptyIdentifier | IdentifierTooLong | InvalidIdentifierChar
+  deriving Eq, Show
+
+/// Opaque validated extension slot identifier (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+opaque unboxed type SlotId = SlotId String
+  deriving Eq, Ord, Show
+
+/// Opaque validated extension stage identifier (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+opaque unboxed type StageId = StageId String
+  deriving Eq, Ord, Show
+
+/// Opaque validated contribution identifier (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+opaque unboxed type ContributionId = ContributionId String
+  deriving Eq, Ord, Show
+
+/// Maximum accepted identifier length (`64` ASCII bytes).
+max_identifier_length : Int
+let max_identifier_length = 64
+
+/// Failure when configuring an extension `Slot`.
+type SlotConfigError = EmptyStages | DuplicateStage StageId
+  deriving Eq, Show
+
+/// Opaque typed extension slot owned by a package, parameterized by a nominal
+/// `tag` type and the contributed `item` type (№88).
+opaque type Slot tag item =
+  | Slot {
+    id : SlotId
+    stages : List StageId
+  }
+
+/// Explicit intra-stage ordering edge relative to a sibling contribution (№86).
+type Constraint = Before ContributionId | After ContributionId
+  deriving Eq, Show
+
+/// Caller-supplied specification for contributing a typed value into a `Slot`.
+type alias ContributionSpec item = {
+  id : ContributionId
+  stage : StageId
+  constraints : List Constraint
+  value : item
+}
+
+type alias ContributionRecord item = {
+  slot_id : SlotId
+  id : ContributionId
+  stage : StageId
+  constraints : List Constraint
+  value : item
+}
+
+/// Opaque typed contribution bound to a nominal `Slot tag item` (№88, №89).
+opaque type Contribution tag item = Contribution (ContributionRecord item)
+
+/// One resolved contribution entry in deterministic stage and topological order.
+type alias ResolvedEntry item = {
+  id : ContributionId
+  stage : StageId
+  value : item
+}
+
+/// Opaque deterministically ordered resolution result for a `Slot tag item`.
+opaque type Resolved tag item =
+  | Resolved {
+    slot_id : SlotId
+    entries : List (ResolvedEntry item)
+  }
+
+/// Failure when validating or ordering contributions for an extension `Slot`.
+type ResolveError =
+  | SlotMismatch { expected : SlotId; actual : SlotId; contribution : ContributionId }
+  | DuplicateContribution ContributionId
+  | UnknownStage { contribution : ContributionId; stage : StageId }
+  | SelfConstraint ContributionId
+  | UnknownConstraintTarget { contribution : ContributionId; target : ContributionId }
+  | CrossStageConstraint {
+    contribution : ContributionId
+    target : ContributionId
+    contribution_stage : StageId
+    target_stage : StageId
+  }
+  | CycleDetected { stage : StageId; participants : List ContributionId }
+  deriving Eq, Show
+
+// ---------------------------------------------------------------------------
+// Identifier parsing
+// ---------------------------------------------------------------------------
+
+is_identifier_start_byte : Int -> Bool
+let is_identifier_start_byte b = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+
+is_identifier_rest_byte : Int -> Bool
+let is_identifier_rest_byte b = is_identifier_start_byte b || b == 45 || b == 46 || b == 95
+
+parse_identifier_raw : String -> Result IdentifierError String
+let parse_identifier_raw raw =
+  let bytes = Bytes.from_string raw
+  let len = List.length bytes
+  if len == 0 then
+    Err EmptyIdentifier
+  else if len > max_identifier_length then
+    Err IdentifierTooLong
+  else
+    match bytes with
+    | [first, ...rest] ->
+      if is_identifier_start_byte first && List.all is_identifier_rest_byte rest then
+        Ok raw
+      else
+        Err InvalidIdentifierChar
+    | [] -> Err EmptyIdentifier
+
+/// Parses a validated `SlotId` (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+parse_slot_id : String -> Result IdentifierError SlotId
+let parse_slot_id raw = Result.map SlotId (parse_identifier_raw raw)
+
+/// Extracts the validated string representation of a `SlotId`.
+slot_id_to_string : SlotId -> String
+let slot_id_to_string (SlotId raw) = raw
+
+/// Parses a validated `StageId` (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+parse_stage_id : String -> Result IdentifierError StageId
+let parse_stage_id raw = Result.map StageId (parse_identifier_raw raw)
+
+/// Extracts the validated string representation of a `StageId`.
+stage_id_to_string : StageId -> String
+let stage_id_to_string (StageId raw) = raw
+
+/// Parses a validated `ContributionId` (`1..64` ASCII `[a-z0-9][a-z0-9._-]*`).
+parse_contribution_id : String -> Result IdentifierError ContributionId
+let parse_contribution_id raw = Result.map ContributionId (parse_identifier_raw raw)
+
+/// Extracts the validated string representation of a `ContributionId`.
+contribution_id_to_string : ContributionId -> String
+let contribution_id_to_string (ContributionId raw) = raw
+
+// ---------------------------------------------------------------------------
+// Extension slot & contributions
+// ---------------------------------------------------------------------------
+
+find_duplicate_stage : List StageId -> HashSet.HashSet EqHash.Canonical String -> Option StageId
+let rec find_duplicate_stage remaining seen =
+  match remaining with
+  | [] -> None
+  | [stage, ...rest] ->
+    let key = stage_id_to_string stage
+    if HashSet.member key seen then
+      Some stage
+    else
+      find_duplicate_stage rest (HashSet.insert key seen)
+
+/// Constructs an extension `Slot` with a non-empty ordered list of unique stages.
+slot : SlotId -> List StageId -> Result SlotConfigError (Slot tag item)
+let slot id stages =
+  if List.is_empty stages then
+    Err EmptyStages
+  else
+    match find_duplicate_stage stages HashSet.empty with
+    | Some dup -> Err (DuplicateStage dup)
+    | None -> Ok (Slot { id; stages })
+
+/// Returns the validated `SlotId` of an extension `Slot`.
+slot_id : Slot tag item -> SlotId
+let slot_id (Slot inner) = inner.id
+
+/// Returns the ordered list of declared `StageId` values for an extension `Slot`.
+slot_stages : Slot tag item -> List StageId
+let slot_stages (Slot inner) = inner.stages
+
+/// Binds a typed contribution specification to a target `Slot tag item`.
+contribute : Slot tag item -> ContributionSpec item -> Contribution tag item
+let contribute (Slot target) spec =
+  Contribution {
+    slot_id = target.id
+    id = spec.id
+    stage = spec.stage
+    constraints = spec.constraints
+    value = spec.value
+  }
+
+/// Returns the `ContributionId` of a `Contribution`.
+contribution_id : Contribution tag item -> ContributionId
+let contribution_id (Contribution inner) = inner.id
+
+/// Returns the target `SlotId` recorded on a `Contribution`.
+contribution_slot_id : Contribution tag item -> SlotId
+let contribution_slot_id (Contribution inner) = inner.slot_id
+
+/// Returns the target `StageId` of a `Contribution`.
+contribution_stage : Contribution tag item -> StageId
+let contribution_stage (Contribution inner) = inner.stage
+
+/// Returns the explicit ordering `Constraint`s declared on a `Contribution`.
+contribution_constraints : Contribution tag item -> List Constraint
+let contribution_constraints (Contribution inner) = inner.constraints
+
+/// Returns the contributed `item` value carried by a `Contribution`.
+contribution_value : Contribution tag item -> item
+let contribution_value (Contribution inner) = inner.value
+
+// ---------------------------------------------------------------------------
+// Deterministic string sorting helpers
+// ---------------------------------------------------------------------------
+
+insert_sorted_string : String -> List String -> List String
+let rec insert_sorted_string item sorted =
+  match sorted with
+  | [] -> [item]
+  | [head, ...tail] ->
+    if item < head then
+      [item] ++ sorted
+    else if item == head then
+      sorted
+    else
+      [head] ++ insert_sorted_string item tail
+
+sort_strings : List String -> List String
+let sort_strings = List.fold_left (fun acc item -> insert_sorted_string item acc) [] _
+
+// ---------------------------------------------------------------------------
+// Resolution validation
+// ---------------------------------------------------------------------------
+
+type alias StringMap v = HashMap.HashMap EqHash.Canonical String v
+
+type alias StringSet = HashSet.HashSet EqHash.Canonical String
+
+build_declared_stage_set : List StageId -> StringSet
+let build_declared_stage_set =
+  List.fold_left (fun acc stage -> HashSet.insert (stage_id_to_string stage) acc) HashSet.empty _
+
+check_slot_matches : SlotId -> List (ContributionRecord item) -> Result ResolveError Unit
+let rec check_slot_matches expected records =
+  match records with
+  | [] -> Ok ()
+  | [record, ...rest] ->
+    if record.slot_id == expected then
+      check_slot_matches expected rest
+    else
+      Err (SlotMismatch { expected; actual = record.slot_id; contribution = record.id })
+
+index_unique_stages :
+  List (ContributionRecord item) -> StringMap StageId -> Result ResolveError (StringMap StageId)
+let rec index_unique_stages records stage_by_id =
+  match records with
+  | [] -> Ok stage_by_id
+  | [record, ...rest] ->
+    let key = contribution_id_to_string record.id
+    if HashMap.has key stage_by_id then
+      Err (DuplicateContribution record.id)
+    else
+      index_unique_stages rest (HashMap.insert key record.stage stage_by_id)
+
+check_known_stages : StringSet -> List (ContributionRecord item) -> Result ResolveError Unit
+let rec check_known_stages declared records =
+  match records with
+  | [] -> Ok ()
+  | [record, ...rest] ->
+    if HashSet.member (stage_id_to_string record.stage) declared then
+      check_known_stages declared rest
+    else
+      Err (UnknownStage { contribution = record.id; stage = record.stage })
+
+constraint_target : Constraint -> ContributionId
+let constraint_target edge =
+  match edge with
+  | Before target -> target
+  | After target -> target
+
+validate_one_constraint :
+  ContributionRecord item -> StringMap StageId -> Constraint -> Result ResolveError Unit
+let validate_one_constraint record stage_by_id edge =
+  let target = constraint_target edge
+  if target == record.id then
+    Err (SelfConstraint record.id)
+  else
+    match HashMap.get (contribution_id_to_string target) stage_by_id with
+    | None -> Err (UnknownConstraintTarget { contribution = record.id; target })
+    | Some target_stage ->
+      if target_stage == record.stage then
+        Ok ()
+      else
+        Err
+          (CrossStageConstraint {
+            contribution = record.id
+            target
+            contribution_stage = record.stage
+            target_stage
+          })
+
+validate_record_constraints :
+  ContributionRecord item -> StringMap StageId -> List Constraint -> Result ResolveError Unit
+let rec validate_record_constraints record stage_by_id edges =
+  match edges with
+  | [] -> Ok ()
+  | [edge, ...rest] ->
+    match validate_one_constraint record stage_by_id edge with
+    | Err err -> Err err
+    | Ok () -> validate_record_constraints record stage_by_id rest
+
+validate_all_constraints :
+  List (ContributionRecord item) -> StringMap StageId -> Result ResolveError Unit
+let rec validate_all_constraints records stage_by_id =
+  match records with
+  | [] -> Ok ()
+  | [record, ...rest] ->
+    match validate_record_constraints record stage_by_id record.constraints with
+    | Err err -> Err err
+    | Ok () -> validate_all_constraints rest stage_by_id
+
+validate_contributions :
+  SlotId -> List StageId -> List (ContributionRecord item) -> Result ResolveError Unit
+let validate_contributions expected_slot declared_stages records =
+  match check_slot_matches expected_slot records with
+  | Err err -> Err err
+  | Ok () ->
+    match index_unique_stages records HashMap.empty with
+    | Err err -> Err err
+    | Ok stage_by_id ->
+      match check_known_stages (build_declared_stage_set declared_stages) records with
+      | Err err -> Err err
+      | Ok () -> validate_all_constraints records stage_by_id
+
+// ---------------------------------------------------------------------------
+// Per-stage Kahn topological sort & exact cycle-participant extraction
+// ---------------------------------------------------------------------------
+
+type alias StageGraph item = {
+  records_by_id : StringMap (ContributionRecord item)
+  keys : List String
+  in_degree : StringMap Int
+  outgoing : StringMap (List String)
+  seen_edges : StringSet
+}
+
+empty_stage_graph : StageGraph item
+let empty_stage_graph = {
+  records_by_id = HashMap.empty
+  keys = []
+  in_degree = HashMap.empty
+  outgoing = HashMap.empty
+  seen_edges = HashSet.empty
+}
+
+add_stage_node : StageGraph item -> ContributionRecord item -> StageGraph item
+let add_stage_node graph record =
+  let key = contribution_id_to_string record.id
+  {
+    ...graph
+    records_by_id = HashMap.insert key record graph.records_by_id
+    keys = [key] ++ graph.keys
+    in_degree = HashMap.insert key 0 graph.in_degree
+    outgoing = HashMap.insert key [] graph.outgoing
+  }
+
+add_directed_edge : String -> String -> StageGraph item -> StageGraph item
+let add_directed_edge from_key to_key graph =
+  let edge_key = "\{from_key}:\{to_key}"
+  if HashSet.member edge_key graph.seen_edges then
+    graph
+  else
+    let current_out = Option.with_default [] (HashMap.get from_key graph.outgoing)
+    let current_deg = Option.with_default 0 (HashMap.get to_key graph.in_degree)
+    {
+      ...graph
+      seen_edges = HashSet.insert edge_key graph.seen_edges
+      outgoing = HashMap.insert from_key ([to_key] ++ current_out) graph.outgoing
+      in_degree = HashMap.insert to_key (current_deg + 1) graph.in_degree
+    }
+
+add_constraint_edge : String -> StageGraph item -> Constraint -> StageGraph item
+let add_constraint_edge self_key graph edge =
+  match edge with
+  | Before target -> add_directed_edge self_key (contribution_id_to_string target) graph
+  | After target -> add_directed_edge (contribution_id_to_string target) self_key graph
+
+add_record_edges : StageGraph item -> ContributionRecord item -> StageGraph item
+let add_record_edges graph record =
+  let self_key = contribution_id_to_string record.id
+  List.fold_left (add_constraint_edge self_key) graph record.constraints
+
+build_stage_graph : List (ContributionRecord item) -> StageGraph item
+let build_stage_graph stage_records =
+  let with_nodes = List.fold_left add_stage_node empty_stage_graph stage_records
+  List.fold_left add_record_edges with_nodes stage_records
+
+initial_ready_keys : List String -> StringMap Int -> List String
+let initial_ready_keys keys in_degree =
+  List.fold_left
+    (fun acc key ->
+      if Option.with_default 0 (HashMap.get key in_degree) == 0 then
+        insert_sorted_string key acc
+      else
+        acc
+    )
+    []
+    keys
+
+type alias KahnState = {
+  ready : List String
+  in_degree : StringMap Int
+  resolved_rev : List String
+}
+
+decrement_neighbor : String -> KahnState -> KahnState
+let decrement_neighbor neighbor state =
+  let next_deg = Option.with_default 0 (HashMap.get neighbor state.in_degree) - 1
+  let next_in_degree = HashMap.insert neighbor next_deg state.in_degree
+  let next_ready = if next_deg == 0 then insert_sorted_string neighbor state.ready else state.ready
+  { ...state; ready = next_ready; in_degree = next_in_degree }
+
+run_kahn : StringMap (List String) -> KahnState -> KahnState
+let rec run_kahn outgoing state =
+  match state.ready with
+  | [] -> state
+  | [head, ...tail] ->
+    let neighbors = Option.with_default [] (HashMap.get head outgoing)
+    let base = {
+      ready = tail
+      in_degree = state.in_degree
+      resolved_rev = [head] ++ state.resolved_rev
+    }
+    let next_state = List.fold_left (fun acc n -> decrement_neighbor n acc) base neighbors
+    run_kahn outgoing next_state
+
+can_reach_start_loop :
+  String -> StringMap (List String) -> StringSet -> (List String, StringSet) -> Bool
+let rec can_reach_start_loop start outgoing remaining_set state =
+  let (frontier, visited) = state
+  match frontier with
+  | [] -> false
+  | [curr, ...rest] ->
+    if curr == start then
+      true
+    else if HashSet.member curr visited || not (HashSet.member curr remaining_set) then
+      can_reach_start_loop start outgoing remaining_set (rest, visited)
+    else
+      let neighbors = Option.with_default [] (HashMap.get curr outgoing)
+      let next_frontier = List.append neighbors rest
+      let next_visited = HashSet.insert curr visited
+      can_reach_start_loop start outgoing remaining_set (next_frontier, next_visited)
+
+is_cycle_participant : StringMap (List String) -> StringSet -> String -> Bool
+let is_cycle_participant outgoing remaining_set start =
+  let initial_frontier = Option.with_default [] (HashMap.get start outgoing)
+  can_reach_start_loop start outgoing remaining_set (initial_frontier, HashSet.empty)
+
+extract_cycle_participants : StageGraph item -> StringMap Int -> List ContributionId
+let extract_cycle_participants graph final_in_degree =
+  let remaining_keys =
+    List.filter (fun key -> Option.with_default 0 (HashMap.get key final_in_degree) > 0) graph.keys
+  let remaining_set =
+    List.fold_left (fun acc key -> HashSet.insert key acc) HashSet.empty remaining_keys
+  let cycle_keys = List.filter (is_cycle_participant graph.outgoing remaining_set) remaining_keys
+  List.map ContributionId (sort_strings cycle_keys)
+
+keys_to_entries : StringMap (ContributionRecord item) -> List String -> List (ResolvedEntry item)
+let keys_to_entries records_by_id ordered_keys =
+  List.filter_map
+    (fun key ->
+      Option.map
+        (fun record -> { id = record.id; stage = record.stage; value = record.value })
+        (HashMap.get key records_by_id)
+    )
+    ordered_keys
+
+resolve_stage :
+  StageId -> List (ContributionRecord item) -> Result ResolveError (List (ResolvedEntry item))
+let resolve_stage stage stage_records =
+  if List.is_empty stage_records then
+    Ok []
+  else
+    let graph = build_stage_graph stage_records
+    let initial_state = {
+      ready = initial_ready_keys graph.keys graph.in_degree
+      in_degree = graph.in_degree
+      resolved_rev = []
+    }
+    let finished = run_kahn graph.outgoing initial_state
+    if List.length finished.resolved_rev == List.length graph.keys then
+      Ok (keys_to_entries graph.records_by_id (List.reverse finished.resolved_rev))
+    else
+      Err
+        (CycleDetected {
+          stage
+          participants = extract_cycle_participants graph finished.in_degree
+        })
+
+resolve_stages_loop :
+  List StageId ->
+  List (ContributionRecord item) ->
+  List (ResolvedEntry item) ->
+  Result ResolveError (List (ResolvedEntry item))
+let rec resolve_stages_loop remaining_stages records acc =
+  match remaining_stages with
+  | [] -> Ok acc
+  | [stage, ...rest] ->
+    let stage_records = List.filter (_.stage == stage) records
+    match resolve_stage stage stage_records with
+    | Err err -> Err err
+    | Ok stage_entries -> resolve_stages_loop rest records (List.append acc stage_entries)
+
+unwrap_contribution : Contribution tag item -> ContributionRecord item
+let unwrap_contribution (Contribution inner) = inner
+
+/// Validates and deterministically resolves all contributions for `target_slot`.
+///
+/// Stages are emitted strictly in the order declared in `target_slot`. Within
+/// each stage, `Before`/`After` edges are ordered via Kahn's topological sort
+/// with deterministic lexicographical tie-breaking on `ContributionId`.
+resolve : Slot tag item -> List (Contribution tag item) -> Result ResolveError (Resolved tag item)
+let resolve (Slot target) contributions =
+  let records = List.map unwrap_contribution contributions
+  match validate_contributions target.id target.stages records with
+  | Err err -> Err err
+  | Ok () ->
+    match resolve_stages_loop target.stages records [] with
+    | Err err -> Err err
+    | Ok entries -> Ok (Resolved { slot_id = target.id; entries })
+
+// ---------------------------------------------------------------------------
+// Resolved accessors
+// ---------------------------------------------------------------------------
+
+/// Returns the `SlotId` of the slot that produced a `Resolved` result.
+resolved_slot_id : Resolved tag item -> SlotId
+let resolved_slot_id (Resolved inner) = inner.slot_id
+
+/// Returns all resolved entries in deterministic stage and topological order.
+resolved_entries : Resolved tag item -> List (ResolvedEntry item)
+let resolved_entries (Resolved inner) = inner.entries
+
+/// Returns all resolved contribution values in deterministic order.
+resolved_items : Resolved tag item -> List item
+let resolved_items (Resolved inner) = List.map .value inner.entries
+
+/// Returns the resolved contribution values belonging to `target_stage` in deterministic order.
+stage_items : StageId -> Resolved tag item -> List item
+let stage_items target_stage (Resolved inner) =
+  inner.entries |> List.filter (_.stage == target_stage) |> List.map .value

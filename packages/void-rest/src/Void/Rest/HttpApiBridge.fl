@@ -1,0 +1,251 @@
+/// Thin non-wrapping helpers for applications using native Flick `HttpApi`
+/// alongside `Void.Rest.Operation` and `Void.Http.Problem` (`#53`, №110).
+///
+/// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
+/// `flick:http-api/HttpApi` bindings (`FLICK-P012`). Intentionally NEVER wraps
+/// `HttpApi.Api`, `HttpApi.Group`, or `HttpApi.Endpoint`.
+@when "go || js"
+module Void.Rest.HttpApiBridge exposing (
+  problem_wire_codec,
+  to_httpapi_method,
+  problem_to_http_error,
+  run_in_httpapi,
+  run_in_httpapi_with_request_id,
+  run_in_httpapi_default,
+)
+
+import Codec
+import HttpApi
+import Int
+import Std.Base exposing (field, optional_field)
+import Void.Http.Problem as Problem exposing (
+  ErrorStatus,
+  FieldIssue,
+  InstanceUri,
+  Problem,
+  ProblemCode,
+)
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId, RequestId)
+import Void.Rest.Operation exposing (HttpMethod(..), OperationOutcome)
+
+type alias FieldIssueWire = {
+  field : String
+  message : String
+  code : Option String
+} deriving Schema
+
+type alias ProblemWire = {
+  status : Int
+  code : String
+  title : String
+  detail : Option String
+  instance_uri : Option String
+  request_id : Option String
+  issues : Option (List FieldIssueWire)
+} deriving Schema
+
+field_issue_wire_codec : PureCodec Json FieldIssueWire
+let field_issue_wire_codec = codec FieldIssueWire.schema {
+  field = field "field" String.json
+  message = field "message" String.json
+  code = optional_field "code" String.json
+}
+
+raw_problem_wire_codec : PureCodec Json ProblemWire
+let raw_problem_wire_codec = codec ProblemWire.schema {
+  status = field "status" Int.json
+  code = field "code" String.json
+  title = field "title" String.json
+  detail = optional_field "detail" String.json
+  instance_uri = optional_field "instance" String.json
+  request_id = optional_field "request_id" String.json
+  issues = optional_field "issues" (Codec.list field_issue_wire_codec)
+}
+
+schema_err : String -> String -> SchemaError
+let schema_err path message = SchemaError [{ path; message }]
+
+decode_optional_code : Option String -> Result SchemaError (Option ProblemCode)
+let decode_optional_code raw =
+  match raw with
+  | None -> Ok None
+  | Some text ->
+    match Problem.parse_code text with
+    | Ok parsed -> Ok (Some parsed)
+    | Err _ -> Err (schema_err "issues.code" "invalid problem code")
+
+decode_issue_list : List FieldIssueWire -> List FieldIssue -> Result SchemaError (List FieldIssue)
+let rec decode_issue_list remaining acc =
+  match remaining with
+  | [] -> Ok (List.reverse acc)
+  | [item, ...rest] ->
+    match decode_optional_code item.code with
+    | Err err -> Err err
+    | Ok parsed_code ->
+      let decoded = { field = item.field; message = item.message; code = parsed_code }
+      decode_issue_list rest ([decoded] ++ acc)
+
+decode_issues : Option (List FieldIssueWire) -> Result SchemaError (List FieldIssue)
+let decode_issues raw =
+  match raw with
+  | None -> Ok []
+  | Some items -> decode_issue_list items []
+
+decode_optional_instance : Option String -> Result SchemaError (Option InstanceUri)
+let decode_optional_instance raw =
+  match raw with
+  | None -> Ok None
+  | Some text ->
+    match Problem.parse_instance text with
+    | Ok uri -> Ok (Some uri)
+    | Err _ -> Err (schema_err "instance" "invalid instance URI")
+
+decode_optional_request_id : Option String -> Result SchemaError (Option RequestId)
+let decode_optional_request_id raw =
+  match raw with
+  | None -> Ok None
+  | Some text ->
+    match RequestId.parse text with
+    | Ok rid -> Ok (Some rid)
+    | Err _ -> Err (schema_err "request_id" "invalid request_id")
+
+attach_optional_detail : Option String -> Problem -> Problem
+let attach_optional_detail maybe_detail base =
+  match maybe_detail with
+  | Some text -> Problem.with_detail text base
+  | None -> base
+
+attach_optional_instance : Option InstanceUri -> Problem -> Problem
+let attach_optional_instance maybe_uri base =
+  match maybe_uri with
+  | Some uri -> Problem.with_instance uri base
+  | None -> base
+
+attach_optional_rid : Option RequestId -> Problem -> Problem
+let attach_optional_rid maybe_rid base =
+  match maybe_rid with
+  | Some rid -> Problem.with_request_id rid base
+  | None -> base
+
+build_problem_from_wire : ProblemWire -> ErrorStatus -> ProblemCode -> Result SchemaError Problem
+let build_problem_from_wire wire err_status err_code =
+  match
+    (
+      decode_optional_instance wire.instance_uri,
+      decode_optional_request_id wire.request_id,
+      decode_issues wire.issues,
+    )
+  with
+  | (Err err, _, _) -> Err err
+  | (_, Err err, _) -> Err err
+  | (_, _, Err err) -> Err err
+  | (Ok parsed_uri, Ok parsed_rid, Ok parsed_issues) ->
+    Ok
+      (Problem.make err_status err_code wire.title
+        |> attach_optional_detail wire.detail
+        |> attach_optional_instance parsed_uri
+        |> attach_optional_rid parsed_rid
+        |> Problem.with_issues parsed_issues)
+
+decode_problem_wire : ProblemWire -> Result SchemaError Problem
+let decode_problem_wire wire =
+  match (Problem.parse_status wire.status, Problem.parse_code wire.code) with
+  | (Err _, _) -> Err (schema_err "status" "status must be between 400 and 599")
+  | (_, Err _) -> Err (schema_err "code" "invalid problem code")
+  | (Ok err_status, Ok err_code) -> build_problem_from_wire wire err_status err_code
+
+encode_issue_wire : FieldIssue -> FieldIssueWire
+let encode_issue_wire item = {
+  field = item.field
+  message = item.message
+  code = Option.map Problem.code_to_string item.code
+}
+
+encode_problem_wire : Problem -> ProblemWire
+let encode_problem_wire problem =
+  let raw_issues = Problem.issues problem
+  let wire_issues =
+    if List.is_empty raw_issues then None else Some (List.map encode_issue_wire raw_issues)
+  {
+    status = Problem.status_int problem
+    code = Problem.code_to_string (Problem.code problem)
+    title = Problem.title problem
+    detail = Problem.detail problem
+    instance_uri = Option.map Problem.instance_uri_to_string (Problem.instance_uri problem)
+    request_id = Option.map RequestId.to_string (Problem.request_id problem)
+    issues = wire_issues
+  }
+
+/// Portable RFC 9457 `PureCodec Json Void.Http.Problem.Problem` for native
+/// `HttpApi.error_case` and `HttpApi.Derive.Problem` codecs.
+///
+/// Uses `Codec.transform_result` (without `Codec.transform_as`) so it runs
+/// cleanly on Go, plain JS `rt`, and JS `effect`.
+problem_wire_codec : PureCodec Json Problem
+let problem_wire_codec =
+  Codec.transform_result decode_problem_wire encode_problem_wire raw_problem_wire_codec
+
+/// Converts a `Void.Rest.Operation.HttpMethod` to native `HttpApi.Method`.
+to_httpapi_method : HttpMethod -> HttpApi.Method
+let to_httpapi_method m =
+  match m with
+  | Get -> HttpApi.Get
+  | Post -> HttpApi.Post
+  | Put -> HttpApi.Put
+  | Patch -> HttpApi.Patch
+  | Delete -> HttpApi.Delete
+
+/// Projects a `Problem` into Flick's built-in `HttpApi.HttpError`, encoding
+/// the RFC 9457 payload as the message (falling back to `Problem.title`).
+problem_to_http_error : Problem -> HttpApi.HttpError
+let problem_to_http_error problem =
+  let message =
+    match Problem.to_json_string problem with
+    | Ok encoded -> encoded
+    | Err _ -> Problem.title problem
+  HttpApi.HttpError { status = Problem.status_int problem; message }
+
+attach_current_request_id : Problem ->{CurrentRequestId} Problem
+let attach_current_request_id problem =
+  match Problem.request_id problem with
+  | Some _ -> problem
+  | None -> Problem.with_request_id (RequestId.current ()) problem
+
+/// Bridges a transport-independent `OperationOutcome body` into a native
+/// `HttpApi` handler's typed error channel without wrapping `HttpApi.Endpoint`.
+///
+/// The `on_problem` callback may fail with any error types declared in the
+/// endpoint's error row `e` (for example mapping `401`, `403`, and `404` to
+/// distinct domain errors).
+///
+/// ```flick
+/// import HttpApi
+/// import Void.Http.Problem as Problem
+/// import Void.Rest.HttpApiBridge as Bridge
+/// import Void.Rest.Operation as Operation
+///
+/// handle_get : Bool ->{; HttpApi.HttpError} String
+/// let handle_get found =
+///   let outcome =
+///     if found then Operation.ok "hello" else Err (Problem.not_found "Missing item")
+///   Bridge.run_in_httpapi (fun p -> Fail.fail (Bridge.problem_to_http_error p)) outcome
+/// ```
+run_in_httpapi : (Problem ->{; e} body) -> OperationOutcome body ->{; e} body
+let run_in_httpapi on_problem outcome =
+  match outcome with
+  | Ok op_reply -> op_reply.body
+  | Err problem -> on_problem problem
+
+/// Like `run_in_httpapi`, attaching `CurrentRequestId` to `Err problem` before
+/// delegating to `on_problem`.
+run_in_httpapi_with_request_id :
+  (Problem ->{; e} body) -> OperationOutcome body ->{CurrentRequestId; e} body
+let run_in_httpapi_with_request_id on_problem outcome =
+  match outcome with
+  | Ok op_reply -> op_reply.body
+  | Err problem -> on_problem (attach_current_request_id problem)
+
+/// Bridges an `OperationOutcome body` directly into `{CurrentRequestId; HttpApi.HttpError}`.
+run_in_httpapi_default : OperationOutcome body ->{CurrentRequestId; HttpApi.HttpError} body
+let run_in_httpapi_default outcome =
+  run_in_httpapi_with_request_id (fun p -> Fail.fail (problem_to_http_error p)) outcome

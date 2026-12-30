@@ -1,0 +1,506 @@
+/// Pure, transport-independent REST operation descriptors, constructively valid
+/// success kinds (№126), validated response headers (№128), and `AccessMode` /
+/// `Void.Policy.Permit` execution runners (№8, №10, №110, №117–118, №121–128).
+///
+/// Strictly `std`-only plus `void-auth`, `void-policy`, and pure `void-http`
+/// (`Void.Http.Problem`): zero `Http.*`, `HttpApi.*`, or `foreign` imports so
+/// domain operations run identically across HTTP, CLI, background jobs, and
+/// tests on Flick VM, Go, JS `rt`, and JS `effect`.
+module Void.Rest.Operation exposing (
+  HttpMethod(..),
+  AccessMode(..),
+  BodyStatus(..),
+  SuccessKind(..),
+  EncodedSuccess(..),
+  HeaderError(..),
+  ResponseHeader,
+  DomainRule(..),
+  ErrorSpec,
+  SchemaExporter,
+  OperationSpec,
+  OperationReply,
+  OperationOutcome,
+  PolicyProblemMap,
+  PolicyOperation,
+  ScopedPolicyOperation,
+  max_header_name_length,
+  method_to_string,
+  body_status_int,
+  success_kind_status,
+  success_kind_has_body,
+  success_kind_schema,
+  encode_success,
+  parse_header,
+  location_header,
+  etag_header,
+  header_pair,
+  header_name,
+  header_value,
+  schema_exporter,
+  operation_spec,
+  with_query_params,
+  with_payload_codec,
+  with_success_kind,
+  with_response_headers,
+  with_error_spec,
+  with_domain_rule,
+  reply,
+  ok,
+  ok_with_headers,
+  no_content,
+  see_other,
+  run_public,
+  run_optional_auth,
+  run_require_auth,
+  run_require_policy,
+  run_require_scoped_policy,
+)
+
+import Bytes
+import Codec
+import Json
+import Void.Auth as Auth exposing (Identity, MissingAuth(..), Viewer)
+import Void.Http.Problem as Problem exposing (ErrorStatus, Problem, ProblemCode)
+import Void.Policy as Policy exposing (
+  Access(..),
+  MissingTarget(..),
+  Permit,
+  Policy,
+  ScopedLookup,
+)
+import Void.Rest.Path exposing (PathTemplate)
+import Void.Rest.Query exposing (QueryParamSpec, UnknownFieldPolicy(..))
+
+/// HTTP method declared on a REST operation.
+type HttpMethod = Get | Post | Put | Patch | Delete
+  deriving Eq, Show
+
+/// Mandatory explicit access mode declared on every REST operation (№8, `VOID-06`).
+/// There is intentionally no implicit default to `Public`.
+type AccessMode = Public | OptionalAuth | RequireAuth | RequirePolicy
+  deriving Eq, Show
+
+/// HTTP 2xx success statuses that carry a response body (№126).
+type BodyStatus = Ok200 | Created201 | Accepted202
+  deriving Eq, Show
+
+/// Constructively valid success specification pairing status semantics with the
+/// exact response payload type (№126, `VOID-06`).
+///
+/// `NoContentSuccess` carries no codec and fixes `body = Unit`, preventing
+/// `204 No Content` with a body at compile time (`FLICK-T003`).
+type SuccessKind body =
+  | JsonSuccess BodyStatus (PureCodec Json body) : SuccessKind body
+  | NoContentSuccess : SuccessKind Unit
+  | SeeOtherSuccess : SuccessKind String
+
+/// Transport-independent encoded success payload derived from `SuccessKind`.
+type EncodedSuccess =
+  | EncodedJson { status : Int; body : String; headers : List ResponseHeader }
+  | EncodedNoContent (List ResponseHeader)
+  | EncodedSeeOther { location : String; headers : List ResponseHeader }
+  deriving Eq, Show
+
+/// Failure when parsing a validated `ResponseHeader`.
+type HeaderError = EmptyHeaderName | HeaderNameTooLong | InvalidHeaderName | InvalidHeaderValue
+  deriving Eq, Show
+
+/// Opaque validated HTTP response header with normalized lowercase RFC 9110
+/// token name and CR/LF/control-byte-free value (№128, `VOID-03`, `VOID-06`).
+opaque type ResponseHeader = ResponseHeader { name : String; value : String }
+  deriving Eq, Show
+
+/// Documented or undocumented domain validation rule metadata attached to an
+/// `OperationSpec` for OpenAPI publication checks (№117–118).
+type DomainRule =
+  | RequiredAfterWireOptional { field : String; description : String }
+  | CustomRule { field : String; description : String }
+  | UndocumentedCustomRule { field : String }
+  deriving Eq, Show
+
+/// Declared error entry on an `OperationSpec` pairing an HTTP `ErrorStatus`,
+/// stable `ProblemCode`, and human description (№122).
+type alias ErrorSpec = {
+  status : ErrorStatus
+  code : ProblemCode
+  description : String
+}
+
+/// Pure JSON Schema 2020-12 exporter closure captured from a `PureCodec Json a`.
+type alias SchemaExporter = String -> Result Codec.ExportError String
+
+/// Pure, monomorphic operation metadata consumed by `void-openapi` and routers.
+type alias OperationSpec = {
+  method : HttpMethod
+  path : PathTemplate
+  access : AccessMode
+  query_params : List QueryParamSpec
+  unknown_query_policy : UnknownFieldPolicy
+  success_status : Int
+  has_response_body : Bool
+  payload_schema : Option SchemaExporter
+  response_schema : Option SchemaExporter
+  response_header_names : List String
+  declared_errors : List ErrorSpec
+  domain_rules : List DomainRule
+}
+
+/// Successful operation output carrying the typed body and validated headers.
+type alias OperationReply body = {
+  body : body
+  headers : List ResponseHeader
+}
+
+/// Transport-independent result of executing a REST operation (№10, №110).
+type alias OperationOutcome body = Result Problem (OperationReply body)
+
+/// Maps authorization lookup and denial outcomes into domain `Problem` values.
+type alias PolicyProblemMap reason = {
+  on_missing_parent : Problem
+  on_missing_resource : Problem
+  on_denied : reason -> Problem
+}
+
+/// Configuration for a policy-protected operation with an unscoped lookup.
+type alias PolicyOperation (r : ServiceRow) (e : ErrorRow) method subject resource reason input body = {
+  policy : Policy subject resource reason
+  problems : PolicyProblemMap reason
+  load : Identity method subject -> input ->{r; e} Option resource
+  execute : Identity method subject -> Permit resource -> input ->{r; e} OperationOutcome body
+}
+
+/// Configuration for a policy-protected operation with a parent-scoped lookup
+/// distinguishing `MissingParent` from `MissingResource` before `Denied` (№36).
+type alias ScopedPolicyOperation (r : ServiceRow) (e : ErrorRow) method subject resource reason input body = {
+  policy : Policy subject resource reason
+  problems : PolicyProblemMap reason
+  load : Identity method subject -> input ->{r; e} ScopedLookup resource
+  execute : Identity method subject -> Permit resource -> input ->{r; e} OperationOutcome body
+}
+
+/// Maximum accepted HTTP header token name length (`64` ASCII bytes).
+max_header_name_length : Int
+let max_header_name_length = 64
+
+/// Formats an `HttpMethod` as its uppercase HTTP token.
+method_to_string : HttpMethod -> String
+let method_to_string m =
+  match m with
+  | Get -> "GET"
+  | Post -> "POST"
+  | Put -> "PUT"
+  | Patch -> "PATCH"
+  | Delete -> "DELETE"
+
+/// Returns the numeric HTTP status code (`200`, `201`, or `202`) of a `BodyStatus`.
+body_status_int : BodyStatus -> Int
+let body_status_int s =
+  match s with
+  | Ok200 -> 200
+  | Created201 -> 201
+  | Accepted202 -> 202
+
+/// Returns the HTTP status code declared by a `SuccessKind`.
+success_kind_status : SuccessKind body -> Int
+let success_kind_status success =
+  match success with
+  | JsonSuccess status _ -> body_status_int status
+  | NoContentSuccess -> 204
+  | SeeOtherSuccess -> 303
+
+/// Reports whether a `SuccessKind` produces a response body.
+success_kind_has_body : SuccessKind body -> Bool
+let success_kind_has_body success =
+  match success with
+  | JsonSuccess _ _ -> true
+  | NoContentSuccess -> false
+  | SeeOtherSuccess -> false
+
+/// Wraps a `PureCodec Json a` into a monomorphic `SchemaExporter` closure.
+schema_exporter : PureCodec Json a -> SchemaExporter
+let schema_exporter wire_codec root = Codec.json_schema root wire_codec
+
+/// Returns the optional JSON Schema exporter for a `SuccessKind`.
+success_kind_schema : SuccessKind body -> Option SchemaExporter
+let success_kind_schema success =
+  match success with
+  | JsonSuccess _ wire_codec -> Some (schema_exporter wire_codec)
+  | NoContentSuccess -> None
+  | SeeOtherSuccess -> None
+
+/// Encodes a typed `OperationReply body` strictly according to its `SuccessKind`.
+encode_success : SuccessKind body -> OperationReply body -> Result SchemaError EncodedSuccess
+let encode_success success op_reply =
+  match success with
+  | JsonSuccess status wire_codec ->
+    match Codec.encode_result wire_codec op_reply.body with
+    | Ok encoded ->
+      Ok
+        (EncodedJson {
+          status = body_status_int status
+          body = Json.stringify encoded
+          headers = op_reply.headers
+        })
+    | Err err -> Err err
+  | NoContentSuccess -> Ok (EncodedNoContent op_reply.headers)
+  | SeeOtherSuccess ->
+    match location_header op_reply.body with
+    | Ok _ -> Ok (EncodedSeeOther { location = op_reply.body; headers = op_reply.headers })
+    | Err _ -> Err (SchemaError [{ path = "location"; message = "invalid redirect location" }])
+
+is_ascii_alpha : Int -> Bool
+let is_ascii_alpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+is_ascii_digit : Int -> Bool
+let is_ascii_digit b = b >= 48 && b <= 57
+
+is_header_tchar_extra : Int -> Bool
+let is_header_tchar_extra b =
+  List.any (== b) [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+
+is_header_token_byte : Int -> Bool
+let is_header_token_byte b = is_ascii_alpha b || is_ascii_digit b || is_header_tchar_extra b
+
+is_safe_header_value_byte : Int -> Bool
+let is_safe_header_value_byte b = b >= 32 && b != 127
+
+is_safe_location_byte : Int -> Bool
+let is_safe_location_byte b = b >= 33 && b <= 126
+
+/// Parses and normalizes an HTTP response header name (RFC 9110 `tchar`,
+/// `1..64` bytes, lowercased) and validates that its value contains no CR, LF,
+/// NUL, or control bytes (№128).
+parse_header : String -> String -> Result HeaderError ResponseHeader
+let parse_header raw_name raw_value =
+  let name_bytes = Bytes.from_string raw_name
+  let name_len = List.length name_bytes
+  if name_len == 0 then
+    Err EmptyHeaderName
+  else if name_len > max_header_name_length then
+    Err HeaderNameTooLong
+  else if not (List.all is_header_token_byte name_bytes) then
+    Err InvalidHeaderName
+  else if List.all is_safe_header_value_byte (Bytes.from_string raw_value) then
+    Ok (ResponseHeader { name = String.to_lower raw_name; value = raw_value })
+  else
+    Err InvalidHeaderValue
+
+/// Constructs a validated `location` response header rejecting empty strings,
+/// whitespace, CR/LF, and control characters (№128).
+location_header : String -> Result HeaderError ResponseHeader
+let location_header location =
+  let bytes = Bytes.from_string location
+  if List.is_empty bytes || not (List.all is_safe_location_byte bytes) then
+    Err InvalidHeaderValue
+  else
+    parse_header "location" location
+
+/// Constructs a validated `etag` response header rejecting empty strings,
+/// CR/LF, and control characters (№128).
+etag_header : String -> Result HeaderError ResponseHeader
+let etag_header tag =
+  if String.is_empty tag then Err InvalidHeaderValue else parse_header "etag" tag
+
+/// Extracts `(name, value)` from a validated `ResponseHeader`.
+header_pair : ResponseHeader -> (String, String)
+let header_pair (ResponseHeader inner) = (inner.name, inner.value)
+
+/// Extracts the normalized lowercase header name from a `ResponseHeader`.
+header_name : ResponseHeader -> String
+let header_name (ResponseHeader inner) = inner.name
+
+/// Extracts the validated header value from a `ResponseHeader`.
+header_value : ResponseHeader -> String
+let header_value (ResponseHeader inner) = inner.value
+
+/// Creates a base `OperationSpec` with mandatory explicit `AccessMode` (№8).
+operation_spec : HttpMethod -> PathTemplate -> AccessMode -> OperationSpec
+let operation_spec method path access = {
+  method
+  path
+  access
+  query_params = []
+  unknown_query_policy = StrictUnknown
+  success_status = 200
+  has_response_body = true
+  payload_schema = None
+  response_schema = None
+  response_header_names = []
+  declared_errors = []
+  domain_rules = []
+}
+
+/// Attaches query parameter specifications and `UnknownFieldPolicy` to an `OperationSpec`.
+with_query_params : UnknownFieldPolicy -> List QueryParamSpec -> OperationSpec -> OperationSpec
+let with_query_params policy params spec = {
+  ...spec
+  query_params = params
+  unknown_query_policy = policy
+}
+
+/// Attaches a JSON request payload codec schema exporter to an `OperationSpec`.
+with_payload_codec : PureCodec Json a -> OperationSpec -> OperationSpec
+let with_payload_codec wire_codec spec = {
+  ...spec
+  payload_schema = Some (schema_exporter wire_codec)
+}
+
+dedupe_lower_headers : List String -> List String
+let dedupe_lower_headers names = names |> List.map String.to_lower |> List.dedupe
+
+/// Updates an `OperationSpec`'s status, body presence, and response schema from
+/// a constructively valid `SuccessKind`.
+with_success_kind : SuccessKind body -> OperationSpec -> OperationSpec
+let with_success_kind success spec =
+  match success with
+  | JsonSuccess status wire_codec -> {
+    ...spec
+    success_status = body_status_int status
+    has_response_body = true
+    response_schema = Some (schema_exporter wire_codec)
+  }
+  | NoContentSuccess -> {
+    ...spec
+    success_status = 204
+    has_response_body = false
+    response_schema = None
+  }
+  | SeeOtherSuccess -> {
+    ...spec
+    success_status = 303
+    has_response_body = false
+    response_schema = None
+    response_header_names = dedupe_lower_headers (spec.response_header_names ++ ["location"])
+  }
+
+/// Declares typed response header names on an `OperationSpec` (lowercased and
+/// deduplicated).
+with_response_headers : List String -> OperationSpec -> OperationSpec
+let with_response_headers names spec = {
+  ...spec
+  response_header_names = dedupe_lower_headers (spec.response_header_names ++ names)
+}
+
+/// Appends a declared `ErrorSpec` to an `OperationSpec`.
+with_error_spec : ErrorSpec -> OperationSpec -> OperationSpec
+let with_error_spec err_spec spec = {
+  ...spec
+  declared_errors = spec.declared_errors ++ [err_spec]
+}
+
+/// Appends a `DomainRule` annotation to an `OperationSpec` (№117–118).
+with_domain_rule : DomainRule -> OperationSpec -> OperationSpec
+let with_domain_rule rule spec = { ...spec; domain_rules = spec.domain_rules ++ [rule] }
+
+/// Constructs an `OperationReply` pairing a body with validated response headers.
+reply : body -> List ResponseHeader -> OperationReply body
+let reply body headers = { body; headers }
+
+/// Constructs a successful `OperationOutcome` without extra response headers.
+ok : body -> OperationOutcome body
+let ok body = Ok { body; headers = [] }
+
+/// Constructs a successful `OperationOutcome` with validated response headers.
+ok_with_headers : body -> List ResponseHeader -> OperationOutcome body
+let ok_with_headers body headers = Ok { body; headers }
+
+/// Constructs a successful `204 No Content` `OperationOutcome Unit`.
+no_content : List ResponseHeader -> OperationOutcome Unit
+let no_content headers = Ok { body = (); headers }
+
+/// Constructs a successful `303 See Other` `OperationOutcome String` redirect.
+see_other : String -> List ResponseHeader -> OperationOutcome String
+let see_other location headers = Ok { body = location; headers }
+
+/// Executes a `Public` transport-independent operation (№10).
+run_public : (input ->{r; e} OperationOutcome body) -> input ->{r; e} OperationOutcome body
+let run_public handler input = handler input
+
+/// Executes an `OptionalAuth` transport-independent operation with `Viewer`.
+run_optional_auth :
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  Viewer method subject ->
+  input ->{r; e}
+  OperationOutcome body
+let run_optional_auth handler viewer input = handler viewer input
+
+/// Executes a `RequireAuth` transport-independent operation.
+///
+/// A `Guest` viewer immediately yields `Err (Problem.unauthorized ...)` without
+/// invoking `handler`.
+run_require_auth :
+  (Identity method subject -> input ->{r; e} OperationOutcome body) ->
+  Viewer method subject ->
+  input ->{r; e}
+  OperationOutcome body
+let run_require_auth handler viewer input =
+  match Auth.require viewer with
+  | Err Unauthenticated -> Err (Problem.unauthorized "Authentication required")
+  | Ok identity -> handler identity input
+
+/// Executes a `RequirePolicy` transport-independent operation with an unscoped
+/// resource lookup, issuing an opaque `Void.Policy.Permit` exclusively on grant.
+///
+/// Guests fail with `401 Unauthorized` before `load` or `execute` ever run;
+/// missing resources and policy denials never invoke `execute`.
+///
+/// ```flick
+/// import Void.Auth as Auth exposing (Viewer(..))
+/// import Void.Http.Problem as Problem
+/// import Void.Policy as Policy exposing (Policy)
+/// import Void.Rest.Operation as Operation
+///
+/// type alias Article = { id : Int; author_id : Int }
+/// type Reason = NotAuthor deriving Eq, Show
+///
+/// can_edit : Policy Int Article Reason
+/// let can_edit = Policy.owner identity .author_id NotAuthor
+///
+/// run_guest_check : Operation.OperationOutcome Int
+/// let run_guest_check =
+///   let op = {
+///     policy = can_edit
+///     problems = {
+///       on_missing_parent = Problem.not_found "Parent not found"
+///       on_missing_resource = Problem.not_found "Article not found"
+///       on_denied = fun _ -> Problem.forbidden "Not article author"
+///     }
+///     load = fun _id _input -> Some { id = 1; author_id = 7 }
+///     execute = fun _id permit _input -> Operation.ok (Policy.permitted permit).id
+///   }
+///   Operation.run_require_policy op Guest ()
+/// ```
+run_require_policy :
+  PolicyOperation r e method subject resource reason input body ->
+  Viewer method subject ->
+  input ->{r; e}
+  OperationOutcome body
+let run_require_policy op viewer input =
+  match Auth.require viewer with
+  | Err Unauthenticated -> Err (Problem.unauthorized "Authentication required")
+  | Ok identity ->
+    let loaded = op.load identity input
+    match Policy.authorize op.policy (Auth.subject identity) loaded with
+    | Missing MissingParent -> Err op.problems.on_missing_parent
+    | Missing MissingResource -> Err op.problems.on_missing_resource
+    | Denied reason -> Err (op.problems.on_denied reason)
+    | Granted permit -> op.execute identity permit input
+
+/// Executes a `RequirePolicy` transport-independent operation with a
+/// parent-scoped lookup (`Void.Policy.ScopedLookup`), preserving distinct
+/// `MissingParent`, `MissingResource`, and `Denied` problems (№36).
+run_require_scoped_policy :
+  ScopedPolicyOperation r e method subject resource reason input body ->
+  Viewer method subject ->
+  input ->{r; e}
+  OperationOutcome body
+let run_require_scoped_policy op viewer input =
+  match Auth.require viewer with
+  | Err Unauthenticated -> Err (Problem.unauthorized "Authentication required")
+  | Ok identity ->
+    let loaded = op.load identity input
+    match Policy.authorize_scoped op.policy (Auth.subject identity) loaded with
+    | Missing MissingParent -> Err op.problems.on_missing_parent
+    | Missing MissingResource -> Err op.problems.on_missing_resource
+    | Denied reason -> Err (op.problems.on_denied reason)
+    | Granted permit -> op.execute identity permit input
