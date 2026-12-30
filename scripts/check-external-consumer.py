@@ -78,7 +78,8 @@ CONSUMER_VOID_PACKAGES: tuple[str, ...] = (
 )
 # Path dependencies live inside the tagged tree, not in separate Git lock entries.
 TRANSITIVE_VOID_PACKAGES = (
-    "void-auth", "void-core", "void-http", "void-openapi", "void-proto", "void-rest", "void-security",
+    "void-auth", "void-core", "void-http", "void-obs", "void-obs-http", "void-openapi",
+    "void-proto", "void-rest", "void-scenario", "void-security",
 )
 _REQUIRED_MANIFESTS = tuple(
     Path("packages") / name / "flick.toml"

@@ -33,7 +33,8 @@ _SAMPLE_STREAM_HASH = "5" * 64
 _SAMPLE_CLI_HASH = "6" * 64
 _SAMPLE_RPC_HASH = "7" * 64
 _EXTRA_OFFICIAL = {"cli": _SAMPLE_CLI_HASH, "rpc": _SAMPLE_RPC_HASH}
-_DEVTOOLS = ("void-cli", "void-dash", "void-dev")
+_PROTOCOLS = ("void-admin", "void-grpc", "void-mcp")
+_EXTRA_VOID = ("void-cli", "void-dash", "void-dev", *_PROTOCOLS)
 _SAMPLE_GO_SHA256 = "3" * 64
 _SAMPLE_GIT_URL = "file:///tmp/void-external-test/void-source"
 _SAMPLE_TAG = "v0.1.0-test"
@@ -50,11 +51,7 @@ def _make_valid_store(store_dir: Path) -> None:
             store_dir / checksum / f"packages/{name}/flick.toml",
             f'[package]\nname = "{name}"\nversion = "0.5.0"\n',
         )
-    for name in _DEVTOOLS:
-        _write_text(
-            store_dir / _SAMPLE_VOID_HASH / f"packages/{name}/flick.toml",
-            f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
-        )
+
     _write_text(
         store_dir / _SAMPLE_STD_HASH / "packages/std/flick.toml",
         '[package]\nname = "std"\nversion = "0.5.0"\n',
@@ -67,7 +64,7 @@ def _make_valid_store(store_dir: Path) -> None:
         store_dir / _SAMPLE_STREAM_HASH / "packages/stream/flick.toml",
         '[package]\nname = "stream"\nversion = "0.5.0"\n',
     )
-    for manifest in runner.REQUIRED_MANIFESTS:
+    for manifest in runner._REQUIRED_MANIFESTS:
         _write_text(
             store_dir / _SAMPLE_VOID_HASH / manifest,
             (REPO_ROOT / manifest).read_text(encoding="utf-8"),
@@ -93,7 +90,7 @@ def _sample_lock(
         f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n'
         f'source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/{name}#{_SAMPLE_REV}"\n'
         f'checksum = "sha256:{_SAMPLE_VOID_HASH}"\n'
-        for name in _DEVTOOLS
+        for name in _EXTRA_VOID
     )
     return f"""\
 # Written by `flick install`; do not edit it by hand.
@@ -128,24 +125,6 @@ name = "void-policy"
 version = "0.1.0"
 source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-policy#{void_policy_rev}"
 checksum = "sha256:{void_policy_hash}"
-
-[[package]]
-name = "void-admin"
-version = "0.1.0"
-source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-admin#{_SAMPLE_REV}"
-checksum = "sha256:{_SAMPLE_VOID_HASH}"
-
-[[package]]
-name = "void-grpc"
-version = "0.1.0"
-source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-grpc#{_SAMPLE_REV}"
-checksum = "sha256:{_SAMPLE_VOID_HASH}"
-
-[[package]]
-name = "void-mcp"
-version = "0.1.0"
-source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-mcp#{_SAMPLE_REV}"
-checksum = "sha256:{_SAMPLE_VOID_HASH}"
 
 [[backend]]
 id = "{backend_id}"
@@ -316,14 +295,15 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 )
 
             lock = _sample_lock()
-            for package in ("void-admin", "void-grpc", "void-mcp"):
+            verify(lock)
+            for package in _PROTOCOLS:
                 source = f"subdir=packages/{package}#{_SAMPLE_REV}"
                 with self.subTest(package=package, corruption="revision"):
                     with self.assertRaisesRegex(runner.VerificationError, "source mismatch"):
                         verify(lock.replace(source, f"subdir=packages/{package}#{'f' * 40}"))
                 with self.subTest(package=package, corruption="checksum"):
                     entry = f'{source}"\nchecksum = "sha256:'
-                    with self.assertRaisesRegex(runner.VerificationError, "share one Git snapshot"):
+                    with self.assertRaisesRegex(runner.VerificationError, "one Void Git snapshot checksum"):
                         verify(lock.replace(entry + _SAMPLE_VOID_HASH, entry + "f" * 64))
 
             for dep in ("core", "http", "openapi", "proto", "rest", "security"):
@@ -524,11 +504,9 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 *(
                     f"  {n} 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
                     f"&subdir=packages/{n}#{_SAMPLE_REV}"
-                    for n in _DEVTOOLS
+                    for n in _EXTRA_VOID
                 ),
-                f"  void-admin 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-admin#{_SAMPLE_REV}",
-                f"  void-grpc 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-grpc#{_SAMPLE_REV}",
-                f"  void-mcp 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/void-mcp#{_SAMPLE_REV}",
+
                 *extra_lines,
             ]
             return "\n".join(lines) + "\n"
@@ -589,7 +567,7 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 extra_lines=(f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}",),
             ),
         ]
-        for package in ("void-admin", "void-grpc", "void-mcp"):
+        for package in _PROTOCOLS:
             subdir = f"subdir=packages/{package}"
             prefix_false_positives.append(make_deps_output().replace(subdir, subdir + "-extra"))
         for bad_output in prefix_false_positives:
