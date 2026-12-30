@@ -33,9 +33,10 @@ GITHUB_COMMENT_LIMIT = 60_000
 DEFAULT_REVIEW_TIMEOUT_SECONDS = 1200
 
 SECRET_PATTERNS = (
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
-    re.compile(r"(?i)((?:api[_-]?key|token|secret|authorization)\s*[=:]\s*)\S+"),
-    re.compile(r"\b(?:sk|ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{4,}"),
+    re.compile(r"(?i)(authorization\s*:\s*)[^\r\n,;]+"),
+    re.compile(r"(?i)((?:api[_-]?key|token|secret)\s*[=:]\s*)\S+"),
+    re.compile(r"\b(?:sk|ghp|gho|ghs|ghu|github_pat)[_-][A-Za-z0-9_-]{8,}\b"),
 )
 
 UNSUPPORTED_MAX_RE = re.compile(
@@ -249,16 +250,27 @@ def read_profile_spec(config_path: Path, profile_name: str) -> ProfileConfigSpec
                 k, v = stripped.split(":", 1)
                 profiles[current_profile][k.strip()] = _unquote_yaml_scalar(v)
         elif sub_section == "fallback":
-            if indent == 4 and stripped == "chains:":
-                in_chains = True
+            if indent == 4 and stripped.startswith("chains:"):
+                rest = stripped[len("chains:") :].strip()
+                if rest:
+                    in_chains = False
+                    fallback_chains["__inline__"] = rest
+                else:
+                    in_chains = True
             elif indent == 4 and ":" in stripped:
                 in_chains = False
                 k, v = stripped.split(":", 1)
                 if k.strip() == "wait_for_usage_reset":
                     wait_for_reset = _unquote_yaml_scalar(v).lower() == "true"
-            elif indent == 6 and in_chains and ":" in stripped:
-                k, v = stripped.split(":", 1)
-                fallback_chains[k.strip()] = v.strip()
+            elif indent > 4 and in_chains:
+                if ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    if indent == 6:
+                        fallback_chains[k.strip()] = v.strip()
+                    else:
+                        fallback_chains[f"__nested_{indent}_{k.strip()}"] = v.strip() or "nonempty"
+                else:
+                    fallback_chains[f"__item_{indent}"] = stripped
 
     prof = profiles.get(profile_name) or {}
     provider_name = prof.get("provider")
@@ -939,8 +951,10 @@ def _safe_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isascii() and s.isdigit():
+            return int(s)
     return None
 
 
@@ -952,13 +966,21 @@ def _detect_missing_usage_warning(result: dict[str, Any], ru: bool) -> str | Non
             if ru
             else "Token usage missing (`usage_summary` absent) — spend unverified."
         )
-    unknown_usage = _safe_int(raw_usage.get("unknown_usage_attempts") or 0) or 0
+    raw_unk_usage = raw_usage.get("unknown_usage_attempts")
+    unknown_usage = 0 if raw_unk_usage is None else _safe_int(raw_unk_usage)
     cost_obj = raw_usage.get("cost") if isinstance(raw_usage.get("cost"), dict) else {}
-    unknown_cost = _safe_int(cost_obj.get("unknown_cost_attempts") or 0) or 0
+    raw_unk_cost = cost_obj.get("unknown_cost_attempts")
+    unknown_cost = 0 if raw_unk_cost is None else _safe_int(raw_unk_cost)
     attempts = _safe_int(raw_usage.get("model_attempts"))
     in_tok = _safe_int(raw_usage.get("input_tokens"))
     out_tok = _safe_int(raw_usage.get("output_tokens"))
-    if attempts is None or in_tok is None or out_tok is None:
+    if (
+        attempts is None
+        or in_tok is None
+        or out_tok is None
+        or unknown_usage is None
+        or unknown_cost is None
+    ):
         return (
             "Некорректный формат счётчиков использования в отчёте — расход не подтверждён."
             if ru
@@ -1399,7 +1421,7 @@ def _handle_review_failure(
             upsert_summary_comment(gh, repo, pr_number, body)
         except PublishError as pub_exc:
             print(
-                f"[sych-pr-review] Warning: failed to publish failure status comment: {pub_exc}",
+                f"[sych-pr-review] Warning: failed to publish failure status comment: {redact_sensitive(str(pub_exc))}",
                 file=sys.stderr,
             )
     return exc.exit_code or 1
@@ -1411,9 +1433,16 @@ def _env_truthy(name: str) -> bool:
 
 def _default_timeout_from_env() -> int:
     raw = os.environ.get("SYCH_REVIEW_TIMEOUT", "").strip()
-    if raw.isdigit() and int(raw) > 0:
+    if raw.isascii() and raw.isdigit() and int(raw) > 0:
         return int(raw)
     return DEFAULT_REVIEW_TIMEOUT_SECONDS
+
+
+def _positive_int(raw: str) -> int:
+    s = raw.strip()
+    if not (s.isascii() and s.isdigit() and int(s) > 0):
+        raise argparse.ArgumentTypeError(f"должно быть положительным целым числом, получено: {raw!r}")
+    return int(s)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1440,7 +1469,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--timeout",
-        type=int,
+        type=_positive_int,
         default=_default_timeout_from_env(),
         help=f"Максимальное время работы `sych review` в секундах (по умолчанию: SYCH_REVIEW_TIMEOUT или {DEFAULT_REVIEW_TIMEOUT_SECONDS}).",
     )
@@ -1462,9 +1491,24 @@ def main(argv: list[str]) -> int:
         if args.from_json:
             review_json_path = Path(args.from_json)
             run_dir = review_json_path.parent
-            if args.config:
+            # --from-json publishes an existing report; never block publication on local --config
+            # mismatches, only enrich metadata if the file is readable and check catalog if requested.
+            cfg_for_meta = (
+                args.config
+                if args.config and Path(args.config).is_file()
+                else None
+            )
+            if args.check_catalog:
                 runtime_meta = verify_preflight(
-                    args.config, args.models, check_catalog=args.check_catalog
+                    cfg_for_meta, args.models, check_catalog=True
+                )
+            elif cfg_for_meta:
+                spec = read_profile_spec(Path(cfg_for_meta), args.models)
+                runtime_meta = RuntimeMeta(
+                    requested_profile=args.models,
+                    requested_model=spec.model,
+                    requested_effort=spec.reasoning_effort,
+                    overage_disabled=spec.overage_disabled,
                 )
         else:
             runtime_meta = verify_preflight(

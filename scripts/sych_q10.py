@@ -59,7 +59,7 @@ PILOT_CASES = ("N1", "R1", "T1", "P1")
 DEV_REMAINING_CASES = ("W1", "W2", "T2", "P2", "D1", "A1", "A2", "M1")
 HOLDOUT_CASES = ("N2", "R2", "D2", "M2")
 
-VERSION_LEAK_RE = re.compile(r"\b0\.[35]\.0(?:\+[0-9a-f]+)?\b")
+VERSION_LEAK_RE = re.compile(r"\bv?0\.[35]\.0(?:\+[0-9a-f]+)?\b")
 
 
 @dataclass(frozen=True)
@@ -336,15 +336,24 @@ def run_live_review(
         "SYCH_DATABASE_URL": db_url,
         "SYCH_OPENCODE_GO_KEY": os.environ["SYCH_OPENCODE_GO_KEY"],
     }
-    subprocess.run(
-        [sych_bin, "db", "migrate", "--config", "../config.yaml"],
-        cwd=work / "repo",
-        env=run_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
-        timeout=30,
-    )
+    try:
+        subprocess.run(
+            [sych_bin, "db", "migrate", "--config", "../config.yaml"],
+            cwd=work / "repo",
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        metrics = q8._failed_metrics("MIGRATE_TIMEOUT", "timeout", when_utc, started)
+        metrics["engine_version"] = spec.engine_version
+        return metrics, None, False
+    except subprocess.CalledProcessError as exc:
+        metrics = q8._failed_metrics(f"MIGRATE_EXIT_{exc.returncode}", "failed", when_utc, started)
+        metrics["engine_version"] = spec.engine_version
+        return metrics, None, False
     try:
         proc = subprocess.run(
             [
@@ -376,10 +385,16 @@ def run_live_review(
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        stderr_raw = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else str(exc.stderr or "")
+        )
+        quota_hit = q8.detect_quota_error(stderr_raw, None)
         metrics = q8._failed_metrics("TIMEOUT", "timeout", when_utc, started)
         metrics["engine_version"] = spec.engine_version
-        return metrics, None, False
+        return metrics, quota_hit, False
 
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
@@ -413,6 +428,10 @@ def run_live_review(
     return checked, quota_hit, True
 
 
+def _version_matches(version_output: str, expected: str) -> bool:
+    return bool(re.search(rf"(?:^|\s)sych\s+{re.escape(expected)}(?:\s|$)", version_output.strip()))
+
+
 def _resolve_binaries(
     sych_030_bin: str | None,
     sych_050_bin: str | None,
@@ -427,7 +446,7 @@ def _resolve_binaries(
         require(resolved is not None and Path(resolved).is_file(), "sych 0.3.0 binary required")
         assert resolved is not None
         out = subprocess.check_output([resolved, "--version"], text=True).strip()
-        require("0.3.0" in out, f"expected sych 0.3.0, got {out!r}")
+        require(_version_matches(out, "0.3.0"), f"expected sych 0.3.0, got {out!r}")
         bins["0.3.0"] = resolved
     if need_050:
         resolved = sych_050_bin or os.environ.get("SYCH_050_BIN")
@@ -437,7 +456,7 @@ def _resolve_binaries(
         )
         assert resolved is not None
         out = subprocess.check_output([resolved, "--version"], text=True).strip()
-        require("0.5.0" in out, f"expected sych 0.5.0, got {out!r}")
+        require(_version_matches(out, "0.5.0"), f"expected sych 0.5.0, got {out!r}")
         if verify_050_archive is not None:
             q5.verify_archive_digest(verify_050_archive, q5.SYCH_050_LINUX_X86_64_SHA256)
             q5.verify_binary_matches_archive(verify_050_archive, Path(resolved))
@@ -498,8 +517,16 @@ def evaluate_gates(summary: dict[str, Any], baseline_arm: str, candidate_arm: st
     }
 
     # Gate 3: No increase in incomplete-review rate (PARTIAL/NONE)
+    base_n = base.get("n_reviews") or 0
+    cand_n = cand.get("n_reviews") or 0
+    if base_n > 0 and cand_n > 0:
+        base_rate = base["partial_or_none_reviews"] / base_n
+        cand_rate = cand["partial_or_none_reviews"] / cand_n
+        incomplete_pass = cand_rate <= base_rate
+    else:
+        incomplete_pass = cand["partial_or_none_reviews"] <= base["partial_or_none_reviews"]
     checks["no_incomplete_rate_increase"] = {
-        "pass": cand["partial_or_none_reviews"] <= base["partial_or_none_reviews"],
+        "pass": incomplete_pass,
         "baseline": base["partial_or_none_reviews"],
         "candidate": cand["partial_or_none_reviews"],
     }
@@ -622,7 +649,8 @@ def cmd_run(
     existing = q8.load_existing_runs(runs_path)
     max_micro_usd = round(max_usd * budget.MILLION)
     spent_micro_usd = sum(
-        r["metrics"]["usage"]["modeled_micro_usd"] for r in existing.values()
+        int((r.get("metrics") or {}).get("usage", {}).get("modeled_micro_usd") or 0)
+        for r in existing.values()
     )
 
     with tempfile.TemporaryDirectory() as scratch:
@@ -737,6 +765,7 @@ def cmd_run(
                 flush=True,
             )
 
+            settled = False
             try:
                 with tempfile.TemporaryDirectory(dir=tmp) as folder:
                     work = Path(folder)
@@ -767,58 +796,63 @@ def cmd_run(
                         policy_ref=policy_ref,
                         raw_out=raw_path,
                     )
-            finally:
+
+                row = {
+                    "index": idx,
+                    "id": case["id"],
+                    "rule": case["rule"],
+                    "split": case["split"],
+                    "variant": variant,
+                    "arm": arm,
+                    "engine_version": spec.engine_version,
+                    "requested_effort": spec.requested_effort,
+                    "policy_ref": policy_ref,
+                    "policy_tree": policy_tree,
+                    "head": head,
+                    "target": target,
+                    "raw_file": raw_name if wrote_raw else None,
+                    "metrics": metrics,
+                }
+                # Atomically release in_flight_reserve and record actual spend under the same lock
+                # so concurrent workers can never slip past max_micro_usd between release and settle.
                 with lock:
                     state["in_flight_reserve"] -= COST_RESERVE_MICRO_USD
-
-            row = {
-                "index": idx,
-                "id": case["id"],
-                "rule": case["rule"],
-                "split": case["split"],
-                "variant": variant,
-                "arm": arm,
-                "engine_version": spec.engine_version,
-                "requested_effort": spec.requested_effort,
-                "policy_ref": policy_ref,
-                "policy_tree": policy_tree,
-                "head": head,
-                "target": target,
-                "raw_file": raw_name if wrote_raw else None,
-                "metrics": metrics,
-            }
-            with lock:
-                with runs_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
-                existing[(arm, head)] = row
-                state["spent_micro_usd"] += metrics["usage"]["modeled_micro_usd"]
-                u = metrics["usage"]
-                print(
-                    f"[{idx}/{total}] DONE {case['id']} {variant:7s} {arm:15s} -> "
-                    f"{metrics['execution_outcome']} cov={metrics['coverage']} "
-                    f"findings={metrics['open_findings_count']} "
-                    f"attempts={u['model_attempts']} out={u['output_tokens']} "
-                    f"(reas={u['reasoning_tokens']}) "
-                    f"cost=${u['modeled_micro_usd'] / budget.MILLION:.4f} "
-                    f"total=${state['spent_micro_usd'] / budget.MILLION:.4f} "
-                    f"({metrics['latency_ms'] / 1000:.1f}s)",
-                    flush=True,
-                )
-                if quota_hit and state["abort_code"] == 0:
-                    state["abort_code"] = 3
-                    state["abort_reason"] = f"quota/auth signal detected: {quota_hit}"
-                elif q8._is_anomalous(metrics):
-                    state["consecutive_anomalies"] += 1
-                    if (
-                        state["consecutive_anomalies"] > MAX_CONSECUTIVE_ANOMALIES
-                        and state["abort_code"] == 0
-                    ):
-                        state["abort_code"] = 4
-                        state["abort_reason"] = (
-                            "too many consecutive failures or unknown-usage runs"
-                        )
-                else:
-                    state["consecutive_anomalies"] = 0
+                    settled = True
+                    with runs_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(row) + "\n")
+                    existing[(arm, head)] = row
+                    state["spent_micro_usd"] += metrics["usage"]["modeled_micro_usd"]
+                    u = metrics["usage"]
+                    print(
+                        f"[{idx}/{total}] DONE {case['id']} {variant:7s} {arm:15s} -> "
+                        f"{metrics['execution_outcome']} cov={metrics['coverage']} "
+                        f"findings={metrics['open_findings_count']} "
+                        f"attempts={u['model_attempts']} out={u['output_tokens']} "
+                        f"(reas={u['reasoning_tokens']}) "
+                        f"cost=${u['modeled_micro_usd'] / budget.MILLION:.4f} "
+                        f"total=${state['spent_micro_usd'] / budget.MILLION:.4f} "
+                        f"({metrics['latency_ms'] / 1000:.1f}s)",
+                        flush=True,
+                    )
+                    if quota_hit and state["abort_code"] == 0:
+                        state["abort_code"] = 3
+                        state["abort_reason"] = f"quota/auth signal detected: {quota_hit}"
+                    elif q8._is_anomalous(metrics):
+                        state["consecutive_anomalies"] += 1
+                        if (
+                            state["consecutive_anomalies"] > MAX_CONSECUTIVE_ANOMALIES
+                            and state["abort_code"] == 0
+                        ):
+                            state["abort_code"] = 4
+                            state["abort_reason"] = (
+                                "too many consecutive failures or unknown-usage runs"
+                            )
+                    else:
+                        state["consecutive_anomalies"] = 0
+            finally:
+                if not settled:
+                    with lock:
+                        state["in_flight_reserve"] -= COST_RESERVE_MICRO_USD
 
         if workers == 1:
             for item in pending_tasks:

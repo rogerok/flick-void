@@ -251,6 +251,14 @@ class Q10HarnessTests(unittest.TestCase):
             self.assertNotIn("VOID-08", dumped)
             self.assertIn("[ENGINE]", dumped)
             self.assertIn("[RULE]", dumped)
+            self.assertEqual(q10.VERSION_LEAK_RE.sub("[ENGINE]", "upgraded to v0.5.0"), "upgraded to [ENGINE]")
+
+    def test_version_matches_rejects_substring_false_positives(self):
+        self.assertTrue(q10._version_matches("sych 0.3.0", "0.3.0"))
+        self.assertTrue(q10._version_matches("sych 0.5.0", "0.5.0"))
+        self.assertFalse(q10._version_matches("sych 10.3.0", "0.3.0"))
+        self.assertFalse(q10._version_matches("sych 0.3.0-rc1", "0.3.0"))
+        self.assertFalse(q10._version_matches("sych 0.5.0-beta.1", "0.5.0"))
 
     def test_evaluate_gates_flags_regressions_and_approves_valid_gain(self):
         base = {

@@ -843,6 +843,70 @@ class Q10CanaryAndGuardrailTests(unittest.TestCase):
         self.assertTrue(parsed.check_catalog)
         self.assertEqual(parsed.timeout, 900)
 
+        # Non-ASCII superscript digits (e.g. '²') must not crash parse_args or _safe_int.
+        with patch.dict(os.environ, {"SYCH_REVIEW_TIMEOUT": "²"}, clear=False):
+            parsed_bad = pub.parse_args(["42"])
+        self.assertEqual(parsed_bad.timeout, pub.DEFAULT_REVIEW_TIMEOUT_SECONDS)
+        self.assertIsNone(pub._safe_int("²"))
+
+        # CLI --timeout must reject zero/negative values.
+        with self.assertRaises(SystemExit):
+            pub.parse_args(["42", "--timeout", "0"])
+        with self.assertRaises(SystemExit):
+            pub.parse_args(["42", "--timeout", "-5"])
+
+    def test_from_json_preserves_inline_publication_even_with_missing_config(self):
+        finding = _make_finding("1", start_line=100, end_line=101)
+        fake_gh = FakeGitHubClient(_sample_pr_files(), head_sha="a" * 40)
+        with tempfile.TemporaryDirectory() as scratch:
+            report_path = Path(scratch) / "review.json"
+            report_path.write_text(json.dumps(_make_report(findings=[finding], head="a" * 40)), encoding="utf-8")
+            with (
+                patch.object(pub, "resolve_token", return_value="tok"),
+                patch.object(pub, "GitHubClient", return_value=fake_gh),
+            ):
+                rc = pub.main(
+                    [
+                        "42",
+                        "--repo",
+                        "rogerok/flick-void",
+                        "--from-json",
+                        str(report_path),
+                        "--config",
+                        str(Path(scratch) / "nonexistent.yaml"),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake_gh.inline_comments), 1)
+        self.assertEqual(len(fake_gh.issue_comments), 1)
+
+    def test_redaction_covers_basic_auth_and_hyphenated_sk_keys_and_malformed_unknown_usage(self):
+        raw = "Authorization: Basic dXNlcjpwYXNz secret sk-proj-1234567890"
+        cleaned = pub.redact_sensitive(raw)
+        self.assertNotIn("dXNlcjpwYXNz", cleaned)
+        self.assertNotIn("sk-proj-1234567890", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+        report = _make_report(findings=[])["review_result"]
+        report["usage_summary"]["unknown_usage_attempts"] = "²"
+        summary = pub.render_summary(report, "a" * 40, "main", {}, set())
+        self.assertIn("Некорректный формат счётчиков использования", summary)
+
+        # Inline non-empty fallback.chains must also be rejected by config guard.
+        base_yaml = (ROOT / "scripts/sych-ci.yaml").read_text(encoding="utf-8")
+        inline_bad = re.sub(
+            r"chains:\n(?:      [^\n]+\n)+",
+            "chains: { profiles: { cheap_go: [backup] } }\n",
+            base_yaml,
+            count=1,
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            p = Path(scratch) / "inline_fallback.yaml"
+            p.write_text(inline_bad, encoding="utf-8")
+            with self.assertRaises(pub.ReviewFailure) as ctx:
+                pub.verify_preflight(str(p), "cheap_go", check_catalog=False)
+            self.assertEqual(ctx.exception.stop_reason, "CONFIG_GUARD_FAILED")
+
 
 if __name__ == "__main__":
     unittest.main()
