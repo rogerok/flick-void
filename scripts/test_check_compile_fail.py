@@ -731,6 +731,9 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(adapters["adapters-raw-settlement"], "FLICK-T003")
         self.assertEqual(adapters["adapters-raw-bucket"], "FLICK-T003")
         self.assertEqual(adapters["adapters-private-bucket"], "FLICK-T001")
+        for field in ("key", "timeout"):
+            self.assertEqual(adapters[f"adapters-mail-raw-{field}"], "FLICK-T003")
+            self.assertEqual(adapters[f"adapters-mail-private-{field}"], "FLICK-T001")
         existing = [c for c in runner.CASES if c.name not in adapters]
         t003_cases = [c for c in existing if c.expected_code == "FLICK-T003"]
         t001_cases = [c for c in existing if c.expected_code == "FLICK-T001"]
