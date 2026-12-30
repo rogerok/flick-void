@@ -225,8 +225,9 @@ def store_cases() -> None:
 
 
 def main() -> None:
-    subprocess.run(["flick", "build", "--offline", "--target", "go", "--warnings-as-errors"],
-                   cwd=HERE, check=True, timeout=150)
+    for args in (["install", "--locked", "--offline"], ["fmt", "--check"],
+                 ["build", "--offline", "--target", "go", "--warnings-as-errors"]):
+        subprocess.run(["flick", *args], cwd=HERE, check=True, timeout=150)
     transaction_cases()
     parallel_cases()
     stale_worker()

@@ -733,6 +733,8 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(adapters["adapters-jobs-raw-lease"], "FLICK-T003")
         self.assertEqual(adapters["adapters-raw-bucket"], "FLICK-T003")
         self.assertEqual(adapters["adapters-private-bucket"], "FLICK-T001")
+        self.assertEqual(adapters["adapters-auth-raw-purge"], "FLICK-T003")
+        self.assertEqual(adapters["adapters-auth-private-purge"], "FLICK-T001")
         for field in ("key", "timeout"):
             self.assertEqual(adapters[f"adapters-mail-raw-{field}"], "FLICK-T003")
             self.assertEqual(adapters[f"adapters-mail-private-{field}"], "FLICK-T001")

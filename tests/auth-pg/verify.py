@@ -208,7 +208,9 @@ def failures() -> None:
 
 
 def main() -> None:
-    subprocess.run(["flick", "build", "--offline", "--target", "go", "--warnings-as-errors"], cwd=HERE, check=True, timeout=150)
+    for args in (["install", "--locked", "--offline"], ["fmt", "--check"],
+                 ["build", "--offline", "--target", "go", "--warnings-as-errors"]):
+        subprocess.run(["flick", *args], cwd=HERE, check=True, timeout=150)
     equal(invoke("migrate"), ["ready"], "migration")
     equal(invoke("migrate"), ["ready"], "migration replay")
     sql("""
