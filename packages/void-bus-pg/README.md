@@ -8,6 +8,8 @@ Append takes a transaction-scoped lock on the topic and partition before allocat
 
 ## Competing workers
 
+Build each request with `relay_request subscriber topic policy now`. A non-finite Unix timestamp returns `Err Bus.InvalidTimestamp` before the worker can acquire a lock.
+
 Call `relay_one codec request handler` outside any transaction, using the same logical subscriber for all workers on a topic. This is one delivery stream per outbox entry, not fan-out. Schedule independent calls on multiple workers; do not use the core's serial `relay_batch` for competing workers. `Idle` means no available head, not an empty queue. A locked head, future retry or unresolved dispatch blocks its partition, not unrelated partitions.
 
 Before invoking a handler the worker commits a `NeedsReconciliation` reservation, advances the attempt and reserves the subscriber/event key. Settlement consumes a second version. Acknowledgement and the processed mark are atomic. `UncertainOutcome`, interruption or lost settlement can leave the fence in place indefinitely. No expiry or automatic redelivery. A deduplicated entry is acknowledged without an attempt. Effects outside PostgreSQL are **not exactly once**; use downstream idempotency keys.

@@ -9,6 +9,7 @@ module Void.Bus.Pg exposing (
   migration,
   outbox_store,
   processed_event_store,
+  relay_request,
   relay_one,
 )
 
@@ -395,14 +396,25 @@ let mark_processed sub id now =
 processed_event_store : ProcessedEventStore {Async, Database}
 let processed_event_store = { has_processed; mark_processed }
 
-/// One worker step, scoped to a topic and logical consumer. Use the same
-/// subscriber name for all workers processing one stream (not a worker id).
-type alias RelayRequest = {
+type alias RelayFields = {
   subscriber : SubscriberName
   topic : TopicName
   policy : Bus.RetryPolicy
   now : Float
 }
+
+/// One validated worker step, scoped to a topic and logical consumer.
+opaque type RelayRequest = RelayRequest RelayFields
+
+/// Use the same subscriber name for all workers processing one stream (not
+/// a worker id). Reject non-finite Unix seconds before acquiring any locks.
+relay_request :
+  SubscriberName -> TopicName -> Bus.RetryPolicy -> Float -> Result Bus.BusTimeError RelayRequest
+let relay_request subscriber topic policy now =
+  if Float.is_finite now then
+    Ok (RelayRequest { subscriber; topic; policy; now })
+  else
+    Err Bus.InvalidTimestamp
 
 /// `Idle` includes blocked partitions. A deduplicated acknowledgement never
 /// invokes the handler and does not increase the delivery attempt count.
@@ -425,7 +437,7 @@ let committed = sql p {
   select { seq = c.seq }
 }
 
-reserve : RelayRequest -> OutboxEntry a ->{Async, Database} Result BusRelayError (Selection a)
+reserve : RelayFields -> OutboxEntry a ->{Async, Database} Result BusRelayError (Selection a)
 let reserve req entry =
   let id = Bus.envelope_id (Bus.entry_envelope entry)
   match processed_event_store.has_processed req.subscriber id with
@@ -453,7 +465,7 @@ let reserve req entry =
         | Err err -> Err (RelayStoreError err)
         | Ok saved -> Ok (Reserved entry saved)
 
-claim : PayloadCodec a -> RelayRequest ->{Async, Database} Result BusRelayError (Selection a)
+claim : PayloadCodec a -> RelayFields ->{Async, Database} Result BusRelayError (Selection a)
 let claim codec req =
   let topic = Bus.topic_name_text req.topic
   let subscriber = Bus.subscriber_name_text req.subscriber
@@ -466,7 +478,7 @@ let claim codec req =
 // Plan against the original deliverable entry so this dispatch counts exactly
 // once. Persist against the *new* fence: an operator may have intervened.
 settle :
-  RelayRequest ->
+  RelayFields ->
   OutboxEntry a ->
   OutboxEntry a ->
   DeliveryOutcome ->{Async, Database}
@@ -493,7 +505,7 @@ let settle req original fence outcome =
 // A nested transaction is only a savepoint. Require a read outside the writing
 // transaction AND an unchanged reservation before handing control to user code.
 dispatch :
-  RelayRequest ->
+  RelayFields ->
   (EventEnvelope a ->{Async, Database | r} DeliveryOutcome) ->
   Selection a ->{Async, Database | r}
   Result BusRelayError RelayResult
@@ -523,12 +535,9 @@ relay_one :
   RelayRequest ->
   (EventEnvelope a ->{Async, Database | r} DeliveryOutcome) ->{Async, Database | r}
   Result BusRelayError RelayResult
-let relay_one codec req handler =
-  if not (Float.is_finite req.now) then
-    Err (RelayTimeError Bus.InvalidTimestamp)
-  else
-    match Db.transaction (fun () -> claim codec req) with
-    | Ok selection -> dispatch req handler selection
-    | Err (Aborted err) -> Err err
-    | Err CommitUnknown -> Err (RelayStoreError (StoreBackendError "commit_unknown"))
-    | Err _ -> Err (RelayStoreError (StoreBackendError "database"))
+let relay_one codec (RelayRequest req) handler =
+  match Db.transaction (fun () -> claim codec req) with
+  | Ok selection -> dispatch req handler selection
+  | Err (Aborted err) -> Err err
+  | Err CommitUnknown -> Err (RelayStoreError (StoreBackendError "commit_unknown"))
+  | Err _ -> Err (RelayStoreError (StoreBackendError "database"))

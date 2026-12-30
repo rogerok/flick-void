@@ -730,6 +730,17 @@ CASES: tuple[CompileFailCase, ...] = (
         overlay_project_dir="tests/auth-pg",
     ),
     CompileFailCase(
+        name="adapters-bus-private-relay",
+        project_dir="tests/compile-fail/adapters-bus",
+        expected_path="tests/compile-fail/adapters-bus/src/PrivateRelay.fl",
+        expected_code="FLICK-T001",
+        expected_message_substring="`Pg.RelayRequest` is a type, not a constructor or a service",
+        expected_span_text="Pg.RelayRequest",
+        expected_line_substring="Pg.RelayRequest { subscriber; topic;",
+        target="go",
+        overlay_project_dir="tests/bus-pg",
+    ),
+    CompileFailCase(
         name="adapters-bus-raw-subscriber",
         project_dir="tests/compile-fail/adapters-bus",
         expected_path="tests/compile-fail/adapters-bus/src/RawSubscriber.fl",

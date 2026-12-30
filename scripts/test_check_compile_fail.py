@@ -730,6 +730,7 @@ class CompileFailRunnerTests(unittest.TestCase):
         adapters = {c.name: c.expected_code for c in runner.CASES if c.name.startswith("adapters-")}
         self.assertEqual(adapters["adapters-raw-settlement"], "FLICK-T003")
         self.assertEqual(adapters["adapters-bus-raw-subscriber"], "FLICK-T003")
+        self.assertEqual(adapters["adapters-bus-private-relay"], "FLICK-T001")
         self.assertEqual(adapters["adapters-jobs-raw-lease"], "FLICK-T003")
         self.assertEqual(adapters["adapters-raw-bucket"], "FLICK-T003")
         self.assertEqual(adapters["adapters-private-bucket"], "FLICK-T001")
