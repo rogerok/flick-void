@@ -108,3 +108,11 @@ Because Sych enforces `target_tip` policy from `main`, the Q9 PR itself is revie
 
 1. Verify on the next eligible PR that the summary footer reports the post-Q9 trusted `policy` commit and `rules` hash.
 2. Track the first 10 eligible PR reviews against the Q8 baselines in [q8.md](q8.md) (misses, noise/HIGH FPs, incomplete/`PARTIAL` runs, duration, and OpenCode Go quota). Stop and revert via single-change rollback on any budget, privacy, trust, or quality regression, and link the sanitized outcome to Epic `#204`.
+
+## Q10 model/effort evaluation and CI hardening (`#214`)
+
+[Q10](q10.md) evaluated `sych 0.3.0` default vs `sych 0.5.0` default vs `sych 0.5.0` `reasoning_effort: max` across all 16 pairs (`96` live reviews, `$4.2027` off-peak) under the live Q9 policy (`VOID-01`–`VOID-08`, `VOID-10`):
+
+- **`sych 0.5.0` + `reasoning_effort: max`:** **NO-GO** — introduced `1` HIGH FP (`R1` control), caused `2` timeout/deadline failures (`879.5 s` / `900.1 s`) with `2` unknown-usage attempts, raised p95 latency to `879 s` (`+123%`) and modeled cost by `+56.6%` (`+110%` reasoning tokens), caught fewer faults (`9/16` vs `10/16`), and regressed holdout `PARTIAL` rate (`4/8 → 5/8`).
+- **`sych 0.5.0` default:** **Deferred for owner decision** — faster (`p50 134 s` vs `189 s`) and cleaner on controls (`9/16` vs `5/16`) with `0` HIGH FPs and `0` errors, but dropped overall recall (`10/16 → 8/16`, including holdout `D2`).
+- **Live CI action:** Retained known-good `sych 0.3.0` and unchanged `scripts/sych-ci.yaml` limits (`output_cap_enforced: false` persists in `0.5.0` and runner SQLite is ephemeral); shipped pre-flight `--check-catalog`, `--timeout 1200`, Russian failure status publishing, and canary failure-mode tests in `scripts/sych-pr-review.py` and `.github/workflows/sych-pr-review.yml`. See [q10.md](q10.md) for full metrics and single-change rollback.
