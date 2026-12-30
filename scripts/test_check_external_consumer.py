@@ -329,10 +329,12 @@ class ExternalConsumerUnitTests(unittest.TestCase):
             for dep in ("core", "http", "openapi", "proto", "rest", "security"):
                 with self.subTest(missing=dep):
                     manifest = store_dir / _SAMPLE_VOID_HASH / f"packages/void-{dep}/flick.toml"
-                    manifest.unlink()
-                    with self.assertRaisesRegex(runner.VerificationError, f"void-{dep}/flick.toml"):
-                        verify(lock)
-                    _make_valid_store(store_dir)
+                    removed = manifest.rename(manifest.with_suffix(".missing"))
+                    try:
+                        with self.assertRaisesRegex(runner.VerificationError, f"void-{dep}/flick.toml"):
+                            verify(lock)
+                    finally:
+                        removed.rename(manifest)
 
     def test_verify_lockfile_rejects_mismatched_revision_and_missing_transitive_void_auth(
         self,
