@@ -1,0 +1,37 @@
+module Void.Cli.SlotTest
+
+import Test exposing (expect, to)
+import Void.Cli.AuditPackage as Audit
+import Void.Cli.JobsPackage as Jobs
+import Void.Cli.Slot as Slot exposing (SlotError(..))
+import Void.Cli.Support exposing (command, must)
+import Void.Core as Core exposing (Constraint(..), ResolveError(..))
+
+suite "Package commands" {
+  test "orders packages by explicit dependency, then contribution ID, not display name or input order" {
+    let audit = Audit.logs 1
+    let jobs = Jobs.jobs 2
+    let before = must (Core.parse_contribution_id "audit.logs")
+    let metrics =
+      must (Slot.contribute (must (Core.parse_contribution_id "metrics.read")) [Before before] (must (Slot.parse_name "stats")) 3)
+    let names = fun entries -> List.map (fun (name, value) -> (Slot.name_to_string name, value)) (must (Slot.resolve entries))
+    expect (names [audit, jobs, metrics]) |> to.equal [("queue", 2), ("stats", 3), ("logs", 1)]
+    expect (names [metrics, jobs, audit]) |> to.equal [("queue", 2), ("stats", 3), ("logs", 1)]
+  }
+
+  test "rejects command collisions across IDs separately from duplicate contributions" {
+    let jobs = command "jobs.list" "list" 1
+    let tasks = command "tasks.show" "list" 2
+    expect (Slot.resolve [jobs, tasks]) |> to.equal (Err DuplicateCommand)
+    let id = must (Core.parse_contribution_id "jobs.list")
+    expect (Slot.resolve [jobs, jobs]) |> to.equal (Err (OrderingFailed (DuplicateContribution id)))
+  }
+
+  test.each ["routes", "url", "help"] "reserves {0}" (name) {
+    expect (Slot.parse_name name) |> to.equal (Err ReservedCommand)
+  }
+
+  test.each ["", "--help", "a b", "a\nb"] "rejects invalid command {0}" (name) {
+    expect (Slot.parse_name name) |> to.equal (Err InvalidCommand)
+  }
+}

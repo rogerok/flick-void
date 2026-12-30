@@ -30,6 +30,10 @@ _SAMPLE_VOID_HASH = "1" * 64
 _SAMPLE_STD_HASH = "2" * 64
 _SAMPLE_HTTP_HASH = "4" * 64
 _SAMPLE_STREAM_HASH = "5" * 64
+_SAMPLE_CLI_HASH = "6" * 64
+_SAMPLE_RPC_HASH = "7" * 64
+_EXTRA_OFFICIAL = {"cli": _SAMPLE_CLI_HASH, "rpc": _SAMPLE_RPC_HASH}
+_DEVTOOLS = ("void-cli", "void-dash", "void-dev")
 _SAMPLE_GO_SHA256 = "3" * 64
 _SAMPLE_GIT_URL = "file:///tmp/void-external-test/void-source"
 _SAMPLE_TAG = "v0.1.0-test"
@@ -41,6 +45,16 @@ def _write_text(path: Path, text: str) -> None:
 
 
 def _make_valid_store(store_dir: Path) -> None:
+    for name, checksum in _EXTRA_OFFICIAL.items():
+        _write_text(
+            store_dir / checksum / f"packages/{name}/flick.toml",
+            f'[package]\nname = "{name}"\nversion = "0.5.0"\n',
+        )
+    for name in _DEVTOOLS:
+        _write_text(
+            store_dir / _SAMPLE_VOID_HASH / f"packages/{name}/flick.toml",
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
+        )
     _write_text(
         store_dir / _SAMPLE_STD_HASH / "packages/std/flick.toml",
         '[package]\nname = "std"\nversion = "0.5.0"\n',
@@ -79,10 +93,20 @@ def _sample_lock(
     void_auth_http_hash: str = _SAMPLE_VOID_HASH,
     backend_id: str = "flick/go",
 ) -> str:
+    extra_packages = "".join(
+        f'[[package]]\nname = "{name}"\nversion = "0.5.0"\n'
+        f'source = "{runner.OFFICIAL_PACKAGE_SOURCES[name]}"\nchecksum = "sha256:{checksum}"\n'
+        for name, checksum in _EXTRA_OFFICIAL.items()
+    ) + "".join(
+        f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n'
+        f'source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/{name}#{_SAMPLE_REV}"\n'
+        f'checksum = "sha256:{_SAMPLE_VOID_HASH}"\n'
+        for name in _DEVTOOLS
+    )
     return f"""\
 # Written by `flick install`; do not edit it by hand.
 version = 1
-
+{extra_packages}
 [[package]]
 name = "http"
 version = "0.5.0"
@@ -412,7 +436,7 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 mock.patch.dict(
                     runner.OFFICIAL_PACKAGE_SOURCES,
                     {
-                        "rpc": "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/rpc"
+                        "sql": "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/sql"
                     },
                 ),
                 self.assertRaises(runner.VerificationError) as ctx,
@@ -424,7 +448,7 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                     expected_rev=_SAMPLE_REV,
                     store_dir=store_dir,
                 )
-            self.assertIn("rpc", str(ctx.exception))
+            self.assertIn("sql", str(ctx.exception))
 
     def test_verify_deps_output_accepts_genuine_entries_and_rejects_prefix_false_positives(
         self,
@@ -451,6 +475,12 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 stream_line,
                 void_auth_http_line,
                 void_policy_line,
+                *(f"  {n} 0.5.0  {runner.OFFICIAL_PACKAGE_SOURCES[n]}" for n in _EXTRA_OFFICIAL),
+                *(
+                    f"  {n} 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
+                    f"&subdir=packages/{n}#{_SAMPLE_REV}"
+                    for n in _DEVTOOLS
+                ),
                 *extra_lines,
             ]
             return "\n".join(lines) + "\n"

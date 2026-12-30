@@ -1,0 +1,100 @@
+/// Packages own their actions. The application assembles only explicit contributions;
+/// the slot checks command names independently of package ordering IDs.
+module Void.Cli.Slot exposing (
+  CommandSlotTag(..),
+  CommandName,
+  SlotError(..),
+  Contribution,
+  parse_name,
+  name_to_string,
+  contribute,
+  resolve,
+)
+
+import Void.Core as Core
+
+/// Nominal identity of the `void.cli.commands` slot.
+type CommandSlotTag = CommandSlotTag
+
+/// A non-reserved, single-token command with the same alphabet and size as a Core ID.
+opaque unboxed type CommandName = CommandName String
+  deriving Eq, Ord, Show
+
+/// Assembly failures never include unparsed command text.
+type SlotError =
+  | InvalidCommand
+  | ReservedCommand
+  | DuplicateCommand
+  | InvalidSlot
+  | OrderingFailed Core.ResolveError
+  deriving Eq, Show
+
+/// `a` is the package's action, not a string identifying a second dispatch table.
+type alias Contribution a = Core.Contribution CommandSlotTag (CommandName, a)
+
+/// Parses a command name before it can enter the extension slot.
+parse_name : String -> Result SlotError CommandName
+let parse_name raw =
+  match Core.parse_contribution_id raw with
+  | Err _ -> Err InvalidCommand
+  | Ok _ ->
+    if List.any (== raw) ["routes", "url", "help"] then
+      Err ReservedCommand
+    else
+      Ok (CommandName raw)
+
+/// The exact subcommand name passed to Flick `Cli`.
+name_to_string : CommandName -> String
+let name_to_string (CommandName raw) = raw
+
+command_slot : Result SlotError (Core.Slot CommandSlotTag (CommandName, a), Core.StageId)
+let command_slot =
+  match (Core.parse_slot_id "void.cli.commands", Core.parse_stage_id "commands") with
+  | (Ok id, Ok stage) ->
+    match Core.slot id [stage] with
+    | Ok slot -> Ok (slot, stage)
+    | Err _ -> Err InvalidSlot
+  | _ -> Err InvalidSlot
+
+/// Contributes one command to the common `commands` stage. Constraints name
+/// contribution IDs, not user-facing command names.
+///
+/// ```flick
+/// import Void.Cli.Slot as Slot
+/// import Void.Core as Core
+///
+/// type Action = InspectJobs
+///
+/// jobs : Result Slot.SlotError (Slot.Contribution Action)
+/// let jobs =
+///   match (Core.parse_contribution_id "jobs.inspect", Slot.parse_name "jobs") with
+///   | (Ok id, Ok name) -> Slot.contribute id [] name InspectJobs
+///   | _ -> Err Slot.InvalidCommand
+/// ```
+contribute :
+  Core.ContributionId ->
+  List Core.Constraint ->
+  CommandName ->
+  a ->
+  Result SlotError (Contribution a)
+let contribute id constraints name action =
+  match command_slot with
+  | Err err -> Err err
+  | Ok (slot, stage) -> Ok (Core.contribute slot { id; stage; constraints; value = (name, action) })
+
+/// Applies Core's deterministic topological ordering and rejects duplicate
+/// user-facing names even when two packages use distinct contribution IDs.
+resolve : List (Contribution a) -> Result SlotError (List (CommandName, a))
+let resolve contributions =
+  match command_slot with
+  | Err err -> Err err
+  | Ok (slot, _) ->
+    match Core.resolve slot contributions with
+    | Err err -> Err (OrderingFailed err)
+    | Ok resolved ->
+      let items = Core.resolved_items resolved
+      let names = List.map (fun (name, _) -> name) items |> List.sort
+      if List.length names != List.length (List.dedupe names) then
+        Err DuplicateCommand
+      else
+        Ok items

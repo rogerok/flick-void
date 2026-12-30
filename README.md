@@ -22,6 +22,9 @@ Void — проект типобезопасного фреймворка сер
 | [`packages/void-policy`](packages/void-policy) | `Void.Policy` | Чистые политики доступа (`Policy`, `AccessDecision`, непрозрачный `Permit`) | VM, Go, JS |
 | [`packages/void-rest`](packages/void-rest) | `Void.Rest` | Транспорт-независимые операции (`PathTemplate`, строгий `ParsedQuery`, `SuccessKind`, `Permit`, HTTP-адаптер `Problem` и мост к `HttpApi`) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-openapi`](packages/void-openapi) | `Void.OpenApi` | Явная публикация операций (`Publication`, `PublicationSet`), вклад через слот `Void.Core`, экспорт OpenAPI 3.1 и проверка совместимости (`Compat`) | VM, Go, JS (`rt`, `effect`) |
+| [`packages/void-cli`](packages/void-cli) | `Void.Cli` | Команды пакетов, список маршрутов и построение URL по типизированной REST-операции | VM, Go, JS (`rt`, `effect`) |
+| [`packages/void-dash`](packages/void-dash) | `Void.Dash` | Локальный снимок смонтированных слотов, обработчиков и политик без данных запросов | VM, Go, JS (`rt`, `effect`); HTTP — Go и JS |
+| [`packages/void-dev`](packages/void-dev) | `Void.Dev` | Повторный запуск серверного сценария после готовности новой версии обработчика | VM, Go, JS (`rt`, `effect`); HTTP — Go и JS |
 | [`packages/void-security`](packages/void-security) | `Void.Security` | Защита браузерных записей (`OriginPolicy`, `Csrf`, `Headers`, HTTP-middleware и заголовки безопасности) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-submit-contract`](packages/void-submit-contract) | `Void.Submit.Contract` | UI-независимый контракт надёжных мутаций (4 исхода записи, непрозрачные ошибки и идентификаторы) | VM, Go, JS |
 | [`packages/void-submit-core`](packages/void-submit-core) | `Void.Submit.Core` | Чистый UI-независимый MVU-протокол надёжных мутаций и сверки чтением | VM, Go, JS |
@@ -50,6 +53,24 @@ just check-adapters --only jobs-pg
 Соберите миграции приложения и адаптеров в один список с постоянными возрастающими номерами. Передайте **всю историю** в `Void.Db.Pg.migrate`: у `Database.Migrate` единый журнал на базу. Не меняйте уже применённые шаги и не запускайте отдельный список с версии 1 для каждого пакета.
 
 Внутри `Void.Db.Pg.transaction` используйте один предоставленный `Database` для доменной записи и `append`. Верните `Err` при отказе любой операции: обычный `Database.transaction` считает возвращённое значение `Err` успешным завершением. Вложенная транзакция создаёт savepoint, а не независимый коммит. При `CommitUnknown` сначала сверяйте результат по устойчивому идентификатору, не повторяйте запись вслепую. Атомарность записи в outbox не гарантирует однократное выполнение внешнего эффекта.
+
+### Команды пакетов и локальная диагностика
+
+```sh
+flick run --project packages/void-cli --target go --entry Void.Cli.Example -- routes
+flick run --project packages/void-cli --target go --entry Void.Cli.Example -- url item --path id=a/b --query tag=new
+flick run --project packages/void-cli --target go --entry Void.Cli.Example -- count
+```
+
+Команда `url` печатает `/items/a%2Fb?tag=new`. Передавайте декодированные значения, не секреты. `Void.Cli.operations` принимает явный список операций. Для выбранного набора OpenAPI используйте `Void.Cli.published` и передайте остальные смонтированные маршруты для проверки коллизий. Нативный `Cli` на JS `rt` требует `@flick-lang/effect-ts` версии `0.5.0` в `package.json` приложения.
+
+[Пример сборки](packages/void-dash/test/Void/Dash/ServerTest.fl) получает маршруты и локальный снимок из одних регистраций. Снимок показывает и неопубликованные операции, но не открывает HTTP-эндпоинт. Заполняйте `AllowList` проверенными константами, а не данными запросов или автоматически собранными именами. Снимок описывает только эту сборку, не произвольные обработчики за её пределами.
+
+### Реплей после правки серверного обработчика
+
+Запустите `flick dev --project tests/dev-replay --target go`. В [обработчике](tests/dev-replay/src/Main.fl) замените `status = Some 200` на `status = Some 503` и сохраните файл. Вместо `replay: passed (LiveHttp)` новая сборка выведет `replay: failed (LiveHttp) at step 1`. Верните `200`, чтобы увидеть успешный запуск.
+
+`flick dev` отвечает за пересборку и смену процесса. Каждый запуск открывает свой loopback-сервер, выполняет проверку после привязки порта и закрывает сервер. Для сценариев с записью используйте только изолированные данные: новая сборка запускает сценарий заново, а не восстанавливает состояние предыдущего процесса.
 
 ## Документация и проектирование
 

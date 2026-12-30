@@ -1,0 +1,114 @@
+/// Local inspection paired with executable REST routes. Declare full paths in
+/// the source OperationSpec; no uninspected prefix is added at mount time.
+/// Keep the native router, request ID provider and server at the caller.
+///
+/// ```flick
+/// import Void.Core as Core
+/// import Void.Dash as Dash
+/// import Void.Dash.Server as Server
+/// import Void.Rest.Server as Rest
+///
+/// assemble_api :
+///   Dash.AllowList -> Core.Slot tag (Server.Registration r e) ->
+///   List (Core.Contribution tag (Server.Registration r e)) ->{Alloc}
+///   Result Dash.Error (Server.Assembly r e)
+/// let assemble_api approved target contributions =
+///   match Server.resolve_routes target contributions with
+///   | Err err -> Err err
+///   | Ok group -> Server.assemble approved [group] Rest.default_problem_encoder
+/// ```
+@when "go || js"
+module Void.Dash.Server exposing (
+  Registration,
+  no_body,
+  json_body,
+  Group,
+  resolve_routes,
+  resolve_extensions,
+  Assembly,
+  assemble,
+  snapshot,
+  routes,
+)
+
+import Http.Router
+import Void.Core as Core
+import Void.Dash as Dash
+import Void.Http.RequestId exposing (CurrentRequestId)
+import Void.Rest.Operation exposing (SuccessKind)
+import Void.Rest.Server as Rest exposing (MountedRoute, RouteInput)
+
+/// Existential boundary for heterogeneous payloads and replies. The only
+/// constructors derive the executable and metadata from the same handler.
+opaque type Registration (r : ServiceRow) (e : ErrorRow) = Registration Dash.Info (MountedRoute r e)
+
+/// Register a REST operation without a request body.
+no_body :
+  SuccessKind body ->
+  (Dash.Handler {CurrentRequestId | r} e (RouteInput Unit) body)^{} ->
+  Registration r e
+let no_body success handler =
+  let mounted = Rest.route_no_body (Dash.routing handler) success (Dash.run handler)
+  Registration (Dash.info handler) mounted
+
+/// Register an operation with REST's native JSON decoding before dispatch.
+json_body :
+  PureCodec Json payload ->
+  SuccessKind body ->
+  (Dash.Handler {CurrentRequestId, Async | r} e (RouteInput payload) body)^{} ->
+  Registration {Async | r} e
+let json_body codec_value success handler =
+  let mounted = Rest.route_json_body (Dash.routing handler) codec_value success (Dash.run handler)
+  Registration (Dash.info handler) mounted
+
+/// Resolved slot and its actual mounts, in the same resolution order.
+opaque type Group (r : ServiceRow) (e : ErrorRow) = Group Dash.Slot (List (MountedRoute r e))
+
+/// Resolve typed registrations once. No API accepts prebuilt REST routes.
+resolve_routes :
+  Core.Slot tag (Registration r e) ->
+  List (Core.Contribution tag (Registration r e)) ->
+  Result Dash.Error (Group r e)
+let resolve_routes target contributions =
+  let describe (Registration info _) = info
+  match Dash.resolve_routes describe target contributions with
+  | Err err -> Err err
+  | Ok (group, resolved) ->
+    let mounted (Registration _ route) = route
+    Ok (Group group (List.map mounted (Core.resolved_items resolved)))
+
+/// Include non-route extension metadata without retaining contributed values.
+resolve_extensions :
+  Core.Slot tag item -> List (Core.Contribution tag item) -> Result Dash.Error (Group r e)
+let resolve_extensions target contributions =
+  match Dash.resolve_extensions target contributions with
+  | Err err -> Err err
+  | Ok group -> Ok (Group group [])
+
+/// The validated local snapshot together with native application routes.
+opaque type Assembly (r : ServiceRow) (e : ErrorRow) =
+  | Assembly Dash.Snapshot (List (Http.Router.Route {CurrentRequestId | r} e))
+
+/// Validate the entire assembly before creating the REST dispatcher. Avoid
+/// installing a catch-all if the application has only non-route extensions.
+assemble :
+  Dash.AllowList ->
+  List (Group r e) ->
+  Rest.ProblemEncoder ->{Alloc}
+  Result Dash.Error (Assembly r e)
+let assemble approved groups encode =
+  let projected = List.map (fun (Group view _) -> view) groups
+  match Dash.snapshot approved projected with
+  | Err err -> Err err
+  | Ok view ->
+    let mounted = List.flat_map (fun (Group _ items) -> items) groups
+    let rest = if List.is_empty mounted then [] else Rest.mount_routes "" encode mounted
+    Ok (Assembly view rest)
+
+/// Inspect only the immutable, allow-listed local view.
+snapshot : Assembly r e -> Dash.Snapshot
+let snapshot (Assembly view _) = view
+
+/// Splice directly into Http.Router.router. No diagnostic endpoint is added.
+routes : Assembly r e -> List (Http.Router.Route {CurrentRequestId | r} e)
+let routes (Assembly _ rest) = rest

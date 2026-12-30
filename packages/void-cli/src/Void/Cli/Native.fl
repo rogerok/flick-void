@@ -1,0 +1,91 @@
+/// Native Flick `Cli` owns argument parsing, help, and handler dispatch.
+/// Each contributed command runs its own action with its original effect row.
+/// On JS `rt`, the host project must declare `@flick-lang/effect-ts` 0.5.0
+/// for `Cli` (`FLICK-P064`). The portable route and slot modules do not need it.
+@when "go || js"
+module Void.Cli.Native exposing (Failure(..), RunError(..), run)
+
+import Cli
+import Fail
+import Host
+import Platform
+import Void.Cli as Routes exposing (Catalog)
+import Void.Cli.Slot as Slot
+import Void.OpenApi.Publish as Publish
+
+/// The parser's free-form diagnostic may contain raw input. Do not expose it.
+type Failure = InvalidArguments | UrlFailed Routes.UrlError | DuplicateCommand | AssemblyFailed
+  deriving Eq, Show
+
+/// Native command failure; independent of the contributed actions' own errors.
+type error RunError = RunError Failure
+  deriving Eq, Show
+
+list_routes : Catalog -> Cli.Command {Host.Console} none
+let list_routes catalog = cli "routes" {
+  description "List explicitly selected operations"
+  handle fun _ ->
+    let listing = Routes.routes catalog
+    if listing == "" then () else Platform.stdout_line listing
+}
+
+make_url : Catalog -> Cli.Command {Host.Console} {RunError}
+let make_url catalog = cli "url" {
+  description "Build an origin-relative URL"
+  /// Operation ID shown by routes
+  arg operation : String
+  /// Decoded path parameter name=value (repeat for each parameter)
+  flag path : List (String, String)
+  /// Decoded query parameter name=value (repeat in wire order)
+  flag query : List (String, String)
+  handle fun opts ->
+    let id =
+      match Publish.parse_operation_id opts.operation with
+      | Ok parsed -> parsed
+      | Err _ -> Fail.fail (RunError InvalidArguments)
+    match Routes.url catalog id opts.path opts.query with
+    | Ok value -> Platform.stdout_line (Routes.url_to_string value)
+    | Err err -> Fail.fail (RunError (UrlFailed err))
+}
+
+attach : Cli.Spec r e {} -> (Slot.CommandName, Unit ->{r; e} Unit) -> Cli.Spec r e {}
+let attach spec (name, action) =
+  let child = Cli.handled (Cli.command (Slot.name_to_string name)) (fun _ -> action ())
+  Cli.subcommand child "" spec
+
+/// Runs `routes`, `url ID [--path name=value] [--query name=value]`, or a
+/// package action. CLI failures are bounded; package errors remain typed.
+/// Applications supply `Platform.args ()` and their own concrete providers.
+///
+/// ```flick
+/// import Host
+/// import Void.Cli as Routes
+/// import Void.Cli.Native as Native
+///
+/// inspect : Routes.Catalog ->{Async, Host.Console, Host.Environment; Native.RunError} Unit
+/// let inspect catalog = Native.run catalog [] ["routes"]
+/// ```
+run :
+  Catalog ->
+  List (Slot.Contribution (Unit ->{r; e} Unit)) ->
+  List String ->{Async, Host.Console, Host.Environment | r; RunError | e}
+  Unit
+let run catalog commands args =
+  match Slot.resolve commands with
+  | Err Slot.DuplicateCommand -> Fail.fail (RunError DuplicateCommand)
+  | Err _ -> Fail.fail (RunError AssemblyFailed)
+  | Ok ordered ->
+    let base =
+      Cli.command "void"
+      |> Cli.subcommand (list_routes catalog) "List operations"
+      |> Cli.subcommand (make_url catalog) "Build a URL"
+    let settings = { ...Cli.settings; builtIns = [Cli.HelpFlag] }
+    try
+      match ordered with
+      | [] -> Cli.run_with settings (Cli.group base) args
+      | [(name, action), ...rest] ->
+        let first = Cli.handled (Cli.command (Slot.name_to_string name)) (fun _ -> action ())
+        let root = Cli.subcommand first "" base
+        Cli.run_with settings (Cli.group (List.fold_left attach root rest)) args
+    with
+    | Cli.CliError _ -> Fail.fail (RunError InvalidArguments)

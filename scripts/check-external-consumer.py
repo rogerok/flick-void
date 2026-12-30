@@ -11,7 +11,7 @@ Implements the reproducible external-consumer verification for issue #49:
 3. Instantiate the external consumer fixture in an isolated temporary workspace with a
    completely isolated Flick package store (`FLICK_STORE`), compiler cache
    (`XDG_CACHE_HOME`), home directory (`HOME`), and Go build cache (`GOCACHE`,
-   `GOPROXY=off`). The consumer depends directly on `void-policy` and `void-auth-http`
+   `GOPROXY=off`). The consumer installs policy, HTTP auth and server development packages
    via the temporary Git URL + tag + `subdir`, resolving transitive `../void-auth` from
    the same Git snapshot.
 4. Run 1 (install + lock + build + test + execute):
@@ -63,12 +63,19 @@ HTTP_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&
 STREAM_SOURCE_PREFIX = (
     "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/stream"
 )
+CLI_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/cli"
+RPC_SOURCE_PREFIX = "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/rpc"
 OFFICIAL_PACKAGE_SOURCES: dict[str, str] = {
     "std": STD_SOURCE_PREFIX,
     "http": HTTP_SOURCE_PREFIX,
     "stream": STREAM_SOURCE_PREFIX,
+    "cli": CLI_SOURCE_PREFIX,
+    "rpc": RPC_SOURCE_PREFIX,
 }
-CONSUMER_VOID_PACKAGES: tuple[str, ...] = ("void-policy", "void-auth-http")
+CONSUMER_VOID_PACKAGES = ("void-policy", "void-auth-http", "void-cli", "void-dash", "void-dev")
+_REQUIRED_MANIFESTS = tuple(
+    Path("packages") / name / "flick.toml" for name in (*CONSUMER_VOID_PACKAGES, "void-auth")
+)
 _SHA256_CHECKSUM_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -394,8 +401,7 @@ def verify_lockfile(
             f"got {sorted(packages_by_name)}"
         )
 
-    # Verify official 0.5.0 packages (std, plus transitive http and stream from void-auth-http)
-    # and their isolated store trees.
+    # Verify all official packages, including transitive dependencies, and their store trees.
     official_hashes: dict[str, str] = {}
     for pkg_name, expected_prefix in OFFICIAL_PACKAGE_SOURCES.items():
         entry = packages_by_name[pkg_name]
@@ -414,7 +420,7 @@ def verify_lockfile(
             )
         official_hashes[pkg_name] = pkg_hash
 
-    # Verify void-policy and void-auth-http entries share the exact tagged revision and tree hash.
+    # All direct Void imports must come from the same tagged revision and tree.
     void_hashes: dict[str, str] = {}
     for pkg_name in CONSUMER_VOID_PACKAGES:
         entry = packages_by_name[pkg_name]
@@ -435,20 +441,12 @@ def verify_lockfile(
             entry.get("checksum"), f"flick.lock package `{pkg_name}`"
         )
 
-    if void_hashes["void-policy"] != void_hashes["void-auth-http"]:
-        raise VerificationError(
-            "expected `void-policy` and `void-auth-http` to share one Git snapshot checksum, "
-            f"got {void_hashes!r}"
-        )
-    void_hash = void_hashes["void-policy"]
+    if len(set(void_hashes.values())) != 1:
+        raise VerificationError(f"expected one Void Git snapshot checksum, got {void_hashes!r}")
+    void_hash = next(iter(void_hashes.values()))
 
-    # Verify isolated store contains void-policy, void-auth-http, AND transitive ../void-auth.
     void_store_root = store_dir / void_hash
-    for rel_manifest in (
-        Path("packages/void-policy/flick.toml"),
-        Path("packages/void-auth-http/flick.toml"),
-        Path("packages/void-auth/flick.toml"),
-    ):
+    for rel_manifest in _REQUIRED_MANIFESTS:
         manifest_path = void_store_root / rel_manifest
         if not manifest_path.is_file():
             raise VerificationError(
@@ -632,11 +630,7 @@ def create_temp_git_source(
 
     _extract_tar_safely(archive_proc.stdout, dest_dir)
 
-    for rel in (
-        Path("packages/void-policy/flick.toml"),
-        Path("packages/void-auth-http/flick.toml"),
-        Path("packages/void-auth/flick.toml"),
-    ):
+    for rel in _REQUIRED_MANIFESTS:
         if not (dest_dir / rel).is_file():
             raise VerificationError(f"exported package tree is missing `{rel.as_posix()}`")
 

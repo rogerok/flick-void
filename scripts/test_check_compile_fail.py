@@ -739,7 +739,16 @@ class CompileFailRunnerTests(unittest.TestCase):
         for field in ("key", "timeout"):
             self.assertEqual(adapters[f"adapters-mail-raw-{field}"], "FLICK-T003")
             self.assertEqual(adapters[f"adapters-mail-private-{field}"], "FLICK-T001")
-        existing = [c for c in runner.CASES if c.name not in adapters]
+        devex = {
+            c.name: c.expected_code for c in runner.CASES
+            if c.name.startswith(("cli-", "dash-", "dev-"))
+        }
+        self.assertEqual(len(devex), 7)
+        self.assertEqual(devex["cli-raw-operation-id"], "FLICK-T003")
+        for prefix, boundary in (("cli", "url"), ("dash", "snapshot"), ("dev", "start")):
+            self.assertEqual(devex[f"{prefix}-raw-{boundary}"], "FLICK-T003")
+            self.assertEqual(devex[f"{prefix}-private-{boundary}-ctor"], "FLICK-T001")
+        existing = [c for c in runner.CASES if c.name not in adapters and c.name not in devex]
         t003_cases = [c for c in existing if c.expected_code == "FLICK-T003"]
         t001_cases = [c for c in existing if c.expected_code == "FLICK-T001"]
         e002_cases = [c for c in existing if c.expected_code == "FLICK-E002"]

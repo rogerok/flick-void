@@ -587,3 +587,17 @@ _Avoid_: Disk directory, S3 client, raw byte map
 **Signed URL**:
 An opaque, short-lived, cryptographically authenticated link scoped to a single authorized object and action, issued only with a Permit and masked in diagnostics so bearer signatures never leak into logs.
 _Avoid_: Public link, raw query string, unauthenticated attachment URL
+
+## Server Development
+
+**Package Command**:
+An explicitly contributed command that an application selects and exposes alongside commands from other packages.
+_Avoid_: Auto-discovered script, shell alias
+
+**Mount Snapshot**:
+A local description of the resolved contributions, handlers and access requirements assembled for a server, independent of which operations are published.
+_Avoid_: Request dump, public contract, authorization verdict
+
+**Scenario Replay**:
+A fresh execution of a selected scenario against a ready server generation, not a resubmission of previously recorded requests.
+_Avoid_: Write retry, traffic replay, hot reload
