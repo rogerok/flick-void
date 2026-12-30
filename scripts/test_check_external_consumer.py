@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 
 def _load_runner() -> ModuleType:
@@ -384,6 +385,140 @@ class ExternalConsumerUnitTests(unittest.TestCase):
             expected_tokens=("FLICK-P034", "not in the package store"),
             label="expected-fail",
         )
+
+    def test_verify_lockfile_derives_official_packages_from_official_package_sources(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            store_dir = Path(raw_tmp) / "store"
+            _make_valid_store(store_dir)
+
+            audit = runner.verify_lockfile(
+                _sample_lock(),
+                expected_git_url=_SAMPLE_GIT_URL,
+                expected_tag=_SAMPLE_TAG,
+                expected_rev=_SAMPLE_REV,
+                store_dir=store_dir,
+            )
+            self.assertEqual(
+                set(audit.package_names),
+                set(runner.OFFICIAL_PACKAGE_SOURCES.keys())
+                | set(runner.CONSUMER_VOID_PACKAGES),
+            )
+
+            # Adding an entry to OFFICIAL_PACKAGE_SOURCES must automatically be required
+            # by verify_lockfile (proving no duplicated hardcoded official package set).
+            with (
+                mock.patch.dict(
+                    runner.OFFICIAL_PACKAGE_SOURCES,
+                    {
+                        "rpc": "git+https://github.com/bondiano/flick-lang?tag=std-v0.5.0&subdir=packages/rpc"
+                    },
+                ),
+                self.assertRaises(runner.VerificationError) as ctx,
+            ):
+                runner.verify_lockfile(
+                    _sample_lock(),
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
+            self.assertIn("rpc", str(ctx.exception))
+
+    def test_verify_deps_output_accepts_genuine_entries_and_rejects_prefix_false_positives(
+        self,
+    ) -> None:
+        def make_deps_output(
+            *,
+            http_line: str = f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}",
+            std_line: str = f"  std 0.5.0  {runner.STD_SOURCE_PREFIX}",
+            stream_line: str = f"  stream 0.5.0  {runner.STREAM_SOURCE_PREFIX}",
+            void_auth_http_line: str = (
+                f"  void-auth-http 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
+                f"&subdir=packages/void-auth-http#{_SAMPLE_REV}"
+            ),
+            void_policy_line: str = (
+                f"  void-policy 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
+                f"&subdir=packages/void-policy#{_SAMPLE_REV}"
+            ),
+            extra_lines: tuple[str, ...] = (),
+        ) -> str:
+            lines = [
+                "Flick libraries (flick.lock):",
+                http_line,
+                std_line,
+                stream_line,
+                void_auth_http_line,
+                void_policy_line,
+                *extra_lines,
+            ]
+            return "\n".join(lines) + "\n"
+
+        # Genuine seed-sourced output passes.
+        runner._verify_deps_output(
+            make_deps_output(),
+            expected_git_url=_SAMPLE_GIT_URL,
+            expected_tag=_SAMPLE_TAG,
+            expected_rev=_SAMPLE_REV,
+        )
+
+        # Genuine git-cloned official packages with 40-char commit SHA pass.
+        runner._verify_deps_output(
+            make_deps_output(
+                http_line=f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}#{'b' * 40}",
+                std_line=f"  std 0.5.0  {runner.STD_SOURCE_PREFIX}#{'c' * 40}",
+                stream_line=f"  stream 0.5.0  {runner.STREAM_SOURCE_PREFIX}#{'d' * 40}",
+            ),
+            expected_git_url=_SAMPLE_GIT_URL,
+            expected_tag=_SAMPLE_TAG,
+            expected_rev=_SAMPLE_REV,
+        )
+
+        # Prefix-sharing package names / subdirs must NOT mask missing official or Void packages.
+        prefix_false_positives = [
+            make_deps_output(
+                http_line=f"  http-extra 0.5.0  {runner.HTTP_SOURCE_PREFIX}-extra",
+            ),
+            make_deps_output(
+                std_line=f"  std-compat 0.5.0  {runner.STD_SOURCE_PREFIX}-compat",
+            ),
+            make_deps_output(
+                stream_line=f"  stream-v2 0.5.0  {runner.STREAM_SOURCE_PREFIX}-v2",
+            ),
+            make_deps_output(
+                http_line=f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}-extra",
+            ),
+            make_deps_output(
+                http_line=f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}#not-a-sha",
+            ),
+            make_deps_output(
+                http_line=f"  http 0.4.9  {runner.HTTP_SOURCE_PREFIX}",
+            ),
+            make_deps_output(
+                void_auth_http_line=(
+                    f"  void-auth-http-extra 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
+                    f"&subdir=packages/void-auth-http#{_SAMPLE_REV}"
+                ),
+            ),
+            make_deps_output(
+                void_policy_line=(
+                    f"  void-policy 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
+                    f"&subdir=packages/void-policy#{_SAMPLE_REV}extra"
+                ),
+            ),
+            make_deps_output(
+                extra_lines=(f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}",),
+            ),
+        ]
+        for bad_output in prefix_false_positives:
+            with self.assertRaises(runner.VerificationError):
+                runner._verify_deps_output(
+                    bad_output,
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                )
 
 
 if __name__ == "__main__":

@@ -68,6 +68,7 @@ OFFICIAL_PACKAGE_SOURCES: dict[str, str] = {
     "http": HTTP_SOURCE_PREFIX,
     "stream": STREAM_SOURCE_PREFIX,
 }
+CONSUMER_VOID_PACKAGES: tuple[str, ...] = ("void-policy", "void-auth-http")
 _SHA256_CHECKSUM_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -209,7 +210,7 @@ def render_consumer_manifest(
             "transitively through `void-auth-http`"
         )
 
-    for pkg_name in ("void-policy", "void-auth-http"):
+    for pkg_name in CONSUMER_VOID_PACKAGES:
         spec = deps.get(pkg_name)
         expected = {
             "git": git_url,
@@ -332,17 +333,23 @@ def _require_sha256_checksum(raw_checksum: object, context: str) -> str:
     return match.group(1)
 
 
-def _verify_official_source(pkg_name: str, source: object, expected_prefix: str) -> None:
+def _is_valid_official_source(source: object, expected_prefix: str) -> bool:
     if not isinstance(source, str):
-        raise VerificationError(f"{pkg_name}: missing source string (got {source!r})")
+        return False
     if source == expected_prefix:
-        return
+        return True
     prefix_with_hash = f"{expected_prefix}#"
     if source.startswith(prefix_with_hash):
         rev = source[len(prefix_with_hash) :]
-        if _HEX40_RE.match(rev) is not None:
-            return
-    raise VerificationError(f"{pkg_name}: unexpected source origin {source!r}")
+        return _HEX40_RE.match(rev) is not None
+    return False
+
+
+def _verify_official_source(pkg_name: str, source: object, expected_prefix: str) -> None:
+    if not isinstance(source, str):
+        raise VerificationError(f"{pkg_name}: missing source string (got {source!r})")
+    if not _is_valid_official_source(source, expected_prefix):
+        raise VerificationError(f"{pkg_name}: unexpected source origin {source!r}")
 
 
 def verify_lockfile(
@@ -380,7 +387,7 @@ def verify_lockfile(
             raise VerificationError(f"duplicate [[package]] entry `{name}` in flick.lock")
         packages_by_name[name] = entry
 
-    expected_pkg_names = {"http", "std", "stream", "void-auth-http", "void-policy"}
+    expected_pkg_names = set(OFFICIAL_PACKAGE_SOURCES.keys()) | set(CONSUMER_VOID_PACKAGES)
     if set(packages_by_name) != expected_pkg_names:
         raise VerificationError(
             f"unexpected [[package]] set in flick.lock: expected {sorted(expected_pkg_names)}, "
@@ -409,7 +416,7 @@ def verify_lockfile(
 
     # Verify void-policy and void-auth-http entries share the exact tagged revision and tree hash.
     void_hashes: dict[str, str] = {}
-    for pkg_name in ("void-policy", "void-auth-http"):
+    for pkg_name in CONSUMER_VOID_PACKAGES:
         entry = packages_by_name[pkg_name]
         version = entry.get("version")
         if not isinstance(version, str) or not version.strip():
@@ -691,6 +698,17 @@ def _instantiate_consumer_fixture(
     shutil.copytree(test_dir, consumer_dir / "test")
 
 
+def _parse_deps_entries(deps_output: str) -> dict[str, list[tuple[str, str]]]:
+    entries_by_name: dict[str, list[tuple[str, str]]] = {}
+    for raw_line in deps_output.splitlines():
+        parts = raw_line.split()
+        if len(parts) != 3:
+            continue
+        pkg_name, version, source = parts
+        entries_by_name.setdefault(pkg_name, []).append((version, source))
+    return entries_by_name
+
+
 def _verify_deps_output(
     deps_output: str,
     *,
@@ -698,19 +716,39 @@ def _verify_deps_output(
     expected_tag: str,
     expected_rev: str,
 ) -> None:
-    for pkg_name in ("void-policy", "void-auth-http"):
+    entries_by_name = _parse_deps_entries(deps_output)
+
+    for pkg_name in CONSUMER_VOID_PACKAGES:
         expected_source = (
             f"git+{expected_git_url}?tag={expected_tag}&subdir=packages/{pkg_name}#{expected_rev}"
         )
-        if expected_source not in deps_output:
+        entries = entries_by_name.get(pkg_name, [])
+        if len(entries) != 1:
             raise VerificationError(
-                f"`flick deps` output missing expected origin `{expected_source}`:\n{deps_output}"
+                f"`flick deps` output expected exactly one `{pkg_name}` entry, "
+                f"found {len(entries)}:\n{deps_output}"
             )
-    for pkg_name, expected_prefix in OFFICIAL_PACKAGE_SOURCES.items():
-        if expected_prefix not in deps_output:
+        version, actual_source = entries[0]
+        if not version or actual_source != expected_source:
             raise VerificationError(
-                f"`flick deps` output missing expected `{pkg_name}` origin `{expected_prefix}`:\n"
+                f"`flick deps` output for `{pkg_name}` did not match expected origin "
+                f"`{expected_source}` (got version={version!r}, source={actual_source!r}):\n"
                 f"{deps_output}"
+            )
+
+    for pkg_name, expected_prefix in OFFICIAL_PACKAGE_SOURCES.items():
+        entries = entries_by_name.get(pkg_name, [])
+        if len(entries) != 1:
+            raise VerificationError(
+                f"`flick deps` output expected exactly one `{pkg_name}` entry, "
+                f"found {len(entries)}:\n{deps_output}"
+            )
+        version, actual_source = entries[0]
+        if version != STD_VERSION or not _is_valid_official_source(actual_source, expected_prefix):
+            raise VerificationError(
+                f"`flick deps` output for `{pkg_name}` did not match expected "
+                f"{STD_VERSION!r} origin `{expected_prefix}` "
+                f"(got version={version!r}, source={actual_source!r}):\n{deps_output}"
             )
 
 

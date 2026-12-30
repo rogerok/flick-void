@@ -98,6 +98,27 @@ let expect_set_token_err policy raw base_resp expected =
     if raw != "" then expect (String.contains raw (show err)) |> to.equal false
   | Ok _ -> Test.check (Test.is_true "expected Err \{show expected}, got Ok" false)
 
+expect_extract_accepted :
+  Cookie.CookiePolicy -> ServerRequest -> String ->{Async; Test.AssertionFailed} Unit
+let expect_extract_accepted policy req expected_value =
+  match CookieServer.extract_request_cookie policy req with
+  | CookieAccepted cred ->
+    expect (Redacted.reveal (Cookie.cookie_credential_value cred)) |> to.equal expected_value
+    expect (show (Cookie.cookie_credential_value cred)) |> to.equal "<redacted>"
+  | other -> Test.check (Test.is_true "expected CookieAccepted, got \{show other}" false)
+
+expect_extract_malformed : Cookie.CookiePolicy -> ServerRequest ->{Async; Test.AssertionFailed} Unit
+let expect_extract_malformed policy req =
+  match CookieServer.extract_request_cookie policy req with
+  | CookieMalformed -> expect true |> to.be_true
+  | other -> Test.check (Test.is_true "expected CookieMalformed, got \{show other}" false)
+
+expect_extract_absent : Cookie.CookiePolicy -> ServerRequest ->{Async; Test.AssertionFailed} Unit
+let expect_extract_absent policy req =
+  match CookieServer.extract_request_cookie policy req with
+  | CookieAbsent -> expect true |> to.be_true
+  | other -> Test.check (Test.is_true "expected CookieAbsent, got \{show other}" false)
+
 suite "Void.Auth.Http.CookieServer SESS-C07 ServerRequest extraction & fail-fast auth" {
   test "SESS-C07: extract_request_cookie rejects duplicates and unclosed quotes while ignoring unrelated cookies" {
     let policy = must_host_policy "__Host-sid" BrowserSession
@@ -196,6 +217,57 @@ suite "Void.Auth.Http.CookieServer SESS-C07 ServerRequest extraction & fail-fast
     expect (custom_method (make_request Http.Method.GET [("cookie", "__Host-sid=custom-val")]))
       |> to.equal (Accepted SessionCookie 3)
     expect (Ref.get custom_calls) |> to.equal 1
+  }
+
+  test "SESS-C07: handles mixed-case, wire-joined, and duplicate Cookie headers consistently on ServerRequest" {
+    let policy = must_host_policy "__Host-sid" BrowserSession
+
+    // Wire HTTP servers (Go net/http and Node http.IncomingMessage) join multiple
+    // incoming `Cookie` header lines with `"; "` into one lowercase `"cookie"` entry
+    // (RFC 9110 §5.3). Mixed-case names normalize to `"cookie"`, and joined duplicate
+    // auth cookies fail fast without invoking the verifier.
+    let mixed_case_ok =
+      make_request Http.Method.GET [("Cookie", "theme=dark; __Host-sid=joined_ok; lang=en")]
+    expect_extract_accepted policy mixed_case_ok "joined_ok"
+    expect (CookieServer.request_has_auth_cookie policy mixed_case_ok) |> to.be_true
+
+    let joined_dup =
+      make_request Http.Method.GET [("COOKIE", "__Host-sid=attacker; theme=dark; __Host-sid=victim")]
+    expect_extract_malformed policy joined_dup
+    expect (CookieServer.request_has_auth_cookie policy joined_dup) |> to.be_true
+
+    let verifier_calls = Ref.make 0
+    let session_method =
+      CookieServer.with_request_session_cookie
+        { policy; tag = SessionCookie }
+        (fun _token ->
+          Ref.update verifier_calls (+ 1)
+          Ok 1
+        )
+    expect (session_method joined_dup) |> to.equal (Rejected Malformed)
+    expect (Ref.get verifier_calls) |> to.equal 0
+
+    // `Http.Headers.from_input` / `Http.ClientRequest.set_headers` is a lowercase
+    // single-value map where a later header pair replaces an earlier pair of the same
+    // name identically across Go, JS `rt`, and JS `effect`.
+    let replaced_with_auth =
+      make_request
+        Http.Method.GET
+        [("Cookie", "__Host-sid=first"), ("cookie", "__Host-sid=second")]
+    expect_extract_accepted policy replaced_with_auth "second"
+    expect (CookieServer.request_has_auth_cookie policy replaced_with_auth) |> to.be_true
+
+    let replaced_with_unrelated =
+      make_request Http.Method.GET [("Cookie", "__Host-sid=first"), ("COOKIE", "theme=dark")]
+    expect_extract_absent policy replaced_with_unrelated
+    expect (CookieServer.request_has_auth_cookie policy replaced_with_unrelated) |> to.equal false
+
+    let replaced_with_dup =
+      make_request
+        Http.Method.GET
+        [("Cookie", "theme=dark"), ("cookie", "__Host-sid=a; __Host-sid=b")]
+    expect_extract_malformed policy replaced_with_dup
+    expect (CookieServer.request_has_auth_cookie policy replaced_with_dup) |> to.be_true
   }
 }
 
@@ -325,6 +397,18 @@ suite "Void.Auth.Http.CookieServer SESS-C09 ServerResponse set and clear cookies
 
       expect_set_token_err scoped_policy "" base_resp (InvalidTokenValue EmptyCookieValue)
       expect_set_token_err scoped_policy "bad;token" base_resp (InvalidTokenValue InvalidCookieValue)
+      let max_tok = String.repeat 4096 "z"
+      match CookieServer.set_token scoped_policy (Redacted.make max_tok) base_resp with
+      | Err err -> Test.check (Test.is_true "expected Ok 4096B set_token, got \{show err}" false)
+      | Ok resp ->
+        expect (String.contains max_tok (show resp)) |> to.equal false
+        expect (Http.Cookies.to_set_cookie_headers (Http.ServerResponse.cookies resp))
+          |> to.equal
+            [
+              "__Secure-sid="
+                ++ max_tok
+                ++ "; Max-Age=600; Domain=app.example; Path=/api; HttpOnly; Secure; SameSite=None",
+            ]
       expect_set_token_err
         scoped_policy
         (String.repeat 4097 "z")
