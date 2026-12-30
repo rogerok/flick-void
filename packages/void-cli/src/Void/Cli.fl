@@ -14,6 +14,8 @@ module Void.Cli exposing (
 )
 
 import Bytes
+import EqHash
+import HashMap
 import Void.OpenApi.Publish as Publish exposing (OperationId, Publication, PublicationSet)
 import Void.Rest.Operation as Operation exposing (OperationSpec)
 import Void.Rest.Path as Path exposing (PathSegment(..), PathTemplate)
@@ -206,24 +208,27 @@ let query_failure err =
   | DuplicateScalar _ -> DuplicateScalarQuery
   | MalformedEncoding _ -> InvalidEncoding
 
-encode_pair : (String, String) -> Result UrlError String
-let encode_pair (key, value) =
-  match (escape key, escape value) with
-  | (Ok k, Ok v) -> Ok (k ++ "=" ++ v)
-  | _ -> Err InvalidEncoding
+// ParsedQuery groups values by key. The input supplies only the interleaving;
+// every emitted value comes from the parsed queue for that key.
+encode_query : Query.ParsedQuery -> List String -> Result UrlError String
+let encode_query parsed order =
+  let rec emit keys queues parts =
+    match keys with
+    | [] -> Ok (if List.is_empty parts then "" else "?" ++ String.join "&" (List.reverse parts))
+    | [key, ...rest] ->
+      match HashMap.get key queues with
+      | Some [value, ...tail] ->
+        match (escape key, escape value) with
+        | (Ok k, Ok v) -> emit rest (HashMap.insert key tail queues) ([k ++ "=" ++ v] ++ parts)
+        | _ -> Err InvalidEncoding
+      | _ -> emit rest queues parts
+  emit order (HashMap.from_list EqHash.canonical (Query.entries parsed)) []
 
 render_query : OperationSpec -> Pairs -> Result UrlError String
 let render_query spec pairs =
   match Query.parse_query_pairs spec.unknown_query_policy spec.query_params pairs with
   | Err err -> Err (query_failure err)
-  | Ok parsed ->
-    // Query.entries groups by key. Filter the original sequence so interleaved
-    // repeated keys keep their exact order and ignored keys never hit the wire.
-    let kept = List.filter (fun (key, _) -> not (List.is_empty (Query.values key parsed))) pairs
-    match Result.all (List.map encode_pair kept) with
-    | Err err -> Err err
-    | Ok [] -> Ok ""
-    | Ok parts -> Ok ("?" ++ String.join "&" parts)
+  | Ok parsed -> encode_query parsed (List.map (fun (key, _) -> key) pairs)
 
 /// Builds a relative URL from decoded path and query arguments. A literal `%`
 /// is data, never an escape supplied by the caller.
