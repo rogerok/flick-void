@@ -1,0 +1,303 @@
+/// Go-only Resend adapter for the `Void.Mail.Mailer` port. Performs at most
+/// one POST per send. A missing or ambiguous receipt is not a safe retry.
+module Void.Mail.Http exposing (ConfigError(..), ApiKey, Timeout, parse_api_key, timeout_ms, resend)
+
+import Bytes
+import Redacted
+import Void.Mail as Mail exposing (EmailBodyView(..), MailError(..))
+import Void.Mail.Ascii as Ascii
+
+/// Configuration errors contain neither the secret nor the input text.
+type ConfigError = InvalidApiKey | InvalidTimeout
+  deriving Eq, Show
+
+/// A validated bearer credential. `show` never reveals the key.
+opaque type ApiKey = ApiKey (Redacted String)
+
+instance Show ApiKey =
+  let show _ = "<redacted>"
+
+/// Total HTTP exchange deadline, including connection setup and the response body.
+opaque type Timeout = Timeout Int
+  deriving Eq, Show
+
+/// Accepts Resend keys with `re_` and a nonempty ASCII token (letters, digits,
+/// `_` or `-`); 256 bytes maximum. Whitespace is rejected, never trimmed.
+parse_api_key : Redacted String -> Result ConfigError ApiKey
+let parse_api_key secret =
+  let raw = Redacted.reveal secret
+  let allowed b = Ascii.is_ascii_alnum_byte b || b == 95 || b == 45
+  if String.starts_with "re_" raw
+    && String.length raw > 3
+    && String.length raw <= 256
+    && List.all allowed (Bytes.from_string raw) then
+    Ok (ApiKey secret)
+  else
+    Err InvalidApiKey
+
+/// Validates `1..60000` milliseconds; zero cannot disable the deadline.
+timeout_ms : Int -> Result ConfigError Timeout
+let timeout_ms ms = if ms >= 1 && ms <= 60000 then Ok (Timeout ms) else Err InvalidTimeout
+
+// https://resend.com/docs/knowledge-base/what-attachment-types-are-not-supported
+blocked_extensions : List String
+let blocked_extensions =
+  String.split
+    " "
+    ("adp app asp bas bat cer chm cmd com cpl crt csh der exe fxp gadget hlp hta inf ins "
+      ++ "isp its js jse ksh lib lnk mad maf mag mam maq mar mas mat mau mav maw mda mdb "
+      ++ "mde mdt mdw mdz msc msh msh1 msh2 mshxml msh1xml msh2xml msi msp mst ops "
+      ++ "pcd pif plg prf prg reg scf scr sct shb shs sys ps1 ps1xml ps2 ps2xml psc1 psc2 "
+      ++ "tmp url vb vbe vbs vps vsmacros vss vst vsw vxd ws wsc wsf wsh xnk")
+
+filename : Mail.Attachment -> String
+let filename file = Mail.filename_text (Mail.attachment_filename file)
+
+blocked : Mail.Attachment -> Bool
+let blocked file =
+  let name = String.to_lower (filename file)
+  List.any (fun ext -> String.ends_with ("." ++ ext) name) blocked_extensions
+
+// The core caps each file at 50 MiB, so computing padded Base64 length is
+// exact even for a rejected file. Never add an unbounded list of sizes.
+files_fit : Int -> List Mail.Attachment -> Bool
+let rec files_fit remaining files =
+  match files with
+  | [] -> true
+  | [file, ...rest] ->
+    let bytes = Mail.attachment_size_bytes file
+    let size = ((bytes + 2) / 3) * 4
+    bytes > 0 && size <= remaining && not (blocked file) && files_fit (remaining - size) rest
+
+mailbox : Mail.Mailbox -> String
+let mailbox box =
+  let address = Mail.address_text (Mail.mailbox_address box)
+  match Mail.mailbox_display_name box with
+  | None -> address
+  | Some name ->
+    let escaped =
+      Mail.display_name_text name
+      |> String.replace_all "\\" "\\\\"
+      |> String.replace_all "\"" "\\\""
+    "\"" ++ escaped ++ "\" <" ++ address ++ ">"
+
+// Keep each encoded value separate until the final byte-budget check. An
+// invalid string produces an empty fragment, never a partial JSON object.
+collection : String -> String -> (a -> List String) -> List a -> List String
+let collection prefix suffix render items =
+  match items with
+  | [] -> []
+  | [first, ...rest] ->
+    [prefix] ++ render first ++ List.flat_map (fun item -> [","] ++ render item) rest ++ [suffix]
+
+addresses : String -> List Mail.Mailbox -> List String
+let addresses field boxes =
+  collection ("," ++ quote field ++ ":[") "]" (fun box -> [quote (mailbox box)]) boxes
+
+header_fields : Mail.EmailHeader -> List String
+let header_fields header =
+  let key = Mail.header_name_text (Mail.header_name header)
+  let value = Mail.header_value_text (Mail.header_value header)
+  [quote key, ":", quote value]
+
+body_fields : Mail.EmailBody -> List String
+let body_fields body =
+  match Mail.body_view body with
+  | TextOnlyView text -> [",\"text\":", quote text]
+  | HtmlOnlyView html -> [",\"html\":", quote html]
+  | MultipartView parts -> [",\"text\":", quote parts.text, ",\"html\":", quote parts.html]
+
+file_fields : Mail.Attachment -> List String
+let file_fields file = [
+  "{\"filename\":",
+  quote (filename file),
+  ",\"content_type\":",
+  quote (Mail.content_type_text (Mail.attachment_content_type file)),
+  ",\"content\":\"",
+  base64 (Mail.attachment_content file),
+  "\"}",
+]
+
+encode : Mail.EmailMessage -> Result Mail.MailError String
+let encode message =
+  let files = Mail.message_attachments message
+  let custom = Mail.message_headers message
+  if List.is_empty (Mail.message_to message) || Mail.message_recipient_count message > 50 then
+    Err (PermanentFailure { reason = "Resend requires To and at most 50 recipients" })
+  else if List.length custom > 1000 || List.length files > 1000 || not (files_fit 40000000 files) then
+    Err (PermanentFailure { reason = "unsupported Resend headers or attachments" })
+  else
+    let reply =
+      match Mail.message_reply_to message with
+      | None -> []
+      | Some box -> [",\"reply_to\":", quote (mailbox box)]
+    let fields =
+      [
+        "{\"from\":",
+        quote (mailbox (Mail.message_sender message)),
+        ",\"subject\":",
+        quote (Mail.subject_text (Mail.message_subject message)),
+      ]
+        ++ addresses "to" (Mail.message_to message)
+        ++ addresses "cc" (Mail.message_cc message)
+        ++ addresses "bcc" (Mail.message_bcc message)
+        ++ reply
+        ++ collection ",\"headers\":{" "}" header_fields custom
+        ++ body_fields (Mail.message_body message)
+        ++ collection ",\"attachments\":[" "]" file_fields files
+        ++ ["}"]
+    if fits_request fields then
+      Ok (String.join "" fields)
+    else
+      Err (PermanentFailure { reason = "invalid or oversized Resend message" })
+
+uncertain : Result Mail.MailError Mail.MailReceipt
+let uncertain = Err (UncertainDelivery { reason = "Resend acceptance unconfirmed" })
+
+classify : (Int, String) -> Result Mail.MailError Mail.MailReceipt
+let classify (status, evidence) =
+  if status == 200 then
+    match Mail.parse_message_id evidence with
+    | Ok message_id -> Ok (Mail.mail_receipt message_id)
+    | Err _ -> uncertain
+  else if status == 429
+    && List.any (== evidence) [
+      "rate_limit_exceeded",
+      "daily_quota_exceeded",
+      "monthly_quota_exceeded",
+    ] then
+    Err (TemporaryFailure { reason = "Resend rate or quota limit" })
+  else if evidence != "" && List.any (== status) [400, 401, 403, 422] then
+    Err (PermanentFailure { reason = "Resend rejected message or credentials" })
+  else
+    uncertain
+
+/// Constructs a Go mailer for `https://api.resend.com/emails` only. Requires
+/// To, at most 50 total recipients and at most 40 MB of JSON including padded
+/// Base64. Unsupported messages fail locally. Never redirects or retries.
+/// Only a confirmed rate/quota rejection allows the caller to retry. Reconcile
+/// `UncertainDelivery` before taking any action that could duplicate mail.
+resend : ApiKey -> Timeout -> Mail.Mailer {IO, Async}
+let resend (ApiKey secret) (Timeout ms) =
+  let send message =
+    match encode message with
+    | Err err -> Err err
+    | Ok payload -> classify (post (Redacted.reveal secret) ms payload)
+  { send }
+
+// Inline so the Go backend carries the bindings into a consuming package.
+// FetchClient follows redirects internally. RoundTrip sends just this request;
+// no shared connection, HTTP/2 replay, decompression or redirect machinery.
+foreign module inline """
+import (
+    "bytes"
+    "context"
+    "crypto/tls"
+    "encoding/base64"
+    "encoding/json"
+    "io"
+    "mime"
+    "net/http"
+    "regexp"
+    "strings"
+    "time"
+    "unicode/utf8"
+)
+
+const voidResendLimit = 40000000
+const voidResendResponseLimit = 16384
+var voidResendID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
+
+// Do not let encoding/json's case-insensitive struct keys or last-wins
+// duplicate handling turn an ambiguous object into a positive receipt.
+func voidResendEvidence(status int, data []byte) string {
+    if !utf8.Valid(data) || !json.Valid(data) { return "" }
+    d := json.NewDecoder(bytes.NewReader(data))
+    d.UseNumber()
+    if t, _ := d.Token(); t != json.Delim('{') { return "" }
+    fields := make(map[string]any)
+    for d.More() {
+        k, err := d.Token()
+        if err != nil { return "" }
+        key, ok := k.(string)
+        if !ok { return "" }
+        if _, found := fields[key]; found { return "" }
+        v, err := d.Token()
+        if err != nil { return "" }
+        if _, nested := v.(json.Delim); nested { return "" }
+        fields[key] = v
+    }
+    if status == 200 && len(fields) == 1 {
+        id, _ := fields["id"].(string)
+        if voidResendID.MatchString(id) { return id }
+    }
+    if status >= 400 && status < 500 && len(fields) == 3 {
+        code, _ := fields["statusCode"].(json.Number)
+        number, err := code.Int64()
+        name, _ := fields["name"].(string)
+        message, _ := fields["message"].(string)
+        if err == nil && number == int64(status) && message != "" { return name }
+    }
+    return ""
+}
+
+func voidResendPost(parent flickrt.Context, key, ms, payload flickrt.Value) flickrt.Value {
+    unknown := []flickrt.Value{int32(0), ""}
+    ctx, cancel := context.WithTimeout(parent, time.Duration(ms.(int32))*time.Millisecond)
+    defer cancel()
+    req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.resend.com/emails", strings.NewReader(payload.(string)))
+    if err != nil { return unknown }
+    req.Header.Set("Authorization", "Bearer "+key.(string))
+    req.Header.Set("Content-Type", "application/json")
+    req.Header.Set("User-Agent", "void-mail-http/0.1.0")
+    transport := &http.Transport{
+        Proxy: http.ProxyFromEnvironment,
+        TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+        TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+        DisableKeepAlives: true,
+        DisableCompression: true,
+        MaxResponseHeaderBytes: voidResendResponseLimit,
+    }
+    resp, err := transport.RoundTrip(req)
+    if err != nil { return unknown }
+    defer resp.Body.Close()
+    media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+    if err != nil || media != "application/json" || len(resp.Header.Values("Content-Type")) != 1 { return unknown }
+    data, err := io.ReadAll(io.LimitReader(resp.Body, voidResendResponseLimit+1))
+    if err != nil || len(data) > voidResendResponseLimit { return unknown }
+    return []flickrt.Value{int32(resp.StatusCode), voidResendEvidence(resp.StatusCode, data)}
+}
+"""
+
+quote : String -> String
+foreign pure quote from inline """
+func(_ *flickrt.Fiber, raw flickrt.Value) flickrt.Value {
+    s := raw.(string)
+    if len(s) > voidResendLimit || !utf8.ValidString(s) { return "" }
+    encoded, _ := json.Marshal(s)
+    return string(encoded)
+}
+"""
+
+base64 : Bytes.Bytes -> String
+foreign pure base64 from inline """
+func(_ *flickrt.Fiber, data flickrt.Value) flickrt.Value {
+    return base64.StdEncoding.EncodeToString(flickrt.BytesToGo(data))
+}
+"""
+
+fits_request : List String -> Bool
+foreign pure fits_request from inline """
+func(_ *flickrt.Fiber, fields flickrt.Value) flickrt.Value {
+    remaining := voidResendLimit
+    for _, field := range fields.([]flickrt.Value) {
+        part := field.(string)
+        if len(part) == 0 || len(part) > remaining { return false }
+        remaining -= len(part)
+    }
+    return true
+}
+"""
+
+post : String -> Int -> String ->{IO, Async} (Int, String)
+foreign post from inline "voidResendPost"
