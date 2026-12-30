@@ -833,6 +833,16 @@ class Q10CanaryAndGuardrailTests(unittest.TestCase):
         self.assertEqual(stop, "UNSUPPORTED_MAX_EFFORT")
         self.assertIn("Скрытое понижение effort запрещено", msg)
 
+    def test_env_defaults_enable_catalog_check_and_timeout(self):
+        with patch.dict(
+            os.environ,
+            {"SYCH_CHECK_CATALOG": "1", "SYCH_REVIEW_TIMEOUT": "900"},
+            clear=False,
+        ):
+            parsed = pub.parse_args(["42"])
+        self.assertTrue(parsed.check_catalog)
+        self.assertEqual(parsed.timeout, 900)
+
 
 if __name__ == "__main__":
     unittest.main()

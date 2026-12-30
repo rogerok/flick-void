@@ -1405,6 +1405,17 @@ def _handle_review_failure(
     return exc.exit_code or 1
 
 
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _default_timeout_from_env() -> int:
+    raw = os.environ.get("SYCH_REVIEW_TIMEOUT", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return DEFAULT_REVIEW_TIMEOUT_SECONDS
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Запускает Sych на PR GitHub и публикует summary + inline-комментарии.",
@@ -1424,13 +1435,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--check-catalog",
         action="store_true",
-        help="Проверить живой каталог OpenCode Go (alias drift, цены, effort, ZDR) перед запуском Sych.",
+        default=_env_truthy("SYCH_CHECK_CATALOG"),
+        help="Проверить живой каталог OpenCode Go (alias drift, цены, effort, ZDR) перед запуском Sych (также включается через SYCH_CHECK_CATALOG=1).",
     )
     parser.add_argument(
         "--timeout",
         type=int,
-        default=DEFAULT_REVIEW_TIMEOUT_SECONDS,
-        help=f"Максимальное время работы `sych review` в секундах (по умолчанию: {DEFAULT_REVIEW_TIMEOUT_SECONDS}).",
+        default=_default_timeout_from_env(),
+        help=f"Максимальное время работы `sych review` в секундах (по умолчанию: SYCH_REVIEW_TIMEOUT или {DEFAULT_REVIEW_TIMEOUT_SECONDS}).",
     )
     return parser.parse_args(argv)
 
