@@ -25,7 +25,9 @@ module Void.Security.Middleware exposing (
   default_rejection_response,
   extract_cookie_token,
   extract_header_token,
+  evaluate_request_upgrade_origin,
   protect_origin,
+  protect_upgrade_origin,
   protect_csrf,
   protect_writes,
   apply_security_headers,
@@ -257,6 +259,46 @@ let evaluate_request_origin policy req =
     host = Http.Headers.get "host" headers
   }
 
+/// Evaluates Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Host` rules on a
+/// `ServerRequest` unconditionally (without treating `GET` as a `SafeMethod`).
+///
+/// Designed for WebSocket pre-upgrade `authorize request` callbacks (as in
+/// `bondiano/flick-ui#40`) so cross-origin `GET` handshakes are rejected before
+/// calling `Http.ServerResponse.websocket` or attaching a session. Browser
+/// WebSocket endpoints should pass `Origin.strict_policy` so requests omitting
+/// both `Sec-Fetch-Site` and `Origin` are rejected.
+///
+/// ```flick
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Http.ServerResponse exposing (ServerResponse)
+/// import Http.Status
+/// import Void.Security exposing (SecurityDecision(..))
+/// import Void.Security.Middleware as SecurityMiddleware
+/// import Void.Security.Origin as Origin
+///
+/// authorize_ws_upgrade :
+///   (ServerRequest ->{r; e} Result ServerResponse p)^{} ->
+///   ServerRequest ->{r; e}
+///   Result ServerResponse p
+/// let authorize_ws_upgrade verify_principal req =
+///   match SecurityMiddleware.evaluate_request_upgrade_origin Origin.strict_policy req with
+///   | Rejected _ ->
+///     Err
+///       (Http.ServerResponse.text "Forbidden: cross-origin WebSocket upgrade rejected" {
+///         ...Http.ServerResponse.defaults
+///         status = Some (Http.Status.from_literal Http.Status.Forbidden)
+///       })
+///   | Allowed -> verify_principal req
+/// ```
+evaluate_request_upgrade_origin : OriginPolicy -> ServerRequest -> SecurityDecision
+let evaluate_request_upgrade_origin policy req =
+  let headers = Http.ServerRequest.headers req
+  Origin.evaluate_upgrade_origin policy {
+    sec_fetch_site = Http.Headers.get "sec-fetch-site" headers
+    origin = Http.Headers.get "origin" headers
+    host = Http.Headers.get "host" headers
+  }
+
 verify_expected_with_raw : Option CsrfToken -> Option (Redacted String) -> SecurityDecision
 let verify_expected_with_raw expected submitted =
   match expected with
@@ -289,6 +331,34 @@ protect_origin : ProtectionScope^{} -> OriginPolicy -> Handler r e -> Handler r 
 let protect_origin protection_scope origin_policy handler =
   protect_writes (origin_only_protection protection_scope origin_policy) handler
 
+/// Middleware enforcing unconditional Fetch Metadata (`Sec-Fetch-Site`) and
+/// `Origin`/`Host` verification on pre-upgrade requests (including `GET`
+/// WebSocket handshakes).
+///
+/// On `Rejected reason`, `on_rejected reason` is returned immediately and the
+/// inner `handler` (such as a `Http.ServerResponse.websocket` / `attach` route)
+/// is never invoked. Browser WebSocket endpoints should pass
+/// `Origin.strict_policy`.
+///
+/// ```flick
+/// import Http.Middleware exposing (Handler)
+/// import Void.Security.Middleware as SecurityMiddleware
+/// import Void.Security.Origin as Origin
+///
+/// guard_ws_route : Handler r e -> Handler r e
+/// let guard_ws_route upgrade_handler =
+///   upgrade_handler
+///   |> SecurityMiddleware.protect_upgrade_origin
+///     Origin.strict_policy
+///     SecurityMiddleware.default_rejection_response
+/// ```
+protect_upgrade_origin :
+  OriginPolicy -> (SecurityRejection -> ServerResponse)^{} -> Handler r e -> Handler r e
+let protect_upgrade_origin origin_policy on_rejected handler req =
+  match evaluate_request_upgrade_origin origin_policy req with
+  | Allowed -> handler req
+  | Rejected reason -> on_rejected reason
+
 /// Middleware enforcing CSRF token verification on unsafe requests within `protection_scope`.
 protect_csrf : ProtectionScope^{} -> (CsrfVerification r e)^{} -> Handler r e -> Handler r e
 let protect_csrf protection_scope verification handler req =
@@ -300,6 +370,42 @@ let protect_csrf protection_scope verification handler req =
     handler req
 
 /// Middleware enforcing combined Origin/`Sec-Fetch-Site` and optional CSRF write protection.
+///
+/// ### Middleware composition order (`SEAM1-SEC-001`)
+///
+/// Always place `protect_writes` **inside** `Http.Middleware.cors` and
+/// `Void.Security.HeadersMiddleware.security_headers`:
+///
+/// `router |> SecurityMiddleware.protect_writes protection |> cors |> security_headers`
+///
+/// Because `protect_writes` returns `403` directly on rejected writes, keeping
+/// `cors` outside it ensures browsers still receive `Access-Control-Allow-Origin`
+/// on `403` denials (avoiding opaque CORS network failures), and keeping
+/// `security_headers` outermost ensures baseline defensive headers attach to
+/// every response, including rejections.
+///
+/// ```flick
+/// import Http.Middleware exposing (Handler)
+/// import Void.Security.Csrf as Csrf
+/// import Void.Security.Middleware as SecurityMiddleware exposing (ProtectionScope(..))
+/// import Void.Security.Origin as Origin
+///
+/// compose_write_pipeline :
+///   (Handler r e -> Handler r e)^{} ->
+///   (Handler r e -> Handler r e)^{} ->
+///   Handler r e ->
+///   Handler r e
+/// let compose_write_pipeline cors security_headers router =
+///   let protection =
+///     SecurityMiddleware.double_submit_protection
+///       CookieBearingRequests
+///       Origin.strict_policy
+///       Csrf.default_config
+///   router
+///   |> SecurityMiddleware.protect_writes protection
+///   |> cors
+///   |> security_headers
+/// ```
 protect_writes : WriteProtection r e -> Handler r e -> Handler r e
 let protect_writes (WriteProtection cfg) handler req =
   if matches_scope cfg.protection_scope req then
