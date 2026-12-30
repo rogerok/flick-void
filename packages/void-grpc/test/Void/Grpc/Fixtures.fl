@@ -1,0 +1,108 @@
+module Void.Grpc.Fixtures exposing (
+  Event(..),
+  Trace,
+  Method(..),
+  Reply(..),
+  must,
+  viewer,
+  spec,
+  options,
+  operation,
+  registry,
+  request,
+  request_bytes,
+  response_bytes,
+)
+
+import Fail
+import Ref
+import Test
+import Void.Auth as Auth exposing (Viewer)
+import Void.Core as Core
+import Void.Grpc as Grpc
+import Void.Grpc.Protocol exposing (RequestHead)
+import Void.Http.Problem as Problem
+import Void.Policy as Policy
+import Void.Proto.Codec as Codec
+import Void.Proto.Field as Field
+import Void.Proto.Wire as Wire
+import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Path as Path
+
+type Method = Token
+
+type Reply = Total Int
+
+type Event = Authenticate | Load Int Int | Execute Int Int
+  deriving Eq, Show
+
+type alias Trace = Ref (List Event)
+
+must : Show err => Result err a ->{; Test.AssertionFailed} a
+let must result =
+  match result with
+  | Ok value -> value
+  | Err err -> Fail.fail (Test.AssertionFailed (show err))
+
+viewer : Int ->{; Test.AssertionFailed} Viewer Method Int
+let viewer user =
+  accept : Int -> Result String Int
+  let accept = Ok
+  must (Auth.resolve_optional [Auth.with_method Token Some accept] user)
+
+spec : Unit ->{; Test.AssertionFailed} Operation.OperationSpec
+let spec () = Operation.operation_spec Post (must (Path.parse_path "/items")) RequirePolicy
+
+// Independent proto3 vectors: field 1 varint 150, field 2 varint 151.
+request_bytes : List Int
+let request_bytes = [8, 150, 1]
+
+response_bytes : List Int
+let response_bytes = [16, 151, 1]
+
+request : RequestHead
+let request = {
+  path = "/shop.v1.Items/Update"
+  method = "POST"
+  content_type = Some "application/proto"
+  version = Some "1"
+  encoding = None
+  timeout_ms = None
+}
+
+options : Unit ->{; Test.AssertionFailed} Grpc.Options Int Reply
+let options () =
+  let one = must (Field.parse_field_number 1)
+  let two = must (Field.parse_field_number 2)
+  {
+    path = request.path
+    access = RequirePolicy
+    limits = must (Wire.make_limits { max_message_bytes = 3; max_fields = 1; max_depth = 1 })
+    request = Codec.message_codec 0 [Codec.int32_field one identity (fun n _ -> n)]
+    response =
+      Codec.message_codec (Total 0) [
+        Codec.int32_field two (fun (Total n) -> n) (fun n _ -> Total n),
+      ]
+  }
+
+operation : Trace -> Operation.PolicyOperation {State} {} Method Int Int String Int Reply
+let operation trace = {
+  policy = Policy.owner identity identity "secret reason"
+  problems = {
+    on_missing_parent = Problem.not_found "secret parent"
+    on_missing_resource = Problem.not_found "secret resource"
+    on_denied = Problem.forbidden
+  }
+  load = fun who n ->
+    Ref.update trace (++ [Load (Auth.subject who) n])
+    if n == 0 then None else Some 7
+  execute = fun _ permit n ->
+    Ref.update trace (++ [Execute (Policy.permitted permit) n])
+    if n == 1 then Err (Problem.internal_error "secret failure") else Operation.ok (Total 151)
+}
+
+registry : Trace ->{; Test.AssertionFailed} Grpc.Registry {State} {} Method Int
+let registry trace =
+  let pub = must (Grpc.publish_policy (spec ()) (options ()) (operation trace))
+  let id = must (Core.parse_contribution_id "shop.update")
+  must (Grpc.assemble [must (Grpc.contribute id [] pub)])

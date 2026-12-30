@@ -1,0 +1,285 @@
+/// Explicit, policy-gated Connect unary publications. Neither a REST mount nor
+/// an OpenAPI publication contributes a procedure. Only the two policy runners
+/// below can bind a typed operation to its Protobuf codecs.
+module Void.Grpc exposing (
+  AssemblyError(..),
+  Options,
+  Publication,
+  PublicationSlotTag,
+  Registry,
+  Call,
+  publish_policy,
+  publish_scoped_policy,
+  publication_slot,
+  contribute,
+  assemble,
+  services,
+  prepare,
+  max_message_bytes,
+  decode,
+)
+
+import Bytes exposing (Bytes)
+import EqHash
+import HashMap
+import HashSet
+import Void.Auth exposing (Viewer)
+import Void.Core as Core exposing (Contribution, Slot)
+import Void.Grpc.Protocol as Protocol exposing (ConnectError(..), RequestHead)
+import Void.Proto.Codec as Codec exposing (MessageCodec)
+import Void.Proto.Field as Field
+import Void.Proto.Wire as Wire exposing (DecodeLimits, UnknownFieldPolicy(..))
+import Void.Rest.Operation as Operation exposing (
+  AccessMode(..),
+  OperationSpec,
+  OperationOutcome,
+  PolicyOperation,
+  ScopedPolicyOperation,
+)
+
+/// Publication validation and assembly failures, including native slot errors.
+type AssemblyError =
+  | InvalidProcedure
+  | AccessWideningNotAllowed AccessMode AccessMode
+  | PolicyRequired
+  | InvalidSlot
+  | SlotError Core.ResolveError
+  | DuplicateProcedure String
+  deriving Eq, Show
+
+/// Explicit wire contract. The message types must match the operation's input
+/// and reply body. Only `RequirePolicy` is supported on this surface.
+type alias Options input body = {
+  path : String
+  access : AccessMode
+  request : MessageCodec input
+  response : MessageCodec body
+  limits : DecodeLimits
+}
+
+type alias Invocation (r : ServiceRow) (e : ErrorRow) method subject =
+  Viewer method subject ->{r; e} Result ConnectError Bytes
+
+/// A validated name and a sealed binary binding to a policy operation. The
+/// input and reply types are erased only after binding both matching codecs.
+opaque type Publication (r : ServiceRow) (e : ErrorRow) method subject =
+  | Publication {
+    service_name : String
+    path : String
+    max_bytes : Int
+    decode_body : Bytes -> Result ConnectError (Invocation r e method subject)
+  }
+
+/// Nominal tag reserved for the Connect publication slot.
+type PublicationSlotTag = PublicationSlotTag
+
+/// Unique procedure index in resolved contribution order, required to mount routes.
+opaque type Registry (r : ServiceRow) (e : ErrorRow) method subject =
+  | Registry {
+    services : List String
+    procedures : HashMap.HashMap EqHash.Canonical String (Publication r e method subject)
+  }
+
+/// Only an assembled procedure with accepted request metadata can decode a call.
+opaque type Call (r : ServiceRow) (e : ErrorRow) method subject =
+  | Call (Publication r e method subject)
+
+valid_identifier : String -> Bool
+let valid_identifier name = Result.is_ok (Field.parse_field_name name)
+
+// The full path is the external key. Never normalize a case-sensitive name,
+// accept a router pattern, or infer it from the operation's REST path.
+parse_service : String -> Result AssemblyError String
+let parse_service path =
+  match String.split "/" path with
+  | ["", service_name, method] ->
+    let parts = String.split "." service_name
+    if List.length parts >= 2 && List.all valid_identifier parts && valid_identifier method then
+      Ok service_name
+    else
+      Err InvalidProcedure
+  | _ -> Err InvalidProcedure
+
+access_rank : AccessMode -> Int
+let access_rank access =
+  match access with
+  | Public -> 0
+  | OptionalAuth -> 1
+  | RequireAuth -> 2
+  | RequirePolicy -> 3
+
+bind_operation :
+  Options input body ->
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  Bytes ->
+  Result ConnectError (Invocation r e method subject)
+let bind_operation opts run raw =
+  match Codec.decode_message opts.limits RejectUnknown opts.request raw with
+  | Err err -> Err (Protocol.wire_error err)
+  | Ok decoded ->
+    Ok (fun viewer ->
+      match run viewer (Codec.decoded_value decoded) with
+      | Err problem -> Err (Protocol.problem_error problem)
+      | Ok reply -> Ok (Codec.encode_message opts.response reply.body)
+    )
+
+publish :
+  OperationSpec ->
+  Options input body ->
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  Result AssemblyError (Publication r e method subject)
+let publish spec opts run =
+  if access_rank opts.access < access_rank spec.access then
+    Err (AccessWideningNotAllowed spec.access opts.access)
+  else if opts.access != RequirePolicy then
+    Err PolicyRequired
+  else
+    match parse_service opts.path with
+    | Err err -> Err err
+    | Ok service_name ->
+      Ok
+        (Publication {
+          service_name
+          path = opts.path
+          max_bytes = Wire.limits_max_message_bytes opts.limits
+          decode_body = bind_operation opts run
+        })
+
+/// Publish a protected operation using `Operation.run_require_policy`. Guests
+/// cannot load; only a policy grant issues the `Permit` accepted by `execute`.
+/// No REST headers or error text are copied into Connect responses.
+///
+/// ```flick
+/// import Void.Core as Core
+/// import Void.Grpc as Grpc
+/// import Void.Proto.Codec as Proto
+/// import Void.Proto.Wire as Wire
+/// import Void.Rest.Operation as Operation exposing (AccessMode(..))
+///
+/// publish_update :
+///   Operation.OperationSpec ->
+///   Operation.PolicyOperation {} {} String Int Int String Int Bool ->
+///   (Proto.MessageCodec Int)^{} -> (Proto.MessageCodec Bool)^{} ->
+///   Result Grpc.AssemblyError (Grpc.Publication {} {} String Int)
+/// let publish_update spec operation input output =
+///   Grpc.publish_policy spec {
+///     path = "/shop.v1.Items/Update"
+///     access = RequirePolicy
+///     request = input
+///     response = output
+///     limits = Wire.default_limits
+///   } operation
+///
+/// install : Core.ContributionId -> (Grpc.Publication {} {} String Int)^{} -> Result Grpc.AssemblyError (Grpc.Registry {} {} String Int)
+/// let install id published =
+///   match Grpc.contribute id [] published with
+///   | Err err -> Err err
+///   | Ok contribution -> Grpc.assemble [contribution]
+/// ```
+publish_policy :
+  OperationSpec ->
+  Options input body ->
+  PolicyOperation r e method subject resource reason input body ->
+  Result AssemblyError (Publication r e method subject)
+let publish_policy spec opts op = publish spec opts (Operation.run_require_policy op)
+
+/// Publish a parent-scoped lookup with `Operation.run_require_scoped_policy`;
+/// missing parent and missing resource follow the operation's own problem map.
+publish_scoped_policy :
+  OperationSpec ->
+  Options input body ->
+  ScopedPolicyOperation r e method subject resource reason input body ->
+  Result AssemblyError (Publication r e method subject)
+let publish_scoped_policy spec opts op = publish spec opts (Operation.run_require_scoped_policy op)
+
+/// The `void.grpc.publications` slot with one ordered `feature` stage.
+publication_slot :
+  Unit ->
+  Result
+    AssemblyError
+    {
+      slot : Slot PublicationSlotTag (Publication r e method subject)
+      stage : Core.StageId
+    }
+let publication_slot () =
+  match (Core.parse_slot_id "void.grpc.publications", Core.parse_stage_id "feature") with
+  | (Ok id, Ok stage) ->
+    match Core.slot id [stage] with
+    | Ok slot -> Ok { slot; stage }
+    | Err _ -> Err InvalidSlot
+  | _ -> Err InvalidSlot
+
+/// Contribute one explicit publication with native `Before`/`After` constraints.
+contribute :
+  Core.ContributionId ->
+  List Core.Constraint ->
+  (Publication r e method subject)^{} ->
+  Result AssemblyError (Contribution PublicationSlotTag (Publication r e method subject))
+let contribute id constraints publication =
+  match publication_slot () with
+  | Err err -> Err err
+  | Ok target ->
+    Ok (Core.contribute target.slot { id; stage = target.stage; constraints; value = publication })
+
+index_publications :
+  List (Publication r e method subject) ->
+  HashMap.HashMap EqHash.Canonical String (Publication r e method subject) ->
+  HashSet.HashSet EqHash.Canonical String ->
+  List String ->
+  Result AssemblyError (Registry r e method subject)
+let rec index_publications pubs procedures seen names =
+  match pubs with
+  | [] -> Ok (Registry { procedures; services = List.reverse names })
+  | [pub, ...rest] ->
+    let (Publication entry) = pub
+    if HashMap.has entry.path procedures then
+      Err (DuplicateProcedure entry.path)
+    else
+      let next = HashMap.insert entry.path pub procedures
+      if HashSet.member entry.service_name seen then
+        index_publications rest next seen names
+      else
+        index_publications
+          rest
+          next
+          (HashSet.insert entry.service_name seen)
+          ([entry.service_name] ++ names)
+
+/// Resolve the nominal slot and reject duplicate external paths even when
+/// contribution IDs differ. No last-writer-wins registry is exposed.
+assemble :
+  List (Contribution PublicationSlotTag (Publication r e method subject)) ->
+  Result AssemblyError (Registry r e method subject)
+let assemble contributions =
+  match publication_slot () with
+  | Err err -> Err err
+  | Ok target ->
+    match Core.resolve target.slot contributions with
+    | Err err -> Err (SlotError err)
+    | Ok resolved ->
+      index_publications (Core.resolved_items resolved) HashMap.empty HashSet.empty []
+
+/// Distinct published service names in first resolved order, for scoped routing.
+services : Registry r e method subject -> List String
+let services (Registry registry) = registry.services
+
+/// Validate request metadata and resolve the exact procedure before body I/O.
+prepare :
+  Registry r e method subject -> RequestHead -> Result ConnectError (Call r e method subject)
+let prepare (Registry registry) head =
+  match Protocol.check_head head with
+  | Err err -> Err err
+  | Ok () ->
+    match HashMap.get head.path registry.procedures with
+    | None -> Err Unimplemented
+    | Some publication -> Ok (Call publication)
+
+/// Limit to apply on the host's first read, in addition to codec checks.
+max_message_bytes : Call r e method subject -> Int
+let max_message_bytes (Call (Publication entry)) = entry.max_bytes
+
+/// Decode one bare message with the publication's limits and reject unknown
+/// fields. The returned operation still requires a viewer and runs policy on
+/// invocation. No operation or authentication work is needed on decode failure.
+decode : Call r e method subject -> Bytes -> Result ConnectError (Invocation r e method subject)
+let decode (Call (Publication entry)) bytes = entry.decode_body bytes

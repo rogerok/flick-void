@@ -1,0 +1,92 @@
+@when "go || js"
+module Void.Grpc.ServerTest
+
+import Http.Body
+import Http.ClientRequest as Client
+import Http.ClientResponse
+import Http.Headers as Headers
+import Http.Router as Router
+import Http.ServerRequest as Request
+import Http.ServerResponse as Response exposing (ServerResponse)
+import Ref
+import Test exposing (expect, to)
+import Void.Auth exposing (Viewer(..))
+import Void.Grpc.Fixtures as F exposing (Event(..), must, request, request_bytes)
+import Void.Grpc.Server as Server
+import Void.Http.RequestId as RequestId
+
+post : String -> List Int -> Client.ClientRequest
+let post path raw =
+  Client.post ("http://app.example" ++ path)
+  |> Client.body_uint8_array raw (Some "application/proto")
+  |> Client.set_header "connect-protocol-version" "1"
+
+check_error : Int -> String -> ServerResponse ->{; Test.AssertionFailed} Unit
+let check_error status code response =
+  expect (Response.status response) |> to.equal status
+  expect (Headers.get "x-request-id" (Response.headers response)) |> to.equal (Some "req-423")
+  expect (Http.Body.content_type (Response.body response)) |> to.equal (Some "application/json")
+  expect (Http.Body.to_text (Response.body response))
+  |> to.equal (Some ("{\"code\":\"" ++ code ++ "\"}"))
+
+suite "Connect routes on the application router" {
+  test "exact bare response bytes, correlation, guest and denial, no retry after a write error" {
+    let rid = must (RequestId.parse "req-423")
+    let trace = Ref.make []
+    let owner = F.viewer 7
+    let other = F.viewer 8
+    let resolve req =
+      Ref.update trace (++ [Authenticate])
+      match Headers.get "x-test-viewer" (Request.headers req) with
+      | Some "owner" -> owner
+      | Some "other" -> other
+      | _ -> Guest
+    let routes = Server.mount_routes (F.registry trace) resolve
+    let app = Router.router Router.config routes
+    let send client = RequestId.with_service rid (task { app (Request.from_client_request client) })
+    let client = post request.path request_bytes
+    check_error 401 "unauthenticated" (send client)
+    expect (Ref.get trace) |> to.equal [Authenticate]
+    Ref.set trace []
+    check_error 403 "permission_denied" (send (Client.set_header "x-test-viewer" "other" client))
+    expect (Ref.get trace) |> to.equal [Authenticate, Load 8 150]
+    Ref.set trace []
+    let authorized = Client.set_header "x-test-viewer" "owner" client
+    let response = send authorized
+    expect (Response.status response) |> to.equal 200
+    expect (Headers.get "x-request-id" (Response.headers response)) |> to.equal (Some "req-423")
+    expect (Http.Body.content_type (Response.body response)) |> to.equal (Some "application/proto")
+    let bytes = Http.ClientResponse.bytes (Response.to_client_response authorized response)
+    expect bytes |> to.equal F.response_bytes
+    expect (Ref.get trace) |> to.equal [Authenticate, Load 7 150, Execute 7 150]
+    Ref.set trace []
+    check_error 500 "internal" (send (Client.set_header "x-test-viewer" "owner" (post request.path [8, 1])))
+    expect (Ref.get trace) |> to.equal [Authenticate, Load 7 1, Execute 7 1]
+  }
+
+  test "rejects protocol, route and payload failures before authentication; unrelated routes compose" {
+    let rid = must (RequestId.parse "req-423")
+    let trace = Ref.make []
+    let owner = F.viewer 7
+    let resolve _ =
+      Ref.update trace (++ [Authenticate])
+      owner
+    let routes = Server.mount_routes (F.registry trace) resolve
+    let health = Router.route None "/health" (fun _ -> Response.empty Response.defaults)
+    let app = Router.router Router.config (routes ++ [health])
+    let send client = RequestId.with_service rid (task { app (Request.from_client_request client) })
+    let client = post request.path request_bytes
+    let wrong = send (Client.get ("http://app.example" ++ request.path))
+    check_error 405 "unimplemented" wrong
+    expect (Headers.get "allow" (Response.headers wrong)) |> to.equal (Some "POST")
+    check_error 415 "invalid_argument" (send (Client.set_header "content-type" "application/grpc" client))
+    check_error 400 "invalid_argument" (send (Client.remove_header "connect-protocol-version" client))
+    check_error 400 "invalid_argument" (send (Client.set_header "connect-protocol-version" "2" client))
+    check_error 501 "unimplemented" (send (post "/shop.v1.Items/Hidden" request_bytes))
+    check_error 400 "invalid_argument" (send (post request.path [8, 128]))
+    check_error 429 "resource_exhausted" (send (post request.path [8, 128, 128, 1]))
+    check_error 504 "deadline_exceeded" (send (Client.set_header "connect-timeout-ms" "0" client))
+    expect (Response.status (send (Client.get "http://app.example/health"))) |> to.equal 204
+    expect (Ref.get trace) |> to.equal []
+  }
+}
