@@ -729,6 +729,7 @@ class CompileFailRunnerTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "Duplicate compile-fail case names")
         adapters = {c.name: c.expected_code for c in runner.CASES if c.name.startswith("adapters-")}
         self.assertEqual(adapters["adapters-raw-settlement"], "FLICK-T003")
+        self.assertEqual(adapters["adapters-jobs-raw-lease"], "FLICK-T003")
         self.assertEqual(adapters["adapters-raw-bucket"], "FLICK-T003")
         self.assertEqual(adapters["adapters-private-bucket"], "FLICK-T001")
         for field in ("key", "timeout"):

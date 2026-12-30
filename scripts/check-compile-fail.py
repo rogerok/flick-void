@@ -707,6 +707,17 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_line_substring="let unwrapped_app req = needs_request_id req",
     ),
     CompileFailCase(
+        name="adapters-jobs-raw-lease",
+        project_dir="tests/compile-fail/adapters-jobs",
+        expected_path="tests/compile-fail/adapters-jobs/src/RawLease.fl",
+        expected_code="FLICK-T003",
+        expected_message_substring="expected `LeaseToken`, found `BigInt`",
+        expected_span_text="raw",
+        expected_line_substring="store.heartbeat id raw ttl 100.0",
+        target="go",
+        overlay_project_dir="tests/jobs-pg",
+    ),
+    CompileFailCase(
         name="adapters-mail-raw-key",
         project_dir="tests/compile-fail/adapters-mail",
         expected_path="tests/compile-fail/adapters-mail/src/ResendRawKey.fl",

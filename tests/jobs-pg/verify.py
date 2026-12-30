@@ -69,6 +69,37 @@ def competing_claims() -> None:
           "leased|2|worker-c|9007199254740995|125|135|125")
 
 
+def in_flight_claim() -> None:
+    equal(worker("race-seed"), "ready")
+    # Pause the first real claim after writing its lease but before commit.
+    sql("""
+        CREATE FUNCTION hold_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(399);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER hold_head AFTER UPDATE ON void_jobs_records
+        FOR EACH ROW WHEN (NEW.job_id = 'head') EXECUTE FUNCTION hold_claim();
+    """)
+    leases = ("SELECT job_id,phase,attempts,worker_id FROM void_jobs_records "
+              "WHERE queue_name='parallel' ORDER BY enqueue_seq")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with held("SELECT 'held' FROM pg_advisory_xact_lock(399);", "held"):
+            first = pool.submit(worker, "worker-a")
+            sql("""
+                SET statement_timeout = '5s';
+                DO $$ BEGIN LOOP
+                    EXIT WHEN EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                                      AND objid=399 AND NOT granted);
+                END LOOP; END $$;
+            """)
+            equal(worker("worker-b"), "tail")
+            equal(sql(leases), "head|queued|0|\ntail|leased|1|worker-b")
+        equal(first.result(), "head")
+    equal(sql(leases), "head|leased|1|worker-a\ntail|leased|1|worker-b")
+    sql("DROP TRIGGER hold_head ON void_jobs_records; DROP FUNCTION hold_claim()")
+
+
 def concurrent_dedup() -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         with held("LOCK TABLE void_jobs_records IN SHARE MODE; SELECT 'held';", "held"):
@@ -129,6 +160,7 @@ def main() -> None:
     equal(worker("migrate"), "migrated")
     equal(worker("migrate"), "migrated")
     competing_claims()
+    in_flight_claim()
     concurrent_dedup()
     lifecycle()
     limits()
