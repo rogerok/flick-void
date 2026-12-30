@@ -1,0 +1,120 @@
+/// Static PostgreSQL objects for operations outside the Flick 0.5 SQL grammar.
+@when "go"
+module Void.Bus.Pg.Schema exposing (statements)
+
+// The sequence has no column default: defaults (including identity) run before
+// BEFORE INSERT triggers and could allocate a lower number to a later commit.
+append_trigger : String
+let append_trigger = """
+create function void_bus_assign_seq() returns trigger language plpgsql as $$
+begin
+  perform pg_advisory_xact_lock(1881171, hashtext(new.topic || chr(31) || new.partition_key));
+  new.seq := nextval('void_bus_seq');
+  return new;
+end $$
+"""
+
+outbox : String
+let outbox = """
+create table void_bus_outbox (
+  seq bigint primary key check (seq > 0),
+  version bigint not null default 1 check (version > 0),
+  event_id text collate "C" not null,
+  topic text collate "C" not null,
+  partition_key text collate "C" not null,
+  occurred_at float8 not null check (abs(occurred_at) < 'Infinity'::float8),
+  envelope_attempt integer not null check (envelope_attempt between 1 and 1000000000),
+  payload text not null,
+  state text not null default 'pending' check (state in ('pending','retry','ack','dead','uncertain')),
+  attempts integer not null default 0 check (attempts between 0 and 1000000000),
+  reason text not null default '',
+  next_at float8 not null default 0 check (abs(next_at) < 'Infinity'::float8),
+  updated_at float8 not null check (abs(updated_at) < 'Infinity'::float8),
+  dispatched_to text collate "C" not null default '' check (dispatched_to = '' or state = 'uncertain')
+)
+"""
+
+processed : String
+let processed = """
+create table void_bus_processed (
+  subscriber text collate "C" not null,
+  event_id text collate "C" not null,
+  processed_at float8 not null check (abs(processed_at) < 'Infinity'::float8),
+  primary key (subscriber, event_id)
+)
+"""
+
+mark_trigger : String
+let mark_trigger = """
+create function void_bus_record() returns trigger language plpgsql as $$
+begin
+  insert into void_bus_processed values (new.subscriber, new.event_id, new.processed_at)
+    on conflict (subscriber, event_id) do nothing;
+  return new;
+end $$
+"""
+
+// Operator acknowledgements of a crashed dispatch also close the consumer's
+// dedup key. The mark and the fenced CAS succeed or roll back together.
+ack_trigger : String
+let ack_trigger = """
+create function void_bus_ack() returns trigger language plpgsql as $$
+begin
+  insert into void_bus_mark values (old.dispatched_to, old.event_id, new.updated_at);
+  return new;
+end $$
+"""
+
+// The anti-join examines *all* unfinished predecessors, before the locking
+// clause skips busy heads. Recheck the consumer key under a separate try-lock:
+// two partitions can carry the same event, even in concurrent transactions.
+claim_trigger : String
+let claim_trigger = """
+create function void_bus_pick() returns trigger language plpgsql as $$
+declare candidate record;
+begin
+  for candidate in
+    select e.seq, e.event_id from void_bus_outbox e
+    where e.topic = new.topic and e.state not in ('ack','dead')
+      and (e.state = 'pending' or (e.state = 'retry' and e.next_at <= new.as_of))
+      and not exists (
+        select 1 from void_bus_outbox p
+        where p.topic = e.topic and p.partition_key = e.partition_key and p.seq < e.seq
+          and p.state not in ('ack','dead'))
+    order by e.seq for update of e skip locked
+  loop
+    if not pg_try_advisory_xact_lock(1881172, hashtext(new.subscriber || chr(31) || candidate.event_id)) then
+      continue;
+    end if;
+    if not exists (select 1 from void_bus_outbox d
+                   where d.dispatched_to = new.subscriber and d.event_id = candidate.event_id) then
+      new.seq := candidate.seq;
+      return new;
+    end if;
+  end loop;
+  return null;
+end $$
+"""
+
+/// One versioned installation. Application code assigns the migration slot.
+statements : List String
+let statements = [
+  "create sequence void_bus_seq as bigint no cycle cache 1",
+  outbox,
+  "alter sequence void_bus_seq owned by void_bus_outbox.seq",
+  append_trigger,
+  "create trigger void_bus_append before insert on void_bus_outbox for each row execute function void_bus_assign_seq()",
+  "create index void_bus_topic on void_bus_outbox (topic,seq)",
+  "create index void_bus_fifo on void_bus_outbox (topic,partition_key,seq) where state not in ('ack','dead')",
+  "create unique index void_bus_inflight on void_bus_outbox (dispatched_to,event_id) where dispatched_to <> ''",
+  processed,
+  "create view void_bus_mark as select * from void_bus_processed",
+  mark_trigger,
+  "create trigger void_bus_mark instead of insert on void_bus_mark for each row execute function void_bus_record()",
+  ack_trigger,
+  "create trigger void_bus_ack after update on void_bus_outbox for each row when (old.dispatched_to <> '' and new.state = 'ack') execute function void_bus_ack()",
+  "create view void_bus_claim as select ''::text topic, ''::text subscriber, 0::float8 as_of, 0::bigint seq where false",
+  claim_trigger,
+  "create trigger void_bus_claim instead of insert on void_bus_claim for each row execute function void_bus_pick()",
+  "create view void_bus_committed as select seq, version, attempts from void_bus_outbox where pg_current_xact_id_if_assigned() is null and dispatched_to <> ''",
+]
