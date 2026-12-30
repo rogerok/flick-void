@@ -37,6 +37,7 @@ module Void.Jobs exposing (
   max_lease_ttl_seconds,
   max_jobs_limit,
   max_retry_attempts_limit,
+  max_attempt_count,
   parse_job_id,
   job_id_text,
   parse_queue_name,
@@ -93,6 +94,11 @@ let max_jobs_limit = 1000000
 max_retry_attempts_limit : Int
 let max_retry_attempts_limit = 1000000
 
+/// Cross-target exact upper bound on stored attempt counters (`<= 1_000_000_000`),
+/// preventing silent saturation or binary64 rounding across VM, Go, and JS (`VOID-08`).
+max_attempt_count : Int
+let max_attempt_count = 1000000000
+
 /// Failure when parsing an opaque identifier (`JobId`, `QueueName`,
 /// `IdempotencyKey`, or `WorkerId`).
 type IdentifierError = BlankIdentifier | IdentifierTooLong | InvalidIdentifierChars
@@ -123,6 +129,7 @@ type JobError =
   | StaleLease
   | InvalidRetryDelay
   | NotAwaitingReconciliation
+  | AttemptOverflow
   deriving Eq, Show
 
 /// Outcome of enqueuing a job with optional per-queue `IdempotencyKey` deduplication.
@@ -458,11 +465,14 @@ let compute_backoff_seconds (RetryPolicy cfg) attempt =
   let steps = if attempt <= 1 then 0 else attempt - 1
   scale_backoff cfg.base_backoff_seconds cfg.max_backoff_seconds steps
 
-saturating_inc : Int -> Int
-let saturating_inc n = if n >= Int.max_value then Int.max_value else n + 1
+checked_inc_attempts : Int -> Result JobError Int
+let checked_inc_attempts n =
+  if n < 0 || n >= max_attempt_count then Err AttemptOverflow else Ok (n + 1)
 
 /// Pure lease-extension transition enforcing monotonic `LeaseToken` fencing,
-/// active lease expiry (`now < lease_expires_at`), and advancing finite timestamps.
+/// active lease expiry (`now < lease_expires_at`), advancing finite timestamps,
+/// and monotonically non-decreasing `lease_expires_at` so delayed or shorter-TTL
+/// heartbeats can never shrink an already-confirmed lease (`VOID-10`).
 apply_heartbeat :
   JobRecord payload -> LeaseToken -> LeaseTtl -> Float -> Result JobError (JobRecord payload)
 let apply_heartbeat job lease_token ttl now =
@@ -472,8 +482,10 @@ let apply_heartbeat job lease_token ttl now =
     match job.state with
     | Leased active ->
       if active.lease_token == lease_token && now < active.lease_expires_at then
-        let next_state = Leased { ...active; lease_expires_at = next_expiry }
-        Ok { ...job; updated_at = now; state = next_state }
+        let preserved_expiry = Float.max active.lease_expires_at next_expiry
+        let preserved_updated_at = Float.max job.updated_at now
+        let next_state = Leased { ...active; lease_expires_at = preserved_expiry }
+        Ok { ...job; updated_at = preserved_updated_at; state = next_state }
       else
         Err StaleLease
     | _ -> Err StaleLease
@@ -758,25 +770,28 @@ let claim_next_in_memory state req =
     match pick_claim_candidate req.queue req.now swept with
     | None -> Ok None
     | Some picked ->
-      let next_token_num = Ref.get state.lease_seq + 1n
-      Ref.set state.lease_seq next_token_num
-      let lease_token = LeaseToken next_token_num
       let prev = picked.stored.record
-      let updated : JobRecord payload = {
-        ...prev
-        attempts = saturating_inc prev.attempts
-        updated_at = req.now
-        state =
-          Leased {
-            worker = req.worker
-            lease_token
-            leased_at = req.now
-            lease_expires_at
-          }
-      }
-      let next_stored = { ...picked.stored; record = updated }
-      Ref.set state.jobs (HashMap.insert picked.key next_stored swept)
-      Ok (Some { job = updated; lease_token; lease_expires_at })
+      match checked_inc_attempts prev.attempts with
+      | Err err -> Err err
+      | Ok next_attempts ->
+        let next_token_num = Ref.get state.lease_seq + 1n
+        Ref.set state.lease_seq next_token_num
+        let lease_token = LeaseToken next_token_num
+        let updated : JobRecord payload = {
+          ...prev
+          attempts = next_attempts
+          updated_at = req.now
+          state =
+            Leased {
+              worker = req.worker
+              lease_token
+              leased_at = req.now
+              lease_expires_at
+            }
+        }
+        let next_stored = { ...picked.stored; record = updated }
+        Ref.set state.jobs (HashMap.insert picked.key next_stored swept)
+        Ok (Some { job = updated; lease_token; lease_expires_at })
 
 update_job_in_memory :
   MemoryStoreState payload ->

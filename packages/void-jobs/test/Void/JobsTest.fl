@@ -792,4 +792,43 @@ suite "explicit clock guards and run_next helper" {
     expect (Option.map .state (store.get_job raced_id))
       |> to.equal (Some (Succeeded { completed_at = 212.0 }))
   }
+
+  test "delayed or shorter-TTL heartbeat never shrinks an already-extended lease (VOID-10)" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let q = must_queue "monotonic-hb"
+    let w1 = must_worker "w1"
+    let w2 = must_worker "w2"
+    let ttl_100 = must_ttl 100.0
+    let ttl_20 = must_ttl 20.0
+
+    let job_id = must_enqueued (store.enqueue (simple_req q "work") 0.0)
+    let c1 = must_claimed (store.claim_next q w1 ttl_100 0.0)
+    expect c1.lease_expires_at |> to.equal 100.0
+
+    // Legitimate extension at now=50 with ttl=100 extends lease_expires_at to 150.0.
+    let extended = must_record (store.heartbeat job_id c1.lease_token ttl_100 50.0)
+    expect extended.state
+      |> to.equal
+        (Leased {
+          worker = w1
+          lease_token = c1.lease_token
+          leased_at = 0.0
+          lease_expires_at = 150.0
+        })
+
+    // Delayed/out-of-order heartbeat at now=10 with ttl=20 MUST NOT shrink lease_expires_at to 30.0.
+    let after_delayed = must_record (store.heartbeat job_id c1.lease_token ttl_20 10.0)
+    expect after_delayed.state
+      |> to.equal
+        (Leased {
+          worker = w1
+          lease_token = c1.lease_token
+          leased_at = 0.0
+          lease_expires_at = 150.0
+        })
+    expect after_delayed.updated_at |> to.equal 50.0
+
+    // Because lease_expires_at stayed 150.0, another worker MUST NOT reclaim the job at now=60.0.
+    expect (store.claim_next q w2 ttl_100 60.0) |> to.equal (Ok None)
+  }
 }
