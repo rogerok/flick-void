@@ -1,0 +1,173 @@
+/// Pure `std`-only tests for `Void.Obs.Http.Route` portable across Flick VM,
+/// Go, JS `rt`, and JS `effect`.
+module Void.Obs.Http.RouteTest
+
+import Test exposing (expect, to)
+import Void.Obs.Http.Route as Route exposing (
+  HttpMethodLabel(..),
+  HttpOutcome(..),
+  RouteMatcherError(..),
+  RouteTemplateError(..),
+  StatusClass(..),
+)
+import Void.Obs.Metrics as Metrics exposing (OverflowPolicy(..), SeriesIdentity(..))
+
+must_template : String ->{; Test.AssertionFailed} Route.RouteTemplate
+let rec must_template raw =
+  match Route.parse_route_template raw with
+  | Ok tpl -> tpl
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteTemplate \{raw}, got \{show err}" false)
+    must_template "/"
+
+must_matcher : List Route.RouteEntry ->{; Test.AssertionFailed} Route.RouteMatcher
+let rec must_matcher entries =
+  match Route.route_matcher entries with
+  | Ok m -> m
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteMatcher, got \{show err}" false)
+    must_matcher []
+
+must_max_series : Int ->{; Test.AssertionFailed} Metrics.MaxSeries
+let rec must_max_series n =
+  match Metrics.parse_max_series n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxSeries, got \{show err}" false)
+    must_max_series 1
+
+repeat_char : String -> Int -> String
+let repeat_char ch count = String.join "" (List.repeat count ch)
+
+make_distinct_entries : Int ->{; Test.AssertionFailed} List Route.RouteEntry
+let make_distinct_entries count =
+  List.map_effect
+    (fun i -> { method = Get; template = must_template ("/r" ++ show i) })
+    (List.range 0 count)
+
+suite "Void.Obs.Http.Route RouteTemplate parsing" {
+  test "accepts root, static, and :param templates up to 128 bytes" {
+    expect (Result.map Route.route_template_text (Route.parse_route_template "/"))
+      |> to.equal (Ok "/")
+    expect
+      (Result.map Route.route_template_text (Route.parse_route_template "/api/articles/:slug/comments/:id"))
+      |> to.equal (Ok "/api/articles/:slug/comments/:id")
+    let exact_max = "/" ++ repeat_char "a" (Route.max_route_template_bytes - 1)
+    expect (Result.map Route.route_template_text (Route.parse_route_template exact_max))
+      |> to.equal (Ok exact_max)
+  }
+
+  test "rejects empty, oversized, missing slash, forbidden chars, and malformed segments" {
+    expect (Route.parse_route_template "") |> to.equal (Err EmptyRouteTemplate)
+    let over_max = "/" ++ repeat_char "a" Route.max_route_template_bytes
+    expect (Route.parse_route_template over_max) |> to.equal (Err RouteTemplateTooLong)
+    expect (Route.parse_route_template "api/articles") |> to.equal (Err MissingLeadingSlash)
+    expect (Route.parse_route_template "/api/articles?tag=news")
+      |> to.equal (Err ForbiddenRouteChar)
+    expect (Route.parse_route_template "/api/articles#top") |> to.equal (Err ForbiddenRouteChar)
+    expect (Route.parse_route_template "/api/with space") |> to.equal (Err ForbiddenRouteChar)
+    expect (Route.parse_route_template "/api/line\nbreak") |> to.equal (Err ForbiddenRouteChar)
+    expect (Route.parse_route_template "//") |> to.equal (Err InvalidRouteSegment)
+    expect (Route.parse_route_template "/api/") |> to.equal (Err InvalidRouteSegment)
+    expect (Route.parse_route_template "/:") |> to.equal (Err InvalidRouteSegment)
+    expect (Route.parse_route_template "/:123") |> to.equal (Err InvalidRouteSegment)
+    expect (Route.parse_route_template "/api/a:b") |> to.equal (Err InvalidRouteSegment)
+  }
+}
+
+suite "Void.Obs.Http.Route RouteMatcher and StatusClass" {
+  test "matches static and :param routes in declaration order after stripping query and fragment" {
+    let feed = must_template "/api/articles/feed"
+    let article = must_template "/api/articles/:slug"
+    let root = must_template "/"
+    let matcher =
+      must_matcher [
+        { method = Get; template = root },
+        { method = Get; template = feed },
+        { method = Get; template = article },
+        { method = Post; template = article },
+      ]
+
+    expect (Route.match_route matcher Get "/") |> to.equal root
+    expect (Route.match_route matcher Get "/?hello=1#top") |> to.equal root
+    expect (Route.match_route matcher Get "/api/articles/feed?limit=20") |> to.equal feed
+    expect (Route.match_route matcher Get "/api/articles/my-first-post?draft=true#section")
+      |> to.equal article
+    expect (Route.match_route matcher Get "http://app.example/api/articles/slug-2?x=1#y")
+      |> to.equal article
+    expect (Route.match_route matcher Post "/api/articles/slug-2") |> to.equal article
+    expect (Route.match_route matcher Delete "/api/articles/slug-2") |> to.equal Route.unmatched
+    expect (Route.match_route matcher Get "/api/articles/a/b") |> to.equal Route.unmatched
+    expect (Route.match_route matcher Get "/api/articles/") |> to.equal Route.unmatched
+  }
+
+  test "enforces matcher route limits, uniqueness, and rejects explicit unmatched registration" {
+    let tpl = must_template "/health"
+    expect (Route.route_matcher [{ method = Get; template = Route.unmatched }] |> Result.is_err)
+      |> to.be_true
+    expect
+      (match Route.route_matcher [{ method = Get; template = Route.unmatched }] with
+      | Err err -> Some err
+      | Ok _ -> None)
+      |> to.equal (Some ReservedUnmatchedTemplate)
+    expect
+      (match Route.route_matcher [{ method = Get; template = tpl }, { method = Get; template = tpl }] with
+      | Err err -> Some err
+      | Ok _ -> None)
+      |> to.equal (Some DuplicateRoutePattern)
+
+    let exact_max = make_distinct_entries Route.max_matcher_routes
+    expect (Result.is_ok (Route.route_matcher exact_max)) |> to.be_true
+
+    let over_max = make_distinct_entries (Route.max_matcher_routes + 1)
+    expect
+      (match Route.route_matcher over_max with
+      | Err err -> Some err
+      | Ok _ -> None)
+      |> to.equal (Some TooManyRoutes)
+  }
+
+  test "1000 arbitrary unmatched scanner 404 paths collapse into exactly 1 bounded metric series" {
+    let known = must_template "/api/articles/:slug"
+    let matcher = must_matcher [{ method = Get; template = known }]
+    let cfg = { max_series = must_max_series 10; overflow_policy = RejectOverflow }
+    let collector = Metrics.new_collector cfg
+
+    let results =
+      provide (Metrics.collector_layer collector) {
+        List.map
+          (fun i ->
+            let raw_url = "/scanner-" ++ show i ++ "/wp-login.php?attempt=" ++ show i ++ "#probe"
+            let matched = Route.match_route matcher Get raw_url
+            let ls = Route.request_labels matcher Get matched (Completed ClientError4xx)
+            Metrics.increment_counter Route.requests_total_metric ls
+          )
+          (List.range 0 1000)
+      }
+
+    expect (List.all (== Ok ()) results) |> to.be_true
+    let snap = Metrics.collector_snapshot collector
+    expect snap.active_series_count |> to.equal 1
+    expect snap.overflow_events |> to.equal 0n
+    let expected_ls = Route.request_labels matcher Get Route.unmatched (Completed ClientError4xx)
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries expected_ls) snap)
+      |> to.equal (Some 1000n)
+  }
+
+  test "status_class_from_code maps every HTTP status range accurately" {
+    expect (Route.status_class_from_code 99) |> to.equal ServerError5xx
+    expect (Route.status_class_from_code 100) |> to.equal Informational1xx
+    expect (Route.status_class_from_code 101) |> to.equal Informational1xx
+    expect (Route.status_class_from_code 199) |> to.equal Informational1xx
+    expect (Route.status_class_from_code 200) |> to.equal Success2xx
+    expect (Route.status_class_from_code 299) |> to.equal Success2xx
+    expect (Route.status_class_from_code 300) |> to.equal Redirect3xx
+    expect (Route.status_class_from_code 399) |> to.equal Redirect3xx
+    expect (Route.status_class_from_code 400) |> to.equal ClientError4xx
+    expect (Route.status_class_from_code 404) |> to.equal ClientError4xx
+    expect (Route.status_class_from_code 499) |> to.equal ClientError4xx
+    expect (Route.status_class_from_code 500) |> to.equal ServerError5xx
+    expect (Route.status_class_from_code 599) |> to.equal ServerError5xx
+    expect (Route.status_class_from_code 600) |> to.equal ServerError5xx
+  }
+}

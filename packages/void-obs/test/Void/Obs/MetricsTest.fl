@@ -1,0 +1,275 @@
+/// Unit tests for `Void.Obs.Metrics` covering `MaxSeries` bounds,
+/// `RollupToOverflow` vs `RejectOverflow`, exact `BigInt` counters/gauges/histograms,
+/// clock-skew recording, `noop_layer`, and per-collector isolation.
+module Void.Obs.MetricsTest
+
+import Test exposing (expect, to)
+import Void.Obs.Labels as Labels
+import Void.Obs.Metrics as Metrics exposing (
+  MaxSeriesError(..),
+  OverflowPolicy(..),
+  RecordError(..),
+  SeriesIdentity(..),
+)
+import Void.Obs.Timing as Timing
+
+must_metric : String ->{; Test.AssertionFailed} Labels.MetricName
+let rec must_metric raw =
+  match Labels.parse_metric_name raw with
+  | Ok name -> name
+  | Err err ->
+    Test.check (Test.is_true "expected valid MetricName \{raw}, got \{show err}" false)
+    must_metric "fallback.metric"
+
+must_key : String ->{; Test.AssertionFailed} Labels.LabelKey
+let rec must_key raw =
+  match Labels.parse_label_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid LabelKey \{raw}, got \{show err}" false)
+    must_key "fallback_key"
+
+must_max_series : Int ->{; Test.AssertionFailed} Metrics.MaxSeries
+let rec must_max_series n =
+  match Metrics.parse_max_series n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxSeries \{show n}, got \{show err}" false)
+    must_max_series 1
+
+must_elapsed : BigInt ->{; Test.AssertionFailed} Timing.ElapsedNanos
+let rec must_elapsed ns =
+  match Timing.from_nanos ns with
+  | Ok e -> e
+  | Err err ->
+    Test.check (Test.is_true "expected valid ElapsedNanos, got \{show err}" false)
+    must_elapsed 0n
+
+must_buckets : List BigInt ->{; Test.AssertionFailed} Timing.HistogramBuckets
+let rec must_buckets bs =
+  match Timing.histogram_buckets bs with
+  | Ok b -> b
+  | Err err ->
+    Test.check (Test.is_true "expected valid HistogramBuckets, got \{show err}" false)
+    must_buckets [1n]
+
+must_label_set : List Labels.BoundLabel ->{; Test.AssertionFailed} Labels.LabelSet
+let rec must_label_set xs =
+  match Labels.label_set xs with
+  | Ok ls -> ls
+  | Err err ->
+    Test.check (Test.is_true "expected valid LabelSet, got \{show err}" false)
+    must_label_set []
+
+make_slot_labels : Int ->{; Test.AssertionFailed} List Labels.LabelSet
+let make_slot_labels count =
+  let key = must_key "slot"
+  let entries = List.map (fun i -> (i, "s" ++ show i)) (List.range 0 count)
+  match Labels.finite_dimension key entries with
+  | Err err ->
+    Test.check (Test.is_true "expected slot dimension, got \{show err}" false)
+    []
+  | Ok dim -> List.map_effect (fun i -> must_label_set [Labels.bind dim i]) (List.range 0 count)
+
+suite "Void.Obs.Metrics MaxSeries boundaries" {
+  test "validates min-1, min, max, and max+1" {
+    expect (Metrics.parse_max_series (-1)) |> to.equal (Err NonPositiveMaxSeries)
+    expect (Metrics.parse_max_series 0) |> to.equal (Err NonPositiveMaxSeries)
+    expect (Result.map Metrics.max_series_value (Metrics.parse_max_series 1)) |> to.equal (Ok 1)
+    expect
+      (Result.map Metrics.max_series_value (Metrics.parse_max_series Metrics.max_series_limit))
+      |> to.equal (Ok Metrics.max_series_limit)
+    expect (Metrics.parse_max_series (Metrics.max_series_limit + 1))
+      |> to.equal (Err MaxSeriesExceedsLimit)
+  }
+}
+
+suite "Void.Obs.Metrics counters, gauges, histograms, and clock skew" {
+  test "records exact BigInt counters and rejects negative deltas without allocating series" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let name = must_metric "jobs.processed_total"
+    let large = 9007199254740999n
+
+    let neg_res =
+      provide (Metrics.collector_layer collector) {
+        Metrics.add_counter name Labels.empty_labels (-1n)
+      }
+    expect neg_res |> to.equal (Err NegativeCounterDelta)
+    expect (Metrics.collector_snapshot collector).active_series_count |> to.equal 0
+
+    let (r1, r2, r3) =
+      provide (Metrics.collector_layer collector) {
+        let a = Metrics.add_counter name Labels.empty_labels 0n
+        let b = Metrics.add_counter name Labels.empty_labels large
+        let c = Metrics.increment_counter name Labels.empty_labels
+        (a, b, c)
+      }
+    expect (r1, r2, r3) |> to.equal (Ok (), Ok (), Ok ())
+
+    let snap = Metrics.collector_snapshot collector
+    expect (Metrics.counter_value name (BoundedSeries Labels.empty_labels) snap)
+      |> to.equal (Some 9007199254741000n)
+    expect (Metrics.total_counter_volume name snap) |> to.equal 9007199254741000n
+  }
+
+  test "records signed gauge add and set operations accurately" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let name = must_metric "http.server.in_flight"
+
+    let _ =
+      provide (Metrics.collector_layer collector) {
+        let _ = Metrics.add_gauge name Labels.empty_labels 1n
+        let _ = Metrics.add_gauge name Labels.empty_labels 2n
+        let _ = Metrics.add_gauge name Labels.empty_labels (-3n)
+        ()
+      }
+    expect
+      (Metrics.gauge_value
+        name
+        (BoundedSeries Labels.empty_labels)
+        (Metrics.collector_snapshot collector))
+      |> to.equal (Some 0n)
+
+    let _ =
+      provide (Metrics.collector_layer collector) {
+        Metrics.set_gauge name Labels.empty_labels 42n
+      }
+    expect
+      (Metrics.gauge_value
+        name
+        (BoundedSeries Labels.empty_labels)
+        (Metrics.collector_snapshot collector))
+      |> to.equal (Some 42n)
+  }
+
+  test "records exact cumulative histogram buckets, min, max, sum, and inf_count" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let name = must_metric "http.server.duration_nanos"
+    let buckets = must_buckets [10n, 50n, 100n]
+
+    let _ =
+      provide (Metrics.collector_layer collector) {
+        let _ = Metrics.observe_histogram name Labels.empty_labels buckets (must_elapsed 10n)
+        let _ = Metrics.observe_histogram name Labels.empty_labels buckets (must_elapsed 11n)
+        let _ = Metrics.observe_histogram name Labels.empty_labels buckets (must_elapsed 100n)
+        let _ = Metrics.observe_histogram name Labels.empty_labels buckets (must_elapsed 250n)
+        ()
+      }
+
+    let snap = Metrics.collector_snapshot collector
+    match Metrics.histogram_sample name (BoundedSeries Labels.empty_labels) snap with
+    | None -> Test.check (Test.is_true "expected histogram sample" false)
+    | Some sample ->
+      expect sample.count |> to.equal 4n
+      expect sample.inf_count |> to.equal 4n
+      expect sample.sum_nanos |> to.equal 371n
+      expect sample.min_nanos |> to.equal (Some 10n)
+      expect sample.max_nanos |> to.equal (Some 250n)
+      expect sample.buckets
+        |> to.equal [
+          { upper_bound_nanos = 10n; count = 1n },
+          { upper_bound_nanos = 50n; count = 2n },
+          { upper_bound_nanos = 100n; count = 3n },
+        ]
+  }
+}
+
+suite "Void.Obs.Metrics cardinality caps and overflow policies" {
+  test "RollupToOverflow bounds active series, counts overflow_events, and preserves total volume" {
+    let cfg = { max_series = must_max_series 2; overflow_policy = RollupToOverflow }
+    let collector = Metrics.new_collector cfg
+    let name = must_metric "http.requests_total"
+    let slots = make_slot_labels 7
+
+    match slots with
+    | [s0, s1, s2, s3, s4, s5, s6] ->
+      let results =
+        provide (Metrics.collector_layer collector) {
+          let r0 = Metrics.add_counter name s0 10n
+          let r1 = Metrics.add_counter name s1 20n
+          // Existing bounded series updates must never trigger overflow.
+          let r0b = Metrics.add_counter name s0 5n
+          // Five excess unseen series fold into the single bounded OverflowSeries.
+          let r2 = Metrics.add_counter name s2 1n
+          let r3 = Metrics.add_counter name s3 2n
+          let r4 = Metrics.add_counter name s4 3n
+          let r5 = Metrics.add_counter name s5 4n
+          let r6 = Metrics.add_counter name s6 5n
+          [r0, r1, r0b, r2, r3, r4, r5, r6]
+        }
+      expect (List.all (== Ok ()) results) |> to.be_true
+
+      let snap = Metrics.collector_snapshot collector
+      expect snap.active_series_count |> to.equal 2
+      expect snap.overflow_events |> to.equal 5n
+      expect (Metrics.counter_value name (BoundedSeries s0) snap) |> to.equal (Some 15n)
+      expect (Metrics.counter_value name (BoundedSeries s1) snap) |> to.equal (Some 20n)
+      expect (Metrics.counter_value name OverflowSeries snap) |> to.equal (Some 15n)
+      expect (Metrics.counter_value name (BoundedSeries s2) snap) |> to.equal None
+      expect (Metrics.total_counter_volume name snap) |> to.equal 50n
+    | _ -> Test.check (Test.is_true "expected 7 slot label sets" false)
+  }
+
+  test "RejectOverflow returns CardinalityLimitExceeded for unseen series while allowing existing updates" {
+    let cfg = { max_series = must_max_series 2; overflow_policy = RejectOverflow }
+    let collector = Metrics.new_collector cfg
+    let name = must_metric "jobs.attempts_total"
+    let slots = make_slot_labels 3
+
+    match slots with
+    | [s0, s1, s2] ->
+      let (r0, r1, r2, r0_again) =
+        provide (Metrics.collector_layer collector) {
+          let a = Metrics.increment_counter name s0
+          let b = Metrics.increment_counter name s1
+          let c = Metrics.increment_counter name s2
+          let d = Metrics.increment_counter name s0
+          (a, b, c, d)
+        }
+      expect r0 |> to.equal (Ok ())
+      expect r1 |> to.equal (Ok ())
+      expect r2 |> to.equal (Err CardinalityLimitExceeded)
+      expect r0_again |> to.equal (Ok ())
+
+      let snap = Metrics.collector_snapshot collector
+      expect snap.active_series_count |> to.equal 2
+      expect snap.overflow_events |> to.equal 1n
+      expect (Metrics.counter_value name (BoundedSeries s0) snap) |> to.equal (Some 2n)
+      expect (Metrics.counter_value name (BoundedSeries s1) snap) |> to.equal (Some 1n)
+      expect (Metrics.counter_value name OverflowSeries snap) |> to.equal None
+    | _ -> Test.check (Test.is_true "expected 3 slot label sets" false)
+  }
+
+  test "collectors are isolated with zero shared global state and noop_layer enforces non-negative deltas" {
+    let c1 = Metrics.new_collector Metrics.default_collector_config
+    let c2 = Metrics.new_collector Metrics.default_collector_config
+    let name = must_metric "isolation.counter"
+    let skew_name = must_metric "isolation.clock_skew"
+
+    let _ =
+      provide (Metrics.collector_layer c1) {
+        let _ = Metrics.add_counter name Labels.empty_labels 7n
+        let _ = Metrics.record_clock_skew skew_name Labels.empty_labels
+        ()
+      }
+
+    expect (Metrics.total_counter_volume name (Metrics.collector_snapshot c1)) |> to.equal 7n
+    expect (Metrics.clock_skew_count skew_name (BoundedSeries Labels.empty_labels) (Metrics.collector_snapshot c1))
+      |> to.equal (Some 1n)
+    expect (Metrics.collector_snapshot c2) |> to.equal Metrics.empty_snapshot
+
+    Metrics.reset_collector c1
+    expect (Metrics.collector_snapshot c1) |> to.equal Metrics.empty_snapshot
+
+    let (noop_ok, noop_neg, noop_snap) =
+      provide Metrics.noop_layer {
+        let ok = Metrics.increment_counter name Labels.empty_labels
+        let neg = Metrics.add_counter name Labels.empty_labels (-2n)
+        let snap = Metrics.snapshot ()
+        (ok, neg, snap)
+      }
+    expect noop_ok |> to.equal (Ok ())
+    expect noop_neg |> to.equal (Err NegativeCounterDelta)
+    expect noop_snap |> to.equal Metrics.empty_snapshot
+  }
+}

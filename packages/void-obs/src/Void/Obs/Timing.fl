@@ -1,0 +1,140 @@
+/// Exact non-negative `BigInt` elapsed durations and strictly increasing
+/// histogram bucket boundaries (`VOID-08`), portable across Flick VM, Go,
+/// JS `rt`, and JS `effect`.
+///
+/// Backwards clock readings (`end_ns < start_ns`) are rejected explicitly as
+/// `Err ClockSkew` instead of silently clamping to `0n`.
+module Void.Obs.Timing exposing (
+  ElapsedError(..),
+  BucketsError(..),
+  ElapsedNanos,
+  HistogramBuckets,
+  max_histogram_buckets,
+  from_nanos,
+  between,
+  from_interval,
+  elapsed_nanos,
+  histogram_buckets,
+  bucket_bounds,
+  http_latency_buckets,
+)
+
+/// Maximum number of explicit upper bounds allowed in `HistogramBuckets` (`64`).
+max_histogram_buckets : Int
+let max_histogram_buckets = 64
+
+/// Failure when constructing a non-negative `ElapsedNanos`.
+type ElapsedError = NegativeElapsedNanos | ClockSkew
+  deriving Eq, Show
+
+/// Failure when constructing `HistogramBuckets`.
+type BucketsError = EmptyBuckets | TooManyBuckets | NonPositiveBucket | UnsortedBuckets
+  deriving Eq, Show
+
+/// Opaque exact non-negative elapsed time in nanoseconds (`>= 0n`, `VOID-08`).
+opaque unboxed type ElapsedNanos = ElapsedNanos BigInt
+  deriving Eq, Ord, Show
+
+/// Opaque validated list of strictly increasing positive nanosecond histogram
+/// upper bounds (`1..=64` bounds).
+opaque type HistogramBuckets = HistogramBuckets (List BigInt)
+  deriving Eq, Show
+
+/// Parses a non-negative `BigInt` nanosecond count into `ElapsedNanos`,
+/// rejecting negative inputs with `Err NegativeElapsedNanos`.
+///
+/// ```flick
+/// import Void.Obs.Timing as Timing
+///
+/// example_elapsed : Result Timing.ElapsedError BigInt
+/// let example_elapsed =
+///   match Timing.from_nanos 2500000n with
+///   | Ok elapsed -> Ok (Timing.elapsed_nanos elapsed)
+///   | Err err -> Err err
+/// ```
+from_nanos : BigInt -> Result ElapsedError ElapsedNanos
+let from_nanos nanos = if nanos < 0n then Err NegativeElapsedNanos else Ok (ElapsedNanos nanos)
+
+/// Computes exact elapsed nanoseconds from `start_ns` to `end_ns`, returning
+/// `Err ClockSkew` whenever `end_ns < start_ns` rather than clamping to `0n`.
+///
+/// ```flick
+/// import Void.Obs.Timing as Timing
+///
+/// example_between : Result Timing.ElapsedError BigInt
+/// let example_between =
+///   match Timing.between 1000n 3500n with
+///   | Ok elapsed -> Ok (Timing.elapsed_nanos elapsed)
+///   | Err err -> Err err
+/// ```
+between : BigInt -> BigInt -> Result ElapsedError ElapsedNanos
+let between start_ns end_ns =
+  if end_ns < start_ns then Err ClockSkew else Ok (ElapsedNanos (end_ns - start_ns))
+
+/// Alias for `between start_ns end_ns`.
+from_interval : BigInt -> BigInt -> Result ElapsedError ElapsedNanos
+let from_interval start_ns end_ns = between start_ns end_ns
+
+/// Extracts the exact non-negative nanosecond `BigInt` from `ElapsedNanos`.
+elapsed_nanos : ElapsedNanos -> BigInt
+let elapsed_nanos (ElapsedNanos nanos) = nanos
+
+validate_bounds : Option BigInt -> List BigInt -> Result BucketsError Unit
+let rec validate_bounds prev remaining =
+  match remaining with
+  | [] -> Ok ()
+  | [bound, ...rest] ->
+    if bound <= 0n then
+      Err NonPositiveBucket
+    else
+      match prev with
+      | None -> validate_bounds (Some bound) rest
+      | Some previous ->
+        if bound <= previous then Err UnsortedBuckets else validate_bounds (Some bound) rest
+
+/// Parses a non-empty, strictly increasing list of positive nanosecond bounds
+/// (`1..=64` entries) into `HistogramBuckets`.
+///
+/// ```flick
+/// import Void.Obs.Timing as Timing
+///
+/// example_buckets : Result Timing.BucketsError (List BigInt)
+/// let example_buckets =
+///   match Timing.histogram_buckets [1000000n, 10000000n, 100000000n] with
+///   | Ok buckets -> Ok (Timing.bucket_bounds buckets)
+///   | Err err -> Err err
+/// ```
+histogram_buckets : List BigInt -> Result BucketsError HistogramBuckets
+let histogram_buckets bounds =
+  let count = List.length bounds
+  if count == 0 then
+    Err EmptyBuckets
+  else if count > max_histogram_buckets then
+    Err TooManyBuckets
+  else
+    match validate_bounds None bounds with
+    | Err err -> Err err
+    | Ok () -> Ok (HistogramBuckets bounds)
+
+/// Returns the strictly increasing positive nanosecond upper bounds.
+bucket_bounds : HistogramBuckets -> List BigInt
+let bucket_bounds (HistogramBuckets bounds) = bounds
+
+/// Standard HTTP request latency histogram buckets spanning `1ms` to `10s`
+/// in exact nanoseconds.
+http_latency_buckets : HistogramBuckets
+let http_latency_buckets =
+  HistogramBuckets [
+    1000000n,
+    5000000n,
+    10000000n,
+    25000000n,
+    50000000n,
+    100000000n,
+    250000000n,
+    500000000n,
+    1000000000n,
+    2500000000n,
+    5000000000n,
+    10000000000n,
+  ]

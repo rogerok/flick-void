@@ -1,0 +1,208 @@
+/// Unit tests for `Void.Obs.Labels` covering `MetricName`, `LabelKey`,
+/// reserved high-cardinality/PII key rejections, `FiniteDimension` bounds,
+/// `BoundLabel` fallback safety, and canonical `LabelSet` deduplication.
+module Void.Obs.LabelsTest
+
+import Test exposing (expect, to)
+import Void.Obs.Labels as Labels exposing (
+  DimensionError(..),
+  LabelKeyError(..),
+  LabelSetError(..),
+  MetricNameError(..),
+)
+
+type SampleOutcome = OkOutcome | ErrOutcome | TimeoutOutcome
+  deriving Eq, Show
+
+must_label_key : String ->{; Test.AssertionFailed} Labels.LabelKey
+let rec must_label_key raw =
+  match Labels.parse_label_key raw with
+  | Ok key -> key
+  | Err err ->
+    Test.check (Test.is_true "expected valid LabelKey \{raw}, got \{show err}" false)
+    must_label_key "fallback_key"
+
+must_dim :
+  Eq a => Labels.LabelKey -> List (a, String) ->{; Test.AssertionFailed} Labels.FiniteDimension a
+let rec must_dim key entries =
+  match Labels.finite_dimension key entries with
+  | Ok dim -> dim
+  | Err err ->
+    Test.check (Test.is_true "expected valid FiniteDimension, got \{show err}" false)
+    must_dim key entries
+
+repeat_char : String -> Int -> String
+let repeat_char ch count = String.join "" (List.repeat count ch)
+
+make_int_entries : Int -> List (Int, String)
+let make_int_entries count = List.map (fun i -> (i, "v" ++ show i)) (List.range 0 count)
+
+make_bound_labels : Int ->{; Test.AssertionFailed} List Labels.BoundLabel
+let make_bound_labels count =
+  List.map_effect
+    (fun i ->
+      let key = must_label_key ("k" ++ show i)
+      let dim = must_dim key [(true, "yes")]
+      Labels.bind dim true
+    )
+    (List.range 0 count)
+
+suite "Void.Obs.Labels MetricName parsing" {
+  test "accepts valid ASCII metric names at min and max lengths" {
+    expect (Result.map Labels.metric_name_text (Labels.parse_metric_name "a")) |> to.equal (Ok "a")
+    expect
+      (Result.map Labels.metric_name_text (Labels.parse_metric_name "http.server.requests_total_2"))
+      |> to.equal (Ok "http.server.requests_total_2")
+    let max_name = repeat_char "a" Labels.max_metric_name_length
+    expect (Result.map Labels.metric_name_text (Labels.parse_metric_name max_name))
+      |> to.equal (Ok max_name)
+  }
+
+  test "rejects empty, oversized, and malformed metric names" {
+    expect (Labels.parse_metric_name "") |> to.equal (Err EmptyMetricName)
+    expect (Labels.parse_metric_name (repeat_char "a" (Labels.max_metric_name_length + 1)))
+      |> to.equal (Err MetricNameTooLong)
+    expect (Labels.parse_metric_name "Http.requests") |> to.equal (Err InvalidMetricName)
+    expect (Labels.parse_metric_name "1requests") |> to.equal (Err InvalidMetricName)
+    expect (Labels.parse_metric_name "_requests") |> to.equal (Err InvalidMetricName)
+    expect (Labels.parse_metric_name ".requests") |> to.equal (Err InvalidMetricName)
+    expect (Labels.parse_metric_name "http-requests") |> to.equal (Err InvalidMetricName)
+    expect (Labels.parse_metric_name "http requests") |> to.equal (Err InvalidMetricName)
+  }
+}
+
+suite "Void.Obs.Labels LabelKey parsing and reserved key guard" {
+  test "accepts valid low-cardinality keys at min and max lengths" {
+    expect (Result.map Labels.label_key_text (Labels.parse_label_key "k")) |> to.equal (Ok "k")
+    expect (Result.map Labels.label_key_text (Labels.parse_label_key "status_class_2"))
+      |> to.equal (Ok "status_class_2")
+    let max_key = repeat_char "k" Labels.max_label_key_length
+    expect (Result.map Labels.label_key_text (Labels.parse_label_key max_key))
+      |> to.equal (Ok max_key)
+  }
+
+  test "rejects empty, oversized, and invalid label keys" {
+    expect (Labels.parse_label_key "") |> to.equal (Err EmptyLabelKey)
+    expect (Labels.parse_label_key (repeat_char "k" (Labels.max_label_key_length + 1)))
+      |> to.equal (Err LabelKeyTooLong)
+    expect (Labels.parse_label_key "Status") |> to.equal (Err InvalidLabelKey)
+    expect (Labels.parse_label_key "9key") |> to.equal (Err InvalidLabelKey)
+    expect (Labels.parse_label_key "_key") |> to.equal (Err InvalidLabelKey)
+    expect (Labels.parse_label_key "http.route") |> to.equal (Err InvalidLabelKey)
+    expect (Labels.parse_label_key "status-class") |> to.equal (Err InvalidLabelKey)
+  }
+
+  test.each [
+    "user_id",
+    "request_id",
+    "trace_id",
+    "span_id",
+    "session_id",
+    "email",
+    "token",
+    "password",
+    "authorization",
+    "client_ip",
+  ] "rejects reserved high-cardinality/PII key {0}" (reserved) {
+    expect (Labels.parse_label_key reserved) |> to.equal (Err (ReservedHighCardinalityKey reserved))
+  }
+}
+
+suite "Void.Obs.Labels FiniteDimension and BoundLabel" {
+  test "validates cardinality bounds (0, 1, 64, 65) and value uniqueness" {
+    let key = must_label_key "bucket_kind"
+    expect (Result.is_err (Labels.finite_dimension key ([] : List (Int, String)))) |> to.be_true
+    expect (Labels.finite_dimension key ([] : List (Int, String)) |> Result.map Labels.dimension_size)
+      |> to.equal (Err EmptyDimension)
+    expect
+      (Labels.finite_dimension key (make_int_entries 1) |> Result.map Labels.dimension_size)
+      |> to.equal (Ok 1)
+    expect
+      (Labels.finite_dimension key (make_int_entries Labels.max_dimension_values)
+        |> Result.map Labels.dimension_size)
+      |> to.equal (Ok Labels.max_dimension_values)
+    expect
+      (Labels.finite_dimension key (make_int_entries (Labels.max_dimension_values + 1))
+        |> Result.map Labels.dimension_size)
+      |> to.equal (Err DimensionTooLarge)
+
+    expect
+      (Labels.finite_dimension key [(1, "a"), (1, "b")] |> Result.map Labels.dimension_size)
+      |> to.equal (Err DuplicateDimensionValue)
+    expect
+      (Labels.finite_dimension key [(1, "a"), (2, "a")] |> Result.map Labels.dimension_size)
+      |> to.equal (Err DuplicateDimensionLabel)
+  }
+
+  test "validates label value syntax and length bounds" {
+    let key = must_label_key "route"
+    let max_val = repeat_char "x" Labels.max_label_value_length
+    expect
+      (Labels.finite_dimension key [(1, max_val)] |> Result.map Labels.dimension_values)
+      |> to.equal (Ok [max_val])
+    expect
+      (Labels.finite_dimension key [(1, "")] |> Result.map Labels.dimension_size)
+      |> to.equal (Err EmptyLabelValue)
+    expect
+      (Labels.finite_dimension key [(1, repeat_char "x" (Labels.max_label_value_length + 1))]
+        |> Result.map Labels.dimension_size)
+      |> to.equal (Err LabelValueTooLong)
+    expect
+      (Labels.finite_dimension key [(1, "has space")] |> Result.map Labels.dimension_size)
+      |> to.equal (Err InvalidLabelValue)
+    expect
+      (Labels.finite_dimension key [(1, "line\nbreak")] |> Result.map Labels.dimension_size)
+      |> to.equal (Err InvalidLabelValue)
+    expect
+      (Labels.finite_dimension key [(1, "tab\tchar")] |> Result.map Labels.dimension_size)
+      |> to.equal (Err InvalidLabelValue)
+  }
+
+  test "try_bind and bind map registered values and collapse unmapped values to <other>" {
+    let key = must_label_key "outcome"
+    let dim = must_dim key [(OkOutcome, "ok"), (ErrOutcome, "err")]
+    expect (Labels.dimension_key dim) |> to.equal key
+    expect (Labels.dimension_values dim) |> to.equal ["ok", "err"]
+
+    let ok_lbl = Labels.bind dim OkOutcome
+    expect (Labels.bound_label_key ok_lbl) |> to.equal key
+    expect (Labels.bound_label_value ok_lbl) |> to.equal "ok"
+    expect (Labels.try_bind dim OkOutcome) |> to.equal (Some ok_lbl)
+
+    expect (Labels.try_bind dim TimeoutOutcome) |> to.equal None
+    let fallback_lbl = Labels.bind dim TimeoutOutcome
+    expect (Labels.bound_label_key fallback_lbl) |> to.equal key
+    expect (Labels.bound_label_value fallback_lbl) |> to.equal Labels.unmapped_label_value
+  }
+}
+
+suite "Void.Obs.Labels LabelSet canonicalization and bounds" {
+  test "canonicalizes ordering independently of input permutation" {
+    let k_method = must_label_key "method"
+    let k_route = must_label_key "route"
+    let d_method = must_dim k_method [(1, "GET")]
+    let d_route = must_dim k_route [(1, "/health")]
+    let b_method = Labels.bind d_method 1
+    let b_route = Labels.bind d_route 1
+
+    let first = Labels.label_set [b_route, b_method]
+    let second = Labels.label_set [b_method, b_route]
+    expect first |> to.equal second
+    expect (Result.map Labels.label_set_pairs first)
+      |> to.equal (Ok [("method", "GET"), ("route", "/health")])
+  }
+
+  test "rejects duplicate label keys and sets exceeding max_labels_per_set" {
+    let k_status = must_label_key "status"
+    let d_status = must_dim k_status [(200, "2xx"), (500, "5xx")]
+    expect (Labels.label_set [Labels.bind d_status 200, Labels.bind d_status 500])
+      |> to.equal (Err (DuplicateLabelKey k_status))
+
+    let exact_max = make_bound_labels Labels.max_labels_per_set
+    expect (Result.map (fun ls -> List.length (Labels.label_set_entries ls)) (Labels.label_set exact_max))
+      |> to.equal (Ok Labels.max_labels_per_set)
+
+    let over_max = make_bound_labels (Labels.max_labels_per_set + 1)
+    expect (Labels.label_set over_max) |> to.equal (Err TooManyLabels)
+  }
+}

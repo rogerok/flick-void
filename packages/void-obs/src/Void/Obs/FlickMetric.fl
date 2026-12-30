@@ -1,0 +1,243 @@
+/// Opt-in bridge forwarding validated low-cardinality `Void.Obs.Metrics`
+/// recordings into Flick's native `Metric` registry (`Metric.counter`,
+/// `Metric.gauge`, `Metric.histogram`).
+///
+/// Gated to `@when "vm || go || (js && (effect || effect-adapter))"` because
+/// Flick's native `Metric` module requires `effect || effect-adapter` on JS
+/// (`FLICK-P064`), while working natively on Flick VM, Go, and JS `effect`.
+///
+/// Enforces `VOID-08` IEEE-754 exact-integer bounds (`|n| <= 9007199254740991n`)
+/// before narrowing any `BigInt` value or bucket boundary to `Float`, skipping
+/// lossy forwards and counting them explicitly rather than silently rounding.
+@when "vm || go || (js && (effect || effect-adapter))"
+module Void.Obs.FlickMetric exposing (
+  FloatNarrowingError(..),
+  max_safe_float_int,
+  min_safe_float_int,
+  overflow_attributes,
+  narrow_exact_float,
+  series_attributes,
+  flick_metric_layer,
+  flick_metric_layer_with,
+)
+
+import AtomicRef
+import BigInt
+import Layer
+import Metric
+import Void.Obs.Labels as Labels exposing (MetricName)
+import Void.Obs.Metrics as Metrics exposing (
+  Collector,
+  CollectorConfig,
+  Metrics,
+  RecordError,
+  SeriesIdentity(..),
+)
+import Void.Obs.Timing as Timing exposing (ElapsedNanos, HistogramBuckets)
+
+/// Largest exact IEEE-754 binary64 integer (`2^53 - 1`, `VOID-08`).
+max_safe_float_int : BigInt
+let max_safe_float_int = 9007199254740991n
+
+/// Smallest exact IEEE-754 binary64 integer (`-(2^53 - 1)`, `VOID-08`).
+min_safe_float_int : BigInt
+let min_safe_float_int = -9007199254740991n
+
+/// Single bounded attribute pair used when forwarding `OverflowSeries` into
+/// Flick's native `Metric` registry.
+overflow_attributes : Metric.Attributes
+let overflow_attributes = [("_void_overflow", "true")]
+
+/// Failure when narrowing a `BigInt` to an exact IEEE-754 `Float` (`VOID-08`).
+type FloatNarrowingError = ExceedsSafeIntegerBound
+  deriving Eq, Show
+
+/// Checks exact IEEE-754 integer bounds (`|n| <= 9007199254740991n`) before
+/// narrowing `BigInt` to `Float` (`VOID-08`).
+///
+/// ```flick
+/// import Void.Obs.FlickMetric as FlickMetric
+///
+/// example_narrow : Result FlickMetric.FloatNarrowingError Float
+/// let example_narrow = FlickMetric.narrow_exact_float 42n
+/// ```
+narrow_exact_float : BigInt -> Result FloatNarrowingError Float
+let narrow_exact_float n =
+  if n > max_safe_float_int || n < min_safe_float_int then
+    Err ExceedsSafeIntegerBound
+  else
+    Ok (BigInt.to_number n)
+
+/// Converts a bounded `SeriesIdentity` into Flick `Metric.Attributes`.
+series_attributes : SeriesIdentity -> Metric.Attributes
+let series_attributes series =
+  match series with
+  | BoundedSeries ls -> Labels.label_set_pairs ls
+  | OverflowSeries -> overflow_attributes
+
+narrow_bounds : List Float -> List BigInt -> Result FloatNarrowingError (List Float)
+let rec narrow_bounds acc remaining =
+  match remaining with
+  | [] -> Ok (List.reverse acc)
+  | [bound, ...rest] ->
+    match narrow_exact_float bound with
+    | Err err -> Err err
+    | Ok f -> narrow_bounds ([f] ++ acc) rest
+
+record_narrowing_overflow : AtomicRef.AtomicRef BigInt ->{State} Unit
+let record_narrowing_overflow overflows =
+  let _ = AtomicRef.update_retry (+ 1n) overflows
+  ()
+
+forward_counter :
+  AtomicRef.AtomicRef BigInt -> MetricName -> SeriesIdentity -> BigInt ->{State, IO} Unit
+let forward_counter overflows name series delta =
+  match narrow_exact_float delta with
+  | Err _ -> record_narrowing_overflow overflows
+  | Ok f ->
+    let counter =
+      Metric.counter (Labels.metric_name_text name) {
+        description = None
+        attributes = series_attributes series
+        incremental = true
+      }
+    Metric.update f counter
+
+forward_gauge_add :
+  AtomicRef.AtomicRef BigInt -> MetricName -> SeriesIdentity -> BigInt ->{State, IO} Unit
+let forward_gauge_add overflows name series delta =
+  match narrow_exact_float delta with
+  | Err _ -> record_narrowing_overflow overflows
+  | Ok f ->
+    let gauge =
+      Metric.gauge (Labels.metric_name_text name) {
+        description = None
+        attributes = series_attributes series
+      }
+    Metric.modify f gauge
+
+forward_gauge_set :
+  AtomicRef.AtomicRef BigInt -> MetricName -> SeriesIdentity -> BigInt ->{State, IO} Unit
+let forward_gauge_set overflows name series value =
+  match narrow_exact_float value with
+  | Err _ -> record_narrowing_overflow overflows
+  | Ok f ->
+    let gauge =
+      Metric.gauge (Labels.metric_name_text name) {
+        description = None
+        attributes = series_attributes series
+      }
+    Metric.update f gauge
+
+forward_histogram :
+  AtomicRef.AtomicRef BigInt ->
+  MetricName ->
+  SeriesIdentity ->
+  (HistogramBuckets, ElapsedNanos) ->{State, IO}
+  Unit
+let forward_histogram overflows name series (buckets, elapsed) =
+  let nanos = Timing.elapsed_nanos elapsed
+  match (narrow_exact_float nanos, narrow_bounds [] (Timing.bucket_bounds buckets)) with
+  | (Ok sample_f, Ok bound_fs) ->
+    let hist =
+      Metric.histogram (Labels.metric_name_text name) {
+        description = None
+        attributes = series_attributes series
+        boundaries = Metric.boundaries_from_iterable bound_fs
+      }
+    Metric.update sample_f hist
+  | _ -> record_narrowing_overflow overflows
+
+forward_clock_skew : MetricName -> SeriesIdentity ->{IO} Unit
+let forward_clock_skew name series =
+  let counter =
+    Metric.counter (Labels.metric_name_text name ++ ".clock_skew") {
+      description = None
+      attributes = series_attributes series
+      incremental = true
+    }
+  Metric.update 1.0 counter
+
+build_bridge_service :
+  Collector ->
+  AtomicRef.AtomicRef BigInt ->
+  {
+    counter_add : MetricName -> Labels.LabelSet -> BigInt ->{State, IO} Result RecordError Unit
+    gauge_add : MetricName -> Labels.LabelSet -> BigInt ->{State, IO} Result RecordError Unit
+    gauge_set : MetricName -> Labels.LabelSet -> BigInt ->{State, IO} Result RecordError Unit
+    histogram_observe : MetricName ->
+      Labels.LabelSet ->
+      HistogramBuckets ->
+      ElapsedNanos ->{State, IO}
+      Result RecordError Unit
+    clock_skew : MetricName -> Labels.LabelSet ->{State, IO} Result RecordError Unit
+    snapshot : Unit ->{State} Metrics.MetricsSnapshot
+  }
+let build_bridge_service collector overflows = {
+  counter_add = fun name labels delta ->
+    match Metrics.collector_record_counter collector name labels delta with
+    | Err err -> Err err
+    | Ok series ->
+      forward_counter overflows name series delta
+      Ok ()
+  gauge_add = fun name labels delta ->
+    match Metrics.collector_record_gauge_add collector name labels delta with
+    | Err err -> Err err
+    | Ok series ->
+      forward_gauge_add overflows name series delta
+      Ok ()
+  gauge_set = fun name labels value ->
+    match Metrics.collector_record_gauge_set collector name labels value with
+    | Err err -> Err err
+    | Ok series ->
+      forward_gauge_set overflows name series value
+      Ok ()
+  histogram_observe = fun name labels buckets elapsed ->
+    match Metrics.collector_record_histogram collector name labels (buckets, elapsed) with
+    | Err err -> Err err
+    | Ok series ->
+      forward_histogram overflows name series (buckets, elapsed)
+      Ok ()
+  clock_skew = fun name labels ->
+    match Metrics.collector_record_clock_skew collector name labels with
+    | Err err -> Err err
+    | Ok series ->
+      forward_clock_skew name series
+      Ok ()
+  snapshot = fun () -> Metrics.collector_snapshot collector
+}
+
+/// Provides `Metrics` backed by `collector` while forwarding every accepted,
+/// exact-float-representable recording into Flick's native `Metric` registry
+/// and counting any `VOID-08` narrowing skips in `overflows`.
+flick_metric_layer_with :
+  Collector -> AtomicRef.AtomicRef BigInt -> Layer {State, IO} none {Metrics}
+let flick_metric_layer_with collector overflows =
+  Layer.succeed Metrics (build_bridge_service collector overflows)
+
+/// Allocates a bounded `Collector` and provides a `Metrics` layer forwarding
+/// validated low-cardinality recordings into Flick's native `Metric` registry.
+///
+/// ```flick
+/// import Void.Obs.FlickMetric as FlickMetric
+/// import Void.Obs.Labels as Labels
+/// import Void.Obs.Metrics as Metrics
+///
+/// example_bridge : Unit ->{Alloc, State, IO} Result Metrics.RecordError Unit
+/// let example_bridge = fun () ->
+///   match Labels.parse_metric_name "void.obs.example_total" with
+///   | Err _ -> Ok ()
+///   | Ok name ->
+///     provide (FlickMetric.flick_metric_layer Metrics.default_collector_config) {
+///       Metrics.increment_counter name Labels.empty_labels
+///     }
+/// ```
+flick_metric_layer : CollectorConfig -> Layer {Alloc, State, IO} none {Metrics}
+let flick_metric_layer config =
+  Layer.effect
+    Metrics
+    (task {
+      let collector = Metrics.new_collector config
+      let overflows = AtomicRef.make 0n
+      build_bridge_service collector overflows
+    })

@@ -1,0 +1,264 @@
+/// Portable tests for `Void.Obs.Http.Handler` across Go, JS `rt`, and JS `effect`
+/// using scripted deterministic `Host.Clock` ticks (zero `sleep`).
+@when "go || js"
+module Void.Obs.Http.HandlerTest
+
+import Effect
+import Exit
+import Fail
+import Host
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Middleware exposing (Handler)
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse
+import Layer
+import Ref
+import Test exposing (expect, to)
+import Void.Obs.Http.Handler as ObsHandler
+import Void.Obs.Http.Route as Route exposing (
+  HttpMethodLabel(..),
+  HttpOutcome(..),
+  StatusClass(..),
+)
+import Void.Obs.Metrics as Metrics exposing (OverflowPolicy(..), SeriesIdentity(..))
+
+type error HandlerBoom = HandlerBoom String
+  deriving Eq, Show
+
+must_template : String ->{; Test.AssertionFailed} Route.RouteTemplate
+let rec must_template raw =
+  match Route.parse_route_template raw with
+  | Ok tpl -> tpl
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteTemplate \{raw}, got \{show err}" false)
+    must_template "/"
+
+must_matcher : List Route.RouteEntry ->{; Test.AssertionFailed} Route.RouteMatcher
+let rec must_matcher entries =
+  match Route.route_matcher entries with
+  | Ok m -> m
+  | Err err ->
+    Test.check (Test.is_true "expected valid RouteMatcher, got \{show err}" false)
+    must_matcher []
+
+must_max_series : Int ->{; Test.AssertionFailed} Metrics.MaxSeries
+let rec must_max_series n =
+  match Metrics.parse_max_series n with
+  | Ok cap -> cap
+  | Err err ->
+    Test.check (Test.is_true "expected valid MaxSeries, got \{show err}" false)
+    must_max_series 1
+
+make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let make_req method path headers =
+  Http.ClientRequest.make method ("http://app.example" ++ path) Http.ClientRequest.defaults
+  |> Http.ClientRequest.set_headers headers
+  |> Http.ServerRequest.from_client_request
+
+scripted_clock_layer : List BigInt ->{Alloc} Layer {State} none {Host.Clock}
+let scripted_clock_layer ticks =
+  let remaining = Ref.make ticks
+  let next_tick = fun () ->
+    Ref.modify remaining (fun list ->
+      match list with
+      | [head, ...tail] -> (head, tail)
+      | [] -> (0n, [])
+    )
+  Layer.succeed Host.Clock {
+    current_time_millis = fun () -> 0.0
+    current_time_nanos = fun () -> 0n
+    monotonic_time_nanos = next_tick
+  }
+
+ws_handler : Handler {} {}
+let ws_handler _req =
+  Http.ServerResponse.empty {
+    ...Http.ServerResponse.defaults
+    status = Some 101
+    headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
+  }
+
+suite "Void.Obs.Http.Handler portable latency, outcome, and in-flight instrumentation" {
+  test "records 200 latency histogram, counter, and in_flight 1n -> 0n lifecycle" {
+    let article = must_template "/api/articles/:slug"
+    let matcher = must_matcher [{ method = Get; template = article }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [1000000n, 16000000n]
+    let observed_in_flight = Ref.make None
+    let inflight_ls = Route.in_flight_labels matcher Get article
+
+    inner : Handler {Metrics.Metrics, State} {}
+    let inner _req =
+      let snap = Metrics.snapshot ()
+      Ref.set
+        observed_in_flight
+        (Metrics.gauge_value Route.requests_in_flight_metric (BoundedSeries inflight_ls) snap)
+      Http.ServerResponse.text "hello" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+    let app = inner |> ObsHandler.observe_handler (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+    let resp = provide env { app (make_req Http.Method.GET "/api/articles/hello-world?x=1" []) }
+
+    expect (Http.ServerResponse.status resp) |> to.equal 200
+    expect (Ref.get observed_in_flight) |> to.equal (Some 1n)
+
+    let snap = Metrics.collector_snapshot collector
+    expect (Metrics.gauge_value Route.requests_in_flight_metric (BoundedSeries inflight_ls) snap)
+      |> to.equal (Some 0n)
+    let req_ls = Route.request_labels matcher Get article (Completed Success2xx)
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries req_ls) snap)
+      |> to.equal (Some 1n)
+    match Metrics.histogram_sample Route.request_duration_metric (BoundedSeries req_ls) snap with
+    | None -> Test.check (Test.is_true "expected latency histogram sample" false)
+    | Some sample ->
+      expect sample.count |> to.equal 1n
+      expect sample.sum_nanos |> to.equal 15000000n
+      expect sample.min_nanos |> to.equal (Some 15000000n)
+      expect sample.max_nanos |> to.equal (Some 15000000n)
+  }
+
+  test "preserves 101 Switching Protocols untouched and records Informational1xx" {
+    let live = must_template "/live"
+    let matcher = must_matcher [{ method = Get; template = live }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [500n, 1500n]
+
+    let app = ws_handler |> ObsHandler.observe_handler (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+    let resp =
+      provide env {
+        app
+          (make_req
+            Http.Method.GET
+            "/live"
+            [("upgrade", "websocket"), ("connection", "Upgrade")])
+      }
+
+    expect (Http.ServerResponse.status resp) |> to.equal 101
+    expect (Http.Headers.get "upgrade" (Http.ServerResponse.headers resp))
+      |> to.equal (Some "websocket")
+    let snap = Metrics.collector_snapshot collector
+    let req_ls = Route.request_labels matcher Get live (Completed Informational1xx)
+    let inflight_ls = Route.in_flight_labels matcher Get live
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries req_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.gauge_value Route.requests_in_flight_metric (BoundedSeries inflight_ls) snap)
+      |> to.equal (Some 0n)
+  }
+
+  test "decrements in_flight and classifies typed errors and defects separately" {
+    let fail_tpl = must_template "/fail"
+    let die_tpl = must_template "/die"
+    let matcher =
+      must_matcher [{ method = Get; template = fail_tpl }, { method = Get; template = die_tpl }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [100n, 600n, 700n, 1200n]
+
+    failing : Handler {} {HandlerBoom}
+    let failing _req = Fail.fail (HandlerBoom "bad")
+
+    dying : Handler {} {}
+    let dying _req = Effect.die "unexpected defect"
+
+    let fail_app = failing |> ObsHandler.observe_handler (ObsHandler.default_config matcher)
+    let die_app = dying |> ObsHandler.observe_handler (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+
+    let fail_exit =
+      provide env { Effect.exit (task { fail_app (make_req Http.Method.GET "/fail" []) }) }
+    expect (Exit.find_error_option fail_exit) |> to.equal (Some (HandlerBoom "bad"))
+
+    let die_exit =
+      provide env { Effect.exit (task { die_app (make_req Http.Method.GET "/die" []) }) }
+    expect (Exit.has_dies die_exit) |> to.be_true
+
+    let snap = Metrics.collector_snapshot collector
+    let fail_ls = Route.request_labels matcher Get fail_tpl Failed
+    let die_ls = Route.request_labels matcher Get die_tpl Defect
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries fail_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries die_ls) snap)
+      |> to.equal (Some 1n)
+    expect
+      (Metrics.gauge_value
+        Route.requests_in_flight_metric
+        (BoundedSeries (Route.in_flight_labels matcher Get fail_tpl))
+        snap)
+      |> to.equal (Some 0n)
+    expect
+      (Metrics.gauge_value
+        Route.requests_in_flight_metric
+        (BoundedSeries (Route.in_flight_labels matcher Get die_tpl))
+        snap)
+      |> to.equal (Some 0n)
+  }
+
+  test "records ClockSkew without fake 0n latency sample when monotonic clock moves backwards" {
+    let ping = must_template "/ping"
+    let matcher = must_matcher [{ method = Get; template = ping }]
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let clock = scripted_clock_layer [5000n, 4000n]
+
+    ok_handler : Handler {} {}
+    let ok_handler _req = Http.ServerResponse.text "pong" Http.ServerResponse.defaults
+
+    let app = ok_handler |> ObsHandler.observe_handler (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+    let resp = provide env { app (make_req Http.Method.GET "/ping" []) }
+
+    expect (Http.ServerResponse.status resp) |> to.equal 200
+    let snap = Metrics.collector_snapshot collector
+    let req_ls = Route.request_labels matcher Get ping (Completed Success2xx)
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries req_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.clock_skew_count Route.clock_skew_metric (BoundedSeries req_ls) snap)
+      |> to.equal (Some 1n)
+    expect (Metrics.histogram_sample Route.request_duration_metric (BoundedSeries req_ls) snap)
+      |> to.equal None
+  }
+
+  test "collapses 1000 arbitrary unmatched 404 paths through observe_handler into bounded series" {
+    let known = must_template "/api/items/:id"
+    let matcher = must_matcher [{ method = Get; template = known }]
+    let cfg = { max_series = must_max_series 10; overflow_policy = RejectOverflow }
+    let collector = Metrics.new_collector cfg
+    let ticks = Ref.make 1000n
+    let clock =
+      Layer.succeed Host.Clock {
+        current_time_millis = fun () -> 0.0
+        current_time_nanos = fun () -> 0n
+        monotonic_time_nanos = fun () -> Ref.update_and_get ticks (+ 1000n)
+      }
+
+    not_found : Handler {} {}
+    let not_found _req =
+      Http.ServerResponse.text "missing" { ...Http.ServerResponse.defaults; status = Some 404 }
+
+    let app = not_found |> ObsHandler.observe_handler (ObsHandler.default_config matcher)
+    let env = Layer.merge (Metrics.collector_layer collector) clock
+
+    let statuses =
+      provide env {
+        List.map
+          (fun i ->
+            let req = make_req Http.Method.GET ("/probe/" ++ show i ++ "?id=" ++ show i) []
+            Http.ServerResponse.status (app req)
+          )
+          (List.range 0 1000)
+      }
+
+    expect (List.all (== 404) statuses) |> to.be_true
+    let snap = Metrics.collector_snapshot collector
+    // Exactly 3 series total: 1 counter + 1 histogram + 1 in_flight gauge, all on Route.unmatched.
+    expect snap.active_series_count |> to.equal 3
+    expect snap.overflow_events |> to.equal 0n
+    let unmatched_ls = Route.request_labels matcher Get Route.unmatched (Completed ClientError4xx)
+    let inflight_ls = Route.in_flight_labels matcher Get Route.unmatched
+    expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries unmatched_ls) snap)
+      |> to.equal (Some 1000n)
+    expect (Metrics.gauge_value Route.requests_in_flight_metric (BoundedSeries inflight_ls) snap)
+      |> to.equal (Some 0n)
+  }
+}
