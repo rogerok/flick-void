@@ -1,0 +1,133 @@
+/// Static PostgreSQL objects for commands the pinned SQL DSL cannot express.
+@when "go"
+module Void.Jobs.Pg.Schema exposing (statements)
+
+let records = """
+CREATE TABLE void_jobs_records (
+  job_id text COLLATE "C" PRIMARY KEY,
+  enqueue_seq bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  queue_name text COLLATE "C" NOT NULL,
+  idem_key text COLLATE "C",
+  payload text NOT NULL,
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 1000000000),
+  max_attempts integer NOT NULL CHECK (max_attempts BETWEEN 1 AND 1000000),
+  base_delay float8 NOT NULL CHECK (base_delay > 0),
+  max_delay float8 NOT NULL CHECK (max_delay >= base_delay AND max_delay < 'Infinity'),
+  created_at float8 NOT NULL CHECK (abs(created_at) < 'Infinity'),
+  updated_at float8 NOT NULL CHECK (abs(updated_at) < 'Infinity'),
+  phase text NOT NULL,
+  state_at float8 NOT NULL CHECK (abs(state_at) < 'Infinity'),
+  worker_id text,
+  lease_token bigint CHECK (lease_token > 0),
+  leased_at float8 CHECK (abs(leased_at) < 'Infinity'),
+  reason text,
+  UNIQUE (queue_name, idem_key),
+  CHECK (CASE WHEN phase = 'leased' THEN
+           worker_id IS NOT NULL AND lease_token IS NOT NULL AND leased_at IS NOT NULL
+           AND leased_at < state_at AND attempts > 0 AND reason IS NULL
+         ELSE
+           worker_id IS NULL AND lease_token IS NULL AND leased_at IS NULL
+           AND ((phase IN ('queued','succeeded') AND reason IS NULL)
+                OR (phase IN ('retry','dead','uncertain') AND reason IS NOT NULL))
+         END)
+)
+"""
+
+let enqueue_view = """
+CREATE VIEW void_jobs_enqueue AS
+SELECT job_id, queue_name, idem_key, payload, max_attempts, base_delay, max_delay,
+       created_at, state_at, false AS deduplicated
+FROM void_jobs_records WHERE false
+"""
+
+let enqueue_trigger = """
+CREATE FUNCTION void_jobs_enqueue_one() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE candidate text;
+BEGIN
+  LOOP
+    candidate := NEW.job_id;
+    IF candidate IS NULL THEN
+      candidate := 'job-' || nextval('void_jobs_auto_seq')::text;
+    END IF;
+    INSERT INTO void_jobs_records
+      (job_id, queue_name, idem_key, payload, max_attempts, base_delay, max_delay,
+       created_at, updated_at, phase, state_at)
+    VALUES (candidate, NEW.queue_name, NEW.idem_key, NEW.payload, NEW.max_attempts,
+            NEW.base_delay, NEW.max_delay, NEW.created_at, NEW.created_at, 'queued', NEW.state_at)
+    ON CONFLICT DO NOTHING;
+    IF FOUND THEN
+      NEW.job_id := candidate;
+      NEW.deduplicated := false;
+      RETURN NEW;
+    END IF;
+    -- A separate statement sees a concurrent winner after the unique-index wait.
+    IF NEW.idem_key IS NOT NULL THEN
+      SELECT job_id INTO candidate FROM void_jobs_records
+      WHERE queue_name = NEW.queue_name AND idem_key = NEW.idem_key;
+      IF FOUND THEN
+        NEW.job_id := candidate;
+        NEW.deduplicated := true;
+        RETURN NEW;
+      END IF;
+    END IF;
+    IF NEW.job_id IS NOT NULL THEN RETURN NULL; END IF;
+    -- Only a generated ID collision remains. No write has taken place.
+  END LOOP;
+END $$
+"""
+
+let claim_view = """
+CREATE VIEW void_jobs_claim AS
+SELECT queue_name, worker_id, leased_at AS claimed_at, state_at AS expires_at,
+       job_id, false AS overflow
+FROM void_jobs_records WHERE false
+"""
+
+let claim_trigger = """
+CREATE FUNCTION void_jobs_claim_one() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE prior_attempts integer;
+BEGIN
+  WITH expired AS (
+    SELECT job_id FROM void_jobs_records
+    WHERE queue_name = NEW.queue_name AND phase = 'leased'
+      AND state_at <= NEW.claimed_at AND attempts >= max_attempts
+    FOR UPDATE SKIP LOCKED
+  )
+  UPDATE void_jobs_records AS j SET phase = 'dead', state_at = NEW.claimed_at,
+    updated_at = NEW.claimed_at, reason = 'lease expired after max attempts',
+    worker_id = NULL, leased_at = NULL, lease_token = NULL
+  FROM expired WHERE j.job_id = expired.job_id;
+
+  SELECT job_id, attempts INTO NEW.job_id, prior_attempts FROM void_jobs_records
+  WHERE queue_name = NEW.queue_name AND state_at <= NEW.claimed_at
+    AND (phase IN ('queued','retry') OR (phase = 'leased' AND attempts < max_attempts))
+  ORDER BY state_at, enqueue_seq, job_id
+  LIMIT 1 FOR UPDATE SKIP LOCKED;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  NEW.overflow := prior_attempts >= 1000000000;
+  IF NOT NEW.overflow THEN
+    UPDATE void_jobs_records SET phase = 'leased', worker_id = NEW.worker_id,
+      leased_at = NEW.claimed_at, updated_at = NEW.claimed_at, state_at = NEW.expires_at,
+      lease_token = nextval('void_jobs_lease_seq'), attempts = prior_attempts + 1, reason = NULL
+    WHERE job_id = NEW.job_id;
+  END IF;
+  RETURN NEW;
+END $$
+"""
+
+/// One append-only step; no statement depends on application input.
+statements : List String
+let statements = [
+  records,
+  "CREATE INDEX void_jobs_ready ON void_jobs_records (queue_name, state_at, enqueue_seq, job_id) WHERE phase IN ('queued','retry','leased')",
+  "CREATE INDEX void_jobs_expired ON void_jobs_records (queue_name, state_at) WHERE phase = 'leased' AND attempts >= max_attempts",
+  "CREATE SEQUENCE void_jobs_auto_seq AS bigint NO CYCLE CACHE 1",
+  "CREATE SEQUENCE void_jobs_lease_seq AS bigint NO CYCLE CACHE 1",
+  "CREATE VIEW void_jobs_lock AS SELECT job_id FROM void_jobs_records FOR UPDATE",
+  enqueue_view,
+  enqueue_trigger,
+  "CREATE TRIGGER void_jobs_enqueue_insert INSTEAD OF INSERT ON void_jobs_enqueue FOR EACH ROW EXECUTE FUNCTION void_jobs_enqueue_one()",
+  claim_view,
+  claim_trigger,
+  "CREATE TRIGGER void_jobs_claim_insert INSTEAD OF INSERT ON void_jobs_claim FOR EACH ROW EXECUTE FUNCTION void_jobs_claim_one()",
+]

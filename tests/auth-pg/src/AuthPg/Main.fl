@@ -1,0 +1,195 @@
+/// One invocation per request, so contention crosses processes and pools.
+module AuthPg.Main exposing (main)
+
+import App
+import Crypto
+import Database exposing (Database)
+import Database.Migrate exposing (MigrationError(..))
+import Deferred
+import Effect
+import Host
+import Platform
+import Redacted
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..), Pg)
+import Void.Auth.Secret as Secret exposing (SigningKey)
+import Void.Auth.Throttle as T exposing (GuardedLoginOutcome(..))
+import Void.Auth.Throttle.Pg as Store
+import Void.Db.Pg as Db
+
+sql table Gate "auth_pg_gate" {
+  ready : boolean not null as Bool
+}
+
+sql table Candidates "auth_pg_candidates" {
+  id : integer not null as Int
+}
+
+gate : Sql.Template Pg {} { ready : Bool }
+let gate = sql {
+  from g in Gate
+  select { ready = g.ready }
+}
+
+candidates : Sql.Template Pg {} { id : Int }
+let candidates = sql {
+  from c in Candidates
+  select { id = c.id }
+}
+
+load :
+  String ->
+  String ->
+  Unit ->{Host.Console, Async, Database; DbError, DecodeError, EncodeError}
+  Option (Int, String)
+let load mode hash () =
+  Platform.stdout_line "lookup"
+  let rows = Database.query (Sql.bind candidates {})
+  if mode == "unknown" || mode == "real-unknown" || mode == "held-unknown" then
+    None
+  else
+    Option.map (_.id, hash) (List.head rows)
+
+verify :
+  String -> (String -> (String ->{Host.Console, Async, Database; Crypto.CryptoError} Bool)^{})^{}
+let verify mode _password hash =
+  Platform.stdout_line (if hash == "dummy" then "dummy" else "real")
+  if mode == "held" || mode == "held-unknown" then
+    try ignore (Database.query (Sql.bind gate {})) with
+    | DbError _ -> Fail.fail (Crypto.CryptoError "gate")
+    | DecodeError _ -> Fail.fail (Crypto.CryptoError "gate")
+    | EncodeError _ -> Fail.fail (Crypto.CryptoError "gate")
+  if mode == "error" then Fail.fail (Crypto.CryptoError "private-error") else mode == "good"
+
+policy : String ->{; AppError} T.ThrottlePolicy
+let policy shape =
+  let threshold = if shape == "pair" then 2 else 1
+  let bucket =
+    match
+      T.bucket_policy {
+        free_attempts = threshold
+        window_seconds = 20.0
+        base_backoff_seconds = 5.0
+        max_backoff_seconds = 10.0
+      }
+    with
+    | Ok value -> value
+    | Err _ -> App.fail "policy"
+  let base = T.throttle_policy bucket
+  match shape with
+  | "pair" -> base
+  | "client" -> T.with_client_bucket (Some bucket) base
+  | "account" -> T.with_account_bucket (Some bucket) base
+  | "all" -> T.with_account_bucket (Some bucket) (T.with_client_bucket (Some bucket) base)
+  | _ -> App.fail "unknown policy"
+
+key : Unit ->{; AppError} SigningKey
+let key () =
+  match Secret.from_redacted_string (Redacted.make "fixture-only-independent-secret-1234") with
+  | Ok value -> value
+  | Err _ -> App.fail "key"
+
+report : Result Store.StoreError (GuardedLoginOutcome Int) ->{Host.Console} Unit
+let report result =
+  Platform.stdout_line
+    (
+      match result with
+      | Ok (SignedIn 42) -> "signed-in"
+      | Ok (SignedIn _) -> "wrong-account"
+      | Ok InvalidCredentials -> "bad"
+      | Ok VerifierFailure -> "verification-error"
+      | Ok InvalidTimestamp -> "invalid-time"
+      | Ok (RateLimited info) -> "limited:" ++ show info.retry_after_seconds
+      | Err err -> show err
+    )
+
+// The fixture pool has exactly one connection. Hold it until the competing
+// login reports its result, never releasing it on a timer.
+exhausted :
+  SigningKey ->
+  T.ThrottlePolicy ->
+  Store.LoginAttempt Int {Database, Async, State, Host.Console} ->{Database, Async, Alloc, State, Crypto.Crypto, Host.Console; AppError}
+  Unit
+let exhausted secret rules attempt =
+  let occupied : Deferred.Deferred none Unit = Deferred.make ()
+  let release : Deferred.Deferred none Unit = Deferred.make ()
+  let holder = task {
+    try
+      Database.transaction
+        (task {
+          ignore (Deferred.succeed () occupied)
+          Deferred.await_ release
+        })
+    with
+    | DbError _ -> App.fail "pool holder"
+  }
+  let contender = task {
+    Deferred.await_ occupied
+    report (Store.guard_password_login secret rules attempt)
+    ignore (Deferred.succeed () release)
+  }
+  ignore (Effect.all Effect.Unbounded [holder, contender])
+
+let login mode shape keys now =
+  let secret = key ()
+  let rules = policy shape
+  let hash =
+    if String.starts_with "real-" mode then
+      try Crypto.hash_password "fixture-password" with
+      | Crypto.CryptoError _ -> App.fail "hashing"
+    else
+      "fixture-hash"
+  let attempt = {
+    keys
+    now
+    password = if mode == "real-bad" then "fixture-wrong" else "fixture-password"
+    load_candidate = fun () -> load mode hash ()
+  }
+  if mode == "exhaust" then
+    exhausted secret rules attempt
+  else if String.starts_with "real-" mode then
+    report (Store.guard_password_login secret rules attempt)
+  else
+    let custom = { verify = verify mode; dummy_hash = "dummy" }
+    report (Store.guard_login_with secret rules custom attempt)
+
+let migrate () =
+  try
+    ignore (Db.migrate [Store.migration 1])
+    Platform.stdout_line "ready"
+  with
+  | MigrationError _ -> App.fail "migration plan"
+  | DbError _ -> App.fail "migration database"
+  | DecodeError _ -> App.fail "migration decode"
+  | EncodeError _ -> App.fail "migration encode"
+
+let run args =
+  match args with
+  | ["migrate"] -> migrate ()
+  | ["purge", cutoff, count] ->
+    match (Float.parse cutoff, Int.parse count) with
+    | (Some now, Some size) ->
+      match Store.purge_request now size with
+      | Ok request -> Platform.stdout_line (show (Store.purge_expired request))
+      | Err _ -> App.fail "purge"
+    | _ -> App.fail "arguments"
+  | [mode, shape, peer, name, time] ->
+    match (T.parse_client_ip peer, T.parse_account_key name, Float.parse time) with
+    | (Ok client, Ok account, Some now) -> login mode shape { client; account } now
+    | _ -> App.fail "login inputs"
+  | _ -> App.fail "arguments"
+
+main :
+  Unit ->{IO, Host.Console, Host.Environment, Host.Arguments, Async, Alloc, State; AppError} Unit
+let main () =
+  let url =
+    match Platform.env "DATABASE_URL" with
+    | Some value -> value
+    | None -> App.fail "missing database"
+  let db =
+    Database.pg {
+      ...Database.config url
+      max_connections = 1
+      statement_timeout_ms = Some 12000.0
+      acquire_timeout_ms = Some 2000.0
+    }
+  provide (Layer.merge db Crypto.system) { run (Platform.args ()) }

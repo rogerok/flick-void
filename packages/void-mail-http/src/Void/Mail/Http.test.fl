@@ -1,0 +1,80 @@
+module Void.Mail.Http
+
+import Bytes
+import Redacted
+import Test exposing (expect, to)
+import Void.Mail as Mail exposing (MailError(..))
+
+key : String -> Result ConfigError String
+let key raw = Result.map show (parse_api_key (Redacted.make raw))
+
+recipient : Int -> Option Mail.Mailbox
+let recipient i =
+  Result.to_option (Result.map Mail.mailbox (Mail.parse_email_address "u\{i}@example.org"))
+
+suite "Resend configuration" {
+  test "requires a redacted bounded bearer token without normalization" {
+    expect (key ("re_" ++ String.repeat 253 "A")) |> to.equal (Ok "<redacted>")
+    expect (key ("re_" ++ String.repeat 254 "A")) |> to.equal (Err InvalidApiKey)
+    expect (key "re_a-9_B") |> to.equal (Ok "<redacted>")
+    expect (key "") |> to.equal (Err InvalidApiKey)
+    expect (key "re_") |> to.equal (Err InvalidApiKey)
+    expect (key " re_key") |> to.equal (Err InvalidApiKey)
+    expect (key "re_key ") |> to.equal (Err InvalidApiKey)
+    expect (key "re_key\r\nX-Header: value") |> to.equal (Err InvalidApiKey)
+    expect (key "re_é") |> to.equal (Err InvalidApiKey)
+  }
+
+  test "deadlines cannot be disabled or overflow the Go duration" {
+    expect (timeout_ms 0) |> to.equal (Err InvalidTimeout)
+    expect (timeout_ms 1) |> to.equal (Ok (Timeout 1))
+    expect (timeout_ms 60000) |> to.equal (Ok (Timeout 60000))
+    expect (timeout_ms 60001) |> to.equal (Err InvalidTimeout)
+    expect (timeout_ms 2147483647) |> to.equal (Err InvalidTimeout)
+  }
+}
+
+suite "Resend message limits" {
+  test "counts all recipient classes after deduplication, including blind copies" {
+    let others = List.filter_map recipient (List.range 0 49)
+    match (recipient 50, recipient 51, Mail.parse_subject "Hello", Mail.text_only "Body") with
+    | (Some first, Some last, Ok subject, Ok body) ->
+      let spec = {
+        sender = first
+        to = [first, first]
+        cc = others
+        bcc = []
+        reply_to = None
+        subject
+        body
+        headers = []
+        attachments = []
+        sensitivity = Mail.Confidential
+      }
+      match (Mail.email_message spec, Mail.email_message { ...spec; bcc = [last] }) with
+      | (Ok good, Ok bad) ->
+        expect (Mail.message_recipient_count good) |> to.equal 50
+        expect (Result.is_ok (encode good)) |> to.be_true
+        expect (encode bad) |> to.equal (Err (PermanentFailure { reason = "Resend requires To and at most 50 recipients" }))
+      | _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+
+  test "charges padding for each attachment before any Base64 conversion" {
+    match (Mail.parse_filename "sample.txt", Mail.parse_content_type "text/plain") with
+    | (Ok name, Ok mime) ->
+      match Mail.attachment name mime (Bytes.encode_utf8 "a") with
+      | Ok file ->
+        expect (files_fit 8 [file, file]) |> to.be_true
+        expect (files_fit 7 [file, file]) |> to.equal false
+      | Err _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+
+  test "counts encoded bytes rather than characters at the 40 MB boundary" {
+    let unit = String.repeat 100000 "é"
+    let parts = List.repeat 200 unit
+    expect (fits_request parts) |> to.be_true
+    expect (fits_request (["x"] ++ parts)) |> to.equal false
+  }
+}

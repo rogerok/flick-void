@@ -1,0 +1,94 @@
+/// Standalone consumer of the production API. Only the test process's TLS trust
+/// roots and CONNECT proxy differ from a deployed application.
+module MailHttp.Main exposing (main)
+
+import App
+import Bytes
+import Host
+import Platform
+import Redacted
+import Void.Mail as Mail exposing (Sensitivity(..))
+import Void.Mail.Http as Http
+
+require : Result e a ->{; AppError} a
+let require result =
+  match result with
+  | Ok value -> value
+  | Err _ -> App.fail "invalid fixture input"
+
+box : String -> String ->{; AppError} Mail.Mailbox
+let box name address =
+  let addr = require (Mail.parse_email_address address)
+  if name == "" then
+    Mail.mailbox addr
+  else
+    Mail.mailbox_with_name (require (Mail.parse_display_name name)) addr
+
+file : String -> String -> Bytes.Bytes ->{; AppError} Mail.Attachment
+let file filename mime payload =
+  let name = require (Mail.parse_filename filename)
+  let content_type = require (Mail.parse_content_type mime)
+  require (Mail.attachment name content_type payload)
+
+files : String ->{; AppError} List Mail.Attachment
+let files scenario =
+  let bytes = require (Bytes.from_list [251, 255, 0, 1])
+  match scenario with
+  | "blocked" -> [file "run.ExE" "application/octet-stream" bytes]
+  | "empty" -> [file "blank.txt" "text/plain" Bytes.empty]
+  | "oversized" ->
+    let chunk = Bytes.encode_utf8 (String.repeat 1000000 "x")
+    List.repeat 30 (file "large.txt" "text/plain" chunk)
+  | _ -> [
+    file "data.bin" "Application/Octet-Stream" bytes,
+    file "café.txt" "text/plain" (Bytes.encode_utf8 "private-file"),
+  ]
+
+recipients : String ->{; AppError} List Mail.Mailbox
+let recipients scenario =
+  match scenario with
+  | "no-to" -> []
+  | "too-many" -> List.map_effect (box "" "user\{_}@example.org") (List.range 0 49)
+  | _ -> [box "Jo, Jr." "jo@Example.org", box "" "two@example.org"]
+
+message : String ->{; AppError} Mail.EmailMessage
+let message scenario =
+  let sender = box "Acme \"Ops\"" "Team@Example.COM"
+  let subject = require (Mail.parse_subject "private-subject")
+  let text = "private-body\n\"hello\" \\ 漢"
+  let html = "<p>private-html & café</p>"
+  let simple = Mail.simple_message sender (box "" "one@example.org") subject _
+  match scenario with
+  | "text" -> simple (require (Mail.text_only text))
+  | "html" -> simple (require (Mail.html_only html))
+  | _ ->
+    let header = require (Mail.parse_header_name "X-Note")
+    let value = require (Mail.parse_header_value "private-header")
+    require
+      (Mail.email_message {
+        sender
+        to = recipients scenario
+        cc = [box "Review" "cc@example.org"]
+        bcc = [box "" "hidden@example.org"]
+        reply_to = Some (box "Help" "help@example.com")
+        subject
+        body = require (Mail.multipart text html)
+        headers = [Mail.email_header header value]
+        attachments = files scenario
+        sensitivity = Confidential
+      })
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async; AppError} Unit
+let main () =
+  let scenario = Option.with_default "" (Host.Environment.env "MAIL_HTTP_SCENARIO")
+  let key = require (Http.parse_api_key (Redacted.make "re_synthetic_private_key"))
+  let deadline = require (Http.timeout_ms (if scenario == "timeout" then 750 else 3000))
+  let mailer : Mail.Mailer {IO, Async} = Http.resend key deadline
+  let result = mailer.send (message scenario)
+  Platform.stdout_line (show key)
+  match result with
+  | Ok receipt ->
+    Platform.stdout_line ("accepted " ++ Mail.message_id_text (Mail.receipt_message_id receipt))
+  | Err err ->
+    Platform.stdout_line (show err)
+    Platform.stdout_line (if Mail.is_safe_to_retry err then "retryable" else "stop")

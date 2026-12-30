@@ -1,0 +1,290 @@
+/// Real consumer. PostgreSQL advisory lock 710399 is controlled by verify.py;
+/// the other connection inspects committed state while this executable waits.
+module Acceptance.Main exposing (main)
+
+import BigInt
+import Database exposing (Database)
+import Database.Migrate exposing (Migration, MigrationError(..))
+import Effect
+import Float
+import Host
+import Platform
+import Sql exposing (DbError(..), EncodeError(..), DecodeError(..), Pg)
+import Void.Bus as Bus exposing (BusStoreError(..), DeliveryOutcome(..), OutboxStatus(..))
+import Void.Bus.Outbox as Outbox
+import Void.Bus.Pg as Adapter exposing (RelayResult(..))
+import Void.Db.Pg as Db exposing (TransactionError(..))
+
+type Created = Created BigInt
+  deriving Eq, Show
+
+codec : Adapter.PayloadCodec Created
+let codec = {
+  encode = fun (Created id) -> Some (BigInt.to_string id)
+  decode = fun text -> Option.map Created (BigInt.from_string text)
+}
+
+store : Outbox.OutboxStore Created {Async, Database}
+let store = Adapter.outbox_store codec
+
+must : Result e a -> a
+let must value =
+  match value with
+  | Ok ok -> ok
+  | Err _ -> Effect.die "unexpected fixture failure"
+
+require : String -> Bool -> Unit
+let require message condition = if condition then () else Effect.die message
+
+steps : List Migration
+let steps = [
+  {
+    version = 1
+    name = "orders"
+    statements = [
+      "create table orders (id bigint generated always as identity primary key, label text not null unique)",
+    ]
+  },
+  Adapter.migration 2,
+  {
+    version = 3
+    name = "observation_gate"
+    statements = [
+      "create view fixture_gate as select 1 as ready from pg_advisory_xact_lock(710399)",
+    ]
+  },
+]
+
+sql table Orders "orders" {
+  id : bigint primary key generated always as BigInt
+  label : text not null as String
+}
+
+sql table Gate "fixture_gate" {
+  ready : integer not null as Int
+}
+
+insert_order : Sql.Template Pg { label : String } { id : BigInt }
+let insert_order = sql p {
+  insert_into Orders
+  values { label = p.label }
+  returning { id = Orders.id }
+}
+
+wait_gate : Sql.Template Pg {} { ready : Int }
+let wait_gate = sql {
+  from g in Gate
+  select { ready = g.ready }
+}
+
+barrier : Unit ->{Async, Database, Host.Console} Unit
+let barrier () =
+  Platform.stdout_line "barrier"
+  try require "gate" (Database.query (Sql.bind wait_gate {}) == [{ ready = 1 }]) with
+  | DbError _ -> Effect.die "gate failed"
+  | EncodeError _ -> Effect.die "gate encode"
+  | DecodeError _ -> Effect.die "gate decode"
+
+envelope : String -> String -> String -> BigInt -> Bus.EventEnvelope Created
+let envelope topic key event id =
+  must
+    (Bus.make_envelope {
+      id = must (Bus.parse_event_id event)
+      topic = must (Bus.parse_topic_name topic)
+      partition_key = must (Bus.parse_partition_key key)
+      occurred_at = 100.12500000000001
+      payload = Created id
+    })
+
+type Refusal = DomainRejected | AppendFailed BusStoreError | InsertFailed
+  deriving Eq, Show
+
+// No database service is created here. Both writes use the provided connection.
+create_order :
+  String ->
+  String ->{Async, Database, Host.Console; DbError, EncodeError, DecodeError}
+  Result Refusal BigInt
+let create_order label mode =
+  match Database.query (Sql.bind insert_order { label }) with
+  | [order] ->
+    let event = envelope "orders" "shared" ("order-" ++ BigInt.to_string order.id) order.id
+    let now = if mode == "invalid" then Float.nan else 100.25
+    match store.append event now with
+    | Err err -> Err (AppendFailed err)
+    | Ok _ ->
+      if mode == "hold" then barrier ()
+      if mode == "reject" then Err DomainRejected else Ok order.id
+  | _ -> Err InsertFailed
+
+savepoint :
+  Unit ->{Async, Database, Host.Console; DbError, EncodeError, DecodeError} Result Refusal BigInt
+let savepoint () =
+  match create_order "outer" "ok" with
+  | Err err -> Err err
+  | Ok id ->
+    let inner = Db.transaction (fun () -> create_order "inner" "reject")
+    require "savepoint rollback" (inner == Err (Aborted DomainRejected))
+    Ok id
+
+write_order : String -> String ->{Async, Database, Host.Console} Unit
+let write_order label mode =
+  let result = Db.transaction (fun () -> create_order label mode)
+  match (mode, result) with
+  | ("reject", Err (Aborted DomainRejected)) -> Platform.stdout_line "aborted"
+  | ("invalid", Err (Aborted (AppendFailed InvalidStoreTimestamp))) ->
+    Platform.stdout_line "invalid"
+  | ("sql-error", Err (Aborted (AppendFailed (StoreBackendError "database")))) ->
+    Platform.stdout_line "refused"
+  | (_, Ok id) -> Platform.stdout_line (BigInt.to_string id)
+  | _ -> Effect.die "transaction outcome"
+
+subscriber : Bus.SubscriberName
+let subscriber = must (Bus.parse_subscriber_name "billing")
+
+request : String -> String -> Adapter.RelayRequest
+let request name clock =
+  let topic = must (Bus.parse_topic_name name)
+  let now = if clock == "due" then 102.75 else 100.25
+  must (Adapter.relay_request subscriber topic Bus.default_retry_policy now)
+
+handle : String -> Bus.EventEnvelope Created ->{Async, Database, Host.Console} DeliveryOutcome
+let handle action event =
+  let id = Bus.event_id_text (Bus.envelope_id event)
+  let (Created payload) = Bus.envelope_payload event
+  Platform.stdout_line
+    ("handle " ++ id ++ " " ++ BigInt.to_string payload ++ " " ++ show (Bus.envelope_attempt event))
+  match action with
+  | "hold" ->
+    barrier ()
+    Ack
+  | "uncertain" -> UncertainOutcome { reason = "lost response" }
+  | "retry" -> NackRetry { reason = "busy"; delay_seconds = Some 2.5 }
+  | "dead" -> DeadLetter { reason = "rejected" }
+  | "ack" -> Ack
+  | _ -> Effect.die "unexpected handler invocation"
+
+relay : String -> String -> String ->{Async, Database, Host.Console} Unit
+let relay name action clock =
+  match Adapter.relay_one codec (request name clock) (handle action) with
+  | Ok Idle -> Platform.stdout_line "idle"
+  | Ok (Deduplicated _) -> Platform.stdout_line "deduplicated"
+  | Ok (Dispatched _ _) -> Platform.stdout_line "sent"
+  | Err (Bus.RelayStoreError StaleTransition) -> Platform.stdout_line "stale"
+  | Err (Bus.RelayStoreError StoreFull) -> Platform.stdout_line "full"
+  | Err (Bus.RelayStoreError (StoreBackendError code)) -> Platform.stdout_line code
+  | Err _ -> Effect.die "relay failure"
+
+entries : String ->{Async, Database} List (Bus.OutboxEntry Created)
+let entries name = must (store.list_entries (must (Bus.parse_topic_name name)))
+
+blocked : Bus.OutboxEntry Created -> Bool
+let blocked entry =
+  match Bus.entry_status entry with
+  | NeedsReconciliation _ -> true
+  | _ -> false
+
+resolve : String -> String ->{Async, Database} Unit
+let resolve name action =
+  match List.filter blocked (entries name) with
+  | [entry] ->
+    let plan = must (Bus.plan_reconcile_ack entry 110.0)
+    require "wrong reconcile method" (store.reconcile_requeue plan == Err InvalidStatusTransition)
+    if action == "ack" then
+      ignore (must (Outbox.mark_reconciled_ack store entry 110.0))
+    else
+      ignore (must (Outbox.requeue_reconciled store entry 110.0))
+    require "stale reconcile" (store.reconcile_ack plan == Err StaleTransition)
+  | _ -> Effect.die "expected one fenced dispatch"
+
+check_cas : Unit ->{Async, Database} Unit
+let check_cas () =
+  let entry = must (store.append (envelope "cas" "a" "stale" 9n) 11.25)
+  let snapshot = Bus.outbox_entry_snapshot entry
+  let forged = must (Bus.parse_outbox_entry { ...snapshot; attempts = 1 })
+  let bad = must (Bus.plan_deduplicated_ack forged 12.0)
+  require "stale attempts" (store.transition bad == Err StaleTransition)
+  let huge = must (Bus.parse_outbox_seq 9223372036854775808n)
+  let missing = must (Bus.parse_outbox_entry { ...snapshot; seq = huge })
+  require
+    "out of range"
+    (store.transition (must (Bus.plan_deduplicated_ack missing 12.0)) == Err EntryNotFound)
+  let plan = must (Bus.plan_deduplicated_ack entry 12.0)
+  ignore (must (store.transition plan))
+  require "stale version" (store.transition plan == Err StaleTransition)
+  require
+    "invalid time"
+    (store.append (Bus.entry_envelope entry) Float.infinity == Err InvalidStoreTimestamp)
+  let reject = Adapter.outbox_store { ...codec; encode = fun _ -> None }
+  require
+    "invalid payload"
+    (reject.append (Bus.entry_envelope entry) 12.0 == Err (StoreBackendError "payload_encode"))
+
+check_processed : Unit ->{Async, Database} Unit
+let check_processed () =
+  let processed = Adapter.processed_event_store
+  let id = must (Bus.parse_event_id "seen")
+  let other = must (Bus.parse_subscriber_name "other")
+  require "invalid mark" (processed.mark_processed other id Float.nan == Err InvalidStoreTimestamp)
+  ignore (must (processed.mark_processed subscriber id 1.25))
+  ignore (must (processed.mark_processed subscriber id 2.25))
+  require "mark absent" (must (processed.has_processed subscriber id))
+  require "wrong subscriber" (not (must (processed.has_processed other id)))
+
+check_sequence_limit : Unit ->{Async, Database} Unit
+let check_sequence_limit () =
+  let event = envelope "sequence" "k" "last-seq" 55n
+  let entry = must (store.append event 41.00000000000001)
+  require "last exact sequence" (Bus.outbox_seq_value (Bus.entry_seq entry) == 9223372036854775807n)
+  require "float8 round trip" (entries "sequence" == [entry])
+  require "no rollover" (store.append event 42.0 == Err StoreFull)
+
+check_nested_relay : Unit ->{Async, Database, Host.Console} Unit
+let check_nested_relay () =
+  let result =
+    Db.transaction (fun () ->
+      let step = Adapter.relay_one codec (request "nested" "now") (handle "forbidden")
+      require "savepoint is not commit" (step == Err (Bus.RelayStoreError StaleTransition))
+      (Err DomainRejected : Result Refusal Unit)
+    )
+  require "expected rollback" (result == Err (Aborted DomainRejected))
+
+run :
+  List String ->{Async, Database, Host.Console; MigrationError, DbError, EncodeError, DecodeError}
+  Unit
+let run args =
+  match args with
+  | ["migrate"] ->
+    require "composed plan" (Db.migrate steps == [1, 2, 3])
+    require "already applied" (Db.migrate steps == [])
+  | ["write", label, mode] -> write_order label mode
+  | ["savepoint"] -> ignore (must (Db.transaction savepoint))
+  | ["append", topic, key, id] ->
+    ignore (must (store.append (envelope topic key id 9007199254740993n) 100.25))
+  | ["relay", name, action, clock] -> relay name action clock
+  | ["resolve", name, action] -> resolve name action
+  | ["checks"] ->
+    check_cas ()
+    check_processed ()
+  | ["nested"] -> check_nested_relay ()
+  | ["sequence"] -> check_sequence_limit ()
+  | _ -> Effect.die "unknown fixture command"
+
+main : Unit ->{Async, Host.Environment, Host.Console, Host.Arguments} Unit
+let main () =
+  let url = Option.with_default "" (Platform.env "DATABASE_URL")
+  require "missing DATABASE_URL" (not (String.is_empty url))
+  let config = Database.config url
+  let db =
+    Database.pg {
+      ...config
+      statement_timeout_ms = Some 30000.0
+      acquire_timeout_ms = Some 10000.0
+    }
+  let args = Platform.args ()
+  provide db {
+    try run args with
+    | DbError err -> Effect.die ("database: " ++ err.code)
+    | EncodeError _ -> Effect.die "encode"
+    | DecodeError _ -> Effect.die "decode"
+    | MigrationError _ -> Effect.die "migration"
+  }

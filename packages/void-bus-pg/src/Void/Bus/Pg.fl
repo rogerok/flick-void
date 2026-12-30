@@ -1,0 +1,543 @@
+/// PostgreSQL 17 outbox and processed-event ports. Append in the caller's
+/// transaction. For competing consumers use `relay_one`, not the serial
+/// `Void.Bus.Outbox.relay_batch` (which invokes the handler before its CAS).
+@when "go"
+module Void.Bus.Pg exposing (
+  PayloadCodec,
+  RelayRequest,
+  RelayResult(..),
+  migration,
+  outbox_store,
+  processed_event_store,
+  relay_request,
+  relay_one,
+)
+
+import Database exposing (Database)
+import Database.Migrate exposing (Migration)
+import Float
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..), Pg)
+import Void.Bus as Bus exposing (
+  BusRelayError(..),
+  BusStoreError(..),
+  DeliveryOutcome(..),
+  EventEnvelope,
+  OutboxEntry,
+  OutboxSeq,
+  OutboxStatus(..),
+  SubscriberName,
+  TopicName,
+)
+import Void.Bus.Outbox exposing (OutboxStore, ProcessedEventStore)
+import Void.Bus.Pg.Schema as Schema
+import Void.Db.Pg as Db exposing (TransactionError(..))
+
+/// Pure application-owned mapping to PostgreSQL text. `None` rejects a value;
+/// the adapter never exposes payloads or driver messages in error results.
+type alias PayloadCodec payload = {
+  encode : payload -> Option String
+  decode : String -> Option payload
+}
+
+/// Assign one permanent slot in the application's ordered `Void.Db.Pg.migrate` plan.
+migration : Int -> Migration
+let migration version = { version; name = "void_bus_v1"; statements = Schema.statements }
+
+sql table Entries "void_bus_outbox" {
+  seq : bigint primary key generated always as BigInt
+  version : bigint not null default as BigInt
+  event_id : text not null as String
+  topic : text not null as String
+  partition_key : text not null as String
+  occurred_at : float8 not null as Float
+  envelope_attempt : integer not null as Int
+  payload : text not null as String
+  attempts : integer not null default as Int
+  state : text not null default as String
+  reason : text not null default as String
+  next_at : float8 not null default as Float
+  updated_at : float8 not null as Float
+  dispatched_to : text not null default as String
+}
+
+sql table Processed "void_bus_mark" {
+  subscriber : text not null as String
+  event_id : text not null as String
+  processed_at : float8 not null as Float
+}
+
+sql table Claim "void_bus_claim" {
+  topic : text not null as String
+  subscriber : text not null as String
+  as_of : float8 not null as Float
+  seq : bigint not null default as BigInt
+}
+
+sql table Committed "void_bus_committed" {
+  seq : bigint not null as BigInt
+  version : bigint not null as BigInt
+  attempts : integer not null as Int
+}
+
+type alias Row = {
+  seq : BigInt
+  version : BigInt
+  event_id : String
+  topic : String
+  partition_key : String
+  occurred_at : Float
+  envelope_attempt : Int
+  payload : String
+  attempts : Int
+  state : String
+  reason : String
+  next_at : Float
+  updated_at : Float
+}
+
+max_bigint : BigInt
+let max_bigint = 9223372036854775807n
+
+invalid_row : BusStoreError
+let invalid_row = StoreBackendError "invalid_outbox_row"
+
+decode_status : Row -> Result BusStoreError OutboxStatus
+let decode_status row =
+  match row.state with
+  | "pending" -> Ok Pending
+  | "retry" -> Ok (RetryScheduled { next_attempt_at = row.next_at; last_reason = row.reason })
+  | "ack" -> Ok Acknowledged
+  | "dead" -> Ok (DeadLettered { reason = row.reason })
+  | "uncertain" -> Ok (NeedsReconciliation { reason = row.reason })
+  | _ -> Err invalid_row
+
+decode_envelope : PayloadCodec a -> Row -> Result BusStoreError (EventEnvelope a)
+let decode_envelope codec row =
+  match
+    (
+      Bus.parse_event_id row.event_id,
+      Bus.parse_topic_name row.topic,
+      Bus.parse_partition_key row.partition_key,
+    )
+  with
+  | (Ok id, Ok topic, Ok partition_key) ->
+    match codec.decode row.payload with
+    | None -> Err (StoreBackendError "payload_decode")
+    | Some payload ->
+      Bus.parse_envelope {
+        id
+        topic
+        partition_key
+        occurred_at = row.occurred_at
+        attempt = row.envelope_attempt
+        payload
+      }
+      |> Result.map_err (fun _ -> invalid_row)
+  | _ -> Err invalid_row
+
+decode_entry : PayloadCodec a -> Row -> Result BusStoreError (OutboxEntry a)
+let decode_entry codec row =
+  if row.seq > max_bigint || row.version > max_bigint then
+    Err invalid_row
+  else
+    match
+      (Bus.parse_outbox_seq row.seq, Bus.parse_outbox_version row.version, decode_status row)
+    with
+    | (Ok seq, Ok version, Ok status) ->
+      match decode_envelope codec row with
+      | Err err -> Err err
+      | Ok envelope ->
+        Bus.parse_outbox_entry {
+          seq
+          version
+          status
+          envelope
+          attempts = row.attempts
+          updated_at = row.updated_at
+        }
+        |> Result.map_err (fun _ -> invalid_row)
+    | _ -> Err invalid_row
+
+backend_error : DbError -> BusStoreError
+let backend_error (DbError err) =
+  match err.code with
+  | "2200H" -> StoreFull
+  | "commit_unknown" -> StoreBackendError "commit_unknown"
+  | _ -> StoreBackendError "database"
+
+rows : Sql.Template Pg p a -> p ->{Async, Database} Result BusStoreError (List a)
+let rows query params =
+  try Ok (Database.query (Sql.bind query params)) with
+  | DbError err -> Err (backend_error (DbError err))
+  | EncodeError _ -> Err (StoreBackendError "encode")
+  | DecodeError _ -> Err (StoreBackendError "decode")
+
+execute : Sql.Template Pg p {} -> p ->{Async, Database} Result BusStoreError Int
+let execute query params =
+  try Ok (Database.execute (Sql.bind query params)) with
+  | DbError err -> Err (backend_error (DbError err))
+  | EncodeError _ -> Err (StoreBackendError "encode")
+
+insert_entry :
+  Sql.Template
+    Pg
+    {
+      event_id : String
+      topic : String
+      partition_key : String
+      occurred_at : Float
+      envelope_attempt : Int
+      payload : String
+      updated_at : Float
+    }
+    { seq : BigInt }
+let insert_entry = sql p {
+  insert_into Entries
+  values {
+    event_id = p.event_id; topic = p.topic; partition_key = p.partition_key;
+    occurred_at = p.occurred_at; envelope_attempt = p.envelope_attempt;
+    payload = p.payload; updated_at = p.updated_at
+  }
+  returning { seq = Entries.seq }
+}
+
+append :
+  PayloadCodec a ->
+  EventEnvelope a ->
+  Float ->{Async, Database}
+  Result BusStoreError (OutboxEntry a)
+let append codec envelope now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else
+    match codec.encode (Bus.envelope_payload envelope) with
+    | None -> Err (StoreBackendError "payload_encode")
+    | Some payload ->
+      let params = {
+        event_id = Bus.event_id_text (Bus.envelope_id envelope)
+        topic = Bus.topic_name_text (Bus.envelope_topic envelope)
+        partition_key = Bus.partition_key_text (Bus.envelope_partition_key envelope)
+        occurred_at = Bus.envelope_occurred_at envelope
+        envelope_attempt = Bus.envelope_attempt envelope
+        payload
+        updated_at = now
+      }
+      match rows insert_entry params with
+      | Err err -> Err err
+      | Ok [row] ->
+        Bus.parse_outbox_seq row.seq
+        |> Result.map_err (fun _ -> invalid_row)
+        |> Result.bind (Bus.new_pending_entry _ envelope now)
+      | Ok _ -> Err invalid_row
+
+by_topic : Sql.Template Pg { topic : String } Row
+let by_topic = sql p {
+  from e in Entries
+  where e.topic == p.topic
+  order_by e.seq
+  select {
+    seq = e.seq; version = e.version; event_id = e.event_id; topic = e.topic;
+    partition_key = e.partition_key; occurred_at = e.occurred_at; envelope_attempt = e.envelope_attempt;
+    payload = e.payload; attempts = e.attempts; state = e.state; reason = e.reason;
+    next_at = e.next_at; updated_at = e.updated_at
+  }
+}
+
+by_seq : Sql.Template Pg { seq : BigInt } Row
+let by_seq = sql p {
+  from e in Entries
+  where e.seq == p.seq
+  select {
+    seq = e.seq; version = e.version; event_id = e.event_id; topic = e.topic;
+    partition_key = e.partition_key; occurred_at = e.occurred_at; envelope_attempt = e.envelope_attempt;
+    payload = e.payload; attempts = e.attempts; state = e.state; reason = e.reason;
+    next_at = e.next_at; updated_at = e.updated_at
+  }
+}
+
+load : PayloadCodec a -> BigInt ->{Async, Database} Result BusStoreError (OutboxEntry a)
+let load codec seq =
+  if seq > max_bigint then
+    Err EntryNotFound
+  else
+    match rows by_seq { seq } with
+    | Err err -> Err err
+    | Ok [row] -> decode_entry codec row
+    | Ok _ -> Err EntryNotFound
+
+type alias StatusFields = { state : String; reason : String; next_at : Float }
+
+status_fields : OutboxStatus -> StatusFields
+let status_fields status =
+  match status with
+  | Pending -> { state = "pending"; reason = ""; next_at = 0.0 }
+  | Acknowledged -> { state = "ack"; reason = ""; next_at = 0.0 }
+  | DeadLettered info -> { state = "dead"; reason = info.reason; next_at = 0.0 }
+  | RetryScheduled info -> {
+    state = "retry"
+    reason = info.last_reason
+    next_at = info.next_attempt_at
+  }
+  | NeedsReconciliation info -> { state = "uncertain"; reason = info.reason; next_at = 0.0 }
+
+cas :
+  Sql.Template
+    Pg
+    {
+      seq : BigInt
+      expected : BigInt
+      prior : Int
+      version : BigInt
+      attempts : Int
+      state : String
+      reason : String
+      next_at : Float
+      updated_at : Float
+      dispatched_to : String
+    }
+    {}
+let cas = sql p {
+  update Entries
+  set {
+    version = p.version; attempts = p.attempts; state = p.state; reason = p.reason;
+    next_at = p.next_at; updated_at = p.updated_at; dispatched_to = p.dispatched_to
+  }
+  where Entries.seq == p.seq && Entries.version == p.expected && Entries.attempts == p.prior
+}
+
+persist :
+  OutboxEntry a -> String -> OutboxEntry a ->{Async, Database} Result BusStoreError (OutboxEntry a)
+let persist current dispatched_to updated =
+  let version = Bus.outbox_version_value (Bus.entry_version updated)
+  if version > max_bigint then
+    Err StoreFull
+  else
+    let fields = status_fields (Bus.entry_status updated)
+    let params = {
+      seq = Bus.outbox_seq_value (Bus.entry_seq current)
+      expected = Bus.outbox_version_value (Bus.entry_version current)
+      prior = Bus.entry_attempts current
+      version
+      attempts = Bus.entry_attempts updated
+      state = fields.state
+      reason = fields.reason
+      next_at = fields.next_at
+      updated_at = Bus.entry_updated_at updated
+      dispatched_to
+    }
+    match execute cas params with
+    | Ok 1 -> Ok updated
+    | Ok _ -> Err StaleTransition
+    | Err err -> Err err
+
+change :
+  PayloadCodec a ->
+  OutboxSeq ->
+  (OutboxEntry a -> Result BusStoreError (OutboxEntry a)) ->{Async, Database}
+  Result BusStoreError (OutboxEntry a)
+let change codec seq apply =
+  match load codec (Bus.outbox_seq_value seq) with
+  | Err err -> Err err
+  | Ok current -> apply current |> Result.bind (persist current "")
+
+/// No connection or transaction is opened here. Propagate `append` errors as
+/// `Err` from `Void.Db.Pg.transaction` to abort the enclosing domain write.
+outbox_store : PayloadCodec a -> OutboxStore a {Async, Database}
+let outbox_store codec =
+  let list_entries topic =
+    rows by_topic { topic = Bus.topic_name_text topic }
+    |> Result.bind (fun found -> Result.all (List.map (decode_entry codec) found))
+  let transition plan = change codec (Bus.planned_seq plan) (Bus.apply_planned_transition _ plan)
+  let reconcile status plan =
+    if Bus.reconcile_next_status plan != status then
+      Err InvalidStatusTransition
+    else
+      change codec (Bus.reconcile_seq plan) (Bus.apply_reconcile_plan _ plan)
+  {
+    append = append codec
+    list_entries
+    transition
+    reconcile_ack = reconcile Acknowledged
+    reconcile_requeue = reconcile Pending
+  }
+
+seen : Sql.Template Pg { subscriber : String; event_id : String } { event_id : String }
+let seen = sql p {
+  from m in Processed
+  where m.subscriber == p.subscriber && m.event_id == p.event_id
+  select { event_id = m.event_id }
+}
+
+mark : Sql.Template Pg { subscriber : String; event_id : String; processed_at : Float } {}
+let mark = sql p {
+  insert_into Processed
+  values { subscriber = p.subscriber; event_id = p.event_id; processed_at = p.processed_at }
+}
+
+has_processed : SubscriberName -> Bus.EventId ->{Async, Database} Result BusStoreError Bool
+let has_processed sub id =
+  rows seen { subscriber = Bus.subscriber_name_text sub; event_id = Bus.event_id_text id }
+  |> Result.map (fun found -> not (List.is_empty found))
+
+mark_processed :
+  SubscriberName -> Bus.EventId -> Float ->{Async, Database} Result BusStoreError Unit
+let mark_processed sub id now =
+  if not (Float.is_finite now) then
+    Err InvalidStoreTimestamp
+  else
+    execute mark {
+      subscriber = Bus.subscriber_name_text sub
+      event_id = Bus.event_id_text id
+      processed_at = now
+    }
+    |> Result.map (fun _ -> ())
+
+/// Durable idempotent `(subscriber, event_id)` marks retaining the first clock.
+processed_event_store : ProcessedEventStore {Async, Database}
+let processed_event_store = { has_processed; mark_processed }
+
+type alias RelayFields = {
+  subscriber : SubscriberName
+  topic : TopicName
+  policy : Bus.RetryPolicy
+  now : Float
+}
+
+/// One validated worker step, scoped to a topic and logical consumer.
+opaque type RelayRequest = RelayRequest RelayFields
+
+/// Use the same subscriber name for all workers processing one stream (not
+/// a worker id). Reject non-finite Unix seconds before acquiring any locks.
+relay_request :
+  SubscriberName -> TopicName -> Bus.RetryPolicy -> Float -> Result Bus.BusTimeError RelayRequest
+let relay_request subscriber topic policy now =
+  if Float.is_finite now then
+    Ok (RelayRequest { subscriber; topic; policy; now })
+  else
+    Err Bus.InvalidTimestamp
+
+/// `Idle` includes blocked partitions. A deduplicated acknowledgement never
+/// invokes the handler and does not increase the delivery attempt count.
+type RelayResult = Idle | Deduplicated OutboxSeq | Dispatched OutboxSeq OutboxStatus
+  deriving Eq, Show
+
+type Selection a = NoHead | Duplicate (OutboxEntry a) | Reserved (OutboxEntry a) (OutboxEntry a)
+
+pick : Sql.Template Pg { topic : String; subscriber : String; as_of : Float } { seq : BigInt }
+let pick = sql p {
+  insert_into Claim
+  values { topic = p.topic; subscriber = p.subscriber; as_of = p.as_of }
+  returning { seq = Claim.seq }
+}
+
+committed : Sql.Template Pg { seq : BigInt; version : BigInt; attempts : Int } { seq : BigInt }
+let committed = sql p {
+  from c in Committed
+  where c.seq == p.seq && c.version == p.version && c.attempts == p.attempts
+  select { seq = c.seq }
+}
+
+reserve : RelayFields -> OutboxEntry a ->{Async, Database} Result BusRelayError (Selection a)
+let reserve req entry =
+  let id = Bus.envelope_id (Bus.entry_envelope entry)
+  match processed_event_store.has_processed req.subscriber id with
+  | Err err -> Err (RelayStoreError err)
+  | Ok true ->
+    let acknowledged =
+      Bus.plan_deduplicated_ack entry req.now
+      |> Result.bind (Bus.apply_planned_transition entry)
+      |> Result.bind (persist entry "")
+    match acknowledged with
+    | Err err -> Err (RelayStoreError err)
+    | Ok saved -> Ok (Duplicate saved)
+  | Ok false ->
+    let fence = Bus.UncertainOutcome { reason = "dispatch not settled" }
+    if Bus.outbox_version_value (Bus.entry_version entry) > max_bigint - 2n then
+      Err (RelayStoreError StoreFull)
+    else
+      match Bus.plan_delivery_transition req.policy entry fence req.now with
+      | Err err -> Err (RelayTransitionError err)
+      | Ok plan ->
+        let reserved =
+          Bus.apply_planned_transition entry plan
+          |> Result.bind (persist entry (Bus.subscriber_name_text req.subscriber))
+        match reserved with
+        | Err err -> Err (RelayStoreError err)
+        | Ok saved -> Ok (Reserved entry saved)
+
+claim : PayloadCodec a -> RelayFields ->{Async, Database} Result BusRelayError (Selection a)
+let claim codec req =
+  let topic = Bus.topic_name_text req.topic
+  let subscriber = Bus.subscriber_name_text req.subscriber
+  match rows pick { topic; subscriber; as_of = req.now } with
+  | Ok [] -> Ok NoHead
+  | Ok [row] -> load codec row.seq |> Result.map_err RelayStoreError |> Result.bind (reserve req)
+  | Ok _ -> Err (RelayStoreError invalid_row)
+  | Err err -> Err (RelayStoreError err)
+
+// Plan against the original deliverable entry so this dispatch counts exactly
+// once. Persist against the *new* fence: an operator may have intervened.
+settle :
+  RelayFields ->
+  OutboxEntry a ->
+  OutboxEntry a ->
+  DeliveryOutcome ->{Async, Database}
+  Result BusRelayError RelayResult
+let settle req original fence outcome =
+  match Bus.plan_delivery_transition req.policy original outcome req.now with
+  | Err err -> Err (RelayTransitionError err)
+  | Ok plan ->
+    let status = Bus.planned_next_status plan
+    let marker =
+      match status with
+      | NeedsReconciliation _ -> Bus.subscriber_name_text req.subscriber
+      | _ -> ""
+    let snapshot = Bus.outbox_entry_snapshot fence
+    let version = Bus.next_outbox_version snapshot.version
+    let saved =
+      Bus.parse_outbox_entry { ...snapshot; status; version }
+      |> Result.map_err (fun _ -> invalid_row)
+      |> Result.bind (persist fence marker)
+    match saved with
+    | Err err -> Err (RelayStoreError err)
+    | Ok entry -> Ok (Dispatched (Bus.entry_seq entry) status)
+
+// A nested transaction is only a savepoint. Require a read outside the writing
+// transaction AND an unchanged reservation before handing control to user code.
+dispatch :
+  RelayFields ->
+  (EventEnvelope a ->{Async, Database | r} DeliveryOutcome) ->
+  Selection a ->{Async, Database | r}
+  Result BusRelayError RelayResult
+let dispatch req handler selection =
+  match selection with
+  | NoHead -> Ok Idle
+  | Duplicate entry -> Ok (Deduplicated (Bus.entry_seq entry))
+  | Reserved original fence ->
+    let seq = Bus.outbox_seq_value (Bus.entry_seq fence)
+    let version = Bus.outbox_version_value (Bus.entry_version fence)
+    let attempts = Bus.entry_attempts fence
+    match rows committed { seq; version; attempts } with
+    | Err err -> Err (RelayStoreError err)
+    | Ok [_] ->
+      match Bus.envelope_with_attempt attempts (Bus.entry_envelope fence) with
+      | Err _ -> Err (RelayTransitionError Bus.AttemptOverflow)
+      | Ok envelope -> settle req original fence (handler envelope)
+    | Ok _ -> Err (RelayStoreError StaleTransition)
+
+/// Run outside any enclosing transaction. Commit a durable `NeedsReconciliation`
+/// reservation on one due partition head before calling `handler`. Interrupted
+/// or ambiguous dispatches stay fenced until explicit reconciliation. Ensure
+/// the prior worker is stopped before authorizing redelivery; external effects
+/// are not exactly-once. A lost commit response is never retried here.
+relay_one :
+  PayloadCodec a ->
+  RelayRequest ->
+  (EventEnvelope a ->{Async, Database | r} DeliveryOutcome) ->{Async, Database | r}
+  Result BusRelayError RelayResult
+let relay_one codec (RelayRequest req) handler =
+  match Db.transaction (fun () -> claim codec req) with
+  | Ok selection -> dispatch req handler selection
+  | Err (Aborted err) -> Err err
+  | Err CommitUnknown -> Err (RelayStoreError (StoreBackendError "commit_unknown"))
+  | Err _ -> Err (RelayStoreError (StoreBackendError "database"))

@@ -1,0 +1,314 @@
+module JobsPg.Main exposing (main)
+
+import App
+import BigInt
+import Codec
+import Database exposing (Database)
+import Database.Migrate exposing (MigrationError(..))
+import Float
+import Host
+import Platform
+import Sql exposing (DbError(..), DecodeError(..), EncodeError(..))
+import Void.Db.Pg as Db
+import Void.Jobs as Jobs exposing (EnqueueOutcome(..), JobError(..), JobResult(..), JobState(..))
+import Void.Jobs.Pg as Pg exposing (Storage)
+
+type alias Mail = { message : String }
+  deriving Schema
+
+type alias Store = Jobs.JobStore Mail {Async, Database, Storage}
+
+must : Result e a ->{; AppError} a
+let must value =
+  match value with
+  | Ok x -> x
+  | Err _ -> App.fail "unexpected failure"
+
+check : Bool -> String ->{; AppError} Unit
+let check condition label = if condition then () else App.fail label
+
+request : String -> String ->{; AppError} Jobs.EnqueueRequest Mail
+let request queue name = {
+  id = Some (must (Jobs.parse_job_id name))
+  queue = must (Jobs.parse_queue_name queue)
+  payload = { message = name }
+  idempotency_key = None
+  retry_policy = Jobs.default_retry_policy
+  available_at = None
+}
+
+insert : Store -> Jobs.EnqueueRequest Mail ->{Async, Database, Storage; AppError} Jobs.JobId
+let insert store req =
+  match store.enqueue req 100.0 with
+  | Ok (Enqueued id) -> id
+  | _ -> App.fail "insert"
+
+claim :
+  Store -> String -> String -> Float ->{Async, Database, Storage; AppError} Jobs.ClaimedJob Mail
+let claim store queue worker now =
+  let q = must (Jobs.parse_queue_name queue)
+  let w = must (Jobs.parse_worker_id worker)
+  let ttl = must (Jobs.lease_ttl_seconds 10.0)
+  match store.claim_next q w ttl now with
+  | Ok (Some c) ->
+    check (c.job.payload.message == Jobs.job_id_text c.job.id) "payload"
+    check (c.lease_expires_at == now + 10.0) "expiry"
+    c
+  | _ -> App.fail "claim"
+
+empty : Store -> String -> Float ->{Async, Database, Storage; AppError} Unit
+let empty store queue now =
+  let q = must (Jobs.parse_queue_name queue)
+  let w = must (Jobs.parse_worker_id "other")
+  let ttl = must (Jobs.lease_ttl_seconds 10.0)
+  check (store.claim_next q w ttl now == Ok None) "expected no job"
+
+seed : Store ->{Async, Database, Storage; AppError} String
+let seed store =
+  let head = request "locked" "z-first"
+  let id = insert store head
+  check (store.enqueue head 101.0 == Err DuplicateJobId) "explicit collision"
+  ignore (insert store (request "locked" "a-second"))
+  check (store.get_job (must (Jobs.parse_job_id "missing")) == None) "missing job"
+  check (store.enqueue head Float.nan == Err InvalidTimestamp) "invalid time"
+  let w = must (Jobs.parse_worker_id "w")
+  let ttl = must (Jobs.lease_ttl_seconds 1.0)
+  check (store.claim_next head.queue w ttl 1.0e30 == Err InvalidTimestamp) "collapsed TTL"
+  check
+    (store.heartbeat id Jobs.initial_lease_token ttl Float.infinity == Err InvalidTimestamp)
+    "invalid heartbeat"
+  "seeded"
+
+second : Store ->{Async, Database, Storage; AppError} String
+let second store =
+  let c = claim store "locked" "worker-b" 100.0
+  check (Jobs.job_id_text c.job.id == "a-second") "did not skip locked head"
+  check (Jobs.lease_token_value c.lease_token == 9007199254740993n) "inexact first token"
+  let ttl = must (Jobs.lease_ttl_seconds 10.0)
+  check
+    (store.heartbeat c.job.id c.lease_token ttl 100.0 == Ok c.job)
+    "unrelated lock blocked heartbeat"
+  empty store "locked" 100.0
+  "skipped"
+
+first : Store ->{Async, Database, Storage; AppError} String
+let first store =
+  let c = claim store "locked" "worker-a" 100.0
+  check (Jobs.job_id_text c.job.id == "z-first") "duplicate claim"
+  check (Jobs.lease_token_value c.lease_token == 9007199254740994n) "second token"
+  let done = must (store.settle c.job.id c.lease_token Completed 101.0)
+  check (done.state == Succeeded { completed_at = 101.0 }) "complete"
+  let id = must (Jobs.parse_job_id "a-second")
+  let token = must (Jobs.parse_lease_token 9007199254740993n)
+  let ttl = must (Jobs.lease_ttl_seconds 20.0)
+  let extended = must (store.heartbeat id token ttl 105.0)
+  let short = must (Jobs.lease_ttl_seconds 1.0)
+  check (store.heartbeat id token short 101.0 == Ok extended) "delayed heartbeat shrank lease"
+  check (store.heartbeat id token ttl 125.0 == Err StaleLease) "heartbeat at expiry"
+  empty store "locked" 124.99
+  "extended"
+
+reclaim : Store ->{Async, Database, Storage; AppError} String
+let reclaim store =
+  let c = claim store "locked" "worker-c" 125.0
+  let id = c.job.id
+  check (Jobs.job_id_text id == "a-second" && c.job.attempts == 2) "reclaim"
+  check (Jobs.lease_token_value c.lease_token == 9007199254740995n) "reclaim token"
+  let old = must (Jobs.parse_lease_token 9007199254740993n)
+  let ttl = must (Jobs.lease_ttl_seconds 40.0)
+  check (store.heartbeat id old ttl 126.0 == Err StaleLease) "stale heartbeat"
+  check (store.settle id old Completed 126.0 == Err StaleLease) "stale settlement"
+  let too_large = must (Jobs.parse_lease_token 9223372036854775808n)
+  check (store.settle id too_large Completed 126.0 == Err StaleLease) "out-of-range token"
+  check (store.get_job id == Some c.job) "stale overwrite"
+  "reclaimed"
+
+dedup : Store -> String ->{Async, Database, Storage; AppError} String
+let dedup store name =
+  let req = request "dedup" name
+  let key = must (Jobs.parse_idempotency_key "key")
+  match must (store.enqueue { ...req; idempotency_key = Some key } 100.0) with
+  | Enqueued id -> "new:" ++ Jobs.job_id_text id
+  | Deduplicated id -> "existing:" ++ Jobs.job_id_text id
+
+other_queue : Store ->{Async, Database, Storage; AppError} String
+let other_queue store =
+  let req = request "elsewhere" "job-1"
+  ignore (insert store req)
+  let key = must (Jobs.parse_idempotency_key "key")
+  let auto = { ...req; id = None; idempotency_key = Some key }
+  let id = insert store auto
+  check (Jobs.job_id_text id == "job-2") "auto id collision"
+  check (store.enqueue { ...auto; id = req.id } 101.0 == Ok (Deduplicated id)) "dedup precedence"
+  "isolated"
+
+reconcile : Store ->{Async, Database, Storage; AppError} String
+let reconcile store =
+  let req = request "manual" "manual"
+  let id = insert store req
+  let c = claim store "manual" "one" 100.0
+  let result = UncertainFailure { reason = "lost response" }
+  let uncertain = must (store.settle id c.lease_token result 101.0)
+  check
+    (uncertain.state == NeedsReconciliation { recorded_at = 101.0; reason = "lost response" })
+    "uncertain"
+  empty store "manual" 1000.0
+  let queued = must (store.requeue_after_reconciliation id 1001.0)
+  check (queued.state == Queued { available_at = 1001.0 }) "manual requeue"
+  check (store.resolve_as_succeeded id 1002.0 == Err NotAwaitingReconciliation) "double resolution"
+  let c2 = claim store "manual" "two" 1002.0
+  ignore (must (store.settle id c2.lease_token result 1003.0))
+  let done = must (store.resolve_as_succeeded id 1004.0)
+  check (done.state == Succeeded { completed_at = 1004.0 }) "manual success"
+  check (store.get_job id == Some done) "resolved record"
+  "resolved"
+
+retry : Store ->{Async, Database, Storage; AppError} String
+let retry store =
+  let policy =
+    must
+      (Jobs.retry_policy {
+        max_attempts = 2
+        base_backoff_seconds = 3.5
+        max_backoff_seconds = 9.0
+      })
+  let req = request "retry" "retry"
+  let id = insert store { ...req; retry_policy = policy; available_at = Some 104.5 }
+  empty store "retry" 104.0
+  let c = claim store "retry" "one" 104.5
+  let bad = RetryableFailure { reason = "bad"; delay_seconds = Some (-1.0) }
+  check (store.settle id c.lease_token bad 105.0 == Err InvalidRetryDelay) "invalid delay"
+  let again = RetryableFailure { reason = "later"; delay_seconds = None }
+  let record = must (store.settle id c.lease_token again 105.0)
+  check (record.state == RetryScheduled { next_attempt_at = 108.5; last_reason = "later" }) "retry"
+  check (store.get_job id == Some record) "retry record"
+  empty store "retry" 108.0
+  let c2 = claim store "retry" "two" 108.5
+  empty store "retry" 118.5
+  check (store.settle id c2.lease_token Completed 119.0 == Err StaleLease) "swept lease"
+  "swept"
+
+ordering : Store ->{Async, Database, Storage; AppError} String
+let ordering store =
+  let z = insert store (request "fifo" "z")
+  let a = insert store (request "fifo" "a")
+  let earlier = insert store { ...(request "fifo" "earlier"); available_at = Some 99.0 }
+  let c = claim store "fifo" "one" 100.0
+  check (c.job.id == earlier) "ready time before insertion order"
+  let c2 = claim store "fifo" "two" 100.0
+  check (c2.job.id == z) "FIFO tie"
+  let c3 = claim store "fifo" "three" 100.0
+  check (c3.job.id == a) "third claim"
+  let failed = PermanentFailure { reason = "stopped" }
+  let record = must (store.settle a c3.lease_token failed 111.0)
+  check
+    (record.state == DeadLettered { failed_at = 111.0; reason = "stopped" })
+    "late fenced settlement"
+  "ordered"
+
+limits : Store -> String ->{Async, Database, Storage; AppError} String
+let limits store mode =
+  let req = request "bounds" "bounds"
+  let w = must (Jobs.parse_worker_id "last")
+  let ttl = must (Jobs.lease_ttl_seconds 10.0)
+  match mode with
+  | "bounds" ->
+    ignore (insert store req)
+    "inserted"
+  | "overflow" ->
+    check (store.claim_next req.queue w ttl 100.0 == Err AttemptOverflow) "attempt overflow"
+    "overflow"
+  | "last" ->
+    let c = claim store "bounds" "last" 100.0
+    BigInt.to_string (Jobs.lease_token_value c.lease_token)
+  | "exhausted" ->
+    ignore (store.claim_next req.queue w ttl 110.0)
+    App.fail "sequence wrapped"
+  | "broken-payload" ->
+    ignore (store.claim_next req.queue w ttl 100.0)
+    App.fail "accepted bad payload"
+  | "broken-lookup" ->
+    ignore (store.get_job (must (Jobs.parse_job_id "bounds")))
+    App.fail "database failure was a miss"
+  | _ -> App.fail "unknown action"
+
+exercise : Store -> String ->{Async, Database, Storage; AppError} String
+let exercise store mode =
+  match mode with
+  | "seed" -> seed store
+  | "race-seed" ->
+    ignore (insert store (request "parallel" "head"))
+    ignore (insert store (request "parallel" "tail"))
+    "ready"
+  | "worker-a" | "worker-b" ->
+    let c = claim store "parallel" mode 100.0
+    Jobs.job_id_text c.job.id
+  | "second" -> second store
+  | "first" -> first store
+  | "reclaim" -> reclaim store
+  | "left" -> dedup store "left"
+  | "right" -> dedup store "right"
+  | "other" -> other_queue store
+  | _ -> transitions store mode
+
+runner : Store ->{Async, Database, Storage; AppError} String
+let runner store =
+  let req = request "runner" "run"
+  let job_id = insert store req
+  let outcome =
+    Jobs.run_next store {
+      queue = req.queue
+      worker = must (Jobs.parse_worker_id "runner")
+      lease_ttl = must (Jobs.lease_ttl_seconds 10.0)
+      now = 100.0
+      handle = fun c ->
+        if c.job.payload.message == "run" then Completed else PermanentFailure { reason = "wrong" }
+    }
+  let state = Succeeded { completed_at = 100.0 }
+  check (outcome == Ok (Jobs.Executed { job_id; state })) "run_next"
+  "ran"
+
+transitions : Store -> String ->{Async, Database, Storage; AppError} String
+let transitions store mode =
+  match mode with
+  | "reconcile" -> reconcile store
+  | "retry" -> retry store
+  | "ordering" -> ordering store
+  | "runner" -> runner store
+  | _ -> limits store mode
+
+migrate : Unit ->{Async, Database; AppError} String
+let migrate () =
+  try
+    ignore (Db.migrate [Pg.migration 1])
+    "migrated"
+  with
+  | MigrationError _ -> App.fail "migration history"
+  | DbError err -> App.fail ("migration SQLSTATE: " ++ err.code)
+  | EncodeError _ -> App.fail "migration encode"
+  | DecodeError _ -> App.fail "migration decode"
+
+mail_codec : PureCodec Json Mail
+let mail_codec = Codec.json Mail.schema
+
+run : String ->{Async, Database; AppError} String
+let run mode =
+  if mode == "migrate" then
+    migrate ()
+  else
+    let store = Pg.job_store mail_codec
+    match Pg.attempt (fun () -> exercise store mode) with
+    | Ok output -> output
+    | Err (Db.Aborted Pg.InvalidPayload) -> "invalid payload"
+    | Err (Db.DatabaseFailure code) -> "database:" ++ code
+    | Err _ -> App.fail "store failure"
+
+main : Unit ->{IO, Host.Environment, Host.Console, Async; AppError} Unit
+let main () =
+  let (url, mode) =
+    match (Platform.env "DATABASE_URL", Platform.env "JOBS_MODE") with
+    | (Some url, Some mode) -> (url, mode)
+    | _ -> App.fail "configuration"
+  let config = { ...(Database.config url); max_connections = 1; statement_timeout_ms = Some 8000.0 }
+  let output = provide (Database.pg config) { run mode }
+  Platform.stdout_line output

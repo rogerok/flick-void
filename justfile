@@ -118,6 +118,10 @@ submit-e2e-run: _require-conduit-artifacts _require-harness-artifacts
 # Build Conduit + T06 harness and run the Void.Submit T01-T11 browser E2E suite against real PostgreSQL, production SPA, and T06 harness.
 submit-e2e: conduit-build conduit-build-harness submit-e2e-run
 
+# Exercise each Go adapter with a fresh PostgreSQL 17 database or a local HTTP peer.
+check-adapters *args:
+    POSTGRES_IMAGE="{{POSTGRES_IMAGE}}" python3 scripts/check-adapters.py {{args}}
+
 # Run the standalone shopping list external acceptance script against PostgreSQL 17.
 shopping-acceptance-run:
     exec python3 scripts/shopping/verify_shopping.py \
@@ -138,4 +142,4 @@ http-ws-perimeter:
     python3 scripts/http_ws/verify_perimeter.py
 
 # Run the full local verification and acceptance matrix (building Conduit and the T06 harness once).
-ci: install-locked verify http-ws-perimeter conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run shopping-acceptance-run
+ci: install-locked verify check-adapters http-ws-perimeter conduit-build conduit-build-harness conduit-server-lifecycle-run conduit-api-run conduit-e2e-run submit-e2e-run shopping-acceptance-run

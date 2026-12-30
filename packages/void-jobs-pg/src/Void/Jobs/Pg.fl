@@ -1,0 +1,413 @@
+/// PostgreSQL JobStore for Go. Supply the application's Database and payload codec.
+/// Handle `Storage` with `attempt` around each worker operation. Domain rejections
+/// stay in `Result Jobs.JobError`; a failed lookup never becomes an absent job.
+@when "go"
+module Void.Jobs.Pg exposing (Rejection(..), Failure, Storage, attempt, migration, job_store)
+
+import Codec
+import Database exposing (Database)
+import Database.Migrate exposing (Migration)
+import Float
+import Json
+import Sql exposing (DbError(..), EncodeError(..), DecodeError(..), Pg)
+import Void.Db.Pg as Db
+import Void.Jobs as Jobs exposing (JobError(..), JobState(..), JobRecord, JobId)
+import Void.Jobs.Pg.Schema as Schema
+
+/// The stored row violates the domain contract or the application codec refused the payload.
+type Rejection = InvalidRecord | InvalidPayload
+  deriving Eq, Show
+
+/// Sanitized transaction outcome. Never automatically replay `Db.CommitUnknown`.
+type alias Failure = Db.TransactionError Rejection
+
+/// Non-resumable failure channel shared by every method of the existing Jobs port.
+effect Storage =
+  /// Unwind to `attempt` after the database operation has finished or rolled back.
+  abort unavailable : forall a. Failure -> a
+
+/// Catch only the store's failures, preserving other application services and errors.
+attempt : (Unit ->{Storage | r; e} a) ->{r; e} Result Failure a
+let attempt body =
+  try Ok (body ()) with
+  | Storage.unavailable failure -> Err failure
+
+/// Assign this step a permanent positive version in the application's `Db.migrate` plan.
+migration : Int -> Migration
+let migration version = { version; name = "void_jobs_v1"; statements = Schema.statements }
+
+atomic :
+  (Unit ->{Async, Database; DbError, EncodeError, DecodeError} Result Rejection a) ->{Async, Database, Storage}
+  a
+let atomic body =
+  match Db.transaction body with
+  | Ok value -> value
+  | Err err -> Storage.unavailable err
+
+sql table Records "void_jobs_records" {
+  job_id : text primary key as String
+  queue_name : text not null as String
+  idem_key : text as String
+  payload : text not null as String
+  attempts : integer not null as Int
+  max_attempts : integer not null as Int
+  base_delay : float8 not null as Float
+  max_delay : float8 not null as Float
+  created_at : float8 not null as Float
+  updated_at : float8 not null as Float
+  phase : text not null as String
+  state_at : float8 not null as Float
+  worker_id : text as String
+  lease_token : bigint as BigInt
+  leased_at : float8 as Float
+  reason : text as String
+}
+
+sql table Locked "void_jobs_lock" {
+  job_id : text primary key as String
+}
+
+sql table Enqueue "void_jobs_enqueue" {
+  job_id : text as String
+  queue_name : text not null as String
+  idem_key : text as String
+  payload : text not null as String
+  max_attempts : integer not null as Int
+  base_delay : float8 not null as Float
+  max_delay : float8 not null as Float
+  created_at : float8 not null as Float
+  state_at : float8 not null as Float
+  deduplicated : boolean not null generated always as Bool
+}
+
+sql table Claim "void_jobs_claim" {
+  queue_name : text not null as String
+  worker_id : text not null as String
+  claimed_at : float8 not null as Float
+  expires_at : float8 not null as Float
+  job_id : text not null generated always as String
+  overflow : boolean not null generated always as Bool
+}
+
+lease_state : Records -> Result Rejection Jobs.JobState
+let lease_state row =
+  match (row.worker_id, row.lease_token, row.leased_at) with
+  | (Some name, Some n, Some leased_at) ->
+    match (Jobs.parse_worker_id name, Jobs.parse_lease_token n) with
+    | (Ok worker, Ok lease_token) ->
+      Ok (Leased { worker; lease_token; leased_at; lease_expires_at = row.state_at })
+    | _ -> Err InvalidRecord
+  | _ -> Err InvalidRecord
+
+decode_state : Records -> Result Rejection Jobs.JobState
+let decode_state row =
+  match (row.phase, row.reason) with
+  | ("queued", None) -> Ok (Queued { available_at = row.state_at })
+  | ("leased", None) -> lease_state row
+  | ("retry", Some last_reason) ->
+    Ok (RetryScheduled { next_attempt_at = row.state_at; last_reason })
+  | ("succeeded", None) -> Ok (Succeeded { completed_at = row.state_at })
+  | ("dead", Some reason) -> Ok (DeadLettered { failed_at = row.state_at; reason })
+  | ("uncertain", Some reason) -> Ok (NeedsReconciliation { recorded_at = row.state_at; reason })
+  | _ -> Err InvalidRecord
+
+decode_key : Option String -> Result Jobs.IdentifierError (Option Jobs.IdempotencyKey)
+let decode_key value =
+  match value with
+  | None -> Ok None
+  | Some text -> Result.map Some (Jobs.parse_idempotency_key text)
+
+decode_payload : PureCodec Json payload -> String -> Result Rejection payload
+let decode_payload codec text =
+  match Json.parse text with
+  | Err _ -> Err InvalidPayload
+  | Ok raw ->
+    match Codec.decode_result codec raw with
+    | Ok value -> Ok value
+    | Err _ -> Err InvalidPayload
+
+decode : PureCodec Json payload -> Records -> Result Rejection (JobRecord payload)
+let decode codec row =
+  let policy =
+    Jobs.retry_policy {
+      max_attempts = row.max_attempts
+      base_backoff_seconds = row.base_delay
+      max_backoff_seconds = row.max_delay
+    }
+  match
+    (
+      Jobs.parse_job_id row.job_id,
+      Jobs.parse_queue_name row.queue_name,
+      decode_key row.idem_key,
+      policy,
+      decode_state row,
+    )
+  with
+  | (Ok id, Ok queue, Ok idempotency_key, Ok retry_policy, Ok state) ->
+    Result.map
+      (fun payload -> {
+        id
+        queue
+        idempotency_key
+        payload
+        attempts = row.attempts
+        retry_policy
+        created_at = row.created_at
+        updated_at = row.updated_at
+        state
+      })
+      (decode_payload codec row.payload)
+  | _ -> Err InvalidRecord
+
+rows : Sql.Template Pg {} a ->{Async, Database; DbError, EncodeError, DecodeError} List a
+let rows query = Database.query (Sql.bind query {})
+
+lookup : String -> Sql.Template Pg {} Records
+let lookup id = sql {
+  from j in Records
+  where j.job_id == $id
+  select j
+}
+
+get_job : PureCodec Json payload -> JobId ->{Async, Database, Storage} Option (JobRecord payload)
+let get_job codec id =
+  try
+    match rows (lookup (Jobs.job_id_text id)) with
+    | [] -> None
+    | [row] ->
+      match decode codec row with
+      | Ok job -> Some job
+      | Err reason -> Storage.unavailable (Db.Aborted reason)
+    | _ -> Storage.unavailable (Db.Aborted InvalidRecord)
+  with
+  | DbError err -> Storage.unavailable (Db.database_error (DbError err))
+  | EncodeError _ -> Storage.unavailable Db.EncodingFailure
+  | DecodeError _ -> Storage.unavailable Db.DecodingFailure
+
+load_locked :
+  PureCodec Json payload ->
+  String ->{Async, Database; DbError, EncodeError, DecodeError}
+  Result Rejection (JobRecord payload)
+let load_locked codec id =
+  match rows (lookup id) with
+  | [row] -> decode codec row
+  | _ -> Err InvalidRecord
+
+type alias Inserted = { job_id : Option String; deduplicated : Bool }
+
+enqueue_command :
+  Jobs.EnqueueRequest payload -> String -> Float -> Float -> Sql.Template Pg {} Inserted
+let enqueue_command req payload created_at state_at =
+  let job_id = Option.map Jobs.job_id_text req.id
+  let queue_name = Jobs.queue_name_text req.queue
+  let idem_key = Option.map Jobs.idempotency_key_text req.idempotency_key
+  let max_attempts = Jobs.retry_max_attempts req.retry_policy
+  let base_delay = Jobs.retry_base_backoff_seconds req.retry_policy
+  let max_delay = Jobs.retry_max_backoff_seconds req.retry_policy
+  sql {
+    insert_into Enqueue
+    values {
+      job_id = $job_id; queue_name = $queue_name; idem_key = $idem_key; payload = $payload;
+      max_attempts = $max_attempts; base_delay = $base_delay; max_delay = $max_delay;
+      created_at = $created_at; state_at = $state_at;
+    }
+    returning Enqueue.job_id, Enqueue.deduplicated
+  }
+
+insert : List Inserted -> Result Rejection (Result JobError Jobs.EnqueueOutcome)
+let insert outcomes =
+  match outcomes with
+  | [] -> Ok (Err DuplicateJobId)
+  | [{ job_id = Some raw; deduplicated }] ->
+    match Jobs.parse_job_id raw with
+    | Ok id -> Ok (Ok (if deduplicated then Jobs.Deduplicated id else Jobs.Enqueued id))
+    | Err _ -> Err InvalidRecord
+  | _ -> Err InvalidRecord
+
+enqueue :
+  PureCodec Json payload ->
+  Jobs.EnqueueRequest payload ->
+  Float ->{Async, Database, Storage}
+  Result JobError Jobs.EnqueueOutcome
+let enqueue codec req now =
+  let available = Option.with_default now req.available_at
+  if not (Float.is_finite now && Float.is_finite available) then
+    Err InvalidTimestamp
+  else
+    match Codec.encode_result codec req.payload with
+    | Err _ -> Storage.unavailable Db.EncodingFailure
+    | Ok json ->
+      let command = enqueue_command req (Json.stringify json) now available
+      atomic (fun () -> insert (rows command))
+
+type alias Picked = { job_id : String; overflow : Bool }
+
+claim_command : Jobs.QueueName -> Jobs.WorkerId -> Float -> Float -> Sql.Template Pg {} Picked
+let claim_command queue worker now expiry =
+  let name = Jobs.queue_name_text queue
+  let worker_id = Jobs.worker_id_text worker
+  sql {
+    insert_into Claim
+    values { queue_name = $name; worker_id = $worker_id; claimed_at = $now; expires_at = $expiry }
+    returning Claim.job_id, Claim.overflow
+  }
+
+claimed :
+  PureCodec Json payload ->
+  List Picked ->{Async, Database; DbError, EncodeError, DecodeError}
+  Result Rejection (Result JobError (Option (Jobs.ClaimedJob payload)))
+let claimed codec picked =
+  match picked with
+  | [] -> Ok (Ok None)
+  | [choice] ->
+    if choice.overflow then
+      Ok (Err AttemptOverflow)
+    else
+      match load_locked codec choice.job_id with
+      | Err reason -> Err reason
+      | Ok job -> as_claim job
+  | _ -> Err InvalidRecord
+
+as_claim :
+  JobRecord payload -> Result Rejection (Result JobError (Option (Jobs.ClaimedJob payload)))
+let as_claim job =
+  match job.state with
+  | Leased active ->
+    Ok
+      (Ok
+        (Some {
+          job
+          lease_token = active.lease_token
+          lease_expires_at = active.lease_expires_at
+        }))
+  | _ -> Err InvalidRecord
+
+expiry_at : Jobs.LeaseTtl -> Float -> Option Float
+let expiry_at ttl now =
+  let expiry = now + Jobs.lease_ttl_value ttl
+  if Float.is_finite expiry && expiry > now then Some expiry else None
+
+type alias Phase = {
+  phase : String
+  state_at : Float
+  reason : Option String
+  worker_id : Option String
+  lease_token : Option BigInt
+  leased_at : Option Float
+}
+
+unleased : String -> Float -> Option String -> Phase
+let unleased phase state_at reason = {
+  phase
+  state_at
+  reason
+  worker_id = None
+  lease_token = None
+  leased_at = None
+}
+
+encode_state : Jobs.JobState -> Phase
+let encode_state state =
+  match state with
+  | Queued q -> unleased "queued" q.available_at None
+  | RetryScheduled r -> unleased "retry" r.next_attempt_at (Some r.last_reason)
+  | Succeeded s -> unleased "succeeded" s.completed_at None
+  | DeadLettered d -> unleased "dead" d.failed_at (Some d.reason)
+  | NeedsReconciliation u -> unleased "uncertain" u.recorded_at (Some u.reason)
+  | Leased l -> {
+    phase = "leased"
+    state_at = l.lease_expires_at
+    reason = None
+    worker_id = Some (Jobs.worker_id_text l.worker)
+    lease_token = Some (Jobs.lease_token_value l.lease_token)
+    leased_at = Some l.leased_at
+  }
+
+save : JobRecord payload -> Sql.Template Pg {} {}
+let save job =
+  let id = Jobs.job_id_text job.id
+  let s = encode_state job.state
+  sql {
+    update Records
+    set {
+      updated_at = $job.updated_at; phase = $s.phase; state_at = $s.state_at; reason = $s.reason;
+      worker_id = $s.worker_id; lease_token = $s.lease_token; leased_at = $s.leased_at;
+    }
+    where Records.job_id == $id
+  }
+
+lock : String -> Sql.Template Pg {} { job_id : String }
+let lock id = sql {
+  from j in Locked
+  where j.job_id == $id
+  select j.job_id
+}
+
+type alias Transition payload = JobRecord payload -> Result JobError (JobRecord payload)
+
+apply_locked :
+  Transition payload ->
+  JobRecord payload ->{Async, Database; DbError, EncodeError}
+  Result Rejection (Result JobError (JobRecord payload))
+let apply_locked transition job =
+  match transition job with
+  | Err err -> Ok (Err err)
+  | Ok next ->
+    let changed = Database.execute (Sql.bind (save next) {})
+    if changed == 1 then Ok (Ok next) else Err InvalidRecord
+
+update :
+  (PureCodec Json payload)^{} ->
+  JobId ->
+  Float ->
+  (Transition payload)^{} ->{Async, Database, Storage}
+  Result JobError (JobRecord payload)
+let update codec id now transition =
+  if not (Float.is_finite now) then
+    Err InvalidTimestamp
+  else
+    let key = Jobs.job_id_text id
+    atomic (fun () ->
+      match rows (lock key) with
+      | [] -> Ok (Err JobNotFound)
+      | [_] ->
+        match load_locked codec key with
+        | Err reason -> Err reason
+        | Ok job -> apply_locked transition job
+      | _ -> Err InvalidRecord
+    )
+
+/// Bind a pure JSON codec to the complete `Jobs.JobStore` port. Each mutation uses
+/// the supplied Database in one transaction (a savepoint when already nested).
+/// Handlers must run only after the outer transaction commits their claim.
+/// Bind a derived codec at module scope so it holds no scoped captures.
+///
+/// ```flick
+/// import Database exposing (Database)
+/// import Void.Jobs as Jobs
+/// import Void.Jobs.Pg as Pg
+///
+/// lookup : Jobs.JobId ->{Async, Database} Result Pg.Failure (Option (Jobs.JobRecord String))
+/// let lookup id =
+///   let store = Pg.job_store String.json
+///   Pg.attempt (fun () -> store.get_job id)
+/// ```
+job_store : (PureCodec Json payload)^{} -> Jobs.JobStore payload {Async, Database, Storage}
+let job_store codec = {
+  enqueue = enqueue codec
+  claim_next = fun queue worker ttl now ->
+    match expiry_at ttl now with
+    | None -> Err InvalidTimestamp
+    | Some expiry ->
+      let command = claim_command queue worker now expiry
+      atomic (fun () -> claimed codec (rows command))
+  heartbeat = fun id token ttl now ->
+    match expiry_at ttl now with
+    | None -> Err InvalidTimestamp
+    | Some _ -> update codec id now (Jobs.apply_heartbeat _ token ttl now)
+  settle = fun id token result now -> update codec id now (Jobs.apply_settlement _ token result now)
+  resolve_as_succeeded = fun id now -> update codec id now (Jobs.apply_resolve_succeeded _ now)
+  requeue_after_reconciliation = fun id now ->
+    update codec id now (Jobs.apply_requeue_reconciliation _ now)
+  get_job = get_job codec
+}
