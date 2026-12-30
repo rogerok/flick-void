@@ -467,3 +467,67 @@ _Avoid_: Tag filter, global spec, hidden route list
 **Contract Snapshot**:
 A normalized, transport-independent record of a publication set's external paths, methods, access requirements, schemas, statuses, and problem codes used to classify contract changes as compatible, additive, or breaking.
 _Avoid_: Raw JSON diff, git patch, schema guess
+
+## Localization (i18n)
+
+**Locale**:
+An opaque, canonicalized BCP-47 core language tag (`language[-Script][-REGION][-variant*]`) normalized to RFC 5646 casing that drives deterministic RFC 4647 fallback resolution and CLDR pluralization without host locale dependencies.
+_Avoid_: Raw lang string, locale code, POSIX locale
+
+**Quality Weight**:
+An opaque, exact integer milli-weight (`0..1000`) representing an RFC 9110 `Accept-Language` preference where `0` explicitly excludes matching tags and `1000` represents maximum preference without floating-point rounding drift.
+_Avoid_: Raw q float, priority number, weight double
+
+**Negotiation Outcome**:
+The explicit result of matching parsed `Accept-Language` preferences against supported locales — exact match, RFC 4647 fallback match, wildcard selection, or default fallback — keeping exclusion and fallback precedence deterministic.
+_Avoid_: Optional locale, raw matched string, header guess
+
+**Plural Category**:
+The CLDR grammatical quantity class (`Zero`, `One`, `Two`, `Few`, `Many`, or `Other`) selected for a locale and integer count without signed-minimum overflow.
+_Avoid_: Singular flag, plural index, count boolean
+
+**Plural Forms**:
+A total mapping from plural categories to localized forms with a mandatory `other` fallback so selecting a category can never fail at runtime.
+_Avoid_: Partial plural map, nullable forms array, raw phrase list
+
+**Message Template**:
+An opaque, parameter-typed composition of literal text, typed parameter slots, and locale-aware plural branches so mismatched argument types fail at compile time.
+_Avoid_: Format string, untyped placeholder map, interpolated text
+
+**Message Catalog**:
+An opaque collection pairing a mandatory fallback locale and total fallback renderer with optional per-locale partial overrides so every typed message resolves deterministically via RFC 4647 fallback without missing-key crashes.
+_Avoid_: Translation map, string dictionary, resource bundle
+
+## Protocol Buffers (proto)
+
+**Field Number**:
+An opaque, validated Protocol Buffers field tag number (`1..536870911`, excluding the implementation-reserved range `19000..19999`) pinned on every schema field and wire codec so raw integers cannot forge wire tags.
+_Avoid_: Raw field int, tag index, column number
+
+**Reserved Range**:
+An opaque, validated inclusive range of pinned field numbers retired from future use so schema evolution cannot silently reuse old wire tags.
+_Avoid_: Raw int pair, deleted range, excluded list
+
+**Field Name**:
+An opaque, validated Protocol Buffers identifier (`[A-Za-z][A-Za-z0-9_]*`) used for schema fields and reserved name tombstones.
+_Avoid_: Raw field string, JSON key, column alias
+
+**Message Schema**:
+An opaque, validated declaration of a message's pinned fields, reserved field-number ranges, and reserved names guaranteeing uniqueness and collision freedom before compatibility checks.
+_Avoid_: Raw descriptor record, field list, untyped IDL
+
+**Compatibility Report**:
+The structured outcome of comparing a previous and current message schema — distinguishing wire-safe evolution (new fields, safe retirements, lossless widenings) from breaking changes (unreserved removals, reused reservations, renames, or incompatible wire types and cardinalities).
+_Avoid_: Boolean compatible flag, diff string, schema warning list
+
+**Decode Limits**:
+An opaque, bounded set of maximum message bytes, submessage nesting depth, and wire field count enforced during binary wire decoding to prevent resource exhaustion and integer overflow.
+_Avoid_: Unbounded decoder, raw limit struct, recursion counter
+
+**Unknown Field Policy**:
+The explicit rule governing unrecognized wire fields during typed message decoding — preserving them in wire order, ignoring them, or rejecting the message.
+_Avoid_: Strict boolean flag, silent drop, raw extra map
+
+**Message Codec**:
+An opaque, field-number-bound binary encoder and decoder mapping a caller-defined message type to and from proto3-compatible wire bytes under explicit decode limits and unknown-field handling.
+_Avoid_: Raw byte serializer, reflection marshaler, untyped wire map
