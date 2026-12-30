@@ -1,0 +1,40 @@
+/// One script and independent observations shared by all three transports.
+module Void.Dev.Story exposing (Probe, Trace, probe, run)
+
+import Fail
+import SynchronizedRef
+import Test
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Types as Types
+
+/// Only immutable inputs survive a restart, never an actor or a request.
+type alias Probe = { actor : Types.ActorId; name : Types.StepName }
+
+/// Test-only observations of the scenario and application, in execution order.
+type alias Trace = SynchronizedRef.SynchronizedRef (List String)
+
+/// Use valid but deliberately sensitive labels to exercise the diagnostic boundary.
+probe : Unit ->{; Test.AssertionFailed} Probe
+let probe () =
+  match (Types.parse_actor_id "private-actor", Types.parse_step_name "private-step") with
+  | (Ok actor, Ok name) -> { actor; name }
+  | _ -> Fail.fail (Test.AssertionFailed "invalid probe fixture")
+
+/// Observe a fresh exchange, including the actual body returned by this handler.
+run :
+  Probe ->
+  Trace ->
+  Scenario.Scenario ->{IO, Async, State, Scenario.Transport; Types.ScenarioFailed}
+  Unit
+let run input trace sc =
+  let actor = Actor.guest input.actor
+  let step = Scenario.step sc input.name actor
+  let before = List.length (Scenario.transcript sc).entries
+  SynchronizedRef.update (++ ["script:\{show before}"]) trace
+  Scenario.expect_no_cookie step "sid"
+  let request = Scenario.post "/private-path" |> Scenario.with_header "x-debug" "private-header"
+  let response = Scenario.step_send step request
+  Scenario.expect_status step 200 response
+  Scenario.expect_cookie step "sid"
+  SynchronizedRef.update (++ [response.body]) trace

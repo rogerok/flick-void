@@ -1,0 +1,98 @@
+module Void.DevTest
+
+import SynchronizedRef
+import Test exposing (expect, to)
+import Void.Dev as Dev exposing (Outcome(..))
+import Void.Dev.Story as Story
+import Void.Scenario as Scenario
+import Void.Scenario.Memory as Memory
+import Void.Scenario.Types exposing (TransportKind(..))
+
+handler : Story.Trace -> String -> Scenario.ScenarioTransport
+let handler trace version =
+  Memory.from_router (fun request ->
+    SynchronizedRef.update (++ [show request.method]) trace
+    { status = 200; headers = [("Set-Cookie", "sid=private-cookie; Path=/")]; body = version }
+  )
+
+suite "typed replay on readiness" {
+  test "each successful start runs once against the edited router with fresh scenario state" {
+    let replay = Dev.make ()
+    let trace = SynchronizedRef.make []
+    let script = Story.run (Story.probe ()) trace
+    let launch version = scope {
+      let start = Dev.begin_start replay
+      let transport = handler trace version
+      SynchronizedRef.update (++ ["ready"]) trace
+      let result = Dev.ready start transport script
+      expect (Dev.ready start transport script) |> to.equal Duplicate
+      expect (Dev.start_failed start) |> to.equal Duplicate
+      result
+    }
+    expect (launch "first") |> to.equal (Passed InMemory)
+    expect (launch "edited") |> to.equal (Passed InMemory)
+    expect (SynchronizedRef.get trace)
+      |> to.equal ["ready", "script:0", "Post", "first", "ready", "script:0", "Post", "edited"]
+  }
+
+  test "failed, superseded and abandoned starts cannot run or consume the next start" {
+    let replay = Dev.make ()
+    let trace = SynchronizedRef.make []
+    let script = Story.run (Story.probe ()) trace
+    let transport = handler trace "current"
+    let abandoned = scope { Dev.begin_start replay }
+    expect (Dev.ready abandoned transport script) |> to.equal Stale
+    scope {
+      let failed = Dev.begin_start replay
+      expect (Dev.start_failed failed) |> to.equal StartFailed
+      expect (Dev.start_failed failed) |> to.equal Duplicate
+      expect (Dev.ready failed transport script) |> to.equal Duplicate
+      let old = Dev.begin_start replay
+      let current = Dev.begin_start replay
+      expect (Dev.ready old transport script) |> to.equal Stale
+      expect (Dev.start_failed old) |> to.equal Stale
+      expect (SynchronizedRef.get trace) |> to.equal []
+      expect (Dev.ready current transport script) |> to.equal (Passed InMemory)
+      expect (SynchronizedRef.get trace) |> to.equal ["script:0", "Post", "current"]
+    }
+  }
+
+  test "an uncertain write is never retried and diagnostics omit all scenario data" {
+    let trace = SynchronizedRef.make []
+    let script = Story.run (Story.probe ()) trace
+    let uncertain = Memory.from_fallible_router (fun request ->
+      SynchronizedRef.update (++ [show request.method]) trace
+      Err "private-reason"
+    )
+    scope {
+      let start = Dev.begin_start (Dev.make ())
+      let result = Dev.ready start uncertain script
+      expect result |> to.equal (Failed InMemory 1)
+      expect (show result) |> to.equal "replay: failed (InMemory) at step 1"
+      expect (Dev.ready start uncertain script) |> to.equal Duplicate
+      expect (SynchronizedRef.get trace) |> to.equal ["script:0", "Post"]
+    }
+  }
+
+  test "claim precedes user code and old completion cannot overwrite a newer start" {
+    let replay = Dev.make ()
+    let trace = SynchronizedRef.make []
+    let script = Story.run (Story.probe ()) trace
+    let transport = handler trace "new"
+    scope {
+      let old = Dev.begin_start replay
+      let outcome = Dev.ready old transport (fun _ ->
+        let early = Dev.ready old transport script
+        SynchronizedRef.update (++ [show early]) trace
+        scope {
+          let current = Dev.begin_start replay
+          let result = Dev.ready current transport script
+          SynchronizedRef.update (++ [show result]) trace
+        }
+      )
+      expect outcome |> to.equal Stale
+      expect (SynchronizedRef.get trace)
+        |> to.equal [show Duplicate, "script:0", "Post", "new", show (Passed InMemory)]
+    }
+  }
+}

@@ -1,0 +1,66 @@
+@when "go || js"
+module Void.Dev.HttpTest
+
+import Http.Middleware exposing (Handler)
+import Http.ServerError
+import Http.ServerResponse
+import SynchronizedRef
+import Test exposing (expect, to)
+import Void.Dev as Dev exposing (Outcome(..))
+import Void.Dev.Story as Story
+import Void.Scenario as Scenario
+import Void.Scenario.Http as Http
+import Void.Scenario.InProcess as InProcess
+import Void.Scenario.Types exposing (TransportKind(..))
+
+app : Story.Trace -> String -> Int -> Handler {Async} {Http.ServerError.HttpServerError}
+let app trace version status _request =
+  SynchronizedRef.update (++ ["handler"]) trace
+  Http.ServerResponse.text version { ...Http.ServerResponse.defaults; status = Some status }
+  |> Http.ServerResponse.set_header "set-cookie" "sid=private-cookie; Path=/"
+
+suite "typed replay against HTTP handlers" {
+  test "the same script observes the edited in-process handler" {
+    let replay = Dev.make ()
+    let trace = SynchronizedRef.make []
+    let script = Story.run (Story.probe ()) trace
+    let launch version = scope {
+      let start = Dev.begin_start replay
+      Dev.ready start (InProcess.from_handler (app trace version 200)) script
+    }
+    expect (launch "first") |> to.equal (Passed InProcess)
+    expect (launch "edited") |> to.equal (Passed InProcess)
+    expect (SynchronizedRef.get trace)
+      |> to.equal ["script:0", "handler", "first", "script:0", "handler", "edited"]
+  }
+
+  test "live replay follows bind and releases loopback on success and assertion failure" {
+    let replay = Dev.make ()
+    let trace = SynchronizedRef.make []
+    let script = Story.run (Story.probe ()) trace
+    let launch version status = scope {
+      let start = Dev.begin_start replay
+      try
+        let (outcome, transport) = Http.with_ephemeral_server (app trace version status) (fun live ->
+          SynchronizedRef.update (++ ["bound"]) trace
+          (Dev.ready start live script, live)
+        )
+        match transport.execute (Scenario.get "/after-close") with
+        | Err _ -> SynchronizedRef.update (++ ["closed"]) trace
+        | Ok _ -> SynchronizedRef.update (++ ["still open"]) trace
+        expect (Dev.ready start transport script) |> to.equal Duplicate
+        outcome
+      with
+      | Http.ServerError.ServeError _ -> Dev.start_failed start
+    }
+    expect (show (launch "first" 200)) |> to.equal "replay: passed (LiveHttp)"
+    expect (show (launch "private-body" 503)) |> to.equal "replay: failed (LiveHttp) at step 1"
+    expect (launch "edited" 200) |> to.equal (Passed LiveHttp)
+    expect (SynchronizedRef.get trace)
+      |> to.equal [
+        "bound", "script:0", "handler", "first", "closed",
+        "bound", "script:0", "handler", "closed",
+        "bound", "script:0", "handler", "edited", "closed",
+      ]
+  }
+}

@@ -1,0 +1,44 @@
+/// From the repository root: `flick dev --project tests/dev-replay --target go`.
+/// Change `Some 200` to `Some 503` in the handler and save. Each new process
+/// prints one replay result after closing its private loopback server.
+@when "go || js"
+module Main exposing (main)
+
+import Console
+import Host
+import Http.ServerError
+import Http.ServerRequest
+import Http.ServerResponse
+import Void.Dev as Dev
+import Void.Scenario as Scenario
+import Void.Scenario.Actor as Actor
+import Void.Scenario.Http as Http
+import Void.Scenario.Types as Types
+
+handler : Http.ServerRequest.ServerRequest -> Http.ServerResponse.ServerResponse
+let handler _request =
+  Http.ServerResponse.text "healthy" { ...Http.ServerResponse.defaults; status = Some 200 }
+
+check_health :
+  Types.ActorId ->
+  Types.StepName ->
+  Scenario.Scenario ->{IO, Async, State, Scenario.Transport; Types.ScenarioFailed}
+  Unit
+let check_health id name sc =
+  let step = Scenario.step sc name (Actor.guest id)
+  let response = Scenario.step_send step (Scenario.get "/health")
+  Scenario.expect_status step 200 response
+
+replay : Unit ->{IO, Async, State} Dev.Outcome
+let replay () = scope {
+  let start = Dev.begin_start (Dev.make ())
+  match (Types.parse_actor_id "visitor", Types.parse_step_name "health") with
+  | (Ok id, Ok name) ->
+    try Http.with_ephemeral_server handler (Dev.ready start _ (check_health id name)) with
+    | Http.ServerError.ServeError _ -> Dev.start_failed start
+  | _ -> Dev.start_failed start
+}
+
+/// The native dev command owns the watch loop and process replacement.
+main : Unit ->{IO, Host.Console, Async, State} Unit
+let main () = Console.log (show (replay ()))

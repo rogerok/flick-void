@@ -1,0 +1,135 @@
+/// One typed scenario per ready application start. `flick dev` owns rebuilds,
+/// process shutdown and restart. The application owns its handlers, service
+/// layers and resource scopes; build fresh fixtures and actors on each run.
+/// Never point a write scenario at shared data or feed it captured requests.
+///
+/// Run `flick dev --project tests/dev-replay --target go` from the repository
+/// root. Change the handler status in `src/Main.fl` of that project from 200
+/// to 503 and save: the next loopback run reports a failed step, without
+/// printing an exchange or trying the request again.
+module Void.Dev exposing (Replay, Start, Outcome(..), make, begin_start, start_failed, ready)
+
+import Scope
+import SynchronizedRef
+import Void.Scenario as Scenario
+import Void.Scenario.Types exposing (ScenarioFailed, ScenarioOutcome(..), TransportKind)
+
+type Phase = Pending | Consumed | Retired
+
+type alias StateOfStart = { generation : BigInt; phase : Phase }
+
+/// Per-application replay gate. Stores neither a script nor any exchange data.
+opaque type Replay = Replay (SynchronizedRef.SynchronizedRef StateOfStart)
+
+/// Capability for a single startup attempt, tied to its gate and generation.
+opaque type Start = Start Replay BigInt
+
+/// Safe to log. A failure identifies only the transport and step number, not
+/// the reason, actor, step label, headers, path, body or transcript.
+type Outcome = StartFailed | Passed TransportKind | Failed TransportKind Int | Duplicate | Stale
+  deriving Eq
+
+instance Show Outcome =
+  let show outcome =
+    match outcome with
+    | StartFailed -> "replay: start failed"
+    | Passed transport -> "replay: passed (\{show transport})"
+    | Failed transport index -> "replay: failed (\{show transport}) at step \{show index}"
+    | Duplicate -> "replay: duplicate notification"
+    | Stale -> "replay: stale notification"
+
+/// Allocate once per application, not once per notification.
+make : Unit ->{Alloc} Replay
+let make () = Replay (SynchronizedRef.make { generation = 0n; phase = Retired })
+
+retire : Start ->{Async} Unit
+let retire (Start (Replay state) generation) =
+  SynchronizedRef.update
+    (fun current ->
+      if current.generation == generation then { ...current; phase = Retired } else current
+    )
+    state
+
+/// Open an attempt before startup. A newer attempt or leaving this scope
+/// invalidates its callbacks. Take a new attempt only for a new start, never
+/// to retry a write. An already dispatched request cannot be recalled.
+begin_start : Replay ->{Async, Scope s} Start
+let begin_start (Replay state) =
+  let generation =
+    SynchronizedRef.modify
+      (fun current ->
+        let next = current.generation + 1n
+        (next, { generation = next; phase = Pending })
+      )
+      state
+  let start = Start (Replay state) generation
+  Scope.add_finalizer (task { retire start })
+  start
+
+// Claim before running any user code. No lock is held during scenario IO.
+claim : Start ->{Async} Result Outcome Unit
+let claim (Start (Replay state) generation) =
+  SynchronizedRef.modify
+    (fun current ->
+      if current.generation != generation then
+        (Err Stale, current)
+      else
+        match current.phase with
+        | Retired -> (Err Stale, current)
+        | Consumed -> (Err Duplicate, current)
+        | Pending -> (Ok (), { ...current; phase = Consumed })
+    )
+    state
+
+/// Report a startup failure instead of readiness. No raw error crosses this
+/// boundary and even a late ready notification cannot run the scenario.
+start_failed : Start ->{Async} Outcome
+let start_failed start =
+  match claim start with
+  | Ok () -> StartFailed
+  | Err ignored -> ignored
+
+settle : Start -> Outcome ->{Async} Outcome
+let settle (Start (Replay state) generation) outcome =
+  let current = SynchronizedRef.get state
+  match current.phase with
+  | Consumed -> if current.generation == generation then outcome else Stale
+  | _ -> Stale
+
+/// Call from the ready callback, for example inside `with_ephemeral_server`
+/// after synchronous bind. Only the first notification can run the script.
+/// `Scenario.run` creates a fresh context and transport provider; its result
+/// and transcript are discarded. Construct actors inside the script so their
+/// cookie jars cannot survive a restart.
+///
+/// ```flick
+/// import Void.Dev as Dev
+/// import Void.Scenario as Scenario
+/// import Void.Scenario.Actor as Actor
+/// import Void.Scenario.Memory as Memory
+/// import Void.Scenario.Types as Types
+///
+/// check : Types.ActorId -> Types.StepName ->{IO, Async, State} Dev.Outcome
+/// let check id name = scope {
+///   let start = Dev.begin_start (Dev.make ())
+///   let app = Memory.from_router (fun _ -> { status = 200; headers = []; body = "ok" })
+///   Dev.ready start app (fun sc ->
+///     let step = Scenario.step sc name (Actor.guest id)
+///     Scenario.expect_status step 200 (Scenario.step_send step (Scenario.get "/health"))
+///   )
+/// }
+/// ```
+ready :
+  Start ->
+  Scenario.ScenarioTransport ->
+  (Scenario.Scenario ->{IO, Async, State, Scenario.Transport; ScenarioFailed} a) ->{IO, Async, State}
+  Outcome
+let ready start transport script =
+  match claim start with
+  | Err ignored -> ignored
+  | Ok () ->
+    let outcome =
+      match Scenario.run transport script with
+      | ScenarioPassed _ -> Passed transport.transport
+      | ScenarioErrored failure -> Failed transport.transport failure.step_index
+    settle start outcome
