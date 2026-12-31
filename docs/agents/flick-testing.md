@@ -110,3 +110,14 @@ Useful `flick test` flags and patterns:
 - `Test.property` with `Gen` generators — use alongside unit tests for algebraic/state-machine invariants (`--seed <n>` reproduces failures).
 - `--jobs <n>`, `--seed <n>`, `--timeout <duration>`, `--reporter human|json`, `--watch`.
 - Never leave `test.skip` / `suite.skip` to hide broken behavior; if a target lacks a capability, report the exact skipped target and reason explicitly.
+
+## Inactive proposal: simplify setup without losing evidence
+
+Pending separate integration in #583. The instructions above stay in force, including for #439/#440.
+
+Use the [author checklist](quality.md#inactive-proposal-test-the-observation) to decide what must stay visible. Share inputs, not mutable history or expected answers computed by the implementation.
+
+- **Reduce setup, not the call chain.** In [AuthTest](../../packages/void-auth/test/Void/AuthTest.fl) (#88, A02), the middle rejection case could build the three labelled methods once per fresh trace from a common definition. Keep both real resolvers, the absent token, bad key and valid cookie. Expect `Err BadApiKey` from optional and `Err (RejectedCredentials BadApiKey)` from required, each with `[1, 2]`. Removing the cookie method or checking only the error misses a discarded third call. A further control would change just the key to absent and expect cookie acceptance and `[1, 2, 3]` from each resolver on fresh traces.
+- **Keep the positive control.** In [OutboxTest](../../packages/void-bus/test/Void/Bus/OutboxTest.fl) (#473, `RetryScheduled`), start with fresh stores and keep them across the three `relay_batch` calls. At `100.0` the first A event schedules a retry while both B events advance. Clear only the trace between batches. At `105.0` expect one FIFO block and no handler calls. At `110.0` the same `record_ack` must record exactly `[("pA-1", 2), ("pA-2", 1)]`. A handler that just returns `Ack` could pass the earlier empty check but fails here. Keep the full reports and final stored statuses too.
+
+**Examples.** Show the public call with just the setup needed to see the difference. `just doc-check` checks the [Submit example](../../packages/void-submit-core/src/Void/Submit/Core.fl) under “Avoiding silent rejections” for type correctness; it does not assert the result. [CoreExamplesTest](../../packages/void-submit-core/test/Void/Submit/CoreExamplesTest.fl) exercises the pattern: a blank draft has a field error, an unmapped server refusal has an operation error, and both retain the draft and emit no commands. Compilation and cross-target agreement cannot replace those assertions, reviewed snapshots or [target coverage](validation.md).

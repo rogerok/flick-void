@@ -27,3 +27,11 @@ Before validation, do the [simplicity pass](workflow.md#simplicity-pass) even wh
 - **Prose only.** A moved guide can leave a broken link. Verify relative links, paths and commands in the checkout and run `git diff --check`. No runtime suite is needed. Checked Flick examples still follow the [Flick testing guide](flick-testing.md).
 
 Active Sych rules are defined exclusively in [.sych/rules.yaml](../../.sych/rules.yaml). The candidate rules proposed in [Epic #204](https://github.com/rogerok/flick-void/issues/204) are not active yet, and this guide adds no CI gate. Design and cost trade-offs remain advisory unless a contract or issue requires specific evidence.
+
+## Inactive proposal: test the observation
+
+Pending separate integration in #583. The checklist above stays in force, including for #439/#440.
+
+Apply **guarantee → plausible mistake → independent check** at the consumer. Hold the returned value fixed and change one promised effect. Would the check fail? For the #88 refusal above, a call trace distinguishes a discarded result from a call never made. Derive the permitted prefix from the [Auth Attempt](../../GLOSSARY.md#authentication), not from the resolver under test.
+
+Now break the observer instead. An empty trace can mean either “no call” or “the recorder stopped working.” Pair it with a case where the **same recorder** must see a known call. If silence would still pass both cases, the absence claim is unproven. See the [resolver and outbox examples](flick-testing.md#inactive-proposal-simplify-setup-without-losing-evidence).
