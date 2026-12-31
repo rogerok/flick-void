@@ -169,6 +169,20 @@ suite "Void.I18n.Negotiate negotiation semantics" {
     | _ -> expect false |> to.be_true
   }
 
+  test "keeps tied fallbacks in header order across a lower-weight exact match" {
+    let en = must_locale "en"
+    let en_us = must_locale "en-US"
+    let sr = must_locale "sr"
+    let sr_full = must_locale "sr-Cyrl-RS"
+    let de = must_locale "de"
+    let choose = Negotiate.negotiate (NonEmpty.cons sr [en_us, de]) de
+
+    expect (Negotiate.parse_accept_language "en, de;q=0.5, sr-Cyrl-RS" |> Result.map choose)
+    |> to.equal (Ok (MatchedFallback { requested = en; matched = en_us }))
+    expect (Negotiate.parse_accept_language "sr-Cyrl-RS, de;q=0.5, en" |> Result.map choose)
+    |> to.equal (Ok (MatchedFallback { requested = sr_full; matched = sr }))
+  }
+
   test "exact match beats RFC 4647 fallback and wildcard at the same quality weight" {
     let en = must_locale "en"
     let fr = must_locale "fr"
@@ -212,6 +226,36 @@ suite "Void.I18n.Negotiate negotiation semantics" {
       expect (Negotiate.negotiate (NonEmpty.cons fr [en_us, en_gb]) fr ranges)
       |> to.equal (MatchedFallback { requested = en; matched = en_us })
     | Err _ -> expect false |> to.be_true
+  }
+
+  test "requires a complete subtag for both descendant lookup and wildcard exclusion" {
+    let en = must_locale "en"
+    let eng = must_locale "eng"
+    let en_us = must_locale "en-US"
+
+    let descendants = Negotiate.negotiate (NonEmpty.cons eng [en_us]) en
+    expect (Negotiate.parse_accept_language "en" |> Result.map descendants)
+    |> to.equal (Ok (MatchedFallback { requested = en; matched = en_us }))
+
+    let wildcard = Negotiate.negotiate (NonEmpty.cons en_us [eng]) en
+    expect (Negotiate.parse_accept_language "en;q=0, *" |> Result.map wildcard)
+    |> to.equal (Ok (MatchedWildcard eng))
+  }
+
+  test "only a more specific request overrides the deepest matching exclusion" {
+    let sr_cyrl = must_locale "sr-Cyrl"
+    let rs_variant = must_locale "sr-Cyrl-RS-ekavsk"
+    let ba = must_locale "sr-Cyrl-BA"
+    let fr = must_locale "fr"
+    let choose = Negotiate.negotiate (NonEmpty.cons rs_variant [ba, fr]) fr
+    let excluded = "sr;q=0, sr-Cyrl-RS;q=0, "
+
+    expect (Negotiate.parse_accept_language (excluded ++ "sr-Cyrl, *") |> Result.map choose)
+    |> to.equal (Ok (MatchedFallback { requested = sr_cyrl; matched = ba }))
+    expect (Negotiate.parse_accept_language (excluded ++ "sr-Cyrl-RS-ekavsk, *") |> Result.map choose)
+    |> to.equal (Ok (MatchedExact rs_variant))
+    expect (Negotiate.parse_accept_language (excluded ++ "*") |> Result.map choose)
+    |> to.equal (Ok (MatchedWildcard fr))
   }
 
   test "applies RFC 9110 q=0 exclusions to wildcards, prefixes, and fallbacks" {

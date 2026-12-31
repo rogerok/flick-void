@@ -205,12 +205,16 @@ let parse_accept_language raw =
       else
         parse_entries entries []
 
+// Only compare tags on one candidate's ancestor chain: each subtag adds length.
 locale_specificity : Locale -> Int
-let locale_specificity loc = NonEmpty.length (Locale.fallback_chain loc)
+let locale_specificity loc = String.length (Locale.locale_tag loc)
 
 is_prefix_or_equal : Locale -> Locale -> Bool
 let is_prefix_or_equal prefix loc =
-  List.any (== prefix) (NonEmpty.to_list (Locale.fallback_chain loc))
+  let base = Locale.locale_tag prefix
+  let tag = Locale.locale_tag loc
+  base == tag
+    || (String.starts_with base tag && String.char_at (String.length base) tag == Some "-")
 
 exclusion_specificity : List LanguageRange -> Locale -> Int
 let exclusion_specificity excluded cand =
@@ -273,15 +277,7 @@ let try_fallback_range supported excluded range =
 try_wildcard_group :
   List Locale -> List LanguageRange -> List LanguageRange -> Option NegotiationOutcome
 let try_wildcard_group supported excluded group =
-  let has_wildcard =
-    List.any
-      (fun range ->
-        match range_target range with
-        | Wildcard -> true
-        | Tag _ -> false
-      )
-      group
-  if has_wildcard then
+  if List.any (fun range -> range_target range == Wildcard) group then
     Option.map
       MatchedWildcard
       (List.find (fun cand -> exclusion_specificity excluded cand < 0) supported)
@@ -297,33 +293,10 @@ let rec first_some f xs =
     | Some y -> Some y
     | None -> first_some f rest
 
-group_by_quality : List LanguageRange -> List (List LanguageRange)
-let group_by_quality sorted =
-  step :
-    List LanguageRange ->
-    Option (Int, List LanguageRange) ->
-    List (List LanguageRange) ->
-    List (List LanguageRange)
-  let rec step remaining current groups =
-    match remaining with
-    | [] ->
-      match current with
-      | None -> List.reverse groups
-      | Some (_, cur_items) -> List.reverse ([List.reverse cur_items] ++ groups)
-    | [item, ...rest] ->
-      let q = quality_milli (range_quality item)
-      match current with
-      | None -> step rest (Some (q, [item])) groups
-      | Some (cur_q, cur_items) ->
-        if q == cur_q then
-          step rest (Some (cur_q, [item] ++ cur_items)) groups
-        else
-          step rest (Some (q, [item])) ([List.reverse cur_items] ++ groups)
-  step sorted None []
-
 evaluate_group :
-  List Locale -> List LanguageRange -> List LanguageRange -> Option NegotiationOutcome
-let evaluate_group supported excluded group =
+  List Locale -> List LanguageRange -> NonEmpty LanguageRange -> Option NegotiationOutcome
+let evaluate_group supported excluded ranges =
+  let group = NonEmpty.to_list ranges
   match first_some (try_exact_range supported excluded) group with
   | Some hit -> Some hit
   | None ->
@@ -357,13 +330,11 @@ let evaluate_group supported excluded group =
 negotiate : NonEmpty Locale -> Locale -> List LanguageRange -> NegotiationOutcome
 let negotiate supported_ne default_locale ranges =
   let supported = NonEmpty.to_list supported_ne
-  let excluded = List.filter (fun r -> quality_milli (range_quality r) == 0) ranges
-  let positive = List.filter (fun r -> quality_milli (range_quality r) > 0) ranges
-  let sorted =
-    List.sort_by
-      (fun a b -> compare (quality_milli (range_quality b)) (quality_milli (range_quality a)))
-      positive
-  let groups = group_by_quality sorted
+  let (excluded, positive) = List.partition (fun r -> range_quality r == zero_quality_weight) ranges
+  let groups =
+    positive
+    |> List.sort_by (fun a b -> compare (range_quality b) (range_quality a))
+    |> List.group_with (fun a b -> range_quality a == range_quality b)
   match first_some (evaluate_group supported excluded) groups with
   | Some outcome -> outcome
   | None -> FallbackDefault default_locale
