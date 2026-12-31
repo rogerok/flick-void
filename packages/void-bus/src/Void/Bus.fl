@@ -824,31 +824,15 @@ let make_planned_transition (OutboxEntry entry) spec =
     updated_at = spec.updated_at
   }
 
-make_reconcile_plan : OutboxEntry payload -> OutboxStatus -> Float -> ReconcilePlan
-let make_reconcile_plan (OutboxEntry entry) next_status updated_at =
-  ReconcilePlan {
-    seq = entry.seq
-    expected_version = entry.version
-    expected_attempts = entry.attempts
-    next_status
-    updated_at
-  }
-
 schedule_next_retry :
   RetryPolicy ->
-  OutboxEntry payload ->
+  Int ->
   { reason : String; delay_seconds : Option Float } ->
   Float ->
-  Result BusTransitionError PlannedTransition
-let schedule_next_retry policy entry info now =
-  let next_attempts = entry_attempts entry + 1
+  Result BusTransitionError OutboxStatus
+let schedule_next_retry policy next_attempts info now =
   if next_attempts >= retry_max_attempts policy then
-    Ok
-      (make_planned_transition entry {
-        next_status = DeadLettered { reason = info.reason }
-        next_attempts
-        updated_at = now
-      })
+    Ok (DeadLettered { reason = info.reason })
   else
     match compute_backoff_delay policy next_attempts info.delay_seconds with
     | Err time_err -> Err (TransitionTimeError time_err)
@@ -858,12 +842,7 @@ let schedule_next_retry policy entry info now =
       if not (Float.is_finite next_attempt_at) || not strictly_advances then
         Err (TransitionTimeError NonAdvancingRetryTime)
       else
-        Ok
-          (make_planned_transition entry {
-            next_status = RetryScheduled { next_attempt_at; last_reason = info.reason }
-            next_attempts
-            updated_at = now
-          })
+        Ok (RetryScheduled { next_attempt_at; last_reason = info.reason })
 
 /// Pure outbox transition function computing an opaque `PlannedTransition` for
 /// a delivery outcome as of finite Unix-seconds `now`.
@@ -890,29 +869,17 @@ let plan_delivery_transition policy entry outcome now =
     Err AttemptOverflow
   else
     let next_attempts = entry_attempts entry + 1
-    match outcome with
-    | Ack ->
-      Ok
-        (make_planned_transition entry {
-          next_status = Acknowledged
-          next_attempts
-          updated_at = now
-        })
-    | DeadLetter info ->
-      Ok
-        (make_planned_transition entry {
-          next_status = DeadLettered { reason = info.reason }
-          next_attempts
-          updated_at = now
-        })
-    | UncertainOutcome info ->
-      Ok
-        (make_planned_transition entry {
-          next_status = NeedsReconciliation { reason = info.reason }
-          next_attempts
-          updated_at = now
-        })
-    | NackRetry info -> schedule_next_retry policy entry info now
+    let status =
+      match outcome with
+      | Ack -> Ok Acknowledged
+      | DeadLetter info -> Ok (DeadLettered info)
+      | UncertainOutcome info -> Ok (NeedsReconciliation info)
+      | NackRetry info -> schedule_next_retry policy next_attempts info now
+    Result.map
+      (fun next_status ->
+        make_planned_transition entry { next_status; next_attempts; updated_at = now }
+      )
+      status
 
 /// Plans an idempotent deduplicated acknowledgement for a deliverable entry
 /// whose `(SubscriberName, EventId)` was already recorded as processed.
@@ -948,21 +915,29 @@ let plan_processed_store_fence entry reason now =
         updated_at = now
       })
 
+make_reconcile_plan :
+  OutboxEntry payload -> OutboxStatus -> Float -> Result BusStoreError ReconcilePlan
+let make_reconcile_plan (OutboxEntry entry) next_status updated_at =
+  if not (Float.is_finite updated_at) then
+    Err InvalidStoreTimestamp
+  else if not (is_legal_reconcile_transition entry.status next_status) then
+    Err InvalidStatusTransition
+  else
+    Ok
+      (ReconcilePlan {
+        seq = entry.seq
+        expected_version = entry.version
+        expected_attempts = entry.attempts
+        next_status
+        updated_at
+      })
+
 /// Plans an explicit operator settlement transitioning `NeedsReconciliation -> Acknowledged`.
 ///
 /// Rejects non-finite `now` (`InvalidStoreTimestamp`) and any entry not currently
 /// in `NeedsReconciliation` (`InvalidStatusTransition`).
 plan_reconcile_ack : OutboxEntry payload -> Float -> Result BusStoreError ReconcilePlan
-let plan_reconcile_ack entry now =
-  if not (Float.is_finite now) then
-    Err InvalidStoreTimestamp
-  else
-    match entry_status entry with
-    | NeedsReconciliation _ -> Ok (make_reconcile_plan entry Acknowledged now)
-    | Pending -> Err InvalidStatusTransition
-    | RetryScheduled _ -> Err InvalidStatusTransition
-    | Acknowledged -> Err InvalidStatusTransition
-    | DeadLettered _ -> Err InvalidStatusTransition
+let plan_reconcile_ack entry now = make_reconcile_plan entry Acknowledged now
 
 /// Plans an explicit operator settlement transitioning `NeedsReconciliation -> Pending`
 /// so the operator explicitly authorizes redelivery after verifying downstream state.
@@ -970,13 +945,4 @@ let plan_reconcile_ack entry now =
 /// Rejects non-finite `now` (`InvalidStoreTimestamp`) and any entry not currently
 /// in `NeedsReconciliation` (`InvalidStatusTransition`).
 plan_reconcile_requeue : OutboxEntry payload -> Float -> Result BusStoreError ReconcilePlan
-let plan_reconcile_requeue entry now =
-  if not (Float.is_finite now) then
-    Err InvalidStoreTimestamp
-  else
-    match entry_status entry with
-    | NeedsReconciliation _ -> Ok (make_reconcile_plan entry Pending now)
-    | Pending -> Err InvalidStatusTransition
-    | RetryScheduled _ -> Err InvalidStatusTransition
-    | Acknowledged -> Err InvalidStatusTransition
-    | DeadLettered _ -> Err InvalidStatusTransition
+let plan_reconcile_requeue entry now = make_reconcile_plan entry Pending now

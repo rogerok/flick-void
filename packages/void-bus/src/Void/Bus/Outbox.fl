@@ -19,10 +19,11 @@ module Void.Bus.Outbox exposing (
 )
 
 import BigInt
+import Chunk
 import EqHash
 import Float
 import HashMap
-import Int
+import HashSet
 import Ref
 import Void.Bus as Bus exposing (
   BatchLimit,
@@ -115,45 +116,6 @@ let empty_relay_report = {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic ascending OutboxSeq merge sort
-// ---------------------------------------------------------------------------
-
-split_entries :
-  List (OutboxEntry payload) ->
-  List (OutboxEntry payload) ->
-  List (OutboxEntry payload) ->
-  (List (OutboxEntry payload), List (OutboxEntry payload))
-let rec split_entries remaining left right =
-  match remaining with
-  | [] -> (left, right)
-  | [a] -> ([a] ++ left, right)
-  | [a, b, ...rest] -> split_entries rest ([a] ++ left) ([b] ++ right)
-
-merge_sorted_entries :
-  List (OutboxEntry payload) ->
-  List (OutboxEntry payload) ->
-  List (OutboxEntry payload) ->
-  List (OutboxEntry payload)
-let rec merge_sorted_entries left right acc =
-  match (left, right) with
-  | ([], ys) -> List.reverse acc ++ ys
-  | (xs, []) -> List.reverse acc ++ xs
-  | ([x, ...xs], [y, ...ys]) ->
-    if Bus.entry_seq x <= Bus.entry_seq y then
-      merge_sorted_entries xs right ([x] ++ acc)
-    else
-      merge_sorted_entries left ys ([y] ++ acc)
-
-sort_by_seq : List (OutboxEntry payload) -> List (OutboxEntry payload)
-let rec sort_by_seq entries =
-  match entries with
-  | [] -> []
-  | [single] -> [single]
-  | _ ->
-    let (left, right) = split_entries entries [] []
-    merge_sorted_entries (sort_by_seq left) (sort_by_seq right) []
-
-// ---------------------------------------------------------------------------
 // Operator reconciliation helpers (VOID-04, VOID-10)
 // ---------------------------------------------------------------------------
 
@@ -194,7 +156,7 @@ let requeue_reconciled outbox entry now =
 // Strict per-partition FIFO relay_batch
 // ---------------------------------------------------------------------------
 
-type alias PartitionBlockSet = HashMap.HashMap EqHash.Canonical String Unit
+type alias PartitionBlockSet = HashSet.HashSet EqHash.Canonical String
 
 type alias RelayLoopState = {
   blocked : PartitionBlockSet
@@ -202,11 +164,8 @@ type alias RelayLoopState = {
   acted : Int
 }
 
-is_partition_blocked : PartitionKey -> PartitionBlockSet -> Bool
-let is_partition_blocked partition blocked = HashMap.has (Bus.partition_key_text partition) blocked
-
 block_partition : PartitionKey -> PartitionBlockSet -> PartitionBlockSet
-let block_partition partition blocked = HashMap.insert (Bus.partition_key_text partition) () blocked
+let block_partition partition blocked = HashSet.insert (Bus.partition_key_text partition) blocked
 
 type EntryEligibility = SkipTerminal | BlockNotDue | BlockReconciliation | Deliverable
 
@@ -383,7 +342,7 @@ let step_relay_entry outbox processed ctx state =
     | Ok BlockNotDue -> Ok { ...state; blocked = block_partition partition state.blocked }
     | Ok BlockReconciliation -> Ok { ...state; blocked = block_partition partition state.blocked }
     | Ok Deliverable ->
-      if is_partition_blocked partition state.blocked then
+      if HashSet.member (Bus.partition_key_text partition) state.blocked then
         let rep = state.report
         Ok {
           ...state
@@ -463,8 +422,8 @@ let relay_batch outbox processed req handler =
     match outbox.list_entries req.topic with
     | Err err -> Err (RelayStoreError err)
     | Ok entries ->
-      let sorted = sort_by_seq entries
-      let initial = { blocked = HashMap.empty; report = empty_relay_report; acted = 0 }
+      let sorted = List.sort_with Bus.entry_seq entries
+      let initial = { blocked = HashSet.empty; report = empty_relay_report; acted = 0 }
       relay_loop outbox processed { req; limit = Bus.batch_limit_value req.limit; handler } (
         initial,
         sorted,
@@ -477,10 +436,11 @@ let relay_batch outbox processed req handler =
 seq_key : OutboxSeq -> String
 let seq_key seq = BigInt.to_string (Bus.outbox_seq_value seq)
 
-processed_key : SubscriberName -> EventId -> String
-let processed_key subscriber event_id =
-  let sub_text = Bus.subscriber_name_text subscriber
-  Int.to_string (String.length sub_text) ++ ":" ++ sub_text ++ ":" ++ Bus.event_id_text event_id
+processed_key : SubscriberName -> EventId -> (String, String)
+let processed_key subscriber event_id = (
+  Bus.subscriber_name_text subscriber,
+  Bus.event_id_text event_id,
+)
 
 validate_reconcile_plan :
   OutboxStatus -> ReconcilePlan -> OutboxEntry payload -> Result BusStoreError (OutboxEntry payload)
@@ -495,14 +455,14 @@ collect_topic_entries :
   HashMap.HashMap EqHash.Canonical String (OutboxEntry payload) ->
   List (OutboxEntry payload)
 let collect_topic_entries topic table =
-  let matched =
-    HashMap.reduce
-      ([] : List (OutboxEntry payload))
-      (fun acc entry _ ->
-        if Bus.envelope_topic (Bus.entry_envelope entry) == topic then [entry] ++ acc else acc
-      )
-      table
-  sort_by_seq matched
+  HashMap.reduce
+    Chunk.empty
+    (fun acc entry _ ->
+      if Bus.envelope_topic (Bus.entry_envelope entry) == topic then Chunk.append entry acc else acc
+    )
+    table
+  |> Chunk.to_list
+  |> List.sort_with Bus.entry_seq
 
 /// Creates a bounded `Ref`-backed in-memory `OutboxStore` enforcing `MaxEntries`
 /// fail-closed (`StoreFull`) and optimistic concurrency fencing (`StaleTransition`).
@@ -563,23 +523,23 @@ let in_memory_outbox_store capacity = (new_in_memory_outbox_store capacity).stor
 new_in_memory_processed_store : MaxEntries ->{Alloc} InMemoryProcessedStore
 let new_in_memory_processed_store capacity =
   let limit = Bus.max_entries_value capacity
-  let table : Ref (HashMap.HashMap EqHash.Canonical String Float) = Ref.make HashMap.empty
+  let table : Ref (HashSet.HashSet EqHash.Canonical (String, String)) = Ref.make HashSet.empty
   let has_processed subscriber event_id =
-    Ok (HashMap.has (processed_key subscriber event_id) (Ref.get table))
+    Ok (HashSet.member (processed_key subscriber event_id) (Ref.get table))
   let mark_processed subscriber event_id now =
     if not (Float.is_finite now) then
       Err InvalidStoreTimestamp
     else
       let key = processed_key subscriber event_id
       let current = Ref.get table
-      if HashMap.has key current then
+      if HashSet.member key current then
         Ok ()
-      else if HashMap.size current >= limit then
+      else if HashSet.size current >= limit then
         Err StoreFull
       else
-        Ref.set table (HashMap.insert key now current)
+        Ref.set table (HashSet.insert key current)
         Ok ()
-  let entry_count () = HashMap.size (Ref.get table)
+  let entry_count () = HashSet.size (Ref.get table)
   { store = { has_processed; mark_processed }; entry_count }
 
 /// Convenience wrapper returning only the `ProcessedEventStore {State}` port of
