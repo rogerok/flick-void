@@ -99,7 +99,7 @@ suite "Void.Scenario.Types opaque boundaries" {
     expect (Types.parse_step_name "step\r") |> to.equal (Err InvalidStepNameChar)
   }
 
-  test "BaseUrl validates http/https origin, normalizes host and strips trailing slash" {
+  test "BaseUrl validates HTTP(S), normalizes the host and preserves the path prefix" {
     expect (Result.map Types.base_url_text (Types.parse_base_url "HTTP://127.0.0.1:8080/"))
       |> to.equal (Ok "http://127.0.0.1:8080")
     expect (Result.map Types.base_url_text (Types.parse_base_url "https://API.Example.com/v1///"))
@@ -127,6 +127,73 @@ suite "Void.Scenario.Types opaque boundaries" {
         |> to.equal "http://127.0.0.1:8080/api/items?page=1"
       expect (Types.join_base_url base "items") |> to.equal "http://127.0.0.1:8080/api/items"
     | Err err -> Test.check (Test.is_true "unexpected BaseUrl error: \{show err}" false)
+  }
+
+  test "BaseUrl rejects malformed IPv6 compression" {
+    expect (Types.parse_base_url "http://[:::]/") |> to.equal (Err InvalidBaseUrlAuthority)
+    expect (Types.parse_base_url "http://[1::2::3]/") |> to.equal (Err InvalidBaseUrlAuthority)
+    expect (Types.parse_base_url "http://[1:2:3:4::5:6:7:8]/")
+      |> to.equal (Err InvalidBaseUrlAuthority)
+  }
+
+  test "BaseUrl keeps IPv6 ports and prefix case when joining a request path" {
+    let parsed = Types.parse_base_url "HTTP://[::1]:9000/Api/v1///"
+    expect (Result.map (Types.join_base_url _ "/items?page=1") parsed)
+      |> to.equal (Ok "http://[::1]:9000/Api/v1/items?page=1")
+    expect (Result.map Types.base_url_text (Types.parse_base_url "HTTPS://[2001:DB8::A]:1/V2/"))
+      |> to.equal (Ok "https://[2001:db8::a]:1/V2")
+  }
+
+  test.each [
+    "[::]",
+    "[::1]:80",
+    "[1:2:3:4:5:6:7::]",
+    "[::1:2:3:4:5:6:7]",
+    "[1:2:3::4:5:6:7]",
+    "[0000:1:2:3:4:5:6:ffff]:65535",
+    "[::ffff:192.0.2.255]",
+    "[1:2:3:4:5::192.0.2.1]",
+    "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]",
+  ] "BaseUrl accepts IPv6 authority {0}" (authority) {
+    expect (Result.map Types.base_url_text (Types.parse_base_url "http://\{authority}/"))
+      |> to.equal (Ok "http://\{authority}")
+  }
+
+  test.each [
+    "[]",
+    "[:]",
+    "[:1:2:3:4:5:6:7:8]",
+    "[1:2:3:4:5:6:7:8:]",
+    "[1:::2]",
+    "[1:2:3:4:5:6:7]",
+    "[1:2:3:4:5:6:7:8:9]",
+    "[12345::1]",
+    "[::g]",
+    "[fe80::1%25eth0]",
+    "[192.0.2.1]",
+    "[1:2:3:4:5:192.0.2.1]",
+    "[1:2:3:4:5:6::192.0.2.1]",
+    "[192.0.2.1::]",
+    "[::192.0.2.1:1]",
+    "[::192.0.2]",
+    "[::192.0.2.1.0]",
+    "[::192..2.1]",
+    "[::192.0.02.1]",
+    "[::192.0.2.256]",
+    "[::192.0.2.a]",
+    "[::1",
+    "[::1]x",
+    "[::1]:",
+    "[::1]:0",
+    "[::1]:01",
+    "[::1]:65536",
+  ] "BaseUrl rejects invalid IPv6 authority {0}" (authority) {
+    expect (Types.parse_base_url "http://\{authority}/") |> to.equal (Err InvalidBaseUrlAuthority)
+  }
+
+  test "BaseUrl checks URL characters and scheme before IPv6 authority" {
+    expect (Types.parse_base_url "ftp://[:::]/?x") |> to.equal (Err InvalidBaseUrlPath)
+    expect (Types.parse_base_url "ftp://[:::]/") |> to.equal (Err InvalidBaseUrlScheme)
   }
 }
 

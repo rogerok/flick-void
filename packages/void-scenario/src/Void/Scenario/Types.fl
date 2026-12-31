@@ -283,33 +283,73 @@ let parse_port raw =
   else
     parse_port_digits bytes 0
 
-is_ipv6_inner_byte : Int -> Bool
-let is_ipv6_inner_byte b = is_hex_byte b || b == 58 || b == 46
+is_ipv4_octet : String -> Bool
+let is_ipv4_octet text =
+  let width = String.length text
+  width >= 1
+    && width <= 3
+    && (width == 1 || not (String.starts_with "0" text))
+    && List.all is_ascii_digit (Bytes.from_string text)
+    && (width < 3 || text <= "255")
+
+is_ipv4_tail : String -> Bool
+let is_ipv4_tail text =
+  let octets = String.split "." text
+  List.length octets == 4 && List.all is_ipv4_octet octets
+
+is_hex_group : String -> Bool
+let is_hex_group group =
+  group != "" && String.length group <= 4 && List.all is_hex_byte (Bytes.from_string group)
+
+count_ipv6_groups : List String -> Int -> Option Int
+let rec count_ipv6_groups groups count =
+  match groups with
+  | [] -> Some count
+  | [group, ...rest] ->
+    if is_hex_group group then
+      count_ipv6_groups rest (count + 1)
+    else if List.is_empty rest && is_ipv4_tail group then
+      Some (count + 2)
+    else
+      None
+
+// Only an entire side of `::` may be empty; retain empty groups from stray colons.
+ipv6_groups : String -> List String
+let ipv6_groups side = if side == "" then [] else String.split ":" side
+
+is_valid_ipv6 : String -> Bool
+let is_valid_ipv6 inner =
+  // Six four-digit groups with separators and a 15-character dotted tail.
+  if String.length inner > 45 then
+    false
+  else
+    match String.split "::" inner with
+    | [single] -> count_ipv6_groups (ipv6_groups single) 0 == Some 8
+    | [left, right] ->
+      let prefix = ipv6_groups left
+      if not (List.all is_hex_group prefix) then
+        false
+      else
+        let Some count = count_ipv6_groups (ipv6_groups right) (List.length prefix) else false
+        count < 8
+    | _ -> false
 
 parse_ipv6_authority : String -> Option String
 let parse_ipv6_authority raw =
-  match String.index_of "]" raw with
-  | None -> None
-  | Some close_idx ->
-    let inner = String.slice 1 close_idx raw
+  let Some close_idx = String.index_of "]" raw else None
+  if not (is_valid_ipv6 (String.slice 1 close_idx raw)) then
+    None
+  else
+    let host_lower = String.to_lower (String.slice 0 (close_idx + 1) raw)
     let rest = String.slice (close_idx + 1) (String.length raw) raw
-    let inner_bytes = Bytes.from_string inner
-    let valid_inner =
-      not (List.is_empty inner_bytes)
-        && String.contains ":" inner
-        && List.all is_ipv6_inner_byte inner_bytes
-    if not valid_inner then
-      None
+    if rest == "" then
+      Some host_lower
+    else if String.starts_with ":" rest then
+      Option.map
+        (fun p -> host_lower ++ ":" ++ show p)
+        (parse_port (String.slice 1 (String.length rest) rest))
     else
-      let host_lower = String.to_lower (String.slice 0 (close_idx + 1) raw)
-      if rest == "" then
-        Some host_lower
-      else if String.starts_with ":" rest then
-        Option.map
-          (fun p -> host_lower ++ ":" ++ show p)
-          (parse_port (String.slice 1 (String.length rest) rest))
-      else
-        None
+      None
 
 parse_host_authority : String -> Option String
 let parse_host_authority raw =
