@@ -420,8 +420,10 @@ def _tamper_jwt(token: str) -> str:
     parts = token.split(".")
     if len(parts) != 3 or not parts[2]:
         raise ShoppingAcceptanceError("cannot tamper malformed JWT")
-    last = "A" if parts[2][-1] != "A" else "B"
-    return f"{parts[0]}.{parts[1]}.{parts[2][:-1]}{last}"
+    # The last base64url character can differ only in unused padding bits.
+    header, payload, signature = parts
+    first = "B" if signature[0] == "A" else "A"
+    return f"{header}.{payload}.{first}{signature[1:]}"
 
 
 def verify_http_contract(
