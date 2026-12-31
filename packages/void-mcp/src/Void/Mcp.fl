@@ -1,0 +1,344 @@
+/// Opt-in, policy-protected MCP 2025-11-25 tools. The application owns the
+/// connection, current caller, rate budget and concrete service providers.
+/// Neither a REST route nor an OpenAPI publication registers a tool.
+module Void.Mcp exposing (
+  ToolName,
+  parse_name,
+  name_text,
+  Definition,
+  Publication,
+  AssemblyError(..),
+  publish,
+  publish_scoped,
+  ToolSlot,
+  tools_stage,
+  publication_slot,
+  Registry,
+  resolve,
+  Access(..),
+  Rate(..),
+  Caller,
+  Session,
+  start,
+  started,
+  Exchange,
+  dispatch,
+)
+
+import Bytes
+import Codec
+import EqHash
+import HashSet
+import Json
+import Void.Auth exposing (Identity, Viewer(..))
+import Void.Core as Core
+import Void.Mcp.Wire as Wire exposing (Action(..), Message(..), RequestId)
+import Void.OpenApi.JsonDoc exposing (JValue(..))
+import Void.Rest.Operation as Op exposing (AccessMode(..), HttpMethod(..), OperationSpec)
+
+/// Case-sensitive external tool identifier, independent of contribution IDs.
+opaque unboxed type ToolName = ToolName String
+  deriving Eq, Show
+
+/// Configuration errors reported before any request can reach an operation.
+type AssemblyError =
+  | InvalidName
+  | ReadOnlyRequired
+  | AccessWideningNotAllowed
+  | PolicyRequired
+  | InvalidInputSchema
+  | DuplicateTool ToolName
+  | SlotError Core.ResolveError
+  deriving Eq, Show
+
+name_byte : Int -> Bool
+let name_byte b =
+  (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || b == 45
+    || b == 46
+    || b == 95
+
+/// Parse 1..128 ASCII letters, digits, dots, underscores or hyphens.
+parse_name : String -> Result AssemblyError ToolName
+let parse_name raw =
+  if raw == "" || String.length raw > 128 || not (List.all name_byte (Bytes.from_string raw)) then
+    Err InvalidName
+  else
+    Ok (ToolName raw)
+
+/// Return the exact external spelling.
+name_text : ToolName -> String
+let name_text (ToolName name) = name
+
+/// Both codecs share their domain types with the protected operation. Only
+/// the explicit output projection, never REST headers or Problems, goes on wire.
+type alias Definition input body = {
+  name : ToolName
+  description : String
+  access : AccessMode
+  input : PureCodec Json input
+  output : PureCodec Json body
+}
+
+/// A heterogeneous tool retaining its typed decoder, runner and encoder.
+opaque type Publication (r : ServiceRow) (e : ErrorRow) method subject =
+  | Publication {
+    name : ToolName
+    descriptor : JValue
+    run : Viewer method subject -> JValue ->{r; e} JValue
+  }
+
+encode_outcome : PureCodec Json body -> Op.OperationOutcome body -> JValue
+let encode_outcome output outcome =
+  match outcome with
+  | Err _ -> Wire.tool_error "Tool execution failed"
+  | Ok reply ->
+    match Codec.encode_result output reply.body with
+    | Err _ -> Wire.tool_error "Tool execution failed"
+    | Ok value -> Wire.tool_success (Json.stringify value)
+
+compile :
+  OperationSpec ->
+  Definition input body ->
+  (Viewer method subject -> input ->{r; e} Op.OperationOutcome body) ->
+  Result AssemblyError (Publication r e method subject)
+let compile spec def runner =
+  if spec.method != Get then
+    Err ReadOnlyRequired
+  else if def.access != RequirePolicy then
+    Err AccessWideningNotAllowed
+  else if spec.access != RequirePolicy then
+    Err PolicyRequired
+  else
+    match Wire.input_schema def.input with
+    | None -> Err InvalidInputSchema
+    | Some schema ->
+      let descriptor =
+        JObject [
+          ("name", JString (name_text def.name)),
+          ("description", JString def.description),
+          ("inputSchema", schema),
+          ("annotations", JObject [("readOnlyHint", JBool true)]),
+        ]
+      let run viewer args =
+        match Wire.decode def.input args with
+        | None -> Wire.tool_error "Invalid tool arguments"
+        | Some input -> encode_outcome def.output (runner viewer input)
+      Ok (Publication { name = def.name; descriptor; run })
+
+/// Bind a GET/RequirePolicy operation. The only execution path runs the
+/// operation's own lookup and policy and passes a Permit to its executor.
+publish :
+  OperationSpec ->
+  Definition input body ->
+  Op.PolicyOperation r e method subject resource reason input body ->
+  Result AssemblyError (Publication r e method subject)
+let publish spec def operation = compile spec def (Op.run_require_policy operation)
+
+/// Bind a parent-scoped GET/RequirePolicy operation. Missing parent, missing
+/// resource and policy denial all stop before the protected executor.
+///
+/// ```flick
+/// import Std.Base exposing (field)
+/// import Void.Mcp as Mcp
+/// import Void.Rest.Operation as Op exposing (AccessMode(..))
+///
+/// type alias Input = { article : Int } deriving Schema
+///
+/// comments : Op.OperationSpec -> Mcp.ToolName ->
+///   Op.ScopedPolicyOperation r e String Int String String Input String ->
+///   Result Mcp.AssemblyError (Mcp.Publication r e String Int)
+/// let comments spec name operation =
+///   let input = codec Input.schema { article = field "article" Int.json }
+///   Mcp.publish_scoped spec {
+///     name
+///     description = "Read comments"
+///     access = RequirePolicy
+///     input
+///     output = String.json
+///   } operation
+/// ```
+publish_scoped :
+  OperationSpec ->
+  Definition input body ->
+  Op.ScopedPolicyOperation r e method subject resource reason input body ->
+  Result AssemblyError (Publication r e method subject)
+let publish_scoped spec def operation = compile spec def (Op.run_require_scoped_policy operation)
+
+/// Nominal tag: no other protocol's contributions enter this registry.
+type ToolSlot = ToolSlot
+
+static_stage : String -> Core.StageId
+let rec static_stage raw =
+  match Core.parse_stage_id raw with
+  | Ok stage -> stage
+  | Err _ -> static_stage "tools"
+
+/// Stage for tools; use Core.Before/After to constrain discovery order.
+tools_stage : Core.StageId
+let tools_stage = static_stage "tools"
+
+static_slot : String -> Core.Slot ToolSlot (Publication r e m s)
+let rec static_slot raw =
+  match Core.parse_slot_id raw with
+  | Ok id ->
+    match Core.slot id [tools_stage] with
+    | Ok slot -> slot
+    | Err _ -> static_slot "void.mcp.tools"
+  | Err _ -> static_slot "void.mcp.tools"
+
+/// Contribute validated tools with Core.contribute; registration is opt-in.
+publication_slot : Core.Slot ToolSlot (Publication r e m s)
+let publication_slot = static_slot "void.mcp.tools"
+
+/// A resolved, deterministic list with unique external tool names.
+opaque type Registry (r : ServiceRow) (e : ErrorRow) method subject =
+  | Registry (List (Publication r e method subject))
+
+type alias StringSet = HashSet.HashSet EqHash.Canonical String
+
+duplicate : StringSet -> List (Publication r e m s) -> Option ToolName
+let rec duplicate seen items =
+  match items with
+  | [] -> None
+  | [Publication tool, ...rest] ->
+    let key = name_text tool.name
+    if HashSet.member key seen then Some tool.name else duplicate (HashSet.insert key seen) rest
+
+/// Resolve all constraints and check external names even for tools that are
+/// currently invisible. An empty registry exposes no operations.
+///
+/// ```flick
+/// import Void.Core as Core
+/// import Void.Mcp as Mcp
+///
+/// assemble : Core.ContributionId -> (Mcp.Publication r e m s)^{} ->
+///   Result Mcp.AssemblyError (Mcp.Registry r e m s)
+/// let assemble id publication =
+///   Mcp.resolve [Core.contribute Mcp.publication_slot {
+///     id
+///     stage = Mcp.tools_stage
+///     constraints = []
+///     value = publication
+///   }]
+/// ```
+resolve :
+  List (Core.Contribution ToolSlot (Publication r e m s)) -> Result AssemblyError (Registry r e m s)
+let resolve contributions =
+  match Core.resolve publication_slot contributions with
+  | Err err -> Err (SlotError err)
+  | Ok resolved ->
+    let items = Core.resolved_items resolved
+    match duplicate HashSet.empty items with
+    | Some name -> Err (DuplicateTool name)
+    | None -> Ok (Registry items)
+
+/// Application-level visibility can narrow, never replace, resource policy.
+type Access = Hidden | Visible
+  deriving Eq, Show
+
+/// The application's per-invocation budget decision, before codec and lookup.
+type Rate = Admit | Throttle
+
+/// Supply fresh server-side authority on each dispatch. Never derive these
+/// values from JSON-RPC params. The rate callback consumes the caller's budget.
+type alias Caller (r : ServiceRow) (e : ErrorRow) method subject = {
+  viewer : Viewer method subject
+  access : Identity method subject -> ToolName -> Access
+  rate : Identity method subject -> ToolName ->{r; e} Rate
+}
+
+type Phase = Fresh | AwaitInitialized | Ready
+  deriving Eq
+
+/// Per-connection handshake and replay ledger. No credentials or grants are
+/// cached. End the connection after 4096 unique requests (notifications free).
+opaque type Session = Session { phase : Phase; seen : StringSet; count : Int }
+
+/// Initial state for one connection, not a shared global session.
+start : Session
+let start = Session { phase = Fresh; seen = HashSet.empty; count = 0 }
+
+/// The version was negotiated; subsequent HTTP exchanges require its header.
+started : Session -> Bool
+let started (Session state) = state.phase != Fresh
+
+/// Persist the returned state even on errors. None means no JSON-RPC response.
+type alias Exchange = { session : Session; reply : Option String }
+
+list_tools : Registry r e m s -> Caller r e m s -> JValue
+let list_tools (Registry items) caller =
+  let describe (Publication tool) =
+    match caller.viewer with
+    | Guest -> None
+    | Authenticated identity ->
+      if caller.access identity tool.name == Visible then Some tool.descriptor else None
+  JObject [("tools", JArray (List.filter_map describe items))]
+
+invoke : Registry r e m s -> Caller r e m s -> RequestId -> (String, JValue) ->{r; e} String
+let invoke (Registry items) caller id (name, args) =
+  let unknown () = Wire.failure (Some id) (-32602) "Unknown tool"
+  match caller.viewer with
+  | Guest -> unknown ()
+  | Authenticated identity ->
+    match List.find (fun (Publication tool) -> name_text tool.name == name) items with
+    | None -> unknown ()
+    | Some (Publication tool) ->
+      match caller.access identity tool.name with
+      | Hidden -> unknown ()
+      | Visible ->
+        match caller.rate identity tool.name with
+        | Throttle -> Wire.failure (Some id) (-32001) "Rate limit exceeded"
+        | Admit -> Wire.result id (tool.run caller.viewer args)
+
+respond : Registry r e m s -> Caller r e m s -> Session -> (RequestId, Action) ->{r; e} Exchange
+let respond registry caller (Session state) (id, action) =
+  let reply raw = { session = Session state; reply = Some raw }
+  match (state.phase, action) with
+  | (_, BadParams) -> reply (Wire.failure (Some id) (-32602) "Invalid params")
+  | (_, UnknownMethod) -> reply (Wire.failure (Some id) (-32601) "Method not found")
+  | (Fresh, Initialize) -> {
+    session = Session { ...state; phase = AwaitInitialized }
+    reply = Some (Wire.result id Wire.server_info)
+  }
+  | (_, Initialize) -> reply (Wire.failure (Some id) (-32600) "Already initialized")
+  | (_, Ping) -> reply (Wire.result id (JObject []))
+  | (Ready, ListTools) -> reply (Wire.result id (list_tools registry caller))
+  | (Ready, CallTool name args) -> reply (invoke registry caller id (name, args))
+  | _ -> reply (Wire.failure (Some id) (-32002) "Not initialized")
+
+/// Dispatch exactly one raw JSON-RPC message. Serialize dispatch and persist
+/// the new Session per connection. Never reuse state across security principals.
+///
+/// ```flick
+/// import Void.Mcp as Mcp
+///
+/// receive : Mcp.Registry r e m s -> Mcp.Caller r e m s -> Mcp.Session ->
+///   String ->{r; e} Mcp.Exchange
+/// let receive tools caller session raw = Mcp.dispatch tools caller session raw
+/// ```
+dispatch : Registry r e m s -> Caller r e m s -> Session -> String ->{r; e} Exchange
+let dispatch registry caller (Session state) raw =
+  let reject code message = {
+    session = Session state
+    reply = Some (Wire.failure None code message)
+  }
+  match Wire.parse raw with
+  | ParseFailure -> reject (-32700) "Parse error"
+  | InvalidRequest -> reject (-32600) "Invalid Request"
+  | Initialized ->
+    let phase = if state.phase == AwaitInitialized then Ready else state.phase
+    { session = Session { ...state; phase }; reply = None }
+  | Ignore -> { session = Session state; reply = None }
+  | Request id action ->
+    let key = Wire.id_key id
+    if HashSet.member key state.seen then
+      reject (-32600) "Invalid Request"
+    else if state.count >= 4096 then {
+      session = Session state
+      reply = Some (Wire.failure (Some id) (-32000) "Session exhausted")
+    } else
+      let next = Session { ...state; seen = HashSet.insert key state.seen; count = state.count + 1 }
+      respond registry caller next (id, action)

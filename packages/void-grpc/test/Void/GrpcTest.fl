@@ -1,0 +1,164 @@
+module Void.GrpcTest
+
+import Bytes
+import Ref
+import Test exposing (expect, to)
+import Void.Auth exposing (Viewer(..))
+import Void.Core as Core exposing (Constraint(..))
+import Void.Grpc as Grpc exposing (AssemblyError(..))
+import Void.Grpc.Fixtures as F exposing (Event(..), Method, must, request, request_bytes)
+import Void.Grpc.Protocol as Protocol exposing (ConnectError(..))
+import Void.Http.Problem as Problem
+import Void.Policy exposing (ScopedLookup(..))
+import Void.Proto.Wire as Wire
+import Void.Rest.Operation exposing (AccessMode(..))
+
+invoke :
+  Grpc.Registry {State} {} Method Int ->
+  Viewer Method Int ->
+  List Int ->{State; Test.AssertionFailed}
+  Result ConnectError (List Int)
+let invoke registry caller raw =
+  let call = must (Grpc.prepare registry request)
+  match Grpc.decode call (must (Bytes.from_list raw)) with
+  | Err err -> Err err
+  | Ok run -> Result.map Bytes.to_list (run caller)
+
+suite "Explicit Connect publications" {
+  test "a weaker spec cannot bypass policy; auth cannot be republished as optional" {
+    let opts = F.options ()
+    let op = F.operation (Ref.make [])
+    let spec = F.spec ()
+    let auth = { ...spec; access = RequireAuth }
+    let publish access = Grpc.publish_policy auth { ...opts; access } op
+    expect (Result.get_failure (publish OptionalAuth))
+      |> to.equal (Some (AccessWideningNotAllowed RequireAuth OptionalAuth))
+    expect (Result.get_failure (publish RequireAuth)) |> to.equal (Some PolicyRequired)
+    expect (Result.get_failure (publish RequirePolicy)) |> to.equal None
+  }
+
+  test.each [Public, OptionalAuth, RequireAuth] "policy cannot be published as {0}" (access) {
+    let opts = F.options ()
+    let op = F.operation (Ref.make [])
+    let publish = Grpc.publish_policy (F.spec ()) { ...opts; access } op
+    expect (Result.get_failure publish) |> to.equal (Some (AccessWideningNotAllowed RequirePolicy access))
+  }
+
+  test.each ["/Items/Read", "/a..Items/Read", "/a.Items/1", "/a.Items/:id", "/a.Items/Read/", "/a.Items/Read?q=x", "/a.Items/*", "a.Items/Read"] "invalid procedure {0}" (path) {
+    let opts = F.options ()
+    let result = Grpc.publish_policy (F.spec ()) { ...opts; path } (F.operation (Ref.make []))
+    expect (Result.get_failure result) |> to.equal (Some InvalidProcedure)
+  }
+
+  test "separate contributions cannot shadow a procedure; Core order and ID errors survive assembly" {
+    let a = must (Core.parse_contribution_id "a")
+    let b = must (Core.parse_contribution_id "b")
+    let opts = F.options ()
+    let op = F.operation (Ref.make [])
+    let first = must (Grpc.publish_policy (F.spec ()) opts op)
+    let second = must (Grpc.publish_policy (F.spec ()) { ...opts; path = "/shop.Other/Read" } op)
+    let ca = must (Grpc.contribute a [After b] first)
+    let cb = must (Grpc.contribute b [] first)
+    let other = must (Grpc.contribute b [] second)
+    expect (Result.get_failure (Grpc.assemble [ca, cb])) |> to.equal (Some (DuplicateProcedure request.path))
+    let published = Grpc.services (must (Grpc.assemble [ca, other]))
+    expect (List.map Grpc.service_name published) |> to.equal ["shop.Other", "shop.v1.Items"]
+    expect (Result.get_failure (Grpc.assemble [cb, cb])) |> to.equal (Some (SlotError (Core.DuplicateContribution b)))
+  }
+}
+
+suite "Bare unary Protobuf and policy execution" {
+  test "limits apply to wire work even when the body fits the byte budget" {
+    let trace = Ref.make []
+    let opts = F.options ()
+    let limits = must (Wire.make_limits { max_message_bytes = 4; max_depth = 1; max_fields = 1 })
+    let pub = must (Grpc.publish_policy (F.spec ()) { ...opts; limits } (F.operation trace))
+    let id = must (Core.parse_contribution_id "shop.bounded")
+    let registry = must (Grpc.assemble [must (Grpc.contribute id [] pub)])
+    expect (invoke registry (F.viewer 7) [8, 1, 8, 2]) |> to.equal (Err ResourceExhausted)
+    expect (Ref.get trace) |> to.equal []
+  }
+
+  test "domain errors have safe Connect codes and statuses, not REST bodies" {
+    let render p = Protocol.error_response (Protocol.problem_error p)
+    expect (render (Problem.not_found "secret")) |> to.equal { status = 404; json = "{\"code\":\"not_found\"}" }
+    expect (render (Problem.conflict "secret")) |> to.equal { status = 409; json = "{\"code\":\"aborted\"}" }
+    expect (render (Problem.unprocessable "secret")) |> to.equal { status = 400; json = "{\"code\":\"invalid_argument\"}" }
+    expect (render (Problem.too_many_requests "secret")) |> to.equal { status = 429; json = "{\"code\":\"resource_exhausted\"}" }
+    expect (Protocol.error_response UnsupportedEncoding)
+      |> to.equal { status = 501; json = "{\"code\":\"unimplemented\",\"message\":\"Supported encodings: identity\"}" }
+  }
+
+  test "guest, denied, missing, grant, handler failure: load precedes execute, no retries" {
+    let trace = Ref.make []
+    let registry = F.registry trace
+    let owner = F.viewer 7
+    expect (invoke registry Guest request_bytes) |> to.equal (Err Unauthenticated)
+    expect (Ref.get trace) |> to.equal []
+    expect (invoke registry (F.viewer 9) request_bytes) |> to.equal (Err PermissionDenied)
+    expect (Ref.get trace) |> to.equal [Load 9 150]
+    expect (invoke registry owner []) |> to.equal (Err NotFound)
+    expect (Ref.get trace) |> to.equal [Load 9 150, Load 7 0]
+    Ref.set trace []
+    expect (invoke registry owner request_bytes) |> to.equal (Ok F.response_bytes)
+    expect (Ref.get trace) |> to.equal [Load 7 150, Execute 7 150]
+    Ref.set trace []
+    expect (invoke registry owner [8, 1]) |> to.equal (Err Internal)
+    expect (Ref.get trace) |> to.equal [Load 7 1, Execute 7 1]
+  }
+
+  test "scoped lookup distinguishes missing parent and child and enforces the same Permit" {
+    let trace = Ref.make []
+    let op = F.operation trace
+    let scoped = {
+      ...op
+      problems = { ...op.problems; on_missing_parent = Problem.forbidden "hidden parent" }
+      load = fun who n ->
+        let _ = op.load who n
+        match n with
+        | 1 -> ParentMissing
+        | 2 -> ResourceMissing
+        | _ -> ScopedFound 7
+    }
+    let pub = must (Grpc.publish_scoped_policy (F.spec ()) (F.options ()) scoped)
+    let id = must (Core.parse_contribution_id "shop.scoped")
+    let registry = must (Grpc.assemble [must (Grpc.contribute id [] pub)])
+    let owner = F.viewer 7
+    expect (invoke registry Guest request_bytes) |> to.equal (Err Unauthenticated)
+    expect (invoke registry owner [8, 1]) |> to.equal (Err PermissionDenied)
+    expect (invoke registry owner [8, 2]) |> to.equal (Err NotFound)
+    expect (invoke registry (F.viewer 8) request_bytes) |> to.equal (Err PermissionDenied)
+    expect (Ref.get trace) |> to.equal [Load 7 1, Load 7 2, Load 8 150]
+    Ref.set trace []
+    expect (invoke registry owner request_bytes) |> to.equal (Ok F.response_bytes)
+    expect (Ref.get trace) |> to.equal [Load 7 150, Execute 7 150]
+  }
+
+  test "truncated varint, unknown field, oversized message and gRPC envelope never reach lookup" {
+    let trace = Ref.make []
+    let registry = F.registry trace
+    let owner = F.viewer 7
+    expect (invoke registry owner [8, 128]) |> to.equal (Err InvalidArgument)
+    expect (invoke registry owner [16, 1]) |> to.equal (Err InvalidArgument)
+    expect (invoke registry owner [8, 128, 128, 1]) |> to.equal (Err ResourceExhausted)
+    expect (invoke registry owner [0, 0, 0, 0, 3, 8, 150, 1]) |> to.equal (Err ResourceExhausted)
+    expect (Ref.get trace) |> to.equal []
+  }
+
+  test "method, media, version, encoding, deadline and case-sensitive path are checked before decode" {
+    let registry = F.registry (Ref.make [])
+    let rejected head = Result.get_failure (Grpc.prepare registry head)
+    expect (rejected { ...request; method = "GET" }) |> to.equal (Some MethodNotAllowed)
+    expect (rejected { ...request; content_type = None }) |> to.equal (Some UnsupportedMediaType)
+    expect (rejected { ...request; content_type = Some "application/connect+proto" }) |> to.equal (Some UnsupportedMediaType)
+    expect (rejected { ...request; content_type = Some "Application/Proto; charset=UTF-8" }) |> to.equal None
+    expect (rejected { ...request; version = None }) |> to.equal (Some InvalidArgument)
+    expect (rejected { ...request; version = Some "2" }) |> to.equal (Some InvalidArgument)
+    expect (rejected { ...request; encoding = Some "gzip" }) |> to.equal (Some UnsupportedEncoding)
+    expect (rejected { ...request; path = "/shop.v1.Items/update" }) |> to.equal (Some Unimplemented)
+    expect (rejected { ...request; timeout_ms = Some "000" }) |> to.equal (Some DeadlineExceeded)
+    expect (rejected { ...request; timeout_ms = Some "9999999999" }) |> to.equal None
+    expect (rejected { ...request; timeout_ms = Some "99999999999" }) |> to.equal (Some InvalidArgument)
+    expect (rejected { ...request; timeout_ms = Some "-1" }) |> to.equal (Some InvalidArgument)
+  }
+}

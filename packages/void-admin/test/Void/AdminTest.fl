@@ -1,0 +1,250 @@
+/// Public caller: an article owner reads comments, not private moderation notes.
+module Void.AdminTest
+
+import Ref
+import Test exposing (expect, to)
+import Void.Admin as Admin exposing (AssemblyError(..), ReadError(..))
+import Void.Admin.Query as Query
+import Void.Auth as Auth exposing (Viewer(..))
+import Void.Core as Core
+import Void.Http.Problem as Problem
+import Void.Policy as Policy exposing (ScopedLookup(..))
+import Void.Rest.Operation as Operation exposing (AccessMode(..))
+import Void.Rest.Query as Rest
+
+type Method = Session
+
+type Reason = NotOwner
+
+type Filter = Approved
+  deriving Eq, Show
+
+type Sort = Newest
+  deriving Eq, Show
+
+type alias Article = { slug : String; owner : Int }
+
+type alias Comment = { article : String; id : Int; text : String; note : String; approved : Bool }
+
+type alias Columns = { id : Int; text : String }
+
+type Event = Load String | Read String (List Filter) (Option Sort) Int Int
+  deriving Eq, Show
+
+type alias Input = Admin.Input String Filter Sort
+
+type alias Comments =
+  Operation.ScopedPolicyOperation {State} {} Method Int Article Reason Input (List Comment)
+
+type alias Entry = Admin.Publication {State} {} Method Int String Columns
+
+type alias Tables = Admin.Tables {State} {} Method Int String Columns
+
+type alias Fixture = {
+  name : Admin.TableName
+  other : Admin.TableName
+  owner : Viewer Method Int
+  stranger : Viewer Method Int
+  trace : Ref (List Event)
+  entry : Admin.TableName -> AccessMode -> Entry
+  contribute : Core.ContributionId -> Entry -> Core.Contribution Admin.TableSlotTag Entry
+  first : Core.ContributionId
+  second : Core.ContributionId
+}
+
+comments : List Comment
+let comments = [
+  { article = "one"; id = 1; text = "first"; note = "internal"; approved = true },
+  { article = "two"; id = 2; text = "unrelated"; note = "internal"; approved = true },
+  { article = "one"; id = 3; text = "third"; note = "internal"; approved = true },
+  { article = "one"; id = 4; text = "hidden"; note = "internal"; approved = false },
+  { article = "one"; id = 5; text = "fifth"; note = "internal"; approved = true },
+  { article = "one"; id = 6; text = "sixth"; note = "internal"; approved = true },
+]
+
+lookup : String -> Policy.ScopedLookup Article
+let lookup slug =
+  match slug with
+  | "missing" -> ParentMissing
+  | "absent" -> ResourceMissing
+  | "other-owner" -> ScopedFound { slug; owner = 8 }
+  | "wrong-lookup" -> ScopedFound { slug = "one"; owner = 7 }
+  | _ -> ScopedFound { slug; owner = 7 }
+
+read_comments :
+  Ref (List Event) ->
+  Policy.Permit Article ->
+  Input ->{State}
+  Operation.OperationOutcome (List Comment)
+let read_comments trace permit input =
+  let slug = (Policy.permitted permit).slug
+  let q = Admin.selection input
+  let page = Query.page q
+  let limit = Query.limit page
+  let offset = Query.offset page
+  Ref.update trace (++ [Read slug (Query.filters q) (Query.sort q) limit offset])
+  let scoped = List.filter (_.article == slug) comments
+  let filtered = if Query.filters q == [Approved] then List.filter .approved scoped else scoped
+  let ordered = if Query.sort q == Some Newest then List.reverse filtered else filtered
+  match slug with
+  | "failure" -> Err (Problem.internal_error "Read failed")
+  | "mixed" ->
+    let valid = { article = slug; id = 9; text = "valid"; note = "x"; approved = true }
+    Operation.ok ([valid] ++ List.take 1 comments)
+  | "too-many" -> Operation.ok (List.map (fun row -> { ...row; article = slug }) comments)
+  | _ -> Operation.ok (List.take limit (List.drop offset ordered))
+
+operation : Ref (List Event) -> Comments
+let operation trace = {
+  policy = Policy.owner identity .owner NotOwner
+  problems = {
+    on_missing_parent = Problem.not_found "Article missing"
+    on_missing_resource = Problem.not_found "Discussion missing"
+    on_denied = fun NotOwner -> Problem.forbidden "Not article owner"
+  }
+  load = fun _ input ->
+    let key = Admin.scope_key input
+    Ref.update trace (++ [Load key])
+    lookup key
+  execute = fun _ permit input -> read_comments trace permit input
+}
+
+with_fixture : (Fixture ->{State; Test.AssertionFailed} Unit) ->{State; Test.AssertionFailed} Unit
+let with_fixture run =
+  let trace = Ref.make []
+  let method = Auth.with_method Session Some Ok
+  let approved raw = if raw == "yes" then Some Approved else None
+  match
+    (
+      Admin.parse_table_name "comments",
+      Admin.parse_table_name "other",
+      Auth.resolve_optional [method] 7,
+      Auth.resolve_optional [method] 8,
+      Query.schema [("approved", approved)] [("newest", Newest)],
+      Core.parse_contribution_id "a",
+      Core.parse_contribution_id "b",
+      Admin.slot (),
+    )
+  with
+  | (Ok name, Ok other, Ok owner, Ok stranger, Ok query, Ok first, Ok second, Ok (target, stage)) ->
+    let entry table access =
+      Admin.publish
+        {
+          name = table
+          access
+          query
+          scope_key = .slug
+          row_scope = .article
+          columns = fun row -> { id = row.id; text = row.text }
+        }
+        (operation trace)
+    let contribute id value = Core.contribute target { id; stage; constraints = []; value }
+    run { name; other; owner; stranger; trace; entry; contribute; first; second }
+  | _ -> Test.check (Test.is_true "valid application configuration" false)
+
+with_table :
+  (Fixture -> Tables ->{State; Test.AssertionFailed} Unit) ->{State; Test.AssertionFailed} Unit
+let with_table run =
+  with_fixture (fun f ->
+    match Admin.assemble [f.contribute f.first (f.entry f.name RequirePolicy)] with
+    | Ok tables -> run f tables
+    | Err err -> Test.check (Test.is_true (show err) false)
+  )
+
+suite "Explicit admin publication" {
+  test "unpublished tables are unreachable; assembly preserves slot order and rejects collisions" {
+    with_fixture (fun f ->
+      let first = f.contribute f.first (f.entry f.name RequirePolicy)
+      let second = f.contribute f.second (f.entry f.other RequirePolicy)
+      let duplicate = f.contribute f.second (f.entry f.name RequirePolicy)
+      let names entries = Result.map Admin.names (Admin.assemble entries)
+      expect (names [second, first]) |> to.equal (Ok [f.name, f.other])
+      expect (names [first, duplicate]) |> to.equal (Err (DuplicateTable f.name))
+      expect (names [first, first]) |> to.equal (Err (SlotFailure (Core.DuplicateContribution f.first)))
+      expect (Admin.parse_table_name "bad name") |> to.equal (Err Core.InvalidIdentifierChar)
+      expect (Ref.get f.trace) |> to.equal []
+    )
+  }
+
+  test.each [Public, OptionalAuth, RequireAuth] "rejects weaker access {0}" (mode) {
+    with_fixture (fun f ->
+      let entry = f.contribute f.first (f.entry f.name mode)
+      expect (Result.map Admin.names (Admin.assemble [entry]))
+        |> to.equal (Err (AccessWideningNotAllowed f.name mode))
+      expect (Ref.get f.trace) |> to.equal []
+    )
+  }
+}
+
+suite "Permit-gated comments table" {
+  test "unknown table and guest never reach the lookup" {
+    with_table (fun f tables ->
+      let request = { scope_key = "one"; query = "" }
+      expect (Admin.dispatch tables f.other f.owner request) |> to.equal (Err (UnknownTable f.other))
+      expect (Admin.dispatch tables f.name Guest request)
+        |> to.equal (Err (OperationFailed (Problem.unauthorized "Authentication required")))
+      expect (Ref.get f.trace) |> to.equal []
+    )
+  }
+
+  test.each [
+    ("article=two", Query.InvalidQuery (Rest.UnknownParam "article")),
+    ("sort=newest&sort=newest", Query.InvalidQuery (Rest.DuplicateScalar "sort")),
+    ("sort=note", Query.InvalidSort),
+    ("approved=maybe", Query.InvalidFilter "approved"),
+    ("limit=4294967297", Query.InvalidLimit),
+    ("offset=2147483647", Query.InvalidOffset),
+  ] "invalid query {0} does no data access" (query, err) {
+    with_table (fun f tables ->
+      expect (Admin.dispatch tables f.name f.owner { scope_key = "one"; query })
+        |> to.equal (Err (BadQuery err))
+      expect (Ref.get f.trace) |> to.equal []
+    )
+  }
+
+  test.each [
+    ("missing", Problem.not_found "Article missing"),
+    ("absent", Problem.not_found "Discussion missing"),
+    ("other-owner", Problem.forbidden "Not article owner"),
+    ("wrong-lookup", Problem.forbidden "Table scope mismatch"),
+  ] "lookup {0} cannot reach the reader" (scope_key, problem) {
+    with_table (fun f tables ->
+      expect (Admin.dispatch tables f.name f.owner { scope_key; query = "" })
+        |> to.equal (Err (OperationFailed problem))
+      expect (Ref.get f.trace) |> to.equal [Load scope_key]
+    )
+  }
+
+  test "selecting another article changes membership even for the same owner" {
+    with_table (fun f tables ->
+      let request = { scope_key = "two"; query = "" }
+      expect (Admin.dispatch tables f.name f.owner request)
+        |> to.equal (Ok [{ id = 2; text = "unrelated" }])
+      expect (Ref.get f.trace) |> to.equal [Load "two", Read "two" [] None 25 0]
+    )
+  }
+
+  test "only the owner can read, applying filters and ordering before paging and projecting" {
+    with_table (fun f tables ->
+      let request = { scope_key = "one"; query = "approved=yes&sort=newest&offset=1&limit=2" }
+      expect (Admin.dispatch tables f.name f.stranger request)
+        |> to.equal (Err (OperationFailed (Problem.forbidden "Not article owner")))
+      expect (Ref.get f.trace) |> to.equal [Load "one"]
+      expect (Admin.dispatch tables f.name f.owner request)
+        |> to.equal (Ok [{ id = 5; text = "fifth" }, { id = 3; text = "third" }])
+      expect (Ref.get f.trace) |> to.equal [Load "one", Load "one", Read "one" [Approved] (Some Newest) 2 1]
+    )
+  }
+
+  test.each [
+    ("mixed", Problem.forbidden "Table scope mismatch"),
+    ("too-many", Problem.internal_error "Table page exceeds limit"),
+    ("failure", Problem.internal_error "Read failed"),
+  ] "rejects the whole response on {0}" (scope_key, problem) {
+    with_table (fun f tables ->
+      expect (Admin.dispatch tables f.name f.owner { scope_key; query = "limit=2" })
+        |> to.equal (Err (OperationFailed problem))
+      expect (Ref.get f.trace) |> to.equal [Load scope_key, Read scope_key [] None 2 0]
+    )
+  }
+}

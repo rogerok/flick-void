@@ -33,7 +33,8 @@ _SAMPLE_STREAM_HASH = "5" * 64
 _SAMPLE_CLI_HASH = "6" * 64
 _SAMPLE_RPC_HASH = "7" * 64
 _EXTRA_OFFICIAL = {"cli": _SAMPLE_CLI_HASH, "rpc": _SAMPLE_RPC_HASH}
-_DEVTOOLS = ("void-cli", "void-dash", "void-dev")
+_PROTOCOLS = ("void-admin", "void-grpc", "void-mcp")
+_EXTRA_VOID = ("void-cli", "void-dash", "void-dev", *_PROTOCOLS)
 _SAMPLE_GO_SHA256 = "3" * 64
 _SAMPLE_GIT_URL = "file:///tmp/void-external-test/void-source"
 _SAMPLE_TAG = "v0.1.0-test"
@@ -50,11 +51,7 @@ def _make_valid_store(store_dir: Path) -> None:
             store_dir / checksum / f"packages/{name}/flick.toml",
             f'[package]\nname = "{name}"\nversion = "0.5.0"\n',
         )
-    for name in _DEVTOOLS:
-        _write_text(
-            store_dir / _SAMPLE_VOID_HASH / f"packages/{name}/flick.toml",
-            f'[package]\nname = "{name}"\nversion = "0.1.0"\n',
-        )
+
     _write_text(
         store_dir / _SAMPLE_STD_HASH / "packages/std/flick.toml",
         '[package]\nname = "std"\nversion = "0.5.0"\n',
@@ -67,19 +64,11 @@ def _make_valid_store(store_dir: Path) -> None:
         store_dir / _SAMPLE_STREAM_HASH / "packages/stream/flick.toml",
         '[package]\nname = "stream"\nversion = "0.5.0"\n',
     )
-    _write_text(
-        store_dir / _SAMPLE_VOID_HASH / "packages/void-policy/flick.toml",
-        '[package]\nname = "void-policy"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
-    )
-    _write_text(
-        store_dir / _SAMPLE_VOID_HASH / "packages/void-auth/flick.toml",
-        '[package]\nname = "void-auth"\nversion = "0.1.0"\n[dependencies]\nstd = "0.5.0"\n',
-    )
-    _write_text(
-        store_dir / _SAMPLE_VOID_HASH / "packages/void-auth-http/flick.toml",
-        '[package]\nname = "void-auth-http"\nversion = "0.1.0"\n'
-        '[dependencies]\nstd = "0.5.0"\nhttp = "0.5.0"\nvoid-auth = { path = "../void-auth" }\n',
-    )
+    for manifest in runner._REQUIRED_MANIFESTS:
+        _write_text(
+            store_dir / _SAMPLE_VOID_HASH / manifest,
+            (REPO_ROOT / manifest).read_text(encoding="utf-8"),
+        )
 
 
 def _sample_lock(
@@ -101,7 +90,7 @@ def _sample_lock(
         f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n'
         f'source = "git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}&subdir=packages/{name}#{_SAMPLE_REV}"\n'
         f'checksum = "sha256:{_SAMPLE_VOID_HASH}"\n'
-        for name in _DEVTOOLS
+        for name in _EXTRA_VOID
     )
     return f"""\
 # Written by `flick install`; do not edit it by hand.
@@ -291,6 +280,42 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                     store_dir=store_dir,
                 )
 
+    def test_protocol_packages_require_one_snapshot_and_transitive_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            store_dir = Path(raw_tmp) / "store"
+            _make_valid_store(store_dir)
+
+            def verify(lock: str) -> None:
+                runner.verify_lockfile(
+                    lock,
+                    expected_git_url=_SAMPLE_GIT_URL,
+                    expected_tag=_SAMPLE_TAG,
+                    expected_rev=_SAMPLE_REV,
+                    store_dir=store_dir,
+                )
+
+            lock = _sample_lock()
+            verify(lock)
+            for package in _PROTOCOLS:
+                source = f"subdir=packages/{package}#{_SAMPLE_REV}"
+                with self.subTest(package=package, corruption="revision"):
+                    with self.assertRaisesRegex(runner.VerificationError, "source mismatch"):
+                        verify(lock.replace(source, f"subdir=packages/{package}#{'f' * 40}"))
+                with self.subTest(package=package, corruption="checksum"):
+                    entry = f'{source}"\nchecksum = "sha256:'
+                    with self.assertRaisesRegex(runner.VerificationError, "one Void Git snapshot checksum"):
+                        verify(lock.replace(entry + _SAMPLE_VOID_HASH, entry + "f" * 64))
+
+            for dep in ("core", "http", "openapi", "proto", "rest", "security"):
+                with self.subTest(missing=dep):
+                    manifest = store_dir / _SAMPLE_VOID_HASH / f"packages/void-{dep}/flick.toml"
+                    removed = manifest.rename(manifest.with_suffix(".missing"))
+                    try:
+                        with self.assertRaisesRegex(runner.VerificationError, f"void-{dep}/flick.toml"):
+                            verify(lock)
+                    finally:
+                        removed.rename(manifest)
+
     def test_verify_lockfile_rejects_mismatched_revision_and_missing_transitive_void_auth(
         self,
     ) -> None:
@@ -479,8 +504,9 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 *(
                     f"  {n} 0.1.0  git+{_SAMPLE_GIT_URL}?tag={_SAMPLE_TAG}"
                     f"&subdir=packages/{n}#{_SAMPLE_REV}"
-                    for n in _DEVTOOLS
+                    for n in _EXTRA_VOID
                 ),
+
                 *extra_lines,
             ]
             return "\n".join(lines) + "\n"
@@ -541,6 +567,9 @@ class ExternalConsumerUnitTests(unittest.TestCase):
                 extra_lines=(f"  http 0.5.0  {runner.HTTP_SOURCE_PREFIX}",),
             ),
         ]
+        for package in _PROTOCOLS:
+            subdir = f"subdir=packages/{package}"
+            prefix_false_positives.append(make_deps_output().replace(subdir, subdir + "-extra"))
         for bad_output in prefix_false_positives:
             with self.assertRaises(runner.VerificationError):
                 runner._verify_deps_output(

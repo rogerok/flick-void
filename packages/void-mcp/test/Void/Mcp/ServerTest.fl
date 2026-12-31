@@ -1,0 +1,76 @@
+@when "go || js"
+module Void.Mcp.ServerTest
+
+import Http.Body
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Ref
+import Test exposing (expect, to)
+import Void.Mcp as Mcp exposing (Access(..), Rate(..))
+import Void.Mcp.Comments exposing (call, caller, initialize, initialized, must, registry, success)
+import Void.Mcp.Server as Server
+import Void.Security.Origin as Origin
+
+request : Http.Method.Method -> String -> List (String, String) -> ServerRequest
+let request method raw headers =
+  let base =
+    Http.ClientRequest.make method "http://api.example/mcp" Http.ClientRequest.defaults
+    |> Http.ClientRequest.set_body (Http.Body.text raw (Some "application/json"))
+    |> Http.ClientRequest.set_header "content-type" "application/json"
+    |> Http.ClientRequest.set_header "accept" "application/json, text/event-stream"
+  List.fold_left (fun req (k, v) -> Http.ClientRequest.set_header k v req) base headers
+  |> Http.ServerRequest.from_client_request
+
+status : ServerResponse -> Int
+let status = Http.ServerResponse.status
+
+suite "native MCP HTTP route" {
+  test "untrusted origins and unsupported methods stop before auth; app owns session and rejection" {
+    let trace = Ref.make []
+    let session = Ref.make Mcp.start
+    let checks = Ref.make 0
+    let tools = registry trace
+    let reader = caller trace 7 Visible Admit
+    use_session : Server.WithSession {State} {} String Int
+    let use_session req run =
+      let _ = Ref.modify checks (_1, _1 + 1)
+      if Http.Headers.get "authorization" (Http.ServerRequest.headers req) != Some "Bearer allowed" then
+        Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 401 }
+      else
+        let (next, response) = run reader (Ref.get session)
+        Ref.set session next
+        response
+    let origins = must (Origin.parse_trusted_origins ["https://client.example"])
+    let app = Http.Router.router Http.Router.config [Server.route "/mcp" origins tools use_session]
+    let post body headers = app (request Http.Method.POST body headers)
+    let auth = [("authorization", "Bearer allowed"), ("origin", "https://client.example")]
+    let version = [("mcp-protocol-version", "2025-11-25")] ++ auth
+    expect (status (post initialize [("origin", "https://evil.example"), ("sec-fetch-site", "same-origin")])) |> to.equal 403
+    expect (status (app (request Http.Method.GET "" []))) |> to.equal 405
+    expect (status (post initialize [("content-type", "text/plain")])) |> to.equal 415
+    expect (status (post (String.repeat 8193 " ") auth)) |> to.equal 400
+    expect (Ref.get checks) |> to.equal 0
+    expect (status (post initialize [])) |> to.equal 401
+    expect (status (post initialize auth)) |> to.equal 200
+    expect (status (post initialized auth)) |> to.equal 400
+    let ack = post initialized version
+    expect (status ack) |> to.equal 202
+    expect (Http.Body.to_text (Http.ServerResponse.body ack)) |> to.equal None
+    let body = call "{\"article\":7}"
+    expect (status (post body [("mcp-protocol-version", "2025-11-25")])) |> to.equal 401
+    expect (Ref.get trace) |> to.equal []
+    let result = post body version
+    expect (status result) |> to.equal 200
+    expect (Http.Body.content_type (Http.ServerResponse.body result)) |> to.equal (Some "application/json")
+    expect (Http.Body.to_text (Http.ServerResponse.body result)) |> to.equal (Some success)
+    // A replay on the same connection must see the stored post-call session.
+    let duplicate = post body version
+    expect (Http.Body.to_text (Http.ServerResponse.body duplicate))
+      |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+    expect (Ref.get trace) |> to.equal ["rate", "load", "execute"]
+  }
+}

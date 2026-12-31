@@ -25,6 +25,9 @@ Void — проект типобезопасного фреймворка сер
 | [`packages/void-cli`](packages/void-cli) | `Void.Cli` | Команды пакетов, список маршрутов и построение URL по типизированной REST-операции | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-dash`](packages/void-dash) | `Void.Dash` | Локальный снимок смонтированных слотов, обработчиков и политик без данных запросов | VM, Go, JS (`rt`, `effect`); HTTP — Go и JS |
 | [`packages/void-dev`](packages/void-dev) | `Void.Dev` | Повторный запуск серверного сценария после готовности новой версии обработчика | VM, Go, JS (`rt`, `effect`); HTTP — Go и JS |
+| [`packages/void-admin`](packages/void-admin) | `Void.Admin` | Серверные таблицы только для чтения: явная публикация, доступ по `Permit`, выбор колонок, фильтры, сортировка и пагинация без UI | VM, Go, JS (`rt`, `effect`) |
+| [`packages/void-grpc`](packages/void-grpc) | `Void.Grpc` | Унарный Connect: явная публикация процедур, `POST` с `application/proto` и `Connect-Protocol-Version: 1`, лимиты декодирования и проверка прав | Ядро: VM, Go, JS (`rt`, `effect`); HTTP: Go, JS |
+| [`packages/void-mcp`](packages/void-mcp) | `Void.Mcp` | Инструменты MCP только для чтения: явная публикация, фильтрация `tools/list` по правам и повторная авторизация при `tools/call` | Ядро: VM, Go, JS (`rt`, `effect`); HTTP: Go, JS |
 | [`packages/void-security`](packages/void-security) | `Void.Security` | Защита браузерных записей (`OriginPolicy`, `Csrf`, `Headers`, HTTP-middleware и заголовки безопасности) | VM, Go, JS (`rt`, `effect`) |
 | [`packages/void-submit-contract`](packages/void-submit-contract) | `Void.Submit.Contract` | UI-независимый контракт надёжных мутаций (4 исхода записи, непрозрачные ошибки и идентификаторы) | VM, Go, JS |
 | [`packages/void-submit-core`](packages/void-submit-core) | `Void.Submit.Core` | Чистый UI-независимый MVU-протокол надёжных мутаций и сверки чтением | VM, Go, JS |

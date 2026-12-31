@@ -1,0 +1,131 @@
+/// Portable Connect unary POST profile. Only identity-encoded binary Protobuf
+/// and version 1 are accepted. Positive deadlines belong to the host; a zero
+/// timeout or invalid syntax is rejected here before executing an operation.
+module Void.Grpc.Protocol exposing (
+  RequestHead,
+  ConnectError(..),
+  check_head,
+  wire_error,
+  problem_error,
+  error_response,
+)
+
+import Bytes
+import Void.Http.Problem as Problem exposing (Problem)
+import Void.Proto.Wire exposing (WireError(..))
+
+/// HTTP metadata independent of any particular server. `path` excludes the query.
+type alias RequestHead = {
+  path : String
+  method : String
+  content_type : Option String
+  version : Option String
+  encoding : Option String
+  timeout_ms : Option String
+}
+
+/// Closed error vocabulary. No request strings, Problem details or credentials.
+type ConnectError =
+  | MethodNotAllowed
+  | UnsupportedMediaType
+  | UnsupportedEncoding
+  | InvalidArgument
+  | DeadlineExceeded
+  | Unauthenticated
+  | PermissionDenied
+  | NotFound
+  | Aborted
+  | ResourceExhausted
+  | Unimplemented
+  | Unavailable
+  | Internal
+  deriving Eq, Show
+
+is_proto : Option String -> Bool
+let is_proto content_type =
+  match String.split ";" (Option.with_default "" content_type) with
+  | [media, ..._] -> String.to_lower (String.trim media) == "application/proto"
+  | [] -> false
+
+// Up to ten digits: do not narrow to a signed 32-bit Int just to detect zero.
+check_timeout : Option String -> Result ConnectError Unit
+let check_timeout timeout =
+  match timeout with
+  | None -> Ok ()
+  | Some raw ->
+    let digits = Bytes.from_string raw
+    if List.is_empty digits
+      || List.length digits > 10
+      || not (List.all (fun n -> n >= 48 && n <= 57) digits) then
+      Err InvalidArgument
+    else if List.all (== 48) digits then
+      Err DeadlineExceeded
+    else
+      Ok ()
+
+/// Require POST, application/proto (parameters ignored), protocol version 1
+/// and identity coding before reading a message.
+check_head : RequestHead -> Result ConnectError Unit
+let check_head head =
+  if head.method != "POST" then
+    Err MethodNotAllowed
+  else if not (is_proto head.content_type) then
+    Err UnsupportedMediaType
+  else if head.version != Some "1" then
+    Err InvalidArgument
+  else if String.to_lower (Option.with_default "identity" head.encoding) != "identity" then
+    Err UnsupportedEncoding
+  else
+    check_timeout head.timeout_ms
+
+/// Distinguish decode budget exhaustion from malformed wire data.
+wire_error : WireError -> ConnectError
+let wire_error err =
+  match err with
+  | MessageTooLarge -> ResourceExhausted
+  | MaxDepthExceeded -> ResourceExhausted
+  | MaxFieldsExceeded -> ResourceExhausted
+  | _ -> InvalidArgument
+
+/// Map domain failures by status only. A generic conflict does not imply a
+/// duplicate key, so report `aborted` rather than `already_exists`.
+problem_error : Problem -> ConnectError
+let problem_error problem =
+  match Problem.status_int problem with
+  | 400 -> InvalidArgument
+  | 401 -> Unauthenticated
+  | 403 -> PermissionDenied
+  | 404 -> NotFound
+  | 409 -> Aborted
+  | 422 -> InvalidArgument
+  | 429 -> ResourceExhausted
+  | 501 -> Unimplemented
+  | 503 -> Unavailable
+  | 504 -> DeadlineExceeded
+  | _ -> Internal
+
+error_fields : ConnectError -> (Int, String)
+let error_fields err =
+  match err with
+  | MethodNotAllowed -> (405, "unimplemented")
+  | UnsupportedMediaType -> (415, "invalid_argument")
+  | UnsupportedEncoding -> (501, "unimplemented")
+  | InvalidArgument -> (400, "invalid_argument")
+  | DeadlineExceeded -> (504, "deadline_exceeded")
+  | Unauthenticated -> (401, "unauthenticated")
+  | PermissionDenied -> (403, "permission_denied")
+  | NotFound -> (404, "not_found")
+  | Aborted -> (409, "aborted")
+  | ResourceExhausted -> (429, "resource_exhausted")
+  | Unimplemented -> (501, "unimplemented")
+  | Unavailable -> (503, "unavailable")
+  | Internal -> (500, "internal")
+
+/// Safe JSON from closed literals. Protocol negotiation uses HTTP 405/415;
+/// operation errors use the Connect code-to-status table.
+error_response : ConnectError -> { status : Int; json : String }
+let error_response err =
+  let (status, code) = error_fields err
+  let message =
+    if err == UnsupportedEncoding then ",\"message\":\"Supported encodings: identity\"" else ""
+  { status; json = "{\"code\":\"" ++ code ++ "\"" ++ message ++ "}" }

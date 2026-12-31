@@ -1,0 +1,136 @@
+/// Thin unary Connect adapter for Flick HTTP. Supply the application's viewer
+/// resolver and `CurrentRequestId`; compose the routes on the existing listener.
+@when "go || js"
+module Void.Grpc.Server exposing (mount_routes)
+
+import ByteSize
+import Bytes exposing (Bytes)
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerError exposing (HttpServerError(..), ServerErrorReason(..))
+import Http.ServerRequest as Request exposing (ServerRequest)
+import Http.ServerResponse as Response exposing (ServerResponse)
+import Void.Auth exposing (Viewer)
+import Void.Grpc as Grpc exposing (Registry)
+import Void.Grpc.Protocol as Protocol exposing (ConnectError(..), RequestHead)
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId)
+
+before : String -> String -> String
+let before delimiter raw =
+  match String.index_of delimiter raw with
+  | Some at -> String.slice 0 at raw
+  | None -> raw
+
+// A server request can have a relative or absolute URL. Do not normalize
+// duplicate slashes, escapes or case even if the application's router does.
+request_path : String -> String
+let request_path url =
+  let raw = url |> before "#" |> before "?"
+  if String.starts_with "/" raw then
+    raw
+  else
+    match String.index_of "://" raw with
+    | None -> raw
+    | Some at ->
+      let rest = String.slice (at + 3) (String.length raw) raw
+      match String.index_of "/" rest with
+      | Some start -> String.slice start (String.length rest) rest
+      | None -> "/"
+
+request_head : ServerRequest -> RequestHead
+let request_head req =
+  let headers = Request.headers req
+  {
+    path = request_path (Request.url req)
+    method = Http.Method.to_string (Request.method req)
+    content_type = Http.Headers.get "content-type" headers
+    version = Http.Headers.get "connect-protocol-version" headers
+    encoding = Http.Headers.get "content-encoding" headers
+    timeout_ms = Http.Headers.get "connect-timeout-ms" headers
+  }
+
+read_body : Int -> ServerRequest ->{Async} Result ConnectError Bytes
+let read_body limit req =
+  match ByteSize.bytes (Int.to_float limit) with
+  | None -> Err Internal
+  | Some size ->
+    try
+      let raw = Request.with_max_body_size size (task { Request.bytes req })
+      // Cached bodies may have been read before the host limit was installed.
+      if List.length raw > limit then
+        Err ResourceExhausted
+      else
+        Result.map_err (fun _ -> InvalidArgument) (Bytes.from_list raw)
+    with
+    | HttpServerError (RequestParseError details) ->
+      // Flick 0.5.0 erases the host's BodyTooLarge reason. Go and JS rt
+      // use maxBytes; JS effect reports the configured byte count.
+      if details.description == Some "maxBytes exceeded"
+        || details.description == Some "Request body exceeds \{limit} bytes" then
+        Err ResourceExhausted
+      else
+        Err InvalidArgument
+    | HttpServerError _ -> Err Internal
+
+render : Result ConnectError Bytes -> ServerResponse
+let render result =
+  match result with
+  | Ok bytes ->
+    Response.uint8_array (Bytes.to_list bytes) {
+      ...Response.defaults
+      contentType = Some "application/proto"
+    }
+  | Err err ->
+    let failure = Protocol.error_response err
+    let response =
+      Response.text failure.json {
+        ...Response.defaults
+        status = Some failure.status
+        contentType = Some "application/json"
+      }
+    if err == MethodNotAllowed then Response.set_header "allow" "POST" response else response
+
+handle :
+  Registry r e method subject ->
+  (ServerRequest ->{Async, CurrentRequestId | r; e} Viewer method subject) ->
+  ServerRequest ->{Async, CurrentRequestId | r; e}
+  Result ConnectError Bytes
+let handle registry resolve req =
+  match Grpc.prepare registry (request_head req) with
+  | Err err -> Err err
+  | Ok call ->
+    let body = read_body (Grpc.max_message_bytes call) req
+    match Result.bind (Grpc.decode call) body with
+    | Err err -> Err err
+    | Ok run -> run (resolve req)
+
+/// One wildcard per explicitly published service, never a global catch-all.
+/// Unknown methods on these services get Connect `unimplemented`; unrelated
+/// paths remain the application's. The resolver runs only after bounded decode.
+///
+/// ```flick
+/// import Http.Router
+/// import Http.ServerRequest exposing (ServerRequest)
+/// import Void.Auth exposing (Viewer)
+/// import Void.Grpc as Grpc
+/// import Void.Grpc.Server as Server
+/// import Void.Http.RequestId exposing (CurrentRequestId)
+///
+/// routes : Grpc.Registry {} {} String Int -> (ServerRequest -> Viewer String Int) -> List (Http.Router.Route {Async, CurrentRequestId} {})
+/// let routes registry resolve = Server.mount_routes registry resolve
+/// ```
+mount_routes :
+  Registry r e method subject ->
+  (ServerRequest ->{Async, CurrentRequestId | r; e} Viewer method subject) ->
+  List (Http.Router.Route {Async, CurrentRequestId | r} e)
+let mount_routes registry resolve =
+  let dispatch req =
+    let rid = RequestId.current ()
+    render (handle registry resolve req)
+    |> Response.set_header
+      (RequestId.header_name RequestId.default_header)
+      (RequestId.to_string rid)
+  List.map
+    (fun name -> Http.Router.route None ("/" ++ Grpc.service_name name ++ "/*") dispatch)
+    (Grpc.services registry)

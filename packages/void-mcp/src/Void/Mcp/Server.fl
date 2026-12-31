@@ -1,0 +1,118 @@
+/// JSON-only MCP HTTP transport. Mount alongside native routes; no SSE, server
+/// wrapper, credential store or global session. Enforce the wire budget on
+/// first read and again for bodies already cached by application middleware.
+@when "go || js"
+module Void.Mcp.Server exposing (WithSession, route)
+
+import ByteSize
+import Bytes
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerError
+import Http.ServerRequest exposing (ServerRequest)
+import Http.ServerResponse exposing (ServerResponse)
+import Void.Mcp as Mcp exposing (Caller, Registry, Session)
+import Void.Mcp.Wire as Wire
+import Void.Security.Origin as Origin exposing (TrustedOrigin)
+
+/// Authenticate each request, bind it to a principal-specific session, run
+/// the supplied continuation once under serialization, persist its first
+/// return value and send its second (adding your session header if needed).
+/// On rejection return an HTTP error without running the continuation.
+type alias WithSession (r : ServiceRow) (e : ErrorRow) m s =
+  ServerRequest ->
+    (Caller r e m s -> Session ->{r; e} (Session, ServerResponse)) ->{r; e}
+    ServerResponse
+
+empty : Int -> ServerResponse
+let empty status =
+  Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some status }
+
+trusted : List TrustedOrigin -> ServerRequest -> Bool
+let trusted origins req =
+  let headers = Http.ServerRequest.headers req
+  match Http.Headers.get "origin" headers with
+  | None -> true
+  | Some raw ->
+    match Origin.parse_origin raw with
+    | Err _ -> false
+    | Ok parsed -> List.any (== parsed) origins
+
+json_media : ServerRequest -> Bool
+let json_media req =
+  match Http.Headers.get "content-type" (Http.ServerRequest.headers req) with
+  | None -> false
+  | Some raw ->
+    match String.split ";" raw with
+    | [mime, ..._] -> String.to_lower (String.trim mime) == "application/json"
+    | [] -> false
+
+response : Option String -> ServerResponse
+let response reply =
+  match reply with
+  | None -> empty 202
+  | Some body ->
+    Http.ServerResponse.text body {
+      ...Http.ServerResponse.defaults
+      contentType = Some "application/json"
+      status = Some 200
+    }
+
+read_json : ServerRequest ->{Async} Option String
+let read_json req =
+  match ByteSize.bytes (Int.to_float Wire.max_message_bytes) with
+  | None -> None
+  | Some size ->
+    try
+      let raw = Http.ServerRequest.with_max_body_size size (task { Http.ServerRequest.bytes req })
+      if List.length raw > Wire.max_message_bytes then None else Bytes.to_string raw
+    with
+    | Http.ServerError.HttpServerError _ -> None
+
+post :
+  (Registry r e m s)^{} -> (WithSession r e m s)^c -> ServerRequest ->{Async | r; e} ServerResponse
+let post tools with_session req =
+  let version = Http.Headers.get "mcp-protocol-version" (Http.ServerRequest.headers req)
+  match read_json req with
+  | None -> empty 400
+  | Some raw ->
+    with_session req (fun caller session ->
+      if version != Some Wire.version && (Mcp.started session || version != None) then
+        (session, empty 400)
+      else
+        let exchange = Mcp.dispatch tools caller session raw
+        (exchange.session, response exchange.reply)
+    )
+
+/// Explicit allowlist for every supplied Origin (even with same-origin Fetch
+/// Metadata); absent Origin is permitted for native clients. Authenticate in
+/// WithSession regardless. Unsupported methods, including GET, return 405.
+///
+/// ```flick
+/// import Http.Router
+/// import Void.Mcp as Mcp
+/// import Void.Mcp.Server as Server
+/// import Void.Security.Origin exposing (TrustedOrigin)
+///
+/// mount : List TrustedOrigin -> (Mcp.Registry r e m s)^{} -> (Server.WithSession r e m s)^c ->
+///   (Http.Router.Route {Async | r} e)^c
+/// let mount origins tools use_session = Server.route "/mcp" origins tools use_session
+/// ```
+route :
+  String ->
+  List TrustedOrigin ->
+  (Registry r e m s)^{} ->
+  (WithSession r e m s)^c ->
+  (Http.Router.Route {Async | r} e)^c
+let route path origins tools with_session =
+  Http.Router.route None path (fun req ->
+    if not (trusted origins req) then
+      empty 403
+    else if Http.ServerRequest.method req != Http.Method.POST then
+      empty 405 |> Http.ServerResponse.set_header "allow" "POST"
+    else if json_media req then
+      post tools with_session req
+    else
+      empty 415
+  )
