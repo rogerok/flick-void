@@ -44,7 +44,6 @@ import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
 import Http.WebSocket exposing (Message(..), WebSocket, WebSocketError(..))
 import Ref
-import Scope
 import Stream
 import Stream.Core exposing (Stream)
 import Void.Ws.Core as Core exposing (
@@ -277,24 +276,27 @@ run_duplex_transport :
   DuplexConfig r c session ->{Alloc, State, Async | r_t + r + r_out}
   DisconnectReason
 let run_duplex_transport grant transport open_outbound cfg =
-  let session = Core.grant_session grant
-  let reason_ref = Ref.make (None : Option DisconnectReason)
-  let resolve_reason () = Option.with_default ServerShutdown (Ref.get reason_ref)
-  Effect.ensuring
-    (task { cfg.on_disconnect (resolve_reason ()) })
+  Effect.uninterruptible
     (task {
-      scope {
-        let outbound = open_outbound ()
-        // Registered after `open_outbound` so LIFO closes the socket BEFORE
-        // `open_outbound`'s subscription scope finalizer runs.
-        Scope.add_finalizer (task { transport.close () })
-        let inbound_s = build_inbound_stream session transport cfg reason_ref
-        let outbound_s = build_outbound_stream transport cfg.is_active outbound
-        try inbound_s |> Stream.merge_with Stream.Either outbound_s |> Stream.run_drain with
-        | WsError reason ->
-          record_reason reason_ref (Core.ws_error_to_disconnect_reason (WsError reason))
+      let session = Core.grant_session grant
+      let reason_ref = Ref.make (None : Option DisconnectReason)
+      let resolve_reason () = Option.with_default ServerShutdown (Ref.get reason_ref)
+      let run = task {
+        scope {
+          let duplex = task {
+            let outbound = open_outbound ()
+            let inbound_s = build_inbound_stream session transport cfg reason_ref
+            let outbound_s = build_outbound_stream transport cfg.is_active outbound
+            try inbound_s |> Stream.merge_with Stream.Either outbound_s |> Stream.run_drain with
+            | WsError reason ->
+              record_reason reason_ref (Core.ws_error_to_disconnect_reason (WsError reason))
+          }
+          // Install close before enabling interruption, inside the scope so it precedes unsubscribe.
+          Effect.ensuring (task { transport.close () }) (task { Effect.interruptible duplex })
+        }
+        resolve_reason ()
       }
-      resolve_reason ()
+      Effect.ensuring (task { cfg.on_disconnect (resolve_reason ()) }) run
     })
 
 /// Runs inbound and outbound streams concurrently over a live

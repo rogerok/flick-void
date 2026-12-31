@@ -14,9 +14,9 @@ module Void.Ws.ServerTest
 
 import Deferred
 import Effect
+import Exit
 import Fail
 import Fiber
-import FiberSet
 import Http.Body
 import Http.ClientRequest
 import Http.Headers
@@ -27,6 +27,7 @@ import Http.ServerResponse exposing (ServerResponse)
 import Http.WebSocket exposing (Message(..), WebSocketError(..))
 import Queue
 import Ref
+import Scope
 import Stream
 import SynchronizedRef
 import Test exposing (expect, to)
@@ -42,6 +43,9 @@ import Void.Ws.Hub as Hub
 import Void.Ws.Server as Server exposing (WsTransport)
 
 type ReceiveItem = RecvMsg Message | RecvClose | RecvErr String
+
+type DuplexExit = InterruptOpen | InterruptReceive | OrderlyClose
+  deriving Eq, Show
 
 must_capacity : Int ->{; Test.AssertionFailed} Core.ChannelCapacity
 let rec must_capacity n =
@@ -94,27 +98,6 @@ let make_mock_transport recv_q sent_ref events_ref = {
     Ref.update sent_ref (++ [Binary bytes])
     Ref.update events_ref (++ ["send_bytes:" ++ show (List.length bytes)])
   close = fun () -> Ref.update events_ref (++ ["close"])
-}
-
-make_shared_mock_transport :
-  Queue.Queue none ReceiveItem ->
-  SynchronizedRef.SynchronizedRef (List Message) ->
-  SynchronizedRef.SynchronizedRef (List String) ->
-  WsTransport none
-let make_shared_mock_transport recv_q sent_ref events_ref = {
-  receive = fun () ->
-    match Queue.take recv_q with
-    | None -> None
-    | Some RecvClose -> None
-    | Some (RecvMsg msg) -> Some msg
-    | Some (RecvErr detail) -> Fail.fail (WebSocketError detail)
-  send_text = fun text ->
-    SynchronizedRef.update (++ [Text text]) sent_ref
-    SynchronizedRef.update (++ ["send:" ++ text]) events_ref
-  send_bytes = fun bytes ->
-    SynchronizedRef.update (++ [Binary bytes]) sent_ref
-    SynchronizedRef.update (++ ["send_bytes:" ++ show (List.length bytes)]) events_ref
-  close = fun () -> SynchronizedRef.update (++ ["close"]) events_ref
 }
 
 make_req : String -> List (String, String) -> ServerRequest
@@ -301,36 +284,6 @@ suite "Void.Ws.Server run_duplex per-action recheck, backpressure and LIFO clean
     expect (Ref.get events) |> to.equal ["close", "disconnect:BackpressureExceeded:subs=0"]
   }
 
-  test "orderly client close terminates duplex cleanly with ClientClosed and prunes Hub" {
-    let hub : Hub.Hub String Message = Hub.make Hub.default_config
-    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
-    let sent = Ref.make []
-    let events = Ref.make []
-    let transport = make_mock_transport recv_q sent events
-    let grant = must_grant "bob"
-
-    let _ = Queue.offer RecvClose recv_q
-
-    let reason =
-      Server.run_duplex_transport
-        grant
-        transport
-        (fun () -> Hub.subscribe_stream hub "order:7")
-        {
-          max_message_bytes = Core.default_max_message_bytes
-          recheck = fun _ _ -> AccessAllowed
-          is_active = fun () -> AccessAllowed
-          on_message = fun _ _ -> ()
-          on_disconnect = fun disconnect_reason ->
-            Ref.update events (++ ["disconnect:" ++ show disconnect_reason])
-        }
-
-    expect reason |> to.equal ClientClosed
-    expect (Hub.topic_count hub) |> to.equal 0
-    expect (Hub.total_subscribers hub) |> to.equal 0
-    expect (Ref.get events) |> to.equal ["close", "disconnect:ClientClosed"]
-  }
-
   test "expired subscription on outbound closes duplex without delivering subsequent event" {
     let hub : Hub.Hub String Message = Hub.make Hub.default_config
     let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
@@ -380,51 +333,61 @@ suite "Void.Ws.Server run_duplex per-action recheck, backpressure and LIFO clean
       ]
   }
 
-  test "interruption (ServerShutdown) runs LIFO close -> hub unsubscribe -> on_disconnect" {
+  test.each [InterruptOpen, InterruptReceive, OrderlyClose] "{0}: close -> hub unsubscribe -> on_disconnect" (ending) {
     let hub : Hub.Hub String Message = Hub.make Hub.default_config
-    let recv_q : Queue.Queue none ReceiveItem = Queue.unbounded ()
-    let sent = SynchronizedRef.make []
     let events = SynchronizedRef.make []
-    let subscribed = Deferred.make ()
-    let grant = must_grant "shutdown-client"
+    let entered : Deferred.Deferred none Unit = Deferred.make ()
+    let grant = must_grant "client"
+    let run () =
+      let trace event =
+        let subs = Hub.total_subscribers hub
+        SynchronizedRef.update (++ [event ++ ":subs=" ++ show subs]) events
+      let pause () =
+        let _ = Deferred.succeed () entered
+        Effect.never ()
+      let transport : WsTransport {State} = {
+        receive = fun () ->
+          if ending == InterruptReceive then pause ()
+          None
+        send_text = fun _ -> trace "send_text"
+        send_bytes = fun _ -> trace "send_bytes"
+        close = fun () -> trace "close"
+      }
+      Server.run_duplex_transport
+        grant
+        transport
+        (fun () ->
+          // Registered first so the trace observes the real Hub release.
+          Scope.add_finalizer (task { trace "unsubscribed" })
+          let feed = Hub.subscribe_stream hub "order:99"
+          if ending == InterruptOpen then pause ()
+          feed
+        )
+        {
+          max_message_bytes = Core.default_max_message_bytes
+          recheck = fun _ _ -> AccessAllowed
+          is_active = fun () -> AccessAllowed
+          on_message = fun _ _ -> ()
+          on_disconnect = fun reason -> trace ("disconnect:" ++ show reason)
+        }
 
-    scope s {
-      let fibers : FiberSet.FiberSet s none DisconnectReason = FiberSet.make ()
-      let fiber =
-        FiberSet.run
-          { propagateInterruption = false; startImmediately = true }
-          (task {
-            let transport = make_shared_mock_transport recv_q sent events
-            Server.run_duplex_transport
-              grant
-              transport
-              (fun () ->
-                let feed = Hub.subscribe_stream hub "order:99"
-                let _ = Deferred.succeed () subscribed
-                feed
-              )
-              {
-                max_message_bytes = Core.default_max_message_bytes
-                recheck = fun _ _ -> AccessAllowed
-                is_active = fun () -> AccessAllowed
-                on_message = fun _ _ -> ()
-                on_disconnect = fun disconnect_reason ->
-                  let subs = Hub.total_subscribers hub
-                  SynchronizedRef.update
-                    (++ ["disconnect:" ++ show disconnect_reason ++ ":subs=" ++ show subs])
-                    events
-              }
-          })
-          fibers
-      Deferred.await_ subscribed
-      expect (Hub.subscriber_count hub "order:99") |> to.equal 1
-      Effect.yield_now ()
-      Fiber.interrupt fiber
-      FiberSet.await_empty fibers
-    }
+    let expected =
+      if ending == OrderlyClose then
+        expect (run ()) |> to.equal ClientClosed
+        ClientClosed
+      else
+        scope s {
+          let fiber = Fiber.spawn s (fun _ -> ()) (task { run () })
+          Deferred.await_ entered
+          expect (Hub.subscriber_count hub "order:99") |> to.equal 1
+          Fiber.interrupt fiber
+          expect (Exit.has_interrupts (Fiber.await_ fiber)) |> to.be_true
+        }
+        ServerShutdown
 
     expect (Hub.topic_count hub) |> to.equal 0
     expect (Hub.total_subscribers hub) |> to.equal 0
-    expect (SynchronizedRef.get events) |> to.equal ["close", "disconnect:ServerShutdown:subs=0"]
+    expect (SynchronizedRef.get events)
+      |> to.equal ["close:subs=1", "unsubscribed:subs=0", "disconnect:" ++ show expected ++ ":subs=0"]
   }
 }
