@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -139,6 +140,15 @@ class VerifyShoppingUnitTests(unittest.TestCase):
         with self.assertRaises(verify_shopping.lh.LifecycleError) as ctx:
             verify_shopping.parse_setup_output(payload, f"debug {secret}", secrets_to_forbid=(secret,))
         self.assertNotIn(secret, str(ctx.exception))
+
+    def test_tamper_jwt_changes_decoded_hs256_signature_only(self) -> None:
+        for signature in (bytes(32), b"\xff" * 32):
+            encoded = base64.urlsafe_b64encode(signature).decode().rstrip("=")
+            tampered = verify_shopping._tamper_jwt(f"header.payload.{encoded}")
+            header, payload, changed = tampered.split(".")
+            self.assertEqual((header, payload), ("header", "payload"))
+            self.assertEqual(len(changed), len(encoded))
+            self.assertNotEqual(base64.urlsafe_b64decode(changed + "="), signature)
 
     def test_cli_rejects_missing_postgres_image_and_bad_grace_ms(self) -> None:
         prev = os.environ.pop("POSTGRES_IMAGE", None)
