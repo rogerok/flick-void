@@ -17,8 +17,8 @@ both `src/` and `test/` trees, as well as `tests/compile-fail/` manifests):
      manifest), sets `short-functions != "require"`, or relaxes numeric limits
      beyond Flick 0.5.0 defaults (`max-function-lines <= 60`, `max-nesting <= 4`,
      `max-complexity <= 10`, `max-params <= 4`).
-  2. Scans every `.fl` file under `packages/`, `examples/`, and `tests/` (both
-     `src/` and `test/`, ignoring comments and string/char literals) and rejects
+  2. Scans every `.fl` file in the repository (both `src/` and `test/`,
+     ignoring `EXCLUDED_DIRS`, comments, and string/char literals) and rejects
      any `let assert` expression.
 
 Uses only the Python 3.11+ standard library.
@@ -65,9 +65,23 @@ COMMON_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
     "Void.Ws",
     "Void.Auth.Jwt",
     "Void.Auth.Http",
+    "Void.Auth.Throttle.Pg",
     "Void.Db",
+    "Void.Bus.Pg",
+    "Void.Jobs.Pg",
+    "Void.Mail.Http",
+    "Void.Obs.Http",
     "Void.Rest.Server",
+    "Void.Rest.HttpApiBridge",
     "Void.OpenApi.Server",
+    "Void.Dash.Server",
+    "Void.Grpc.Server",
+    "Void.Mcp.Server",
+    "Void.Security.Middleware",
+    "Void.Security.HeadersMiddleware",
+    "Void.Scenario.Http",
+    "Void.Scenario.InProcess",
+    "Void.Scenario.InProcessHandled",
 )
 
 # Additional forbidden prefixes for `packages/void-*` pure cores.
@@ -77,6 +91,11 @@ PACKAGE_CORE_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = ("Conduit",)
 CONDUIT_CORE_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
     "Conduit.App",
     "Conduit.Api",
+    "Conduit.ApiModel",
+    "Conduit.Errors",
+    "Conduit.Input",
+    "Conduit.Problem",
+    "Conduit.Route",
     "Conduit.Binding",
     "Conduit.Transport",
     "Conduit.Server",
@@ -84,8 +103,8 @@ CONDUIT_CORE_FORBIDDEN_IMPORT_PREFIXES: tuple[str, ...] = (
 )
 
 _LET_ASSERT_RE: re.Pattern[str] = re.compile(r"\blet\s+assert\b")
-_FOREIGN_DECL_RE: re.Pattern[str] = re.compile(r"^\s*foreign\b", re.MULTILINE)
-_IMPORT_RE: re.Pattern[str] = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_.]*)\b", re.MULTILINE)
+_FOREIGN_DECL_RE: re.Pattern[str] = re.compile(r"^[ \t]*(?:(?:pub|public)[ \t]+)?foreign\b", re.MULTILINE)
+_IMPORT_RE: re.Pattern[str] = re.compile(r"^[ \t]*import[ \t]+([A-Z][A-Za-z0-9_.]*)\b", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -388,25 +407,21 @@ def run_checks(repo_root: Path) -> tuple[list[Violation], dict[str, int]]:
                 Violation("VOID-01", root_dir, 0, "pure-core directory listed in `.sych/rules.yaml` does not exist")
             )
 
-    for top_dir in ("packages", "examples", "tests"):
-        base = repo_root / top_dir
-        if not base.is_dir():
+    for fl_path in sorted(repo_root.rglob("*.fl")):
+        rel = fl_path.relative_to(repo_root)
+        if _is_excluded(rel):
             continue
-        for fl_path in sorted(base.rglob("*.fl")):
-            rel = fl_path.relative_to(repo_root)
-            if _is_excluded(rel):
-                continue
-            fl_count += 1
-            raw = fl_path.read_text(encoding="utf-8")
-            stripped = strip_flick_comments_and_strings(raw)
-            violations.extend(check_no_let_assert(fl_path, stripped, repo_root))
+        fl_count += 1
+        raw = fl_path.read_text(encoding="utf-8")
+        stripped = strip_flick_comments_and_strings(raw)
+        violations.extend(check_no_let_assert(fl_path, stripped, repo_root))
 
-            rel_posix = rel.as_posix()
-            for pkg_root in pure_root_set:
-                if rel_posix.startswith(pkg_root + "/"):
-                    pure_core_fl_count += 1
-                    violations.extend(check_void01_file(fl_path, stripped, repo_root, pkg_root))
-                    break
+        rel_posix = rel.as_posix()
+        for pkg_root in pure_root_set:
+            if rel_posix.startswith(pkg_root + "/"):
+                pure_core_fl_count += 1
+                violations.extend(check_void01_file(fl_path, stripped, repo_root, pkg_root))
+                break
 
     stats = {
         "manifests": manifest_count,

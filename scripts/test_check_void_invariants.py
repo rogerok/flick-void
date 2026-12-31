@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import sys
 import tempfile
 import unittest
@@ -123,7 +124,7 @@ class FlickTomlLintTests(unittest.TestCase):
 class SourceInvariantTests(unittest.TestCase):
     def _make_repo(self, fl_files: dict[str, str]) -> Path:
         td = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(td, ignore_errors=True))
+        self.addCleanup(shutil.rmtree, td, True)
         (td / ".sych").mkdir()
         (td / ".sych" / "rules.yaml").write_text(MINIMAL_RULES_YAML, encoding="utf-8")
         (td / "packages" / "void-sample").mkdir(parents=True)
@@ -136,7 +137,7 @@ class SourceInvariantTests(unittest.TestCase):
             p.write_text(body, encoding="utf-8")
         return td
 
-    def test_detects_let_assert_in_src_and_test_but_ignores_comments_and_strings(self) -> None:
+    def test_detects_let_assert_repo_wide_and_ignores_comments_and_strings(self) -> None:
         repo = self._make_repo(
             {
                 "packages/void-sample/src/Void/Sample.fl": (
@@ -148,47 +149,90 @@ class SourceInvariantTests(unittest.TestCase):
                     "  let assert Ok v = r\n"
                     "  v\n"
                 ),
+                "e2e/ExtraHelper.fl": (
+                    "module ExtraHelper\n"
+                    "\n"
+                    "let bad r =\n"
+                    "  let assert Some v = r\n"
+                    "  v\n"
+                ),
             }
         )
         violations, _ = checker.run_checks(repo)
-        self.assertEqual(len(violations), 1)
-        self.assertEqual(violations[0].rule, "VOID-02")
-        self.assertEqual(violations[0].path, "packages/void-sample/test/Void/SampleTest.fl")
-        self.assertEqual(violations[0].line, 2)
+        self.assertEqual(len(violations), 2)
+        by_path = {v.path: v for v in violations}
+        self.assertEqual(by_path["packages/void-sample/test/Void/SampleTest.fl"].rule, "VOID-02")
+        self.assertEqual(by_path["packages/void-sample/test/Void/SampleTest.fl"].line, 2)
+        self.assertEqual(by_path["e2e/ExtraHelper.fl"].rule, "VOID-02")
+        self.assertEqual(by_path["e2e/ExtraHelper.fl"].line, 4)
 
-    def test_detects_foreign_and_forbidden_imports_in_pure_core_src_and_test(self) -> None:
+    def test_detects_foreign_and_adapter_imports_with_exact_line_numbers_after_blank_lines(self) -> None:
         repo = self._make_repo(
             {
                 "packages/void-sample/src/Void/Sample.fl": (
+                    "module Void.Sample\n"
+                    "\n"
                     "import Http.ServerRequest\n"
                     "import Conduit.Model\n"
+                    "import Void.Mail.Http\n"
+                    "import Void.Obs.Http.Middleware\n"
+                    "import Void.Bus.Pg\n"
+                    "import Void.Jobs.Pg.Schema\n"
+                    "import Void.Auth.Throttle.Pg\n"
+                    "import Void.Db.Pg\n"
+                    "\n"
                     'foreign pure cheat from inline "() => 1"\n'
                 ),
                 "packages/void-sample/test/Void/SampleTest.fl": (
+                    "module Void.SampleTest\n"
+                    "\n"
                     "import Void.Auth.Jwt\n"
+                    "\n"
                     'foreign module inline ""\n'
                 ),
                 "examples/conduit/contract/src/Conduit/Contract.fl": (
+                    "module Conduit.Contract\n"
+                    "\n"
                     "import Conduit.Model\n"
                     "import Conduit.Server.Routes\n"
+                    "import Conduit.Api\n"
                 ),
             }
         )
         violations, _ = checker.run_checks(repo)
-        self.assertEqual(len(violations), 6)
         self.assertTrue(all(v.rule == "VOID-01" for v in violations))
-        messages = [v.message for v in violations]
-        self.assertTrue(any("Http.ServerRequest" in m for m in messages))
-        self.assertTrue(any("Conduit.Model" in m for m in messages))
-        self.assertTrue(any("Void.Auth.Jwt" in m for m in messages))
-        self.assertTrue(any("Conduit.Server.Routes" in m for m in messages))
-        self.assertEqual(sum("`foreign`" in m for m in messages), 2)
+        self.assertEqual(len(violations), 13)
+
+        by_key = {(v.path, v.line): v.message for v in violations}
+        self.assertIn("Http.ServerRequest", by_key[("packages/void-sample/src/Void/Sample.fl", 3)])
+        self.assertIn("Conduit.Model", by_key[("packages/void-sample/src/Void/Sample.fl", 4)])
+        self.assertIn("Void.Mail.Http", by_key[("packages/void-sample/src/Void/Sample.fl", 5)])
+        self.assertIn("Void.Obs.Http.Middleware", by_key[("packages/void-sample/src/Void/Sample.fl", 6)])
+        self.assertIn("Void.Bus.Pg", by_key[("packages/void-sample/src/Void/Sample.fl", 7)])
+        self.assertIn("Void.Jobs.Pg.Schema", by_key[("packages/void-sample/src/Void/Sample.fl", 8)])
+        self.assertIn("Void.Auth.Throttle.Pg", by_key[("packages/void-sample/src/Void/Sample.fl", 9)])
+        self.assertIn("Void.Db.Pg", by_key[("packages/void-sample/src/Void/Sample.fl", 10)])
+        self.assertIn("`foreign`", by_key[("packages/void-sample/src/Void/Sample.fl", 12)])
+        self.assertIn("Void.Auth.Jwt", by_key[("packages/void-sample/test/Void/SampleTest.fl", 3)])
+        self.assertIn("`foreign`", by_key[("packages/void-sample/test/Void/SampleTest.fl", 5)])
+        self.assertIn("Conduit.Server.Routes", by_key[("examples/conduit/contract/src/Conduit/Contract.fl", 4)])
+        self.assertIn("Conduit.Api", by_key[("examples/conduit/contract/src/Conduit/Contract.fl", 5)])
 
     def test_real_repository_passes_with_zero_violations(self) -> None:
         violations, stats = checker.run_checks(ROOT)
         self.assertEqual(violations, [])
-        self.assertGreaterEqual(stats["manifests"], 30)
-        self.assertGreaterEqual(stats["fl_files"], 200)
+        expected_fl = sum(
+            1
+            for p in ROOT.rglob("*.fl")
+            if not checker._is_excluded(p.relative_to(ROOT))
+        )
+        expected_manifests = sum(
+            1
+            for p in ROOT.rglob("flick.toml")
+            if not checker._is_excluded(p.relative_to(ROOT))
+        )
+        self.assertEqual(stats["fl_files"], expected_fl)
+        self.assertEqual(stats["manifests"], expected_manifests)
         self.assertGreaterEqual(stats["pure_core_packages"], 15)
 
 

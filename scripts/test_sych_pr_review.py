@@ -587,14 +587,21 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(ci_cfg.get("expected_reports"))
         # Narrowed rule paths prevent compile-fail fixtures and test trees from
         # blowing Sych obligation packet budgets (CONTEXT_LIMIT).
-        broad_globs = {"**/*.fl", "**/flick.toml", "packages/**/*.fl", "examples/conduit/**/*.fl"}
         for rule in repo_cfg["rules"]:
-            paths = set((rule.get("applies_to") or {}).get("paths") or [])
-            self.assertEqual(
-                paths & broad_globs,
-                set(),
-                f"{rule['id']} must not use broad fixture/test-matching globs: {paths & broad_globs}",
-            )
+            paths = (rule.get("applies_to") or {}).get("paths") or []
+            self.assertTrue(paths, f"{rule['id']} must declare non-empty applies_to.paths")
+            for pattern in paths:
+                self.assertNotIn(
+                    pattern,
+                    {"**/*.fl", "**/flick.toml", "packages/**/flick.toml"},
+                    f"{rule['id']} must not use overly broad glob {pattern!r}",
+                )
+                if pattern.endswith(".fl"):
+                    self.assertIn(
+                        "/src/",
+                        pattern,
+                        f"{rule['id']} .fl glob {pattern!r} must be scoped to src/ trees",
+                    )
         ctx_cfg = (repo_cfg.get("config") or {}).get("context") or {}
         self.assertGreaterEqual(ctx_cfg.get("max_tokens_per_request", 0), 72000)
         nit_cfg = (repo_cfg.get("config") or {}).get("nitpicks") or {}
