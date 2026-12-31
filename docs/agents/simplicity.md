@@ -1,6 +1,6 @@
-# Simplicity diagnostics (inactive proposal)
+# Simplicity diagnostics
 
-Pending separate integration in #583. No change to current work, including #439/#440. These are review leads, not automatic findings, quotas or a score. A defect needs a reachable violation of a guarantee; otherwise compare alternatives or drop the lead. Entries are portable Flick advice unless marked **Void**, where the linked [existing rules](../../.sych/rules.yaml) govern.
+Use these leads in the [simplicity pass](workflow.md#simplicity-pass), not as automatic findings, vetoes, quotas or a score. A defect needs a reachable violation of a guarantee; otherwise compare alternatives or drop the lead. Entries are portable Flick advice unless marked **Void**, where the [existing rules](../../.sych/rules.yaml) govern.
 
 Choose the cause that removes the symptom. If two callers reconstruct retry eligibility because the interface exposes only timestamps, start with **API-01**, not also **RULE-01**. After moving the decision, would changing the cutoff still require two independent edits? Only that surviving counterexample warrants a second finding. Retire a diagnostic when its test no longer distinguishes the cases; merge entries that lead to the same decision. Never reuse an ID.
 
@@ -58,7 +58,7 @@ Choose the cause that removes the symptom. If two callers reconstruct retry elig
 
 - **Caller:** trace the lookup on hit and miss; expect zero calls then one, not merely the right value. Retire when the unused path does no work or both calls are required.
 
-## Worked examples — Void (inactive)
+## Worked examples — Void
 
 These public cases are excluded from blind evaluation. The shortcuts below are hypothetical, not findings against the linked code.
 
@@ -108,4 +108,4 @@ Substitute each package and filter below, one filter per run. Repeat with `--tar
 
 **Wrong:** check only the returned attempt. A second verification with its result discarded would pass. **Instead:** keep the [public `with_method` call](../../packages/void-auth/src/Void/Auth.fl), replace password processing with a recording verifier and use a fresh trace per input.
 
-**`void-auth` · [`with_method skips verifier`](../../packages/void-auth/test/Void/AuthTest.fl)** — `None` gives `Absent` and `[]`; `Some AcceptInput` gives `Accepted SessionCookie alice` and `[AcceptInput]`; `Some RejectInput` gives `Rejected BadApiKey` and `[RejectInput]`. The nonempty traces catch a silent recorder. This tests one method, not [fallback across methods](flick-testing.md#inactive-proposal-simplify-setup-without-losing-evidence).
+**`void-auth` · [`with_method skips verifier`](../../packages/void-auth/test/Void/AuthTest.fl)** — `None` gives `Absent` and `[]`; `Some AcceptInput` gives `Accepted SessionCookie alice` and `[AcceptInput]`; `Some RejectInput` gives `Rejected BadApiKey` and `[RejectInput]`. The nonempty traces catch a silent recorder. This tests one method, not [fallback across methods](flick-testing.md#simplify-setup-without-losing-evidence).

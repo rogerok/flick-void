@@ -1,6 +1,19 @@
 # Readable Flick in Void
 
-Write the ordinary path in execution order. Make decisions visible and plumbing quiet. Use the same standard in production code, tests and checked examples. These are choices about meaning, not limits on the number of `match` expressions.
+Compare the whole call, including refusals, in production code, tests and checked examples. Prefer a simpler model and algorithm, fewer decisions for the reader and caller, idiomatic Flick and less avoidable work before brevity. A count of `match` expressions tells you none of that.
+
+## Decide before choosing syntax
+
+**Portable Flick.** Write the ordinary path in execution order. Keep decisions visible.
+
+1. **Delete, then reuse.** Borrow Ponytail's consumer inventory: trace callers, tests, examples and external promises before removing a step. An unused result can still carry a required effect or refusal. Lack of local callers does not authorize dropping a public capability. Try the owning domain operation, then a standard primitive. Name the missing behavior before building around it.
+2. **Model what can coexist.** Put mutually exclusive phases and their data in variants. Keep independent properties in a record when all combinations are valid. Use `Option` for ordinary absence, `Result` for a failure the caller must distinguish. When later code needs proof, pass the parsed value behind a hidden constructor, not the original input plus a flag.
+3. **Choose the algorithm.** `Result.bind` can skip a dependent step. `Result.all` selects the first error from *already computed* results; it neither prevents later calls nor collects all errors. Retain independent findings in the promised order. Combining two effectful passes changes `check A, check B, send A, send B` to `check A, send A, check B, send B`: refusal at B can now come too late. Compare visits and intermediate values; fewer passes alone do not prove a speedup.
+4. **Read the caller.** Can it request the outcome without knowing the representation or coordinating steps? Check the [operation boundary](#keep-the-right-boundaries) before choosing syntax. A pipeline need not hide a branch.
+
+Transfer the *intent* of Elm state models, OCaml pattern matching and Gleam or F# pipelines, not their syntax or library contracts. Rust's lazy `Option::or_else` is not Flick's `Option.or_else`. In Flick 0.5.0 (`f3d9be1`) the latter takes a fallback **value**; a lookup passed there runs even on `Some`. Put it in the `None` arm instead. `Result.or_else` takes a **function** called only on `Err`. Likewise `List.dedupe_with` keeps first occurrences in order, not every occurrence: it changes a report that owes one result per input.
+
+**In Void.** Follow the [boundary and lifecycle rules](flick-testing.md#flick-coding-rules). [Authentication](../../GLOSSARY.md#authentication) tries another method only after absence. By contrast, the [notification tests](../../packages/void-notify/test/Void/NotifyTest.fl) keep the first candidate per channel **before** dispatch, then account for every planned channel. A failed Email and an uncertain Push both remain visible, InApp still runs, and skipped or deferred channels get results without calls.
 
 ## Choose the form that describes the operation
 
@@ -40,27 +53,12 @@ verify_claims_hs256 key token |> Result.bind (check_claims_expiry now)
 
 ### Keep the decision
 
-In [Void.Auth.Jwt](../../packages/void-auth-jwt/src/Void/Auth/Jwt.fl), `match wire.ver` selects stateless or versioned claims. Absence is valid; a present but invalid version must fail. Converting that failure to `None` and defaulting to stateless changes the contract. Likewise, don't evaluate signature and payload checks as a tuple: payload decoding must wait for successful verification. See the [refusal cases](../../packages/void-auth-jwt/test/Void/Auth/JwtTest.fl).
+In [Void.Auth.Jwt](../../packages/void-auth-jwt/src/Void/Auth/Jwt.fl), `match wire.ver` selects stateless or versioned claims. Converting a parsing failure to `None` changes that decision. Don't evaluate signature and payload checks as a tuple: decoding must wait for successful verification. See the [distinguishing JWT inputs](simplicity.md#jwt--model-02--absent-is-not-malformed).
 
 ## Keep the right boundaries
 
-- Use a direct call before adding a pass-through helper. Extract a named step when it owns a decision, hides a representation or removes repeated work. One caller can be enough. Don't split a linear operation just to meet lint or hide the same nesting in lambdas.
-- Reuse the operation that owns the rule. Don't introduce a general combinator for two similar expressions. Keep [opaque constructors](../adr/0001-opaque-types-over-refined-types.md), redaction, explicit effects and distinct failure paths intact.
+- Prefer a direct call to a pass-through helper. Add a helper, type or extension point only for a current responsibility: a rule, an invariant, hidden complexity or representation, repeated work or real variation. One caller can be enough.
+- Don't copy a verbose pattern just because it is nearby, split a linear operation to meet lint or hide the same nesting in lambdas. Don't invent a general combinator for two similar expressions. Keep [opaque constructors](../adr/0001-opaque-types-over-refined-types.md), security checks, redaction, explicit effects and distinct failure paths intact.
 - Show the ordinary public call first. Keep setup explicit and share it across related examples when that clarifies the difference. Explain policy and surprising behavior; don't narrate every binding. Keep examples [compiler-checked](flick-testing.md).
 
 Finish with the [simplicity pass](workflow.md#simplicity-pass).
-
-## Inactive proposal: decide before choosing syntax
-
-Pending separate integration in #583. The guidance above stays in force, including for #439/#440.
-
-**Portable Flick.** Compare complete calls, including refusals. A shorter expression is not an improvement if it shifts a decision to every caller.
-
-1. **Delete, then reuse.** Borrow Ponytail's consumer inventory: trace callers, tests, examples and external promises before removing a step. Even if its result is unused, preserve required effects and refusals. Lack of local callers does not authorize dropping a public capability. Try the owning domain operation, then a standard primitive. If neither fits, name the missing behavior before building around it.
-2. **Model what can coexist.** Put mutually exclusive phases and their data in variants; keep independent properties in a record when all combinations are valid. Use `Option` for ordinary absence, `Result` for a failure the caller must distinguish. When later code needs proof of validation, pass the parsed value behind a hidden constructor, not the original input plus a flag.
-3. **Choose the algorithm.** Does one answer settle the question? `Result.bind` can skip a dependent step. `Result.all` selects the first error from *already computed* results; it neither prevents later calls nor collects all errors. For independent findings, retain each outcome in the promised order. Combining two effectful passes changes `check A, check B, send A, send B` to `check A, send A, check B, send B`: refusal at B can now come too late. Compare visits and intermediate values; fewer passes alone do not prove a speedup.
-4. **Read the caller.** Can it request the outcome without knowing the representation or coordinating steps? Keep a named operation for a rule, an invariant, hidden complexity or variation in use today. Then [choose the form](#choose-the-form-that-describes-the-operation): return unchanged, transform with `map`, chain with `bind`, use `let … else` for a local exit or an exhaustive `match` for a decision. A pipeline need not hide a branch.
-
-Transfer the *intent* of Elm state models, OCaml pattern matching and Gleam or F# pipelines, not their syntax or library contracts. For example, Rust's lazy `Option::or_else` is not Flick's `Option.or_else`. In Flick 0.5.0 (`f3d9be1`) the latter takes a fallback **value**; a lookup passed there runs even on `Some`. Put it in the `None` arm instead. `Result.or_else` takes a **function** called only on `Err`. Likewise `List.dedupe_with` keeps first occurrences in order, not every occurrence: it changes a report that owes one result per input.
-
-**In Void.** Keep [validated boundaries](../adr/0001-opaque-types-over-refined-types.md) and [lifecycle rules](../../.sych/rules.yaml) distinct from general Flick idioms. [Authentication](../../GLOSSARY.md#authentication) tries another method only after absence. By contrast, the [notification tests](../../packages/void-notify/test/Void/NotifyTest.fl) keep the first candidate per channel **before** dispatch, then account for every planned channel. A failed Email and an uncertain Push both remain visible, InApp still runs, and skipped or deferred channels get results without calls.

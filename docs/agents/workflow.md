@@ -1,22 +1,22 @@
 # Implementation Workflow (`flick-void`)
 
-Modeled after `bondiano/flick-lang/docs/agents/compiler-workflow.md` and adapted for `flick-void`, combining pre-implementation grilling, domain modeling (`GLOSSARY.md` + `docs/adr/`), test-first implementation, and Sych PR review.
+Use the [repository rules](../../AGENTS.md#start-here) for branch, privacy and publication permissions. A routine edit with a settled contract starts at [Step 1](#1-establish-the-contract-and-scope). If a contract question surfaces at any point, return to Step 0 before proceeding.
 
 ## 0. Grill the issue before coding (Mandatory for non-trivial tasks)
 
 Before writing code for a GitHub issue (especially `S0`–`S6` or any contract/architecture task), stress-test the task with the owner (recommended: `/grill-me`):
 
-- Read the issue's **English specification** (`<!-- lang:en:start -->` … `<!-- lang:en:end -->`), the referenced `docs/submit/` or `docs/decisions/` sections, [GLOSSARY.md](../../GLOSSARY.md), and existing ADRs in [docs/adr/](../adr/).
-- When designing APIs, CLI ergonomics, test harnesses, or module shapes, actively draw on our prior-art references in `AGENTS.md` (**Loco.rs**, **Lustre (Gleam)**, **Phoenix**, **Ecto**, **Laravel**, old **Void**) rather than inventing unfamiliar abstractions from scratch.
+- Read the [English issue specification](../../AGENTS.md#bilingual-github-issues-mandatory), referenced [Submit](../submit/) or [proposal](../decisions/) sections, [glossary](../../GLOSSARY.md) and [accepted ADRs](../adr/). Respect the [source boundaries](../../AGENTS.md#issues-proposals-adrs-and-glossary).
+- For APIs, CLI ergonomics, test harnesses and module design, draw on [prior art](../../AGENTS.md#prior-art--design-references) within the [ecosystem boundary](../adr/0004-backend-and-contract-scope-over-flick-ui.md).
 - Audit the pinned Flick `0.5.0` stdlib/runtime (`f3d9be1`) and `flick-ui` first before designing any abstraction so native primitives (`Stream`, `Queue`, `Effect.annotate_*`, `Layer`, `Scope`, `Http.*`) are reused and runtime gaps or upstream bugs are caught upfront.
 - Do not wrap Flick primitives solely to rename them (`#53`); add a Void layer only when it enforces a missing domain, security, or isolation invariant while preserving concrete providers and exact `FLICK-E002`/`FLICK-E004` diagnostics.
 - Walk through every unresolved design branch one question at a time (public signatures, error boundaries, target differences across JS/Go/VM, host limitations, and non-happy paths).
 - Challenge ambiguous or overloaded terms against `GLOSSARY.md`.
-- **Do not write implementation code while material design branches remain open.** Record settled decisions back into the issue (keeping both EN and collapsed RU sections in sync) and, if warranted, into a new ADR.
+- **Stop before implementation while any material decision is open.** Propose contract changes explicitly. A shorter implementation never authorizes changing a public signature, dropping a capability or changing a guarantee. Obtain owner approval; route `Void.Submit` proposals through the S0 integrator. Record decisions in the [bilingual issue](../../AGENTS.md#bilingual-github-issues-mandatory) and, when warranted, an ADR.
 
 ### When to record an ADR (`docs/adr/NNNN-slug.md`)
 
-`docs/decisions/` holds pre-code architectural proposals (№1–163). `docs/adr/` records **accepted, implemented decisions**. Add a short numbered ADR (1 paragraph + optional `Considered Options` / `Consequences`) only when **all three** hold:
+Never renumber [pre-code proposals](../decisions/) (№1–163); take the next free number for clarifications or superseding proposals. [ADRs](../adr/) record **accepted, implemented decisions**. Add a short numbered ADR (1 paragraph + optional `Considered Options` / `Consequences`) only when **all three** hold:
 
 1. **Hard to reverse:** changing it later carries meaningful migration cost.
 2. **Surprising without context:** a future reader will ask "why was it built this way?"
@@ -26,53 +26,52 @@ If any of the three is missing, keep the decision in the issue or PR description
 
 ## 1. Establish the contract and scope
 
-- Inspect the branch, working tree, and existing worktrees; never overwrite or clean someone else's changes.
-- Confirm your exclusive write scope (for `S1`–`S5`, stay strictly inside the S0-assigned paths; never edit shared contracts, manifests, or lockfiles unless you are the `S0`/`S6` integrator).
-- Write down the exact inputs, entry point, current behavior, and independently justified expected behavior.
-- Before coding, use the [author checklist](quality.md) to name the guarantee, a plausible wrong implementation and an independent test oracle.
+- Confirm the issue's scope and acceptance criteria. Agree on exclusive write paths and contract changes before parallel work, even in separate worktrees. `S1`–`S5` must use one pinned [S0 contract](../submit/S0.md) and edit only assigned paths. Only the `S0`/`S6` integrator edits shared contracts, manifests, lockfiles and app wiring.
+- Write down the exact inputs, entry point, current behavior and independently justified expectation. Before coding, use the [author checklist](quality.md) to choose the distinguishing check. For [prose only](quality.md#worked-examples), check the reader's path instead of writing a runtime test.
 - If a new domain term is resolved, update `GLOSSARY.md` inline (1–2 sentence definition + `_Avoid_` synonyms, zero implementation details).
 
 ## 2. Pin the behavior with tests first
 
 - Add the smallest failing test covering the target behavior (or reproducing a bug) before writing the fix/implementation, and confirm it fails for the intended reason.
-- Pair happy-path cases with boundary and negative cases (including negative compile-time tests for type boundaries like `T12`, asserting the exact diagnostic code/cause).
-- Reproduce concurrency/ordering races (`T07`, `T09`, `T10`, `T11`) via controlled event delivery order, never timers.
+- Pair happy paths with boundary and negative cases. Follow the [compile-fail](flick-testing.md#negative-compile-time-tests-proposal-160) and [race testing](flick-testing.md#deterministic-concurrency--race-testing) rules for type boundaries and event order.
+- Never weaken tests, hide failures with skips or alter third-party RealWorld specs to pass. Follow the [independent expectations and snapshot rules](validation.md#keep-expectations-independent).
 
 ## 3. Implement across the owning layer
 
-- Put the logic in the layer that owns the rule; never special-case a test fixture or add a compatibility shim around a mismatched contract.
-- Follow [docs/agents/flick-testing.md](flick-testing.md) and the Sych invariants in [.sych/rules.yaml](../../.sych/rules.yaml):
-  - `opaque type` + `parse -> Result` for form/domain boundaries requiring custom errors or multi-field invariants, with `refined type` reserved for single-base primitives where `SchemaError` suffices ([ADR-0001](../adr/0001-opaque-types-over-refined-types.md));
-  - **Parse, don't validate & explicit ADT state machines (`VOID-06`):** parse untrusted inputs once into `opaque` domain types (not transparent `type alias` or bare `String`) and model multi-phase lifecycle/async/reconciliation state as sum types (`type ... = ... | ...`) instead of correlated `Option`/`Bool` flags or before/after boolean diffing;
-  - **SQL hygiene & query separation (`VOID-07`):** never write catch-all `is_null $x || ...` or `coalesce` optional `WHERE` predicates, flat `Option`-field filter bags mixing `find`/`list`/`feed`, self-table `is_in` subqueries, multiplying `LEFT JOIN`×`GROUP BY`+`count`, or `Sql.unsafe_query`/`Sql.unsafe_text` outside `packages/void-query/src/`; never expand `LEGACY_BASELINE` in `scripts/check-sql-hygiene.py`, and always audit patterns borrowed from `flick-lang/examples` against Void's invariants;
-  - **Numeric boundaries (`VOID-08`):** trace external text, parsers, intermediate arithmetic, DB parameter/column widths, and wire consumers per target (**JS**, **Go**, **Flick VM**) and take the contracted failure path **before** any lossy conversion or wraparound (`.sych/contracts/void-08.md`);
-  - **Overlapping partial writes & stale settlements (`VOID-10`):** preserve omitted fields on partial updates, distinguish omission from explicit clearing, and guard against stale snapshots or replies overwriting newer confirmed state without automatic write retries (`.sych/contracts/void-10.md`);
-  - no `let assert` and no weakened `[lint]` thresholds in `flick.toml`;
-  - keep functions within default Flick 0.5.0 lint limits (`<= 60` lines, nesting `<= 4`, complexity `<= 10`, `<= 4` params);
-  - no `foreign` declarations or UI/DB/JWT imports in pure core packages;
-  - no automatic write retry on `Uncertain` outcomes and no tokens in state/logs.
+Put each rule in its owning layer. Never special-case a fixture or shim a mismatched contract. Follow the [Flick coding rules](flick-testing.md#flick-coding-rules) and [active Sych rules](../../.sych/rules.yaml):
+
+- **VOID-01–03, VOID-06:** keep pure cores isolated from host and app models. Respect the lint, [opaque parsing](../adr/0001-opaque-types-over-refined-types.md) and lifecycle constraints in the coding rules.
+- **VOID-04:** never automatically retry uncertain writes or confirmed writes missing a payload. Keep credentials out of state, public keys and logs.
+- **VOID-07:** audit `flick-lang/examples` and Flick's `sql.md` against Void's rules before borrowing. No catch-all optional `WHERE` predicates (`is_null $x || …`, `coalesce`), flat `Option` filters mixing `find`/`list`/`feed`, self-table `is_in` subqueries or multiplying `LEFT JOIN` + `GROUP BY` + `count`. The [SQL checker](../../scripts/check-sql-hygiene.py) reserves `packages/void-query/src/` as the only allowed prefix for `Sql.unsafe_query` and `Sql.unsafe_text`. Never add entries or increase counts in `LEGACY_BASELINE` (frozen for #32).
+- **[VOID-08](../../.sych/contracts/void-08.md):** trace bounds and precision from text and parsing through arithmetic, DB parameters/columns and wire consumers on each target. Take the specified failure path **before** lossy narrowing, rounding or overflow.
+- **[VOID-10](../../.sych/contracts/void-10.md):** preserve omitted fields on partial writes, distinguish explicit clearing and reject stale snapshots and settlements.
 
 ### Simplicity pass
 
-Required after implementation and before validation. Read the changed path from the caller through success and refusal, including tests and examples. Apply [Flick style](flick-style.md) to the code you touched:
+After implementation and before validation, read the changed path from the caller through success and refusal, including tests and examples. This author pass is required for every code change. Use [Flick style](flick-style.md) and follow only relevant links:
 
-1. What can disappear? Remove unused flexibility, forwarding steps and repeated decisions. Prefer a direct call or a standard operation where it expresses the same rule.
-2. Can a reader follow the ordinary case in order? Flatten mechanical branches. Keep meaningful alternatives visible. Check that complexity did not just move into callbacks, tiny helpers, the caller or a long explanation.
-3. What would the shorter version lose? Recheck the Step 1 guarantee and the distinguishing case: types, first error, short-circuiting, effect order and work performed. Keep the explicit version when it makes the decision clearer or protects the guarantee.
+1. **What can disappear?** Try deletion and reuse. Check [caller coordination](simplicity.md#api--who-has-to-coordinate-the-steps) and [duplicated rules](simplicity.md#rule--what-must-change-together). Don't move complexity into callbacks, tiny helpers, callers or explanations.
+2. **Which steps depend on success?** Read the ordinary path in order. Check [branches and fallbacks](simplicity.md#flow--what-decision-does-the-branch-express): which first error stops work, and which effects must never run?
+3. **What is exclusive?** Check [possible values](simplicity.md#model--which-values-can-exist). Could two phases coexist? Can callers distinguish absence from failure and parsed values from raw input?
+4. **What must be reported together?** Before [skipping or sharing work](simplicity.md#work--what-runs-or-gets-built), check independent findings, required order and multiplicity. A verdict alone can hide a missing finding.
+5. **Which input proves the difference?** Reuse the [Step 1 check](quality.md#test-the-observation) against the plausible mistake. Compare types, results, errors, effect order and work performed; see [worked examples](simplicity.md#worked-examples--void).
 
-Make the simplifications now, then validate the final version. No separate report or unrelated cleanup.
+Make the simplifications now, keeping explicit decisions where clearer or necessary for the guarantee. Validate the final version. No separate report, line-count target or unrelated cleanup.
+
+**Reversible advice (L1).** New tasks may use the merged advice; existing work, including #439/#440, keeps its assignment. The advice changes no approvals, checks or review policy. If following it loses a required refusal, hides an effect or adds a report to a routine edit, keep the guarantee and flag the concrete case in the normal handoff. Repository maintainers can revise or revert the harmful advice alone. Compare `AGENTS.md` and `docs/agents/` at pre-W1 `7567d8f00c1fb490a2ea95f756e7bcdcd91b786c` (same instructions as `63bd22a09f47ba4ef840d50185ba0bf1d3d322fd`).
 
 ## 4. Validate and run Sych review
 
-- Run every matching row of [docs/agents/validation.md](validation.md) across all declared targets (**JS**, **Go**, **Flick VM**), always passing `--forbid-only` to `flick test`.
-- Check doc examples (`flick doc --check-examples`) when public modules ship `///` examples.
-- Review the complete diff and run `git diff --check`.
-- Run local Sych review before pushing (`sych review --models cheap_go` or `./scripts/sych-pr-review.py <PR> --dry-run`), then address every finding and `UNKNOWN` in the PR's automated Sych review.
-- Do not commit, push, publish, or merge unless explicitly requested.
+- Before handoff or push, run all issue checks and every matching [validation matrix](validation.md) row by affected behavior, including public `///` examples and all declared targets. Follow the [Flick test command rules](flick-testing.md#running-flick-tests) and, for refactoring batches, the [epic gates](refactoring-epic.md#6-final-gate-and-handoff).
+- Inspect the complete diff and run `git diff --check`.
+- Before pushing, run local Sych review (`sych review --models cheap_go` or `./scripts/sych-pr-review.py <PR> --dry-run`). A dry run prevents publication, not model calls. Respect [permissions](../../AGENTS.md#start-here).
+- Address **every finding and `UNKNOWN`** in the [automated PR review](../../.github/workflows/sych-pr-review.yml) (maintainers can request `/sych`). Fix real defects and verify the updated review after an authorized push. Explain false positives in the PR discussion rather than bending code. Report `coverage: PARTIAL` and other gaps explicitly, never as “no problems”.
+
+Sych 0.3.0 uses [policy](../../.sych/config.yaml), [rules](../../.sych/rules.yaml) and [contracts](../../.sych/contracts/) from `main` (`target_tip`); a PR cannot weaken its own review. [VOID-09 and VOID-11–15](../../tests/sych-eval/q8.md) remain unpromoted, [ci.expected_reports](../../tests/sych-eval/ci.md) stays off and [reasoning_effort: max](../../tests/sych-eval/q10.md) remains NO-GO. The [review script](../../scripts/sych-pr-review.py) supports `--check-catalog` for OpenCode Go alias drift.
 
 ## 5. Report or hand off
 
-Give evidence for each affected guarantee or state the exact gap and blocker. Keep the final report concise and factual. Never mark an unrun or blocked check as passing.
+Give evidence for each affected guarantee or state the exact gap and blocker. Include exact commands and results per target, including applicable JS runtimes, Hurl, Playwright and PostgreSQL. Name skipped or unavailable checks and why. Never mark an unrun or blocked check as passing. Keep the handoff concise:
 
 ```text
 Task: #<issue> (<short title>)
