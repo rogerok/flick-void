@@ -340,6 +340,50 @@ suite "Void.Submit.Core: confirmed failures and field freshness (T04, T05, T06)"
     expect tr_404.model |> to.equal tr_401.model
   }
 
+  test "SpecificFields records each key once in first-seen order without deduplicating errors" {
+    let short = field_error Body "too short"
+    let errors = [short, short, field_error Body "missing detail"]
+    let binding = { ...sample_binding; validate = fun _ -> Err errors }
+    let m0 : SubmitModel String String SampleField SampleOpError =
+      init "article-1" default_edit_policy binding
+    let r1 = next_draft_revision initial_draft_revision
+    let tr_edit =
+      update
+        binding
+        (DraftChanged { changed = SpecificFields [Body, Title, Body]; draft = "v1" })
+        m0
+    expect tr_edit.effects |> to.equal []
+    expect tr_edit.model.draft_revision |> to.equal r1
+    expect tr_edit.model.field_revisions |> to.equal [
+      { field = Body; revision = r1 },
+      { field = Title; revision = r1 },
+    ]
+
+    let tr_invalid = update binding SubmitRequested tr_edit.model
+    expect tr_invalid.effects |> to.equal []
+    expect (to_view tr_invalid.model).field_errors |> to.equal errors
+
+    let r2 = next_draft_revision r1
+    let tr_title =
+      update
+        binding
+        (DraftChanged { changed = SpecificFields [Title]; draft = "v2" })
+        tr_invalid.model
+    expect tr_title.effects |> to.equal []
+    expect tr_title.model.draft_revision |> to.equal r2
+    expect tr_title.model.field_revisions |> to.equal [
+      { field = Title; revision = r2 },
+      { field = Body; revision = r1 },
+    ]
+    expect (to_view tr_title.model).field_errors |> to.equal errors
+
+    let tr_whole =
+      update binding (DraftChanged { changed = WholeDraft; draft = "v3" }) tr_title.model
+    expect tr_whole.effects |> to.equal []
+    expect tr_whole.model.field_revisions |> to.equal []
+    expect (to_view tr_whole.model).field_errors |> to.equal []
+  }
+
   test "WholeDraft hides all prior field errors while keeping operation_error" {
     let r1 = next_draft_revision initial_draft_revision
     let m0 = init_sample default_edit_policy
