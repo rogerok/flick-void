@@ -55,3 +55,18 @@ See [flick-testing.md](flick-testing.md) for Flick test syntax and CLI options, 
 - **Cross-target agreement is not a spec:** comparing JS, Go, and Flick VM outputs against each other can preserve the same bug on all three. Always assert independently justified expected states, commands, JSON payloads, or HTTP responses.
 - **No blind snapshot acceptance:** inspect every snapshot or generated-file diff before accepting it. Never overwrite an expected fixture with observed output without a documented contract reason.
 - **Explicit target matrix:** in every handoff, list which targets actually ran (`JS`, `Go`, `VM`, `Hurl`, `Playwright`, `PostgreSQL`) and which did not. A skipped target is **unsupported/unverified**, never green.
+
+## Proposal: checking a source-only migration
+
+> **Trial only (#586), not a new matrix row.** The [migration proposal](refactoring-epic.md#proposal-source-only-migrations) grants no authority under today's [workflow](workflow.md).
+
+Ask an independent consumer to try these paper edits against the public API, not to change the product. What would pass, what would be incomplete and what would change behavior?
+
+1. **Rename only.** In the [OrderItem example](../../packages/void-proto/src/Void/Proto.fl), imagine `Proto.check_compatibility v1 v2` becoming `Proto.check_schema_evolution v1 v2`. With all callers migrated and identical results and refusals, this could be source-only. The hypothetical name alone proves no benefit.
+2. **Missed caller.** Update the `Void.Proto` re-export and direct `Compat` calls in [SchemaAndCompatTest](../../packages/void-proto/test/Void/Proto/SchemaAndCompatTest.fl) but leave the example on the old name. Passing those tests would miss the stale call; `just doc-check` should reject the fenced example.
+3. **Reversed arguments.** In [check_persisted_field](../../packages/void-proto/src/Void/Proto/Compatibility.fl), swapping the two `FieldType` arguments of `is_compatible_field_type previous current` still compiles. Before **and** after, `ProtoInt32` → `ProtoInt64` must be `true` (lossless widening), the reverse `false`. A swap flips both. Check the public report, not only its verdict: `safe additive evolution` records `CompatibleTypeChange` for field 1; `rejects field rename` records `IncompatibleFieldType` for field 4. These tests exercise the predicate through the caller, not directly.
+4. **Lost distinction.** Merging [schema errors](../../packages/void-proto/src/Void/Proto/Schema.fl) `DuplicateFieldNumber` and `DuplicateFieldName` changes behavior even if both inputs still fail. Stop for the owner.
+
+To observe both directions today, run `flick test --offline --package void-proto --forbid-only --warnings-as-errors --target vm --filter 'safe additive evolution'` and repeat with `--filter 'rejects field rename'`.
+
+For a proposed cutover, check for stale paths and dependency cycles. Run all [affected target and example checks](#choose-checks-by-affected-behavior-not-just-paths) and [negative type checks](flick-testing.md#negative-compile-time-tests-proposal-160) at the intended boundary, not a broken import. Exercise both revisions from an isolated consumer using the installed API. `just check-external-consumer` uses packages from `HEAD`; [its tests](../../tests/external-consumer/test/) do not call this predicate. A transitive install is not evidence of use.
