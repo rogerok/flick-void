@@ -74,7 +74,6 @@ import Bytes
 import EqHash
 import Float
 import HashMap
-import Int
 import Ref
 
 /// Maximum byte length allowed for opaque job identifiers (`JobId`, `QueueName`,
@@ -580,90 +579,58 @@ type alias StoredJob payload = {
   seq : BigInt
 }
 
-type alias ClaimCandidate payload = {
-  key : String
-  stored : StoredJob payload
-  ready_at : Float
+type alias JobTable payload = HashMap.HashMap EqHash.Canonical String (StoredJob payload)
+
+type alias ClaimScan payload = {
+  swept : Option (JobTable payload)
+  best : Option { stored : StoredJob payload; ready_at : Float }
 }
 
-idempotency_scope_key : QueueName -> IdempotencyKey -> String
-let idempotency_scope_key (QueueName queue) (IdempotencyKey key) =
-  Int.to_string (String.length queue) ++ ":" ++ queue ++ ":" ++ key
+idempotency_scope_key : QueueName -> IdempotencyKey -> (String, String)
+let idempotency_scope_key (QueueName queue) (IdempotencyKey key) = (queue, key)
 
-next_auto_job_id :
-  Ref BigInt -> HashMap.HashMap EqHash.Canonical String (StoredJob payload) ->{State} JobId
+next_auto_job_id : Ref BigInt -> JobTable payload ->{State} JobId
 let rec next_auto_job_id counter jobs =
   let n = Ref.get counter + 1n
   Ref.set counter n
   let candidate = "job-" ++ BigInt.to_string n
   if HashMap.has candidate jobs then next_auto_job_id counter jobs else JobId candidate
 
-is_earlier_candidate : ClaimCandidate payload -> ClaimCandidate payload -> Bool
-let is_earlier_candidate candidate best =
-  if candidate.ready_at < best.ready_at then
-    true
-  else if candidate.ready_at > best.ready_at then
-    false
-  else if candidate.stored.seq < best.stored.seq then
-    true
-  else if candidate.stored.seq > best.stored.seq then
-    false
-  else
-    candidate.key < best.key
+consider_claim : ClaimScan payload -> StoredJob payload -> Float -> ClaimScan payload
+let consider_claim acc stored ready_at =
+  match acc.best with
+  | Some best when best.ready_at < ready_at -> acc
+  | Some best when best.ready_at == ready_at && best.stored.seq < stored.seq -> acc
+  | _ -> { ...acc; best = Some { stored; ready_at } }
 
-eligible_ready_at : JobRecord payload -> Float -> Option Float
-let eligible_ready_at job now =
-  match job.state with
-  | Queued info -> if info.available_at <= now then Some info.available_at else None
-  | RetryScheduled info -> if info.next_attempt_at <= now then Some info.next_attempt_at else None
-  | Leased active ->
-    if now >= active.lease_expires_at && job.attempts < retry_max_attempts job.retry_policy then
-      Some active.lease_expires_at
+scan_claim : QueueName -> Float -> JobTable payload -> ClaimScan payload
+let scan_claim queue now jobs =
+  let visit acc stored key =
+    let job : JobRecord payload = stored.record
+    if job.queue != queue then
+      acc
     else
-      None
-  | Succeeded _ -> None
-  | DeadLettered _ -> None
-  | NeedsReconciliation _ -> None
+      match job.state with
+      | Queued info when info.available_at <= now -> consider_claim acc stored info.available_at
+      | RetryScheduled info when info.next_attempt_at <= now ->
+        consider_claim acc stored info.next_attempt_at
+      | Leased active when active.lease_expires_at <= now ->
+        if job.attempts < retry_max_attempts job.retry_policy then
+          consider_claim acc stored active.lease_expires_at
+        else
+          let dead = DeadLettered { failed_at = now; reason = "lease expired after max attempts" }
+          let updated = { ...stored; record = { ...job; updated_at = now; state = dead } }
+          let swept = HashMap.insert key updated (Option.with_default jobs acc.swept)
+          { ...acc; swept = Some swept }
+      | Queued _
+        | RetryScheduled _
+        | Leased _
+        | Succeeded _
+        | DeadLettered _
+        | NeedsReconciliation _ ->
+        acc
 
-sweep_expired_entry : QueueName -> Float -> StoredJob payload -> StoredJob payload
-let sweep_expired_entry queue now stored =
-  let job = stored.record
-  if job.queue != queue then
-    stored
-  else
-    match job.state with
-    | Leased active ->
-      if now >= active.lease_expires_at && job.attempts >= retry_max_attempts job.retry_policy then
-        let dead = DeadLettered { failed_at = now; reason = "lease expired after max attempts" }
-        { ...stored; record = { ...job; updated_at = now; state = dead } }
-      else
-        stored
-    | _ -> stored
-
-choose_earlier_candidate :
-  Option (ClaimCandidate payload) -> ClaimCandidate payload -> Option (ClaimCandidate payload)
-let choose_earlier_candidate best candidate =
-  match best with
-  | None -> Some candidate
-  | Some current -> if is_earlier_candidate candidate current then Some candidate else best
-
-pick_claim_candidate :
-  QueueName ->
-  Float ->
-  HashMap.HashMap EqHash.Canonical String (StoredJob payload) ->
-  Option (ClaimCandidate payload)
-let pick_claim_candidate queue now jobs =
-  HashMap.reduce
-    (None : Option (ClaimCandidate payload))
-    (fun best stored key ->
-      if stored.record.queue != queue then
-        best
-      else
-        match eligible_ready_at stored.record now with
-        | None -> best
-        | Some ready_at -> choose_earlier_candidate best { key; stored; ready_at }
-    )
-    jobs
+  HashMap.reduce { swept = None; best = None } visit jobs
 
 validate_enqueue_timestamps : EnqueueRequest payload -> Float -> Result JobError Float
 let validate_enqueue_timestamps req now =
@@ -675,17 +642,14 @@ let validate_enqueue_timestamps req now =
     | Some at -> if Float.is_finite at then Ok at else Err InvalidTimestamp
 
 lookup_deduplicated :
-  EnqueueRequest payload -> HashMap.HashMap EqHash.Canonical String JobId -> Option JobId
+  EnqueueRequest payload -> HashMap.HashMap EqHash.Canonical (String, String) JobId -> Option JobId
 let lookup_deduplicated req idempotency_index =
   match req.idempotency_key with
   | None -> None
   | Some key -> HashMap.get (idempotency_scope_key req.queue key) idempotency_index
 
 resolve_enqueue_job_id :
-  Option JobId ->
-  Ref BigInt ->
-  HashMap.HashMap EqHash.Canonical String (StoredJob payload) ->{State}
-  Result JobError JobId
+  Option JobId -> Ref BigInt -> JobTable payload ->{State} Result JobError JobId
 let resolve_enqueue_job_id explicit_id auto_id_seq jobs =
   match explicit_id with
   | Some jid -> if HashMap.has (job_id_text jid) jobs then Err DuplicateJobId else Ok jid
@@ -693,8 +657,8 @@ let resolve_enqueue_job_id explicit_id auto_id_seq jobs =
 
 type alias MemoryStoreState payload = {
   limit : Int
-  jobs : Ref (HashMap.HashMap EqHash.Canonical String (StoredJob payload))
-  idempotency_index : Ref (HashMap.HashMap EqHash.Canonical String JobId)
+  jobs : Ref (JobTable payload)
+  idempotency_index : Ref (HashMap.HashMap EqHash.Canonical (String, String) JobId)
   enqueue_seq : Ref BigInt
   auto_id_seq : Ref BigInt
   lease_seq : Ref BigInt
@@ -759,39 +723,40 @@ claim_next_in_memory :
   { queue : QueueName; worker : WorkerId; ttl : LeaseTtl; now : Float } ->{State}
   Result JobError (Option (ClaimedJob payload))
 let claim_next_in_memory state req =
-  match add_positive_seconds req.now (lease_ttl_value req.ttl) with
-  | None -> Err InvalidTimestamp
-  | Some lease_expires_at ->
-    let swept =
-      HashMap.map
-        (fun stored _ -> sweep_expired_entry req.queue req.now stored)
-        (Ref.get state.jobs)
-    Ref.set state.jobs swept
-    match pick_claim_candidate req.queue req.now swept with
-    | None -> Ok None
-    | Some picked ->
-      let prev = picked.stored.record
-      match checked_inc_attempts prev.attempts with
-      | Err err -> Err err
-      | Ok next_attempts ->
-        let next_token_num = Ref.get state.lease_seq + 1n
-        Ref.set state.lease_seq next_token_num
-        let lease_token = LeaseToken next_token_num
-        let updated : JobRecord payload = {
-          ...prev
-          attempts = next_attempts
-          updated_at = req.now
-          state =
-            Leased {
-              worker = req.worker
-              lease_token
-              leased_at = req.now
-              lease_expires_at
-            }
+  let Some lease_expires_at = add_positive_seconds req.now (lease_ttl_value req.ttl) else
+    Err InvalidTimestamp
+  let jobs = Ref.get state.jobs
+  let scan = scan_claim req.queue req.now jobs
+  // Expiry stands even if there is no candidate or its attempt count overflows.
+  let swept =
+    match scan.swept with
+    | None -> jobs
+    | Some changed ->
+      Ref.set state.jobs changed
+      changed
+  let Some picked = scan.best else Ok None
+  let prev = picked.stored.record
+  match checked_inc_attempts prev.attempts with
+  | Err err -> Err err
+  | Ok next_attempts ->
+    let next_token_num = Ref.get state.lease_seq + 1n
+    Ref.set state.lease_seq next_token_num
+    let lease_token = LeaseToken next_token_num
+    let updated : JobRecord payload = {
+      ...prev
+      attempts = next_attempts
+      updated_at = req.now
+      state =
+        Leased {
+          worker = req.worker
+          lease_token
+          leased_at = req.now
+          lease_expires_at
         }
-        let next_stored = { ...picked.stored; record = updated }
-        Ref.set state.jobs (HashMap.insert picked.key next_stored swept)
-        Ok (Some { job = updated; lease_token; lease_expires_at })
+    }
+    let next_stored = { ...picked.stored; record = updated }
+    Ref.set state.jobs (HashMap.insert (job_id_text prev.id) next_stored swept)
+    Ok (Some { job = updated; lease_token; lease_expires_at })
 
 update_job_in_memory :
   MemoryStoreState payload ->
