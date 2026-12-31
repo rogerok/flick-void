@@ -23,6 +23,27 @@ Each comparison starts with a new disposable Git repository. The source consists
 
 The runner pins the public revision, sanitized base, policy tree, CI config digest and Sych engine revision. The CI archive digest is in the [pinned workflow](https://github.com/rogerok/flick-void/blob/3ce116b6fa3cc193d75c122c1646a8b1ed3244e7/.github/workflows/sych-pr-review.yml). The local executable digest is recorded separately. The config copy redirects artifact storage to the scratch directory and SQLite gets a fresh scratch path. Sych runs with explicit `--base`, `--head`, `--policy-ref` (the selected trusted commit), `--config`, `--models fake`, `--semantic off` and `--schema-lint off`. Each isolated fake-review subprocess is bounded by `FAKE_REVIEW_TIMEOUT_SECONDS` (60 s) to catch stalled runs rather than live model latency. A successful comparison requires the intended revision, trusted policy and config, affected hunk and a matching HEAD context fragment.
 
+## Standalone simplicity preference
+
+[VOID-16](candidates/simplicity/void-16.md) is a separate [candidate](candidates/simplicity/rules.yaml), not live policy or a change to the frozen Q8 arms. It covers mechanical control flow, not VOID-15's duplicate decisions. For an offline schema check from the repository root, overlay only the candidate in scratch:
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  unset SYCH_DATABASE_URL SYCH_OPENCODE_GO_KEY
+  git clone --quiet --shared --no-checkout . "$tmp"
+  cp -R .sych "$tmp/"
+  cat tests/sych-eval/candidates/simplicity/rules.yaml >> "$tmp/.sych/rules.yaml"
+  cp tests/sych-eval/candidates/simplicity/void-16.md "$tmp/.sych/contracts/"
+  sych config validate --config scripts/sych-ci.yaml --repo "$tmp"
+  sych doctor --config scripts/sych-ci.yaml --repo "$tmp"
+)
+```
+
+Before considering rollout, compare baseline and candidate on the report/pass cases in the contract. Count missed simplifications, unsafe suggestions and false alarms separately. Config validation does not measure reviewer quality. Live comparisons still require authorization and a budget guard.
+
 ## Candidate policies for Q8
 
 `--policy baseline` (A, default) trusts the sanitized base. `q3` (B) appends `candidates/q3/rules.yaml` and its contracts, and `q3-q4` (C) composes `candidates/q3/` then `candidates/q4/` onto the frozen policy in scratch. After Q9 promoted `VOID-08` and `VOID-10` into live `.sych/` and retired their duplicated copies under `candidates/q3/`, `scripts/sych_eval.py` reads the frozen Q8 v1 arms from the immutable pre-Q9 commit `31c22e602b20f962d51957655345aed5a9347ffe` so historical Q8 hashes and scoring remain bit-for-bit reproducible. Each contract must fit Sych 0.3.0's 4000-byte excerpt. The runner creates a separate policy commit, restores the baseline index and files **before** constructing either diff, and verifies the returned trusted ref independently of the diff base. Only the policy varies: source diffs, absence of CI evidence and model settings stay fixed.

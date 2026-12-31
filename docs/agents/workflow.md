@@ -52,6 +52,16 @@ If any of the three is missing, keep the decision in the issue or PR description
   - no `foreign` declarations or UI/DB/JWT imports in pure core packages;
   - no automatic write retry on `Uncertain` outcomes and no tokens in state/logs.
 
+### Simplicity pass
+
+Required after implementation and before validation. Read the changed path from the caller through success and refusal, including tests and examples. Apply [Flick style](flick-style.md) to the code you touched:
+
+1. What can disappear? Remove unused flexibility, forwarding steps and repeated decisions. Prefer a direct call or a standard operation where it expresses the same rule.
+2. Can a reader follow the ordinary case in order? Flatten mechanical branches. Keep meaningful alternatives visible. Check that complexity did not just move into callbacks, tiny helpers, the caller or a long explanation.
+3. What would the shorter version lose? Recheck the Step 1 guarantee and the distinguishing case: types, first error, short-circuiting, effect order and work performed. Keep the explicit version when it makes the decision clearer or protects the guarantee.
+
+Make the simplifications now, then validate the final version. No separate report or unrelated cleanup.
+
 ## 4. Validate and run Sych review
 
 - Run every matching row of [docs/agents/validation.md](validation.md) across all declared targets (**JS**, **Go**, **Flick VM**), always passing `--forbid-only` to `flick test`.

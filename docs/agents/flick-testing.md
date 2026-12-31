@@ -4,6 +4,8 @@ Concise reference adapted from `bondiano/flick-lang` (`reference/testing.md`, `C
 
 ## Flick coding rules
 
+Follow [Flick style](flick-style.md) for control flow, helper boundaries and examples. The lint limits below are ceilings, not readability targets.
+
 - **Formatting & warnings:** format every `.fl` file with `flick fmt` (checked via `flick fmt --check`) and keep `flick check --warnings-as-errors` clean.
 - **Keep default `[lint]` thresholds unweakened:** do not add `lint.allow`, `no-let-assert = false`, or relaxed thresholds in `flick.toml`, and never use `let assert` in `.fl` code or tests (rejected by default in Flick 0.5.0 with `FLICK-T027`; handle fallible paths explicitly with `match` or `let ... else`). Stay within Flick 0.5.0's default limits (`max-function-lines <= 60`, `max-nesting <= 4`, `max-complexity <= 10`, `max-params <= 4`).
 - **Explicit official dependencies & imports (Flick 0.5.0):** declare `std = "0.5.0"` and any official packages used (`http = "0.5.0"`, `ui = "0.5.0"`, etc.) in `[dependencies]` (`FLICK-R021`), explicitly `import` non-prelude modules (`FLICK-R022`; only compiler kernel modules and `Std.Prelude` qualifiers `List`, `String`, `Option`, `Result`, `Int`, `Float`, `Seq` are implicitly visible), and import `Ui` syntax plugins (`import Ui exposing (Ui, plugin ui, plugin component)`) where `ui {}` or `component` blocks are used.
