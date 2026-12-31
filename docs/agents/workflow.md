@@ -1,10 +1,10 @@
 # Implementation Workflow (`flick-void`)
 
-Use the [repository rules](../../AGENTS.md#start-here) for branch, privacy and publication permissions. A routine edit with a settled contract starts at [Step 1](#1-establish-the-contract-and-scope). If a contract question surfaces at any point, return to Step 0 before proceeding.
+Use the [repository rules](../../AGENTS.md#start-here) for branch, privacy and publication permissions. A routine edit with a settled contract starts at [Step 1](#1-establish-the-contract-and-scope), even when tracked by an issue.
 
 ## 0. Grill the issue before coding (Mandatory for non-trivial tasks)
 
-Before writing code for a GitHub issue (especially `S0`–`S6` or any contract/architecture task), stress-test the task with the owner (recommended: `/grill-me`):
+Before coding, stress-test every non-trivial task and any contract or architecture question with the owner (recommended: `/grill-me`). If such a question arises during the work, stop and return to Step 0 before writing more code.
 
 - Read the [English issue specification](../../AGENTS.md#bilingual-github-issues-mandatory), referenced [Submit](../submit/) or [proposal](../decisions/) sections, [glossary](../../GLOSSARY.md) and [accepted ADRs](../adr/). Respect the [source boundaries](../../AGENTS.md#issues-proposals-adrs-and-glossary).
 - For APIs, CLI ergonomics, test harnesses and module design, draw on [prior art](../../AGENTS.md#prior-art--design-references) within the [ecosystem boundary](../adr/0004-backend-and-contract-scope-over-flick-ui.md).
@@ -28,7 +28,7 @@ If any of the three is missing, keep the decision in the issue or PR description
 
 - Confirm the issue's scope and acceptance criteria. Agree on exclusive write paths and contract changes before parallel work, even in separate worktrees. `S1`–`S5` must use one pinned [S0 contract](../submit/S0.md) and edit only assigned paths. Only the `S0`/`S6` integrator edits shared contracts, manifests, lockfiles and app wiring.
 - Write down the exact inputs, entry point, current behavior and independently justified expectation. Before coding, use the [author checklist](quality.md) to choose the distinguishing check. For [prose only](quality.md#worked-examples), check the reader's path instead of writing a runtime test.
-- If a new domain term is resolved, update `GLOSSARY.md` inline (1–2 sentence definition + `_Avoid_` synonyms, zero implementation details).
+- Whenever you define a new domain term or clarify an existing one, update `GLOSSARY.md` inline (1–2 sentence definition + `_Avoid_` synonyms, zero implementation details).
 
 ## 2. Pin the behavior with tests first
 
