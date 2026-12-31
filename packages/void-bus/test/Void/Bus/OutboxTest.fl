@@ -6,6 +6,7 @@
 /// Flick VM, Go, JS `rt`, and JS `effect`.
 module Void.Bus.OutboxTest
 
+import Fail
 import Ref
 import Test exposing (expect, to)
 import Void.Bus as Bus exposing (
@@ -111,6 +112,14 @@ let rec must_append store env now =
     | Ok fallback -> fallback
     | Err _ -> must_append store env 0.0
 
+must_pending_entry : BigInt -> String -> String ->{; Test.AssertionFailed} OutboxEntry String
+let must_pending_entry n id topic =
+  let Ok seq = Bus.parse_outbox_seq n else Fail.fail (Test.AssertionFailed "invalid sequence")
+  let env = must_envelope { id; topic; partition = "p1"; payload = id }
+  let Ok row = Bus.new_pending_entry seq env 10.0 else
+    Fail.fail (Test.AssertionFailed "invalid entry")
+  row
+
 suite "per-partition FIFO and cross-partition independence" {
   test "RetryScheduled blocks same partition while other partitions advance independently" {
     let cap = must_max_entries 50
@@ -142,6 +151,8 @@ suite "per-partition FIFO and cross-partition independence" {
         mem.store
         (must_envelope { id = "pB-2"; topic = "orders"; partition = "part-B"; payload = "b2" })
         100.0
+
+    expect (mem.store.list_entries topic) |> to.equal (Ok [e1, e2, e3, e4])
 
     let seen : Ref (List (String, Int)) = Ref.make []
     let handler1 env =
@@ -312,6 +323,37 @@ suite "per-partition FIFO and cross-partition independence" {
           stale_conflicts = 0
         })
     expect (Ref.get delivered) |> to.equal ["seq-1", "seq-2", "seq-3"]
+  }
+
+  test "relay_batch compares exact sequences across the Float boundary and decimal widths" {
+    // "high" and "low" round to the same Float; "wide" sorts before both as text.
+    let rows = [
+      must_pending_entry 10000000000000000n "wide" "orders",
+      must_pending_entry 9007199254740993n "high" "orders",
+      must_pending_entry 9007199254740992n "low" "orders",
+      must_pending_entry 1n "other" "audit",
+    ]
+    let cap = must_max_entries 4
+    let store = Outbox.in_memory_outbox_store cap
+    let transition plan =
+      let Some row = List.find (fun e -> Bus.entry_seq e == Bus.planned_seq plan) rows else Err EntryNotFound
+      Bus.apply_planned_transition row plan
+    let external = { ...store; list_entries = fun _ -> Ok rows; transition }
+    let req = {
+      subscriber = must_subscriber "sorter"
+      topic = must_topic "orders"
+      policy = Bus.default_retry_policy
+      now = 10.0
+      limit = must_batch_limit 4
+    }
+    let delivered : Ref (List String) = Ref.make []
+    let handler env =
+      Ref.update delivered (++ [Bus.event_id_text (Bus.envelope_id env)])
+      Ack
+
+    expect (Outbox.relay_batch external (Outbox.in_memory_processed_store cap) req handler)
+      |> to.equal (Ok { ...Outbox.empty_relay_report; acknowledged = 3 })
+    expect (Ref.get delivered) |> to.equal ["low", "high", "wide"]
   }
 }
 
@@ -506,6 +548,7 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
     expect (proc.store.mark_processed sub_ab evt_c 50.0) |> to.equal (Ok ())
     expect (proc.store.has_processed sub_ab evt_c) |> to.equal (Ok true)
     expect (proc.store.has_processed sub_a evt_bc) |> to.equal (Ok false)
+    expect (proc.store.has_processed sub_a evt_c) |> to.equal (Ok false)
 
     let e1 =
       must_append
@@ -564,6 +607,9 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
     let existing_id = must_event_id "already-done"
     expect (proc.store.mark_processed sub existing_id 10.0) |> to.equal (Ok ())
     expect (proc.store.mark_processed sub existing_id 11.0) |> to.equal (Ok ())
+    expect (proc.store.mark_processed sub existing_id (0.0 / 0.0)) |> to.equal (Err InvalidStoreTimestamp)
+    expect (proc.store.mark_processed sub (must_event_id "cap-1") (1.0 / 0.0))
+      |> to.equal (Err InvalidStoreTimestamp)
     expect (proc.store.mark_processed sub (must_event_id "cap-1") 12.0) |> to.equal (Err StoreFull)
     expect (proc.entry_count ()) |> to.equal 1
 
@@ -673,16 +719,18 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
         mem.store
         (must_envelope { id = "other-1"; topic = "audit"; partition = "p1"; payload = "x" })
         10.0)
-    ignore
-      (must_append
+    let first =
+      must_append
         mem.store
         (must_envelope { id = "ord-1"; topic = "orders"; partition = "p1"; payload = "1" })
-        10.0)
-    ignore
-      (must_append
+        10.0
+    let second =
+      must_append
         mem.store
         (must_envelope { id = "ord-2"; topic = "orders"; partition = "p2"; payload = "2" })
-        10.0)
+        10.0
+
+    expect (mem.store.list_entries orders) |> to.equal (Ok [first, second])
 
     let nan = 0.0 / 0.0
     expect (Outbox.relay_batch

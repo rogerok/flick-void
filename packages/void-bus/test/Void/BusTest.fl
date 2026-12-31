@@ -350,6 +350,36 @@ suite "pure outbox state-machine transitions" {
               expect (Bus.planned_updated_at plan3) |> to.equal 115.0
   }
 
+  test "only a retry with attempts remaining validates the delay" {
+    let entry = must_pending_entry 10.0
+    let cfg = { max_attempts = 2; base_backoff_seconds = 1.0; max_backoff_seconds = 10.0 }
+    let invalid = NackRetry { reason = "busy"; delay_seconds = Some (-1.0) }
+    expect (Bus.plan_delivery_transition (must_policy cfg) entry invalid 11.0)
+      |> to.equal (Err (TransitionTimeError InvalidRetryDelay))
+
+    let final_policy = must_policy { ...cfg; max_attempts = 1 }
+    let final_status outcome =
+      Bus.plan_delivery_transition final_policy entry outcome 11.0 |> Result.map Bus.planned_next_status
+    expect (final_status invalid) |> to.equal (Ok (DeadLettered { reason = "busy" }))
+    expect (final_status (UncertainOutcome { reason = "timeout" }))
+      |> to.equal (Ok (NeedsReconciliation { reason = "timeout" }))
+  }
+
+  test "delivery rejects each stale snapshot field independently" {
+    let entry = must_pending_entry 10.0
+    let snap = Bus.outbox_entry_snapshot entry
+    let Ok plan = Bus.plan_delivery_transition Bus.default_retry_policy entry Ack 11.0 else
+      Test.check (Test.is_true "expected delivery plan" false)
+    let check_stale changed =
+      let Ok current = Bus.parse_outbox_entry changed else
+        Test.check (Test.is_true "expected valid changed snapshot" false)
+      expect (Bus.apply_planned_transition current plan) |> to.equal (Err StaleTransition)
+
+    check_stale { ...snap; seq = Bus.next_outbox_seq snap.seq }
+    check_stale { ...snap; version = Bus.next_outbox_version snap.version }
+    check_stale { ...snap; attempts = 1 }
+  }
+
   test "rejects non-advancing float retry timestamps and attempt overflow (VOID-08)" {
     let policy =
       must_policy { max_attempts = 5; base_backoff_seconds = 1.0; max_backoff_seconds = 60.0 }
@@ -398,6 +428,8 @@ suite "pure outbox state-machine transitions" {
     match make_with Acknowledged with
     | Ok e ->
       expect (Bus.plan_delivery_transition policy e Ack 20.0) |> to.equal (Err NonDeliverableStatus)
+      expect (Bus.plan_delivery_transition policy e Ack (0.0 / 0.0))
+        |> to.equal (Err (TransitionTimeError InvalidTimestamp))
     | Err _ -> Test.check (Test.is_true "expected Ack entry" false)
 
     match make_with (DeadLettered { reason = "bad" }) with
@@ -416,6 +448,9 @@ suite "pure outbox state-machine transitions" {
     let pending = must_pending_entry 10.0
     expect (Bus.plan_reconcile_ack pending 20.0) |> to.equal (Err InvalidStatusTransition)
     expect (Bus.plan_reconcile_requeue pending 20.0) |> to.equal (Err InvalidStatusTransition)
+    let nan = 0.0 / 0.0
+    expect (Bus.plan_reconcile_ack pending nan) |> to.equal (Err InvalidStoreTimestamp)
+    expect (Bus.plan_reconcile_requeue pending nan) |> to.equal (Err InvalidStoreTimestamp)
 
     match
       Bus.parse_outbox_entry {
@@ -429,7 +464,6 @@ suite "pure outbox state-machine transitions" {
     with
     | Err err -> Test.check (Test.is_true "expected NeedsReconciliation entry, got \{show err}" false)
     | Ok halted ->
-      let nan = 0.0 / 0.0
       expect (Bus.plan_reconcile_ack halted nan) |> to.equal (Err InvalidStoreTimestamp)
       expect (Bus.plan_reconcile_requeue halted nan) |> to.equal (Err InvalidStoreTimestamp)
 
