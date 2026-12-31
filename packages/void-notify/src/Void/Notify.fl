@@ -258,23 +258,10 @@ type alias DispatchReport channel = {
 // Opaque domain parsers & accessors
 // ---------------------------------------------------------------------------
 
-is_ascii_whitespace_or_control : Int -> Bool
-let is_ascii_whitespace_or_control byte = byte <= 32 || byte == 127
-
 is_e2_whitespace_bytes : Int -> Int -> Bool
 let is_e2_whitespace_bytes b2 b3 =
   (b2 == 128 && ((b3 >= 128 && b3 <= 138) || b3 == 168 || b3 == 169 || b3 == 175))
     || (b2 == 129 && b3 == 159)
-
-is_other_3byte_whitespace : Int -> Int -> Int -> Bool
-let is_other_3byte_whitespace b1 b2 b3 =
-  (b1 == 225 && b2 == 154 && b3 == 128)
-    || (b1 == 227 && b2 == 128 && b3 == 128)
-    || (b1 == 239 && b2 == 187 && b3 == 191)
-
-is_3byte_whitespace : Int -> Int -> Int -> Bool
-let is_3byte_whitespace b1 b2 b3 =
-  (b1 == 226 && is_e2_whitespace_bytes b2 b3) || is_other_3byte_whitespace b1 b2 b3
 
 has_control_bytes : List Int -> Bool
 let rec has_control_bytes bytes =
@@ -290,20 +277,17 @@ let rec has_whitespace_or_control_bytes bytes =
   | [] -> false
   | [194, b2, ...rest] ->
     if b2 >= 128 && b2 <= 160 then true else has_whitespace_or_control_bytes rest
-  | [b1, b2, b3, ...rest] ->
-    if is_3byte_whitespace b1 b2 b3 || is_ascii_whitespace_or_control b1 then
-      true
-    else
-      has_whitespace_or_control_bytes ([b2, b3] ++ rest)
-  | [b, ...rest] ->
-    if is_ascii_whitespace_or_control b then true else has_whitespace_or_control_bytes rest
+  | [226, b2, b3, ...rest] ->
+    if is_e2_whitespace_bytes b2 b3 then true else has_whitespace_or_control_bytes rest
+  | [225, 154, 128, ..._] | [227, 128, 128, ..._] | [239, 187, 191, ..._] -> true
+  | [b, ...rest] -> if b <= 32 || b == 127 then true else has_whitespace_or_control_bytes rest
 
 validate_id_text : String -> Result IdError String
 let validate_id_text raw =
   let trimmed = String.trim raw
   if trimmed == "" then
     Err EmptyId
-  else if has_control_bytes (Bytes.from_string raw) then
+  else if raw != trimmed && has_control_bytes (Bytes.from_string raw) then
     Err InvalidIdCharacters
   else
     let trimmed_bytes = Bytes.from_string trimmed
@@ -385,24 +369,6 @@ let is_quiet (QuietWindow inner) hour =
 default_override_policy : OverridePolicy
 let default_override_policy = RespectUserPreferences
 
-channel_seen : Eq channel => channel -> List channel -> Bool
-let channel_seen target seen = List.any (== target) seen
-
-deduplicate_candidates :
-  Eq channel =>
-  List (ChannelCandidate channel) ->
-  List channel ->
-  List (ChannelCandidate channel) ->
-  List (ChannelCandidate channel)
-let rec deduplicate_candidates remaining seen acc =
-  match remaining with
-  | [] -> List.reverse acc
-  | [cand, ...rest] ->
-    if channel_seen cand.channel seen then
-      deduplicate_candidates rest seen acc
-    else
-      deduplicate_candidates rest ([cand.channel] ++ seen) ([cand] ++ acc)
-
 bypasses_quiet_hours : Urgency -> OverridePolicy -> Bool
 let bypasses_quiet_hours urgency override_policy =
   urgency == Critical
@@ -462,7 +428,7 @@ plan_deliveries :
   LocalHour ->
   DeliveryPlan channel payload
 let plan_deliveries notif candidates override_policy hour =
-  let unique = deduplicate_candidates candidates [] []
+  let unique = List.dedupe_with (fun a b -> a.channel == b.channel) candidates
   let decisions = List.map (evaluate_candidate notif.urgency override_policy hour) unique
   DeliveryPlan { notification = notif; decisions }
 
@@ -534,19 +500,6 @@ let dispatch_decision sender notif decision =
   | SkipChannel { channel; reason } -> { channel; outcome = Skipped reason }
   | DeliverNow channel -> { channel; outcome = outcome_from_send (sender.send notif channel) }
 
-dispatch_decisions :
-  ChannelSender channel payload r ->
-  Notification payload ->
-  List (PlannedChannel channel) ->
-  List (ChannelResult channel) ->{r}
-  List (ChannelResult channel)
-let rec dispatch_decisions sender notif remaining acc =
-  match remaining with
-  | [] -> List.reverse acc
-  | [decision, ...rest] ->
-    let result = dispatch_decision sender notif decision
-    dispatch_decisions sender notif rest ([result] ++ acc)
-
 /// Executes an immutable `DeliveryPlan` against a polymorphic `ChannelSender`.
 ///
 /// - Invokes `sender.send` strictly in plan order and strictly once per
@@ -559,7 +512,7 @@ let rec dispatch_decisions sender notif remaining acc =
 dispatch_plan :
   ChannelSender channel payload r -> DeliveryPlan channel payload ->{r} DispatchReport channel
 let dispatch_plan sender (DeliveryPlan inner) =
-  let results = dispatch_decisions sender inner.notification inner.decisions []
+  let results = List.map (dispatch_decision sender inner.notification) inner.decisions
   {
     notification_id = inner.notification.id
     recipient = inner.notification.recipient
@@ -626,25 +579,32 @@ let uncertain_channels report =
 
 /// Returns `true` if at least one channel recorded a `Failed` outcome.
 has_failures : DispatchReport channel -> Bool
-let has_failures report = not (List.is_empty (failed_channels report))
+let has_failures report =
+  List.any
+    (fun entry ->
+      match entry.outcome with
+      | Failed _ -> true
+      | _ -> false
+    )
+    report.results
 
 /// Returns `true` if at least one channel recorded an `Uncertain` outcome.
 has_uncertain : DispatchReport channel -> Bool
-let has_uncertain report = not (List.is_empty (uncertain_channels report))
+let has_uncertain report =
+  List.any
+    (fun entry ->
+      match entry.outcome with
+      | Uncertain _ -> true
+      | _ -> false
+    )
+    report.results
 
 /// Returns `true` iff `report.results` is non-empty and **every** channel in
 /// the report achieved `Delivered` (no skipped, deferred, failed, or uncertain
 /// entries). Returns `false` for empty reports.
 all_delivered : DispatchReport channel -> Bool
 let all_delivered report =
-  not (List.is_empty report.results)
-    && List.all
-      (fun entry ->
-        match entry.outcome with
-        | Delivered -> true
-        | _ -> false
-      )
-      report.results
+  not (List.is_empty report.results) && List.all (_.outcome == Delivered) report.results
 
 /// Returns `true` iff at least one channel was delivered (`Delivered`) and
 /// zero attempted channels ended in `Failed` or `Uncertain`.
@@ -654,6 +614,11 @@ let all_delivered report =
 /// report where every channel was skipped/deferred returns `false`.
 all_planned_delivered : DispatchReport channel -> Bool
 let all_planned_delivered report =
-  not (List.is_empty (delivered_channels report))
-    && not (has_failures report)
-    && not (has_uncertain report)
+  List.any (_.outcome == Delivered) report.results
+    && List.all
+      (fun entry ->
+        match entry.outcome with
+        | Failed _ | Uncertain _ -> false
+        | Delivered | Skipped _ | DeferredQuietHours -> true
+      )
+      report.results

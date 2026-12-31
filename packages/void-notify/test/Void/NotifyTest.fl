@@ -121,6 +121,14 @@ suite "opaque domain types" {
     expect (Notify.parse_notification_id over_utf8_258) |> to.equal (Err IdTooLong)
   }
 
+  test "preserves adjacent multibyte characters in both IDs" {
+    let text = "¢€界"
+    expect (Result.map Notify.notification_id_text (Notify.parse_notification_id text))
+      |> to.equal (Ok text)
+    expect (Result.map Notify.recipient_id_text (Notify.parse_recipient_id text))
+      |> to.equal (Ok text)
+  }
+
   test.each ["", "   ", "\t\r\n"] "rejects blank IDs ({0})" (raw) {
     expect (Notify.parse_notification_id raw) |> to.equal (Err EmptyId)
     expect (Notify.parse_recipient_id raw) |> to.equal (Err EmptyId)
@@ -135,6 +143,7 @@ suite "opaque domain types" {
       "notif-1\n",
       "\tnotif-1",
       "notif-1\r\n",
+      repeat_text 257 "a" ++ "\n",
     ]
     List.each
       (fun raw ->
@@ -160,6 +169,9 @@ suite "opaque domain types" {
       [97, 226, 129, 159, 98],
       [97, 227, 128, 128, 98],
       [97, 239, 187, 191, 98],
+      // U+2028 at the edge after é; U+205F inside an already overlong ID.
+      [195, 169, 226, 128, 168],
+      Bytes.from_string (repeat_text 257 "a" ++ "¢€") ++ [226, 129, 159, 98],
     ]
     List.each
       (fun raw_bytes ->
@@ -493,6 +505,35 @@ suite "phase 2: dispatch_plan execution, no-retry & partial failure visibility" 
     expect (Notify.all_planned_delivered full_report) |> to.be_true
   }
 
+  test.each [Skipped ChannelDisabled, DeferredQuietHours] "only {0} is not a delivery" (outcome) {
+    let report = {
+      notification_id = must_notification_id "notif-101"
+      recipient = must_recipient_id "user-42"
+      results = [{ channel = Email; outcome }]
+    }
+    expect (Notify.all_delivered report) |> to.equal false
+    expect (Notify.all_planned_delivered report) |> to.equal false
+  }
+
+  test.each [
+    (SendFailed { reason = "refused" }, true, false),
+    (SendUncertain { reason = "timeout" }, false, true),
+  ] "a later delivery does not erase {0}" (first, failed, uncertain) {
+    let candidates = [
+      make_candidate Email true true Enabled,
+      make_candidate InApp true true Enabled,
+    ]
+    let plan =
+      Notify.plan_deliveries (sample_notification Normal) candidates RespectUserPreferences (must_hour 12)
+    let sender = { send = fun _n ch -> if ch == Email then first else Sent }
+    let report = Notify.dispatch_plan sender plan
+    expect (Notify.delivered_channels report) |> to.equal [InApp]
+    expect (Notify.has_failures report) |> to.equal failed
+    expect (Notify.has_uncertain report) |> to.equal uncertain
+    expect (Notify.all_delivered report) |> to.equal false
+    expect (Notify.all_planned_delivered report) |> to.equal false
+  }
+
   test "works polymorphically over unrelated caller channel and payload types" {
     let notif : Notification String = {
       id = must_notification_id "evt-9"
@@ -516,5 +557,7 @@ suite "phase 2: dispatch_plan execution, no-retry & partial failure visibility" 
     expect (Ref.get seen_payloads) |> to.equal [(10, "invoice paid")]
     expect (Notify.delivered_channels report) |> to.equal [10]
     expect (Notify.skipped_channels report) |> to.equal [(20, ChannelDisabled)]
+    expect (Notify.all_delivered report) |> to.equal false
+    expect (Notify.all_planned_delivered report) |> to.be_true
   }
 }
