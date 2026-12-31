@@ -295,15 +295,13 @@ suite "per-queue idempotency and bounded store capacity" {
     expect (second_id == first_id) |> to.equal false
     expect (mem.job_count ()) |> to.equal 2
 
-    // Even when store is at MaxJobs capacity, deduplication still succeeds!
-    expect
-      (store.enqueue
-        {
-          ...(simple_req emails "send-v3-when-full")
-          idempotency_key = Some key
-        }
-        170.0)
-      |> to.equal (Ok (Deduplicated first_id))
+    // At capacity only the original key on this queue can deduplicate.
+    let full_req = { ...(simple_req emails "send-v3-when-full"); idempotency_key = Some key }
+    let different_key = { ...full_req; idempotency_key = Some (must_idem_key "order-43") }
+    expect (store.enqueue different_key 170.0) |> to.equal (Err StoreFull)
+    expect (store.enqueue full_req 170.0) |> to.equal (Ok (Deduplicated first_id))
+    expect (Option.map .payload (store.get_job first_id)) |> to.equal (Some "send-v1")
+    expect (Option.map .payload (store.get_job second_id)) |> to.equal (Some "charge-v1")
 
     // A brand-new job fails closed with StoreFull without mutating store.
     expect (store.enqueue (simple_req emails "overflow") 170.0) |> to.equal (Err StoreFull)
@@ -469,9 +467,11 @@ suite "ordering, monotonic LeaseToken fencing, heartbeat, and reclaim" {
       |> to.equal (Some (Succeeded { completed_at = 160.0 }))
   }
 
-  test "expired lease at max_attempts transitions to DeadLettered and does not wedge queue" {
-    let store = Jobs.in_memory_job_store (must_max_jobs 10)
-    let q = must_queue "critical"
+  test.each [("z", "a"), ("a", "z")] "expires only the claimed queue and breaks ready ties by insertion: {0} before {1}" (first, second) {
+    let mem = Jobs.new_in_memory_job_store (must_max_jobs 6)
+    let store = mem.store
+    let a = must_queue "A"
+    let b = must_queue "B"
     let w1 = must_worker "w1"
     let w2 = must_worker "w2"
     let ttl = must_ttl 20.0
@@ -482,24 +482,56 @@ suite "ordering, monotonic LeaseToken fencing, heartbeat, and reclaim" {
         max_backoff_seconds = 30.0
       }
 
-    let first_id =
-      must_enqueued (store.enqueue { ...(simple_req q "expires-out"); retry_policy = one_shot } 10.0)
-    let second_id =
-      must_enqueued (store.enqueue { ...(simple_req q "healthy-next"); retry_policy = one_shot } 11.0)
+    let lease_once queue payload =
+      let req = { ...(simple_req queue payload); retry_policy = one_shot }
+      let id = must_enqueued (store.enqueue req 10.0)
+      let claimed = must_claimed (store.claim_next queue w1 ttl 10.0)
+      expect claimed.job.id |> to.equal id
+      expect claimed.job.attempts |> to.equal 1
+      claimed.job
+    let a1 = lease_once a "expired-a1"
+    let a2 = lease_once a "expired-a2"
+    let b1 = lease_once b "expired-b1"
 
-    // Worker 1 claims first_id (attempts=1 == max_attempts=1) and crashes.
-    let c1 = must_claimed (store.claim_next q w1 ttl 10.0)
-    expect c1.job.id |> to.equal first_id
-    expect c1.job.attempts |> to.equal 1
+    // All three are eligible at t=30, but the oldest insertion became ready last.
+    let later =
+      must_enqueued (store.enqueue { ...(simple_req a "later"); available_at = Some 30.0 } 11.0)
+    let enqueue_tied name =
+      let req = { ...(simple_req a name); id = Some (must_job_id name); retry_policy = one_shot }
+      must_enqueued (store.enqueue req 11.0)
+    let winner = enqueue_tied first
+    let runner_up = enqueue_tied second
 
-    // At t=30 (expiry), Worker 2's claim_next dead-letters first_id and claims second_id!
-    let c2 = must_claimed (store.claim_next q w2 ttl 30.0)
-    expect c2.job.id |> to.equal second_id
-    expect c2.job.attempts |> to.equal 1
-    expect (Jobs.lease_token_value c2.lease_token) |> to.equal 2n
+    let picked = must_claimed (store.claim_next a w2 ttl 30.0)
+    expect picked.job.id |> to.equal winner
+    expect picked.job.payload |> to.equal first
+    expect picked.job.attempts |> to.equal 1
+    expect (Jobs.lease_token_value picked.lease_token) |> to.equal 4n
+    expect picked.job.state
+      |> to.equal
+        (Leased {
+          worker = w2
+          lease_token = picked.lease_token
+          leased_at = 30.0
+          lease_expires_at = 50.0
+        })
+    expect (store.get_job winner) |> to.equal (Some picked.job)
+    expect (Option.map .state (store.get_job runner_up))
+      |> to.equal (Some (Queued { available_at = 11.0 }))
+    expect (Option.map .state (store.get_job later))
+      |> to.equal (Some (Queued { available_at = 30.0 }))
 
-    expect (Option.map .state (store.get_job first_id))
-      |> to.equal (Some (DeadLettered { failed_at = 30.0; reason = "lease expired after max attempts" }))
+    let expect_expired job at =
+      let state = DeadLettered { failed_at = at; reason = "lease expired after max attempts" }
+      expect (store.get_job job.id)
+        |> to.equal (Some { ...(job : JobRecord String); updated_at = at; state })
+    expect_expired a1 30.0
+    expect_expired a2 30.0
+    expect (store.get_job b1.id) |> to.equal (Some b1)
+
+    expect (store.claim_next b w2 ttl 31.0) |> to.equal (Ok None)
+    expect_expired b1 31.0
+    expect (mem.current_lease_token ()) |> to.equal (Some picked.lease_token)
   }
 }
 
