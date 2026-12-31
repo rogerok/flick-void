@@ -111,3 +111,15 @@ Before opening a PR or finishing a turn:
 2. Run `git diff --check` and inspect the full diff for stray probes, `test.only`, or unintended files.
 3. Run local Sych review when available (`sych review --models cheap_go`) and address all findings / `UNKNOWN` obligations after PR Sych review.
 4. Include `Closes #<n>` for every completed sub-issue in the PR description (never `Closes #67` or `Closes <epic>`), and hand off using the exact report template in [workflow.md](workflow.md).
+
+## Proposal: source-only migrations
+
+> **Trial only (#586). Today:** [Step 0](workflow.md#0-grill-the-issue-before-coding-mandatory-for-non-trivial-tasks), owner approval, [triage](#5-triaging-new-sub-issues-from-ongoing-audits) and [exclusive scope](workflow.md#1-establish-the-contract-and-scope) still govern. This grants no permission, changes no assignment and reopens no frozen contract.
+
+**If adopted**, before API stability the owner could explicitly delegate a bounded source-only choice to the Coordinator under the [design trial](design.md#route-the-decision): renaming, changing signatures, moving modules or packages, or reshaping public ADTs. A rename still breaks source. Honor existing promises; infer no stability tier from a version or lack of local callers.
+
+Show the same caller before and after, including refusal. Have an independent consumer demonstrate the gain, weigh it against migration cost and identify known clients and risks to unknown ones. Check the issue, [accepted ADRs](../adr/), tests and actual consumers: a private helper name may be incidental; a distinct error used for recovery is not. Keep the existing API if the benefit is unproven.
+
+Stop and escalate to the owner for any behavior change, capability loss or material uncertainty. The same applies to changes in wire format, storage, protocol, security, reliability, delivery, idempotency, external dependencies, licensing or [ecosystem ownership](../adr/0004-backend-and-contract-scope-over-flick-ui.md).
+
+One migration owner would coordinate a single cutover across all controlled callers, imports and exports, manifests, examples, docs, fixtures and tests. Secure the whole scope first, respecting integrator-only paths. Remove old paths without shims and [check the migration at the consumer](validation.md#proposal-checking-a-source-only-migration).
