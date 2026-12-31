@@ -638,6 +638,15 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
       expect (submit_view tr_401.state).draft |> to.equal { body = "fixed" }
       expect (submit_view tr_401.state).operation_error |> to.equal
         (Some (Unauthenticated "authentication required"))
+
+      let outcome_404 = classify_write_response cfg ts.article { status = 404; body = "" }
+      let tr_404 =
+        on_submit_msg (WriteCompleted { attempt = attempt2; outcome = outcome_404 }) tr_send2.state
+      expect tr_404.commands |> to.equal []
+      let view_404 = submit_view tr_404.state
+      expect view_404.draft |> to.equal { body = "fixed" }
+      expect view_404.operation_error |> to.equal (Some (ArticleNotFound ts.article))
+      expect view_404.recovery_actions |> to.equal []
     )
   }
 
@@ -1713,98 +1722,73 @@ suite "Conduit.App.SocialFeedback: scoped ADT lifecycle, reconciliation & late-r
   }
 
   test "refresh failure stays retryable, 404 stays TargetMissing, and 200 reconciles and clears" {
-    with_route_username "alice" (fun alice ->
-      let ctx = { session_epoch = 3; route_key = "Article:post-1" }
-      let s0 = SocialFeedback.initial_store ctx.session_epoch ctx.route_key
-      let target = FollowTarget alice
+    let Ok alice = Paths.Username.parse "alice" else Test.mismatch "Invalid unfollow username"
+    let ctx = { session_epoch = 3; route_key = "Article:post-1" }
+    let s0 = SocialFeedback.initial_store ctx.session_epoch ctx.route_key
+    let target = FollowTarget alice
+    let request = { target; intent = UnfollowUser }
+    let (WriteAccepted w, s1) = SocialFeedback.begin_write ctx request s0 else
+      Test.mismatch "Unfollow write was blocked"
+    expect w.target |> to.equal target
+    let (settled, s2) =
+      SocialFeedback.complete_write_problem
+        ctx
+        { started_scope = w.started_scope; target = w.target; generation = w.generation }
+        OutcomeUnknown
+        s1
+    expect settled |> to.equal (WriteSettledNeedsAttention OutcomeUnknown)
+    let attention = {
+      generation = w.generation
+      intent = UnfollowUser
+      problem = OutcomeUnknown
+      refresh = RefreshIdle
+    }
+    expect (SocialFeedback.lifecycle_in_scope ctx target s2) |> to.equal (NeedsAttention attention)
 
-      let (start_w, s1) =
-        SocialFeedback.begin_write ctx { target; intent = UnfollowUser } s0
-      match start_w with
-      | WriteAccepted w ->
-        let (_, s2) =
-          SocialFeedback.complete_write_problem
-            ctx
-            { started_scope = w.started_scope; target; generation = w.generation }
-            OutcomeUnknown
-            s1
-        let (r1, s3) = SocialFeedback.begin_refresh ctx target s2
-        match r1 with
-        | RefreshAccepted ref1 ->
-          expect (SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope ctx target s3))
-            |> to.be_true
-          expect (SocialFeedback.refresh_button_label (Refreshing ref1.refresh_generation))
-            |> to.equal "Refreshing..."
-          // Duplicate refresh click or write click while refreshing is ignored.
-          let (dup_ref, _) = SocialFeedback.begin_refresh ctx target s3
-          let (dup_write, _) = SocialFeedback.begin_write ctx { target; intent = UnfollowUser } s3
-          expect dup_ref |> to.equal RefreshIgnored
-          expect dup_write |> to.equal WriteIgnoredBusy
+    let (RefreshAccepted ref1, s3) = SocialFeedback.begin_refresh ctx target s2 else
+      Test.mismatch "First refresh was blocked after the unknown unfollow outcome"
+    expect ref1.target |> to.equal target
+    let true = SocialFeedback.is_busy (SocialFeedback.lifecycle_in_scope ctx target s3) else
+      Test.mismatch "First refresh did not mark Alice busy"
+    expect (SocialFeedback.refresh_button_label (Refreshing ref1.refresh_generation))
+      |> to.equal "Refreshing..."
+    let (dup_ref, _) = SocialFeedback.begin_refresh ctx target s3
+    let (dup_write, _) = SocialFeedback.begin_write ctx request s3
+    expect dup_ref |> to.equal RefreshIgnored
+    expect dup_write |> to.equal WriteIgnoredBusy
 
-          // First refresh fails -> RefreshFailed, still retryable.
-          let (fail_res, s4) =
-            SocialFeedback.complete_refresh_failed
-              ctx
-              {
-                started_scope = ref1.started_scope
-                target
-                refresh_generation = ref1.refresh_generation
-              }
-              s3
-          expect fail_res |> to.equal RefreshSettledFailed
-          let life_failed = SocialFeedback.lifecycle_in_scope ctx target s4
-          expect (SocialFeedback.is_busy life_failed) |> to.equal false
-          match SocialFeedback.feedback_message target "alice" life_failed with
-          | None -> expect false |> to.be_true
-          | Some msg ->
-            expect (String.contains "Refresh failed" msg) |> to.be_true
-            expect (String.contains "unfollowing alice" msg) |> to.be_true
+    let (fail_res, s4) = SocialFeedback.complete_refresh_failed ctx ref1 s3
+    expect fail_res |> to.equal RefreshSettledFailed
+    let life_failed = SocialFeedback.lifecycle_in_scope ctx target s4
+    expect life_failed |> to.equal (NeedsAttention { ...attention; refresh = RefreshFailed })
+    let false = SocialFeedback.is_busy life_failed else
+      Test.mismatch "First refresh failure left Alice busy"
+    let Some msg = SocialFeedback.feedback_message target "alice" life_failed else
+      Test.mismatch "First refresh failure showed no feedback"
+    let true = String.contains "Refresh failed" msg else
+      Test.mismatch "First refresh feedback omitted the read failure"
+    let true = String.contains "unfollowing alice" msg else
+      Test.mismatch "First refresh feedback omitted the unfollow target"
 
-          // Second refresh gets 404 -> TargetMissing (never claims recovery).
-          let (r2, s5) = SocialFeedback.begin_refresh ctx target s4
-          match r2 with
-          | RefreshAccepted ref2 ->
-            let (miss_res, s6) =
-              SocialFeedback.complete_refresh_missing
-                ctx
-                {
-                  started_scope = ref2.started_scope
-                  target
-                  refresh_generation = ref2.refresh_generation
-                }
-                s5
-            expect miss_res |> to.equal RefreshSettledMissing
-            expect (SocialFeedback.lifecycle_in_scope ctx target s6) |> to.equal (
-              NeedsAttention {
-                generation = w.generation
-                intent = UnfollowUser
-                problem = TargetMissing
-                refresh = RefreshIdle
-              }
-            )
+    let (RefreshAccepted ref2, s5) = SocialFeedback.begin_refresh ctx target s4 else
+      Test.mismatch "Second refresh was blocked after the failed read"
+    expect ref2.target |> to.equal target
+    let (miss_res, s6) = SocialFeedback.complete_refresh_missing ctx ref2 s5
+    expect miss_res |> to.equal RefreshSettledMissing
+    expect (SocialFeedback.lifecycle_in_scope ctx target s6) |> to.equal
+      (NeedsAttention { ...attention; problem = TargetMissing })
+    let true = SocialFeedback.effective_following ctx alice true s6 else
+      Test.mismatch "Second refresh treated 404 as a successful unfollow"
 
-            // Third refresh succeeds -> updates effective_following and clears feedback.
-            let (r3, s7) = SocialFeedback.begin_refresh ctx target s6
-            match r3 with
-            | RefreshAccepted ref3 ->
-              let (ok_res, s8) =
-                SocialFeedback.complete_refresh_ok
-                  ctx
-                  {
-                    started_scope = ref3.started_scope
-                    target
-                    refresh_generation = ref3.refresh_generation
-                  }
-                  (ReconciledFollow { username = alice; following = false })
-                  s7
-              expect ok_res |> to.equal RefreshSettledOk
-              expect (SocialFeedback.lifecycle_in_scope ctx target s8) |> to.equal Idle
-              expect (SocialFeedback.effective_following ctx alice true s8) |> to.equal false
-            | RefreshIgnored -> expect false |> to.be_true
-          | RefreshIgnored -> expect false |> to.be_true
-        | RefreshIgnored -> expect false |> to.be_true
-      | WriteIgnoredBusy -> expect false |> to.be_true
-    )
+    let (RefreshAccepted ref3, s7) = SocialFeedback.begin_refresh ctx target s6 else
+      Test.mismatch "Third refresh was blocked after the missing profile"
+    expect ref3.target |> to.equal target
+    let snapshot = ReconciledFollow { username = alice; following = false }
+    let (ok_res, s8) = SocialFeedback.complete_refresh_ok ctx ref3 snapshot s7
+    expect ok_res |> to.equal RefreshSettledOk
+    let false = SocialFeedback.effective_following ctx alice true s8 else
+      Test.mismatch "Third refresh did not apply the confirmed unfollow"
+    expect (SocialFeedback.lifecycle_in_scope ctx target s8) |> to.equal Idle
   }
 
   test "drops late write and refresh replies across navigation, return visits, and reader switch" {
