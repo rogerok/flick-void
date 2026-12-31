@@ -1,229 +1,61 @@
-/// HS256 JWT `TokenCodec` adapter for `Void.Auth.Session` built over Flick's `std`
-/// `Jwt.sign` / `Crypto.hmac` and opaque `SigningKey` (№25, №39).
+/// HS256 adapter for `Void.Auth.Session`. For ordinary authentication, pass `hs256 key`
+/// to `Session.versioned` and call `strategy.verify now token`. Authenticated claims
+/// alone do not tell you whether the account's session is still current.
 ///
-/// Kept in its own `std`-only package (`packages/void-auth-jwt`) so `packages/void-auth`
-/// remains completely JWT-free (`VOID-01`) while staying portable across VM, Go, and JS.
-/// Verification checks the HS256 header, constant-time HMAC-SHA256 signature, and opaque
-/// `TokenClaims` directly without consulting ambient `Host.Clock`, so explicit `now : Float`
-/// is the single clock source (`#38`).
-///
-/// ## Ordinary session verification (start here)
-///
-/// Authenticated, unexpired JWT claims are **not** a session decision. For ordinary request
-/// authentication, pass `hs256 key` into an explicit `Void.Auth.Session` strategy
-/// (`Session.versioned` for mass revocation via `TokenVersion`, or `Session.stateless` for
-/// bounded-TTL tokens) and call `strategy.verify now token`.
-///
-/// Every input stays explicit at the call site:
-/// - **Signing key:** an opaque `SigningKey` parsed via `Secret.from_redacted_string` or
-///   `Secret.from_redacted_bytes` (no hidden global key).
-/// - **Session policy:** a positive finite `Ttl` (`Session.ttl_seconds`), a `SubjectCodec`,
-///   and (for `Session.versioned`) a `current_version : subject -> Option TokenVersion` lookup.
-/// - **Clock & credential:** an explicit Unix-seconds timestamp `now : Float` and a
-///   `Redacted String` bearer token.
-///
-/// `strategy.verify now token` returns a typed `Result SessionError subject`, distinguishing
-/// acceptance (`Ok subject`) from typed refusals (`Malformed`, `Tampered`, `Expired`,
-/// `Revoked`, `Superseded`, and `CryptoUnavailable`).
+/// The signing key, positive TTL, subject codec, version lookup and Unix time are
+/// explicit. This example changes the account's current version without changing
+/// the token or advancing the clock. The strategy refuses it with `Superseded`
+/// even though the lower-level checks still authenticate its claims.
 ///
 /// ```flick
 /// import Crypto
 /// import Int
 /// import Redacted
 /// import Void.Auth.Jwt as AuthJwt
-/// import Void.Auth.Secret as Secret exposing (SigningKey)
-/// import Void.Auth.Session as Session exposing (
-///   SessionError(..),
-///   TokenVersion,
-///   Ttl,
-/// )
+/// import Void.Auth.Secret as Secret
+/// import Void.Auth.Session as Session exposing (SessionError(..))
 ///
-/// type Outcome =
-///   | Accepted Int
-///   | SupersededSession
-///   | RevokedSession
-///   | ExpiredSession
-///   | InvalidToken
-///   | ServiceUnavailable
-///   deriving Eq, Show
-///
-/// account_subject : Session.SubjectCodec Int
-/// let account_subject = { encode = Int.to_string; decode = Int.parse }
-///
-/// classify : Result SessionError Int -> Outcome
-/// let classify result =
-///   match result with
-///   | Ok account_id -> Accepted account_id
-///   | Err Superseded -> SupersededSession
-///   | Err Revoked -> RevokedSession
-///   | Err Expired -> ExpiredSession
-///   | Err Tampered -> InvalidToken
-///   | Err Malformed -> InvalidToken
-///   | Err CryptoUnavailable -> ServiceUnavailable
-///
-/// build_session :
-///   SigningKey ->
-///   Ttl ->
-///   (Int -> Option TokenVersion) ->
-///   Session.VersionedStrategy Int {Async, Crypto.Crypto}
-/// let build_session key ttl current_version =
-///   Session.versioned {
-///     codec = AuthJwt.hs256 key
-///     ttl
-///     subject = account_subject
-///     current_version
-///   }
-///
-/// verify_request :
-///   Session.VersionedStrategy Int {Async, Crypto.Crypto} ->
-///   Float ->
-///   Redacted String ->{Async, Crypto.Crypto}
-///   Outcome
-/// let verify_request strategy now token = classify (strategy.verify now token)
-///
-/// run_ordinary_check : Unit ->{IO, Async} Bool
-/// let run_ordinary_check () =
+/// compare_checks : Unit ->{IO, Async} Bool
+/// let compare_checks () =
+///   let Ok key = Secret.from_redacted_string (Redacted.make "synthetic-doc-signing-key") else false
+///   let Ok ttl = Session.ttl_seconds 300.0 else false
 ///   let now = 1700000000.0
 ///   let v1 = Session.initial_version
-///   let key_result = Secret.from_redacted_string (Redacted.make "synthetic-doc-signing-key")
-///   let ttl_result = Session.ttl_seconds 300.0
-///   match (key_result, ttl_result, Session.next_version v1) with
-///   | (Ok key, Ok ttl, Ok v2) ->
-///     provide Crypto.system {
-///       let strategy_v1 = build_session key ttl (fun id -> if id == 42 then Some v1 else None)
-///       let strategy_v2 = build_session key ttl (fun id -> if id == 42 then Some v2 else None)
-///       match strategy_v1.issue now 42 v1 with
-///       | Err _ -> false
-///       | Ok token ->
-///         let while_current = verify_request strategy_v1 now token
-///         let after_rotation = verify_request strategy_v2 now token
-///         while_current == Accepted 42 && after_rotation == SupersededSession
-///     }
-///   | _ -> false
-/// ```
-///
-/// ## Comparing the three verification calls
-///
-/// `Void.Auth.Jwt` exposes two lower-level verification entry points in addition to the
-/// `Void.Auth.Session` strategy wrapper. Each has a distinct result type and responsibility:
-///
-/// | Call | Result type | Expiry (`now >= exp`) | `current_version` check | Responsibility |
-/// |---|---|---|---|---|
-/// | `Session.versioned { codec = hs256 key; ttl; subject; current_version }` -> `strategy.verify now token` | `Result SessionError subject` | Yes (explicit `now`) | Yes (`None` -> `Revoked`, mismatch -> `Superseded`) | Ordinary revocable session decision |
-/// | `verify_hs256 key now token` | `Result SessionError TokenClaims` | Yes (explicit `now`) | No | Low-level explicit-time claims inspection |
-/// | `(hs256 key).verify token` (`TokenCodec` port) | `Result SessionError TokenClaims` | No (clock-free) | No | Injected codec port for `Void.Auth.Session` |
-///
-/// For bounded-TTL tokens that intentionally skip per-subject version lookup, compose
-/// `hs256 key` with `Session.stateless`: it still returns `Result SessionError subject`,
-/// checks explicit `now >= exp`, and rejects versioned claims as `Malformed`.
-///
-/// When an application advances a subject's current `TokenVersion`, `Session.versioned.verify`
-/// refuses the older token with `Err Superseded`, while `verify_hs256` still returns
-/// `Ok claims` until `exp` and `(hs256 key).verify` still returns `Ok claims` even after
-/// `exp`. That difference is expected: valid, unexpired claims are not a session decision.
-///
-/// ```flick
-/// import Crypto
-/// import Int
-/// import Redacted
-/// import Ref
-/// import Void.Auth.Jwt as AuthJwt
-/// import Void.Auth.Secret as Secret exposing (SigningKey)
-/// import Void.Auth.Session as Session exposing (
-///   SessionError(..),
-///   TokenClaims,
-///   TokenVersion,
-///   Ttl,
-/// )
-///
-/// type alias Comparison = {
-///   accepted : Result SessionError Int
-///   strategy_after_version_change : Result SessionError Int
-///   strategy_after_expiry : Result SessionError Int
-///   direct_after_version_change : Result SessionError TokenClaims
-///   direct_after_expiry : Result SessionError TokenClaims
-///   codec_after_expiry : Result SessionError TokenClaims
-/// }
-///
-/// account_subject : Session.SubjectCodec Int
-/// let account_subject = { encode = Int.to_string; decode = Int.parse }
-///
-/// expected_claims : Float -> TokenVersion -> Result String TokenClaims
-/// let expected_claims exp version =
-///   match Session.parse_expires_at exp with
-///   | Err _ -> Err "invalid exp"
-///   | Ok valid_exp ->
-///     match Session.versioned_claims "42" valid_exp version with
-///     | Err _ -> Err "invalid claims"
-///     | Ok claims -> Ok claims
-///
-/// run_comparison : SigningKey -> Ttl ->{State, Async, Crypto.Crypto} Result String Comparison
-/// let run_comparison key ttl =
-///   let now = 1700000000.0
-///   let v1 = Session.initial_version
-///   let active_version : Ref (Option TokenVersion) = Ref.make (Some v1)
+///   let Ok v2 = Session.next_version v1 else false
 ///   let codec = AuthJwt.hs256 key
-///
-///   // 1. Versioned session strategy: owns subject decoding, expiry, and `current_version`.
-///   let strategy =
+///   let subject : Session.SubjectCodec Int = { encode = Int.to_string; decode = Int.parse }
+///   let strategy version =
 ///     Session.versioned {
 ///       codec
 ///       ttl
-///       subject = account_subject
-///       current_version = fun id -> if id == 42 then Ref.get active_version else None
+///       subject
+///       current_version = fun id -> if id == 42 then Some version else None
 ///     }
-///
-///   match strategy.issue now 42 v1 with
-///   | Err _ -> Err "issue failed"
-///   | Ok token ->
-///     let accepted = strategy.verify now token
-///
-///     // Advance the subject's active TokenVersion (e.g. password change or sign-out everywhere).
-///     match Session.next_version v1 with
-///     | Err _ -> Err "version exhausted"
-///     | Ok v2 ->
-///       Ref.set active_version (Some v2)
-///       let strategy_after_version_change = strategy.verify now token
-///       let strategy_after_expiry = strategy.verify (now + 300.0) token
-///
-///       // 2. Explicit-time claims check: enforces signature and `now`, NOT `current_version`.
-///       let direct_after_version_change = AuthJwt.verify_hs256 key now token
-///       let direct_after_expiry = AuthJwt.verify_hs256 key (now + 300.0) token
-///
-///       // 3. TokenCodec port: authenticates header, signature, and claims only (no clock or version).
-///       let codec_after_expiry = codec.verify token
-///
-///       Ok {
-///         accepted
-///         strategy_after_version_change
-///         strategy_after_expiry
-///         direct_after_version_change
-///         direct_after_expiry
-///         codec_after_expiry
-///       }
-///
-/// verify_comparison : Unit ->{IO, State, Async} Bool
-/// let verify_comparison () =
-///   let key_result = Secret.from_redacted_string (Redacted.make "synthetic-doc-signing-key")
-///   let ttl_result = Session.ttl_seconds 300.0
-///   let claims_result = expected_claims 1700000300.0 Session.initial_version
-///   match (key_result, ttl_result, claims_result) with
-///   | (Ok key, Ok ttl, Ok claims) ->
-///     provide Crypto.system {
-///       match run_comparison key ttl with
-///       | Err _ -> false
-///       | Ok actual ->
-///         actual == {
-///           accepted = Ok 42
-///           strategy_after_version_change = Err Superseded
-///           strategy_after_expiry = Err Expired
-///           direct_after_version_change = Ok claims
-///           direct_after_expiry = Err Expired
-///           codec_after_expiry = Ok claims
-///         }
-///     }
-///   | _ -> false
+///   provide Crypto.system {
+///     let current = strategy v1
+///     let Ok token = current.issue now 42 v1 else false
+///     let accepted = current.verify now token
+///     let rotated = strategy v2
+///     let refused = rotated.verify now token
+///     let expiry = now + 300.0
+///     let Ok exp = Session.parse_expires_at expiry else false
+///     let Ok expected = Session.versioned_claims "42" exp v1 else false
+///     let expired = current.verify expiry token
+///     (accepted, refused, expired) == (Ok 42, Err Superseded, Err Expired)
+///       && AuthJwt.verify_hs256 key now token == Ok expected
+///       && AuthJwt.verify_hs256 key expiry token == Err Expired
+///       && codec.verify token == Ok expected
+///   }
 /// ```
+///
+/// | Check | Result | Rejects `now >= exp` | Checks current version |
+/// |---|---|---|---|
+/// | Versioned `strategy.verify now token` | `Result SessionError subject` | Yes | Yes: missing → `Revoked`, mismatch → `Superseded` |
+/// | `verify_hs256 key now token` | `Result SessionError TokenClaims` | Yes | No |
+/// | `(hs256 key).verify token` | `Result SessionError TokenClaims` | No clock | No |
+///
+/// For bounded TTL without a version lookup, `Session.stateless` checks expiry and
+/// rejects versioned claims as `Malformed`. Neither strategy needs `Host.Clock`.
 module Void.Auth.Jwt exposing (
   hs256,
   sign_hs256,
@@ -247,7 +79,6 @@ import Void.Auth.Session as Session exposing (
   SessionError(..),
   TokenClaims,
   TokenCodec,
-  TokenVersion,
 )
 
 type alias HeaderWire = { alg : String }
@@ -271,112 +102,56 @@ let payload_wire = codec PayloadWire.schema {
   ver = optional_field "ver" Int.json
 }
 
-sign_payload_wire :
-  List Int -> PayloadWire ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
-let sign_payload_wire secret payload =
-  try Ok (Redacted.make (Jwt.sign payload_wire secret payload)) with
-  | Crypto.CryptoError _ -> Err CryptoFailure
-  | SchemaError _ -> Err NonFiniteTimestamp
-
-sign_stateless_wire :
-  List Int -> String -> ExpiresAt ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
-let sign_stateless_wire secret sub exp =
-  sign_payload_wire secret {
-    exp = Session.expires_at_seconds exp
-    sub
-    ver = None
-  }
-
-sign_versioned_wire :
-  List Int ->
-  String ->
-  ExpiresAt ->
-  TokenVersion ->{Async, Crypto.Crypto | r}
-  Result IssueError (Redacted String)
-let sign_versioned_wire secret sub exp ver =
-  sign_payload_wire secret {
-    exp = Session.expires_at_seconds exp
-    sub
-    ver = Some (Session.token_version_value ver)
-  }
-
 sign_with_secret :
   List Int -> TokenClaims ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
 let sign_with_secret secret claims =
-  Session.fold_claims (sign_stateless_wire secret) (sign_versioned_wire secret) claims
+  let payload sub exp ver = { exp = Session.expires_at_seconds exp; sub; ver }
+  let wire =
+    Session.fold_claims
+      (fun sub exp -> payload sub exp None)
+      (fun sub exp ver -> payload sub exp (Some (Session.token_version_value ver)))
+      claims
+  try Ok (Redacted.make (Jwt.sign payload_wire secret wire)) with
+  | Crypto.CryptoError _ -> Err CryptoFailure
+  | SchemaError _ -> Err NonFiniteTimestamp
 
-decode_json_segment : String -> Option Unknown
-let decode_json_segment segment =
-  Option.bind
-    (fun json_text -> Result.to_option (Json.parse json_text))
-    (Option.bind Bytes.to_string (Bytes.from_base64url segment))
-
-has_hs256_header : String -> Bool
-let has_hs256_header header_segment =
-  match decode_json_segment header_segment with
-  | None -> false
-  | Some header_json ->
-    match Codec.decode_result header_wire header_json with
-    | Ok header -> header.alg == "HS256"
-    | Err _ -> false
+decode_segment : PureCodec Json a -> String -> Option a
+let decode_segment wire segment =
+  let Some bytes = Bytes.from_base64url segment else None
+  let Some text = Bytes.to_string bytes else None
+  let Ok json = Json.parse text else None
+  Codec.decode_result wire json |> Result.to_option
 
 verify_signature :
   List Int -> String -> String ->{Async, Crypto.Crypto | r} Result SessionError Unit
 let verify_signature secret signing_input sig_segment =
-  match Bytes.from_base64url sig_segment with
-  | None -> Err Malformed
-  | Some given ->
-    try
-      let expected = Crypto.hmac Crypto.Sha256 secret (Bytes.from_string signing_input)
-      if Bytes.equal given expected then Ok () else Err Tampered
-    with
-    | Crypto.CryptoError _ -> Err CryptoUnavailable
-
-parse_stateless_claims : String -> ExpiresAt -> Result SessionError TokenClaims
-let parse_stateless_claims sub exp =
-  match Session.stateless_claims sub exp with
-  | Err _ -> Err Malformed
-  | Ok claims -> Ok claims
-
-parse_versioned_claims : String -> ExpiresAt -> Int -> Result SessionError TokenClaims
-let parse_versioned_claims sub exp raw_ver =
-  match Session.parse_token_version raw_ver with
-  | Err _ -> Err Malformed
-  | Ok version ->
-    match Session.versioned_claims sub exp version with
-    | Err _ -> Err Malformed
-    | Ok claims -> Ok claims
-
-parse_payload_wire : PayloadWire -> Result SessionError TokenClaims
-let parse_payload_wire wire =
-  match Session.parse_expires_at wire.exp with
-  | Err _ -> Err Malformed
-  | Ok exp ->
-    match wire.ver with
-    | None -> parse_stateless_claims wire.sub exp
-    | Some raw_ver -> parse_versioned_claims wire.sub exp raw_ver
+  let Some given = Bytes.from_base64url sig_segment else Err Malformed
+  try
+    let expected = Crypto.hmac Crypto.Sha256 secret (Bytes.from_string signing_input)
+    if Bytes.equal given expected then Ok () else Err Tampered
+  with
+  | Crypto.CryptoError _ -> Err CryptoUnavailable
 
 decode_payload_claims : String -> Result SessionError TokenClaims
-let decode_payload_claims payload_segment =
-  match decode_json_segment payload_segment with
-  | None -> Err Malformed
-  | Some payload_json ->
-    match Codec.decode_result payload_wire payload_json with
-    | Err _ -> Err Malformed
-    | Ok wire -> parse_payload_wire wire
+let decode_payload_claims segment =
+  let Some wire = decode_segment payload_wire segment else Err Malformed
+  let Ok exp = Session.parse_expires_at wire.exp else Err Malformed
+  match wire.ver with
+  | None -> Session.stateless_claims wire.sub exp |> Result.map_err (fun _ -> Malformed)
+  | Some raw_ver ->
+    let Ok version = Session.parse_token_version raw_ver else Err Malformed
+    Session.versioned_claims wire.sub exp version |> Result.map_err (fun _ -> Malformed)
 
 verify_claims_with_secret :
   List Int -> String ->{Async, Crypto.Crypto | r} Result SessionError TokenClaims
 let verify_claims_with_secret secret raw =
-  match String.split "." raw with
-  | [header, payload, sig] ->
-    if not (has_hs256_header header) then
-      Err Malformed
-    else
-      match verify_signature secret "\{header}.\{payload}" sig with
-      | Err err -> Err err
-      | Ok () -> decode_payload_claims payload
-  | _ -> Err Malformed
+  let [header, payload, sig] = String.split "." raw else Err Malformed
+  let Some decoded = decode_segment header_wire header else Err Malformed
+  if decoded.alg != "HS256" then
+    Err Malformed
+  else
+    verify_signature secret "\{header}.\{payload}" sig
+    |> Result.bind (fun () -> decode_payload_claims payload)
 
 verify_claims_hs256 :
   SigningKey -> Redacted String ->{Async, Crypto.Crypto | r} Result SessionError TokenClaims
@@ -391,49 +166,27 @@ check_claims_expiry : Float -> TokenClaims -> Result SessionError TokenClaims
 let check_claims_expiry now claims =
   if now >= Session.expires_at_seconds (claims_expiry claims) then Err Expired else Ok claims
 
-/// Signs opaque `TokenClaims` into a redacted HS256 JWT using an explicit `SigningKey`.
-///
-/// Ordinary callers should issue tokens through `Void.Auth.Session.versioned` or
-/// `Void.Auth.Session.stateless` over `hs256 key` so expiry (`now + ttl`) and claim
-/// format separation stay enforced by the chosen session strategy.
+/// Signs opaque claims as a redacted HS256 token. Use the strategy's `issue` to
+/// compute expiry from the TTL and enforce the chosen session format.
 sign_hs256 :
   SigningKey -> TokenClaims ->{Async, Crypto.Crypto | r} Result IssueError (Redacted String)
 let sign_hs256 key claims = Secret.with_bytes key (sign_with_secret _ claims)
 
-/// Low-level explicit-time JWT claims check returning `Result SessionError TokenClaims`.
-///
-/// Verifies an HS256 JWT's header, constant-time HMAC-SHA256 signature, opaque
-/// `TokenClaims`, and expiry against an explicit Unix-seconds timestamp `now`
-/// (`now < exp` valid, `now >= exp` `Expired`, non-finite `now` `Malformed`), without
-/// consulting ambient `Host.Clock`.
-///
-/// Does **not** decode a domain subject or consult `current_version`. Even after an
-/// application advances a subject's active `TokenVersion` (making `Session.versioned.verify`
-/// refuse the token with `Err Superseded`), `verify_hs256` still returns `Ok claims` until
-/// `exp`. For ordinary session authorization, compose `hs256` with `Void.Auth.Session.versioned`
-/// or `Void.Auth.Session.stateless`.
+/// Inspects claims without a version lookup. Rejects non-finite `now` as `Malformed`
+/// before authentication, then checks expiry (`now >= exp` gives `Expired`).
 verify_hs256 :
   SigningKey ->
   Float ->
   Redacted String ->{Async, Crypto.Crypto | r}
   Result SessionError TokenClaims
 let verify_hs256 key now token =
-  if not (Float.is_finite now) then
-    Err Malformed
+  if Float.is_finite now then
+    verify_claims_hs256 key token |> Result.bind (check_claims_expiry now)
   else
-    match verify_claims_hs256 key token with
-    | Err err -> Err err
-    | Ok claims -> check_claims_expiry now claims
+    Err Malformed
 
-/// Builds a `Void.Auth.Session.TokenCodec` backed by HS256 JWTs and an explicit `SigningKey`.
-///
-/// Ordinary callers should pass `hs256 key` into `Void.Auth.Session.versioned` (for mass
-/// revocation via `TokenVersion`) or `Void.Auth.Session.stateless` (for bounded-TTL tokens)
-/// and verify requests through `strategy.verify now token`.
-///
-/// The returned port's `.verify` method returns `Result SessionError TokenClaims` and checks
-/// only the HS256 header, HMAC-SHA256 signature, and opaque `TokenClaims` structure without
-/// consulting `Host.Clock` or `current_version`; `Void.Auth.Session` owns expiry enforcement
-/// (`now >= exp`), subject decoding, and `current_version` revocation checks.
+/// Builds the clock-free codec for a session strategy. Verification checks the HS256
+/// header and constant-time HMAC-SHA256 signature before decoding opaque claims.
+/// The strategy owns expiry, subject decoding and revocation.
 hs256 : SigningKey -> TokenCodec {Async, Crypto.Crypto | r}
 let hs256 key = { sign = sign_hs256 key; verify = verify_claims_hs256 key }

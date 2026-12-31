@@ -17,6 +17,8 @@ Pick only relevant questions. In the [test-first workflow](workflow.md), start w
 | 9. **What can one source define?** Repeated logic or defaults | Two conflict handlers drift on field names. | Derive the field from one mapping. Exercise both paths, preserving distinct failure semantics. | Similar code implements independent rules. |
 | 10. **What was measured?** Cost claims | A smaller query result is cited as proof of lower latency. | Report projection, visit count or allocation delta with input, target and method. Label estimates. Avoid timing thresholds. No routine benchmark required. | No cost claim or measurement requirement applies. |
 
+Before validation, do the [simplicity pass](workflow.md#simplicity-pass) even when none of the risk-specific questions apply. Use the same distinguishing check for the simpler implementation.
+
 ## Worked examples
 
 - **Test only** ([#88](https://github.com/rogerok/flick-void/issues/88)). Rejection stops authentication. In [AuthTest](../../packages/void-auth/test/Void/AuthTest.fl), trace each resolver separately for absent, rejected, then would-accept. Expect calls `[1, 2]`, optional `Err r` and required `Err (RejectedCredentials r)`. Even a discarded third result must fail the test. Run package tests on VM, Go and JS.

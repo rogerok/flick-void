@@ -7,7 +7,7 @@ These instructions apply throughout the repository. Read the nearest area doc or
 
 - Follow [docs/agents/workflow.md](docs/agents/workflow.md) for every task — including **Step 0: pre-implementation grilling** (`/grill-me`) before coding a non-trivial issue.
 - Use the [author checklist](docs/agents/quality.md) before coding to name the guarantee, a plausible wrong implementation and an independent check. At handoff, give the evidence or exact gap.
-- Read [docs/agents/flick-testing.md](docs/agents/flick-testing.md) before writing Flick code or tests.
+- Read [Flick style](docs/agents/flick-style.md) and [Flick testing](docs/agents/flick-testing.md) before writing Flick code or tests.
 - Use the [validation matrix](docs/agents/validation.md) to select checks by affected behavior, not just edited paths.
 - When working on a refactoring epic (currently [Epic #200](https://github.com/rogerok/flick-void/issues/200); [Epic #87](https://github.com/rogerok/flick-void/issues/87) is complete), run `just epic-queue --epic <number>` and follow [docs/agents/refactoring-epic.md](docs/agents/refactoring-epic.md) (pick only `ready-for-agent` issues with zero open native `blocked_by` dependencies; skip `needs-decision`).
 - Align public names with [GLOSSARY.md](GLOSSARY.md) and check accepted ADRs in [docs/adr/](docs/adr/).
@@ -58,6 +58,13 @@ Every GitHub issue and epic in `rogerok/flick-void` carries **two versions**:
    - Title: concise English title with a short Russian summary in parentheses, e.g. `[S1] Pure submission core (Чистое ядро отправки)`.
    - Top section: English specification inside `<!-- lang:en:start -->` … `<!-- lang:en:end -->`.
    - Below: Russian mirror for the human owner collapsed inside `<details><summary>По-русски</summary> … </details>` (within `<!-- lang:ru:start -->` … `<!-- lang:ru:end -->`), with blank lines after `</summary>` and before `</details>` so Markdown renders cleanly. Do not add a `"Русская версия"` heading.
+
+## Keep the implementation simple
+
+- Prefer the clearest complete solution, not the fewest lines. Delete unnecessary work first, then reuse an existing domain operation or Flick primitive. Do not copy a verbose pattern just because it is nearby.
+- Keep the ordinary path linear. Use `match` for real decisions, not mechanical unpacking and repacking. Do not trade nested matches for nested callbacks or split functions just to satisfy lint.
+- Add a helper, type or extension point only for a current responsibility: a rule, a boundary, meaningful reuse or a step the reader can name. Keep opaque types, explicit effects, error distinctions, security checks and checked examples.
+- Before validation, run the [simplicity pass](docs/agents/workflow.md#simplicity-pass) on every code change. This is an author requirement, not a line-count gate.
 
 ## Preserve the contracts
 
