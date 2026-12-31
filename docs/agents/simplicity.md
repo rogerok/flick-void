@@ -57,3 +57,55 @@ Choose the cause that removes the symptom. If two callers reconstruct retry elig
 **FLOW-02 · Eager alternative.** A fallback lookup passed as a value runs even on a hit. Move it into the missing case. Keep eager evaluation when both independent results are promised.
 
 - **Caller:** trace the lookup on hit and miss; expect zero calls then one, not merely the right value. Retire when the unused path does no work or both calls are required.
+
+## Worked examples — Void (inactive)
+
+These public cases are excluded from blind evaluation. The shortcuts below are hypothetical, not findings against the linked code.
+
+**Reproduce from the workspace root** with Flick 0.5.0 (`f3d9be1`):
+
+`flick test --offline --package void-auth-jwt --forbid-only --warnings-as-errors --target vm --filter 'SESS04'`
+
+Substitute each package and filter below, one filter per run. Repeat with `--target go`, `--target js` (default `rt`) and `--target js --runtime effect` in place of `--target vm`. Check that the named cases ran. [The workspace](../../flick.toml) runs the unfiltered tests and doc checks in `just verify`. `just doc-check` alone typechecks the public examples on VM, Go and JS; it does **not** assert their results.
+
+### JWT · MODEL-02 — absent is not malformed
+
+**Wrong:** discard version parsing errors and default to stateless claims. **Instead:** [Conduit's `verify_token_id`](../../examples/conduit/server/src/Conduit/Server/Session.fl) uses a stateless strategy. In [Jwt](../../packages/void-auth-jwt/src/Void/Auth/Jwt.fl), verify the signature before decoding the payload. Only an omitted `ver` selects stateless claims; a present integer must parse as a Token Version. The public `compare_checks` example shows why inspecting claims alone cannot replace a versioned strategy.
+
+**`void-auth-jwt` · `SESS04`** — [JwtTest](../../packages/void-auth-jwt/test/Void/Auth/JwtTest.fl), `#121` and `composes with Session.stateless`:
+
+- At `1700000000`, signed claims for `"42"` expiring at `1700000300` without `ver` yield stateless claims. With explicit `ver: null`, both strategies return `Err Malformed`. Even after expiry, `verify_hs256` reports `Malformed` for that signed payload; corrupt its signature at the original time and expect `Tampered`. The `zero ver` case also rejects a present but invalid integer.
+- With the same unexpired versioned token and clock, advancing the account version changes `Ok 11` to `Err Superseded`. These checks distinguish refusals, not how many times the payload was decoded.
+
+### Proto · WORK-03 — one field can break two rules
+
+**Wrong:** stop at the first mismatch per field. **Instead:** the [OrderItem example](../../packages/void-proto/src/Void/Proto.fl) needs only a compatibility verdict, but callers inspecting the [report](../../packages/void-proto/src/Void/Proto/Compatibility.fl) need independent name, type and cardinality findings. Project a verdict *after* collecting them.
+
+**`void-proto` · `Void.Proto.Compatibility`** — [SchemaAndCompatTest](../../packages/void-proto/test/Void/Proto/SchemaAndCompatTest.fl):
+
+- `safe additive evolution`: field 1 keeps `id` and widens `ProtoInt32` to `ProtoInt64`. Expect `Compatible` and a `CompatibleTypeChange` for 1.
+- `rejects field rename`: field 1 changes from `count` to `total_count` **and** from `ProtoInt32` to `ProtoSInt32`. Expect `Incompatible` containing both `FieldRenamed` and `IncompatibleFieldType` for 1. Other fields change too; a failing verdict alone proves neither finding. Membership assertions do not establish order or uniqueness.
+
+### Outbox · FLOW-01 — a plan is not a stored transition
+
+**Wrong:** count an `Ack` as soon as the handler returns and move to the next row. **Instead:** in [relay_batch](../../packages/void-bus/src/Void/Bus/Outbox.fl), keep the decision in `commit_planned_delivery`. Count the planned outcome only when the store accepts the transition. A stale transition blocks that partition, not the whole batch. The public `run_sample_relay` shows the call with empty stores; use populated stores to observe delivery.
+
+**`void-bus`** — [OutboxTest](../../packages/void-bus/test/Void/Bus/OutboxTest.fl), two filters:
+
+- `UncertainOutcome halts partition`: let `pay-1` return `UncertainOutcome`. Expect calls `["pay-1", "pay-3"]`, then `[]` even at `99999.0`. Read back `NeedsReconciliation` for `pay-1`. Explicit `mark_reconciled_ack` returns an `Acknowledged` entry; repeating it with the old snapshot returns `Err StaleTransition`. The next batch calls only `pay-2`.
+- `concurrent stale transition`: during `race-1` the handler attempts a competing retry transition, then returns `Ack`. Expect `["race-1", "race-3"]`, one stale conflict, one FIFO block and only one acknowledgement. This checks handler order and the report, **not** the winning row's stored status or every internal store call. Neither in-memory test proves database durability.
+
+### Submit · MODEL-02 — the same draft can have two attempts
+
+**Wrong:** settle against the model captured at dispatch or match just the form and revision. **Instead:** [Conduit's `on_submit_msg`](../../examples/conduit/app/src/Conduit/App/Coordinator.fl) passes the current model to [Core.update](../../packages/void-submit-core/src/Void/Submit/Core.fl). Match the full active `AttemptRef`, including Command Generation.
+
+**`void-submit-core`**, two filters:
+
+- [`T09: resubmitting unchanged draft`](../../packages/void-submit-core/test/Void/Submit/CoreTest.fl): after a confirmed refusal, resubmit `same-draft` without editing. Deliver generation 1's `Accepted` while generation 2 is submitting: identical model, `[]`. Deliver generation 2's `Accepted`: `Editing`, empty draft and exactly one `ApplyCommitted` with `out:fresh-gen-2`.
+- [`deferred SendWrite`](../../packages/void-submit-core/test/Void/Submit/CoreExamplesTest.fl) exercises the public deferred delivery pattern. `hello` produces `ApplyCommitted` with `saved:hello`; after `ContextReset` and a new edit, the old reply leaves `fresh-note` and the entire model unchanged with `[]`. These are emitted commands, not executed writes. Retried reads reuse the write attempt and need [separate read correlation](../adr/0003-non-interrupting-mvu-runner-and-read-reconciliation.md).
+
+### Minimal test · FLOW-02 — observe the verifier
+
+**Wrong:** check only the returned attempt. A second verification with its result discarded would pass. **Instead:** keep the [public `with_method` call](../../packages/void-auth/src/Void/Auth.fl), replace password processing with a recording verifier and use a fresh trace per input.
+
+**`void-auth` · [`with_method skips verifier`](../../packages/void-auth/test/Void/AuthTest.fl)** — `None` gives `Absent` and `[]`; `Some AcceptInput` gives `Accepted SessionCookie alice` and `[AcceptInput]`; `Some RejectInput` gives `Rejected BadApiKey` and `[RejectInput]`. The nonempty traces catch a silent recorder. This tests one method, not [fallback across methods](flick-testing.md#inactive-proposal-simplify-setup-without-losing-evidence).
