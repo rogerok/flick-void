@@ -484,7 +484,9 @@ let cache_key_text (CacheKey inner) =
 // Watermarks & version freshness checks (VOID-10)
 // ---------------------------------------------------------------------------
 
-entry_version_parts : EntryVersion -> (Option ReadVersion, Option RowVersion)
+type alias VersionLimits = (Option ReadVersion, Option RowVersion)
+
+entry_version_parts : EntryVersion -> VersionLimits
 let entry_version_parts version =
   match version with
   | Unversioned -> (None, None)
@@ -492,26 +494,22 @@ let entry_version_parts version =
   | ByRowVersion row -> (None, Some row)
   | ByVersions info -> (Some info.read_version, Some info.row_version)
 
-watermark_parts : InvalidationWatermark -> (Option ReadVersion, Option RowVersion)
+watermark_parts : InvalidationWatermark -> VersionLimits
 let watermark_parts watermark =
   match watermark with
   | MinReadVersion r -> (Some r, None)
   | MinRowVersion row -> (None, Some row)
   | MinVersions info -> (Some info.read_version, Some info.row_version)
 
-max_read_version : Option ReadVersion -> Option ReadVersion -> Option ReadVersion
-let max_read_version left right =
-  match (left, right) with
-  | (None, other) -> other
-  | (other, None) -> other
-  | (Some a, Some b) -> Some (if a >= b then a else b)
+at_least : Ord a => Option a -> Option a -> Bool
+let at_least candidate minimum =
+  match (candidate, minimum) with
+  | (_, None) -> true
+  | (None, Some _) -> false
+  | (Some value, Some bound) -> value >= bound
 
-max_row_version : Option RowVersion -> Option RowVersion -> Option RowVersion
-let max_row_version left right =
-  match (left, right) with
-  | (None, other) -> other
-  | (other, None) -> other
-  | (Some a, Some b) -> Some (if a >= b then a else b)
+max_bound : Ord a => Option a -> Option a -> Option a
+let max_bound left right = if at_least left right then left else right
 
 /// Monotonically merges two `InvalidationWatermark`s by taking the maximum of
 /// any present `ReadVersion` and `RowVersion` bounds so an older invalidation
@@ -520,29 +518,20 @@ merge_watermarks : InvalidationWatermark -> InvalidationWatermark -> Invalidatio
 let merge_watermarks current incoming =
   let (cur_read, cur_row) = watermark_parts current
   let (inc_read, inc_row) = watermark_parts incoming
-  match (max_read_version cur_read inc_read, max_row_version cur_row inc_row) with
+  match (max_bound cur_read inc_read, max_bound cur_row inc_row) with
   | (Some read_version, Some row_version) -> MinVersions { read_version; row_version }
   | (Some read_version, None) -> MinReadVersion read_version
   | (None, Some row_version) -> MinRowVersion row_version
   | (None, None) -> incoming
 
-check_read_bound : Option ReadVersion -> Option ReadVersion -> Result StaleReason Unit
-let check_read_bound required incoming =
-  match required with
-  | None -> Ok ()
-  | Some min_read ->
-    match incoming with
-    | None -> Err StaleReadVersion
-    | Some got -> if got < min_read then Err StaleReadVersion else Ok ()
-
-check_row_bound : Option RowVersion -> Option RowVersion -> Result StaleReason Unit
-let check_row_bound required incoming =
-  match required with
-  | None -> Ok ()
-  | Some min_row ->
-    match incoming with
-    | None -> Err StaleRowVersion
-    | Some got -> if got < min_row then Err StaleRowVersion else Ok ()
+check_limits : VersionLimits -> VersionLimits -> Result StaleReason Unit
+let check_limits (min_read, min_row) (inc_read, inc_row) =
+  if not (at_least inc_read min_read) then
+    Err StaleReadVersion
+  else if at_least inc_row min_row then
+    Ok ()
+  else
+    Err StaleRowVersion
 
 /// Checks whether `incoming` satisfies a single `InvalidationWatermark`.
 ///
@@ -550,23 +539,7 @@ let check_row_bound required incoming =
 /// below the watermark floor (`StaleReadVersion` / `StaleRowVersion`).
 check_watermark_freshness : InvalidationWatermark -> EntryVersion -> Result StaleReason Unit
 let check_watermark_freshness watermark incoming =
-  let (min_read, min_row) = watermark_parts watermark
-  let (inc_read, inc_row) = entry_version_parts incoming
-  match check_read_bound min_read inc_read with
-  | Err reason -> Err reason
-  | Ok () -> check_row_bound min_row inc_row
-
-check_existing_freshness : EntryVersion -> EntryVersion -> Result StaleReason Unit
-let check_existing_freshness existing incoming =
-  match (existing, incoming) with
-  | (Unversioned, _) -> Ok ()
-  | (_, Unversioned) -> Err UnversionedOverVersioned
-  | _ ->
-    let (prev_read, prev_row) = entry_version_parts existing
-    let (inc_read, inc_row) = entry_version_parts incoming
-    match check_read_bound prev_read inc_read with
-    | Err reason -> Err reason
-    | Ok () -> check_row_bound prev_row inc_row
+  check_limits (watermark_parts watermark) (entry_version_parts incoming)
 
 /// Pure freshness gate comparing an `incoming` `EntryVersion` against an
 /// optional live (unexpired) `existing` entry version and an optional
@@ -581,23 +554,25 @@ let check_existing_freshness existing incoming =
 check_entry_freshness :
   Option EntryVersion -> Option InvalidationWatermark -> EntryVersion -> Result StaleReason Unit
 let check_entry_freshness existing watermark incoming =
-  let wm_result =
+  let offered = entry_version_parts incoming
+  let watermark_result =
     match watermark with
     | None -> Ok ()
-    | Some wm -> check_watermark_freshness wm incoming
-  match wm_result with
-  | Err reason -> Err reason
-  | Ok () ->
-    match existing with
-    | None -> Ok ()
-    | Some prev -> check_existing_freshness prev incoming
+    | Some wm -> check_limits (watermark_parts wm) offered
+  let Ok () = watermark_result else watermark_result
+  match existing with
+  | None -> Ok ()
+  | Some Unversioned -> Ok ()
+  | Some prev ->
+    if incoming == Unversioned then
+      Err UnversionedOverVersioned
+    else
+      check_limits (entry_version_parts prev) offered
 
 /// Boolean predicate equivalent to `Result.is_ok (check_entry_freshness ...)`.
 is_version_fresh : Option EntryVersion -> Option InvalidationWatermark -> EntryVersion -> Bool
 let is_version_fresh existing watermark incoming =
-  match check_entry_freshness existing watermark incoming with
-  | Ok () -> true
-  | Err _ -> false
+  Result.is_ok (check_entry_freshness existing watermark incoming)
 
 // ---------------------------------------------------------------------------
 // Bounded configuration & explicit clock expiry (VOID-08)

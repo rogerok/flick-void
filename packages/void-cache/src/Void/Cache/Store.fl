@@ -74,7 +74,12 @@ type PutOutcome value = Stored (CachedEntry value) | RejectedStale StaleReason
   deriving Eq, Show
 
 /// Closed failure ADT for `CacheStore` operations.
-type CacheError = InvalidTimestamp | NonAdvancingExpiry | CacheFull | StoreBackendError String
+type CacheError =
+  | InvalidTimestamp
+  | NonAdvancingExpiry
+  | TtlExceeded
+  | CacheFull
+  | StoreBackendError String
   deriving Eq, Show
 
 /// Request payload for `CacheStore.put`.
@@ -157,9 +162,10 @@ let is_valid_clock now = Float.is_finite now && now >= 0.0
 
 /// Validates and reconstructs an opaque `CachedEntry` from a persisted
 /// `CachedEntrySnapshot`, rejecting non-finite or out-of-range timestamps
-/// (`InvalidTimestamp`) and non-advancing expiry (`expires_at <= stored_at`,
-/// `NonAdvancingExpiry`) so external persistence adapters cannot bypass
-/// `CachedEntry` invariants (`VOID-06`, `VOID-08`).
+/// (`InvalidTimestamp`), then non-advancing expiry (`NonAdvancingExpiry`),
+/// then expiry beyond the seven-day limit at `stored_at` (`TtlExceeded`).
+/// Compare against the same rounded sum as normal creation: subtracting the
+/// timestamps can overstate the original TTL (`VOID-06`, `VOID-08`).
 parse_cached_entry : CachedEntrySnapshot value -> Result CacheError (CachedEntry value)
 let parse_cached_entry snap =
   let stored_ok =
@@ -169,6 +175,8 @@ let parse_cached_entry snap =
     Err InvalidTimestamp
   else if snap.expires_at <= snap.stored_at then
     Err NonAdvancingExpiry
+  else if snap.expires_at > snap.stored_at + Cache.max_cache_ttl_seconds then
+    Err TtlExceeded
   else
     Ok (CachedEntry snap)
 
@@ -332,48 +340,32 @@ let live_existing_version maybe_stored now =
   | Some stored ->
     if is_entry_expired now stored.entry then None else Some (entry_version stored.entry)
 
-type alias InsertContext value = {
-  key_str : String
-  new_entry : CachedEntry value
-  now : Float
-}
-
-type alias InvalidateContext = {
-  key_str : String
-  watermark : InvalidationWatermark
-}
-
-insert_fresh_into_table :
-  MemoryStoreState value ->
-  InsertContext value ->
-  CacheTable value ->
-  (Result CacheError (PutOutcome value), CacheTable value)
-let insert_fresh_into_table state ctx tbl =
-  let base_result =
-    if HashMap.has ctx.key_str tbl.entries then
-      Ok tbl.entries
-    else
-      prepare_entry_capacity state.limit state.policy ctx.now tbl.entries
-  match base_result with
-  | Err err -> (Err err, tbl)
-  | Ok base ->
-    let seq = tbl.access_seq + 1n
-    let stored = { entry = ctx.new_entry; last_accessed_at = ctx.now; access_seq = seq }
-    let next_tbl = { ...tbl; entries = HashMap.insert ctx.key_str stored base; access_seq = seq }
-    (Ok (Stored ctx.new_entry), next_tbl)
-
 put_into_table :
   MemoryStoreState value ->
-  InsertContext value ->
-  EntryVersion ->
+  String ->
+  CachedEntry value ->
   CacheTable value ->
   (Result CacheError (PutOutcome value), CacheTable value)
-let put_into_table state ctx version tbl =
-  let existing = live_existing_version (HashMap.get ctx.key_str tbl.entries) ctx.now
-  let watermark = HashMap.get ctx.key_str tbl.watermarks
-  match Cache.check_entry_freshness existing watermark version with
+let put_into_table state key_str new_entry tbl =
+  let now = entry_stored_at new_entry
+  let slot = HashMap.get key_str tbl.entries
+  let existing = live_existing_version slot now
+  let watermark = HashMap.get key_str tbl.watermarks
+  match Cache.check_entry_freshness existing watermark (entry_version new_entry) with
   | Err reason -> (Ok (RejectedStale reason), tbl)
-  | Ok () -> insert_fresh_into_table state ctx tbl
+  | Ok () ->
+    // Expired entries no longer fence writes, but still occupy a reusable slot.
+    let capacity =
+      match slot with
+      | Some _ -> Ok tbl.entries
+      | None -> prepare_entry_capacity state.limit state.policy now tbl.entries
+    match capacity with
+    | Err err -> (Err err, tbl)
+    | Ok base ->
+      let seq = tbl.access_seq + 1n
+      let stored = { entry = new_entry; last_accessed_at = now; access_seq = seq }
+      let next_tbl = { ...tbl; entries = HashMap.insert key_str stored base; access_seq = seq }
+      (Ok (Stored new_entry), next_tbl)
 
 put_in_memory :
   MemoryStoreState value ->
@@ -384,8 +376,7 @@ let put_in_memory state req now =
   match make_cached_entry req now with
   | Err err -> Err err
   | Ok new_entry ->
-    let ctx = { key_str = Cache.cache_key_text req.key; new_entry; now }
-    Ref.modify state.table (put_into_table state ctx req.version)
+    Ref.modify state.table (put_into_table state (Cache.cache_key_text req.key) new_entry)
 
 drop_entry_below_watermark :
   String ->
@@ -401,30 +392,25 @@ let drop_entry_below_watermark key_str watermark entries =
     | Err _ -> HashMap.remove key_str entries
 
 invalidate_in_table :
-  MemoryStoreState value ->
-  InvalidateContext ->
+  Int ->
+  String ->
+  InvalidationWatermark ->
   CacheTable value ->
   (Result CacheError Unit, CacheTable value)
-let invalidate_in_table state ctx tbl =
-  match HashMap.get ctx.key_str tbl.watermarks with
-  | Some prev ->
-    let merged = Cache.merge_watermarks prev ctx.watermark
+let invalidate_in_table limit key_str watermark tbl =
+  let next_watermark =
+    match HashMap.get key_str tbl.watermarks with
+    | Some prev -> Ok (Cache.merge_watermarks prev watermark)
+    | None -> if HashMap.size tbl.watermarks >= limit then Err CacheFull else Ok watermark
+  match next_watermark with
+  | Err err -> (Err err, tbl)
+  | Ok merged ->
     let next_tbl = {
       ...tbl
-      entries = drop_entry_below_watermark ctx.key_str merged tbl.entries
-      watermarks = HashMap.insert ctx.key_str merged tbl.watermarks
+      entries = drop_entry_below_watermark key_str merged tbl.entries
+      watermarks = HashMap.insert key_str merged tbl.watermarks
     }
     (Ok (), next_tbl)
-  | None ->
-    if HashMap.size tbl.watermarks >= state.limit then
-      (Err CacheFull, tbl)
-    else
-      let next_tbl = {
-        ...tbl
-        entries = drop_entry_below_watermark ctx.key_str ctx.watermark tbl.entries
-        watermarks = HashMap.insert ctx.key_str ctx.watermark tbl.watermarks
-      }
-      (Ok (), next_tbl)
 
 invalidate_below_in_memory :
   MemoryStoreState value ->
@@ -434,8 +420,7 @@ invalidate_below_in_memory :
   Result CacheError Unit
 let invalidate_below_in_memory state key watermark now =
   if is_valid_clock now then
-    let ctx = { key_str = Cache.cache_key_text key; watermark }
-    Ref.modify state.table (invalidate_in_table state ctx)
+    Ref.modify state.table (invalidate_in_table state.limit (Cache.cache_key_text key) watermark)
   else
     Err InvalidTimestamp
 
