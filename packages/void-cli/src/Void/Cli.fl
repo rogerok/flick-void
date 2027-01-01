@@ -68,35 +68,38 @@ let unsafe_segment segment =
   | StaticSegment text -> is_dot text
   | ParamSegment _ -> false
 
-// Rest.Server selects a template before considering methods. Even different
-// methods cannot safely share one shape with different parameter names.
-shape : PathTemplate -> String
-let shape path =
-  let label = fun segment ->
-    match segment with
-    | StaticSegment text -> text
-    | ParamSegment _ -> ":"
-  String.join "/" (List.map label (Path.segments path))
-
 has_duplicates : List String -> Bool
 let has_duplicates items = List.length items != List.length (items |> List.sort |> List.dedupe)
 
-route_key : Route -> String
-let route_key route =
-  Operation.method_to_string route.spec.method ++ Path.to_router_pattern route.spec.path
+type alias RouteKey = (String, PathTemplate)
 
-assemble : List Route -> List PathTemplate -> Result CatalogError Catalog
+route_key : OperationSpec -> RouteKey
+let route_key spec = (Operation.method_to_string spec.method, spec.path)
+
+// Equal method + shape keys are adjacent. Reverse routing needs only one
+// guard per shape: it checks static siblings, not the guard's capture names.
+guard_paths : List RouteKey -> List PathTemplate -> Result CatalogError (List PathTemplate)
+let rec guard_paths sorted paths =
+  match sorted with
+  | [] -> Ok paths
+  | [key, ...rest] ->
+    let (_, path) = key
+    match rest with
+    | [next, ..._] when Path.compare_route key next == EQ -> Err AmbiguousRoute
+    | [(_, next), ..._] when Path.compare_shape path next == EQ -> guard_paths rest paths
+    | _ -> guard_paths rest ([path] ++ paths)
+
+assemble : List Route -> List RouteKey -> Result CatalogError Catalog
 let assemble visible guards =
-  let paths = List.map .spec.path visible
-  let templates = (paths ++ guards) |> List.sort_by Path.compare_specificity |> List.dedupe
-  if List.any (fun path -> List.any unsafe_segment (Path.segments path)) paths then
+  if List.any (fun route -> List.any unsafe_segment (Path.segments route.spec.path)) visible then
     Err UnsafeTemplate
   else if has_duplicates (List.map (Publish.operation_id_to_string _.id) visible) then
     Err DuplicateOperation
-  else if has_duplicates (List.map route_key visible) || has_duplicates (List.map shape templates) then
-    Err AmbiguousRoute
   else
-    Ok (Catalog (List.sort_by compare_routes visible) templates)
+    let keys = List.map (route_key _.spec) visible ++ guards
+    match guard_paths (List.sort_by Path.compare_route keys) [] with
+    | Err err -> Err err
+    | Ok paths -> Ok (Catalog (List.sort_by compare_routes visible) paths)
 
 /// Uses an application's explicitly named REST operations, without creating
 /// or discovering any OpenAPI publications.
@@ -108,12 +111,14 @@ let operations visible = assemble visible []
 /// Publications in other sets also participate in collision detection.
 published : PublicationSet -> List OperationSpec -> List Publication -> Result CatalogError Catalog
 let published selected mounted publications =
+  let (included, hidden) = List.partition (Publish.publication_in_set selected) publications
   let visible =
-    publications
-    |> List.filter (Publish.publication_in_set selected)
-    |> List.map (fun pub -> { id = Publish.publication_id pub; spec = Publish.publication_spec pub })
+    List.map
+      (fun pub -> { id = Publish.publication_id pub; spec = Publish.publication_spec pub })
+      included
   let guards =
-    List.map .path mounted ++ List.map (fun pub -> (Publish.publication_spec pub).path) publications
+    List.map route_key mounted
+      ++ List.map (fun pub -> route_key (Publish.publication_spec pub)) hidden
   assemble visible guards
 
 /// One `METHOD /router/:pattern operationId` per line, ordered by method then

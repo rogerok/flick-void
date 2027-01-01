@@ -11,11 +11,14 @@ import Http.ServerResponse as Response
 import Ref
 import Test exposing (expect, to)
 import Void.Auth as Auth exposing (Attempt(..), Viewer)
+import Void.Core as Core
 import Void.Dash as Dash
 import Void.Dash.Fixtures exposing (approved, entry, expected, local, must, published, slot)
 import Void.Dash.Server as Server
 import Void.Http.Problem as Problem
 import Void.Http.RequestId as RequestId
+import Void.Obs.Http.Route as Route
+import Void.OpenApi.Publish as Publish
 import Void.Policy as Policy exposing (Permit)
 import Void.Rest.Operation as Op exposing (
   AccessMode(..),
@@ -48,7 +51,48 @@ type alias Note = { owner : Int; id : String }
 write : Permit Note -> Rest.RouteInput String -> Op.OperationOutcome String
 let write permit input = Op.ok ((Policy.permitted permit).id ++ ":" ++ input.payload)
 
+capture : String -> Rest.RouteInput Unit -> Op.OperationOutcome String
+let capture key input = Op.ok (Option.with_default "missing" (Rest.path_param_by_name key input))
+
 suite "the assembled router and its local snapshot" {
+  test.each [true, false] "route identity across mounted slots, static first: {0}" (static_first) {
+    let success = JsonSuccess Ok200 String.json
+    let group name method path respond =
+      let spec = Op.operation_spec method (must (Path.parse_path path)) Public
+      let action = must (Dash.public_handler (local name name spec) respond)
+      let target : Core.Slot Unit (Server.Registration {} {}) =
+        must (Core.slot (must (Core.parse_slot_id name)) approved.stages)
+      let item = Core.contribute target {
+        stage = must (Core.parse_stage_id "start")
+        id = must (Core.parse_contribution_id name)
+        constraints = []
+        value = Server.no_body success action
+      }
+      must (Server.resolve_routes target [item])
+    let get = group "read" Get "/notes/:id" (capture "id")
+    let patch = group "edit" Patch "/notes/:slug" (capture "slug")
+    let feed = group "feed" Get "/notes/feed" (fun _ -> Op.ok "static")
+    let names = ["read", "edit", "feed"]
+    let allow = {
+      ...approved
+      slots = List.map (fun n -> must (Core.parse_slot_id n)) names
+      contributions = List.map (fun n -> must (Core.parse_contribution_id n)) names
+      handlers = List.map (fun n -> must (Dash.parse_handler_id n)) names
+      operations = List.map (fun n -> must (Publish.parse_operation_id n)) names
+      templates = List.map (fun p -> must (Route.parse_route_template p)) ["/notes/:id", "/notes/:slug", "/notes/feed"]
+    }
+    let groups = if static_first then [feed, get, patch] else [patch, get, feed]
+    let assembly = must (Server.assemble allow groups Rest.default_problem_encoder)
+    let app = Http.Router.router Http.Router.config (Server.routes assembly)
+    let rid = must (RequestId.parse "notes")
+    let send method path = RequestId.with_service rid (task { app (request method path "") })
+    let body method path = Http.Body.to_text (Response.body (send method path))
+    expect (body Http.Method.GET "/notes/one") |> to.equal (Some "\"one\"")
+    expect (body Http.Method.PATCH "/notes/two") |> to.equal (Some "\"two\"")
+    expect (body Http.Method.GET "/notes/feed") |> to.equal (Some "\"static\"")
+    expect (Response.status (send Http.Method.PATCH "/notes/feed")) |> to.equal 405
+  }
+
   test "unpublished PATCH dispatch requires the named grant; a denied or guest write never runs" {
     let loads = Ref.make 0
     let writes = Ref.make 0
