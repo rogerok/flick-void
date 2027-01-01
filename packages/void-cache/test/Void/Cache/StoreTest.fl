@@ -300,10 +300,44 @@ suite "clock and expiry boundaries (VOID-08)" {
     expect (mem.entry_count ()) |> to.equal 0
   }
 
+  test.each [
+    (100.0, 604800.0, 604900.0),
+    (100.25, 604800.0, 604900.25),
+    (4398046511104.0, 0.0009765625, 4398046511104.0009765625),
+    (4398046511104.0, 604800.0, 4398047115904.0),
+    // At the predecessor of 2^42, addition rounds up; subtracting would give more than seven days.
+    (4398046511103.99951171875, 604800.0, 4398047115904.0),
+  ] "round trips a TTL of {1} at {0} without changing the snapshot" (stored_at, seconds, expires_at) {
+    let key = public_key "ttl"
+    let version = ByReadVersion Cache.initial_read_version
+    let req = { key; value = "persisted"; version; ttl = must_ttl seconds }
+    match Store.make_cached_entry req stored_at with
+    | Ok entry ->
+      let snap = Store.entry_snapshot entry
+      expect snap |> to.equal { key; value = "persisted"; version; stored_at; expires_at }
+      expect (Store.parse_cached_entry snap) |> to.equal (Ok entry)
+    | Err err -> Test.check (Test.is_true "expected valid entry, got \{show err}" false)
+  }
+
+  test.each [
+    (100.0, 604901.0, TtlExceeded),
+    (100.25, 604900.2500000001, TtlExceeded),
+    (4398046511103.0, 4398047115903.0009765625, TtlExceeded),
+    (4398046511104.0, 4398047115904.0009765625, InvalidTimestamp),
+    (4398046511104.0009765625, 4398046511105.0, InvalidTimestamp),
+    (4398046511104.0009765625, 4398046511104.0, InvalidTimestamp),
+    (-1.0, 604800.0, InvalidTimestamp),
+    (100.0, -1.0, InvalidTimestamp),
+  ] "snapshot from {0} to {1} fails with {2}" (stored_at, expires_at, err) {
+    let snap = { key = public_key "ttl"; value = "persisted"; version = Unversioned; stored_at; expires_at }
+    expect (Store.parse_cached_entry snap) |> to.equal (Err err)
+  }
+
   test "parse_cached_entry validates persisted CachedEntrySnapshot timestamps (VOID-06)" {
     let key = public_key "snap-1"
     let nan = 0.0 / 0.0
     let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
     let valid_snap = {
       key
       value = "persisted"
@@ -317,9 +351,17 @@ suite "clock and expiry boundaries (VOID-08)" {
 
     expect (Store.parse_cached_entry { ...valid_snap; stored_at = nan })
       |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; stored_at = pos_inf })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; stored_at = neg_inf })
+      |> to.equal (Err InvalidTimestamp)
     expect (Store.parse_cached_entry { ...valid_snap; stored_at = -1.0 })
       |> to.equal (Err InvalidTimestamp)
     expect (Store.parse_cached_entry { ...valid_snap; stored_at = 9007199254740992.0 })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; expires_at = nan })
+      |> to.equal (Err InvalidTimestamp)
+    expect (Store.parse_cached_entry { ...valid_snap; expires_at = neg_inf })
       |> to.equal (Err InvalidTimestamp)
     expect (Store.parse_cached_entry { ...valid_snap; expires_at = pos_inf })
       |> to.equal (Err InvalidTimestamp)
@@ -399,6 +441,50 @@ suite "capacity, LRU eviction, and bounded watermarks" {
     expect_hit_value (store.get k3 110.0) "v3"
     expect (store.purge_expired 200.0) |> to.equal (Ok 2)
     expect (mem.entry_count ()) |> to.equal 0
+  }
+
+  test "an expired slot at capacity permits an older write without purging its expired peer" {
+    let mem = Store.new_in_memory_cache_store (must_cap 2) RejectWhenFull
+    let store = mem.store
+    let key = public_key "reuse"
+    let ttl = must_ttl 10.0
+    let version = ByReadVersion (must_read_ver 5n)
+    expect_stored (store.put { key; value = "old"; version; ttl } 100.0)
+    expect_stored (store.put { key = public_key "peer"; value = "peer"; version; ttl } 100.0)
+
+    let replacement = { key; value = "reload"; version = ByReadVersion (must_read_ver 1n); ttl }
+    expect (store.put replacement 109.0) |> to.equal (Ok (RejectedStale StaleReadVersion))
+    expect_stored (store.put replacement 110.0)
+    expect (store.purge_expired 110.0) |> to.equal (Ok 1)
+    expect_hit_value (store.get key 110.0) "reload"
+  }
+
+  test "a full watermark index merges both bounds and refuses another key atomically" {
+    let mem = Store.new_in_memory_cache_store (must_cap 1) RejectWhenFull
+    let store = mem.store
+    let key = public_key "fenced"
+    let other = public_key "other"
+    let ttl = must_ttl 60.0
+    let read_version = must_read_ver 5n
+    let row_version = must_row_ver 3n
+    let read = MinReadVersion read_version
+    expect (store.invalidate_below key read 100.0) |> to.equal (Ok ())
+    expect_stored (store.put { key; value = "old"; version = ByReadVersion read_version; ttl } 101.0)
+    expect (store.invalidate_below key (MinRowVersion row_version) 102.0) |> to.equal (Ok ())
+    expect (store.get key 102.0) |> to.equal (Ok CacheMiss)
+
+    expect_stored (store.put { key = other; value = "kept"; version = Unversioned; ttl } 103.0)
+    expect (store.invalidate_below other read 104.0) |> to.equal (Err CacheFull)
+    expect (mem.watermark_count ()) |> to.equal 1
+
+    // Both fences must still reject before entry capacity is considered.
+    let put r row =
+      let version = ByVersions { read_version = r; row_version = row }
+      store.put { key; value = "candidate"; version; ttl } 105.0
+    expect (put (must_read_ver 4n) row_version) |> to.equal (Ok (RejectedStale StaleReadVersion))
+    expect (put read_version (must_row_ver 2n)) |> to.equal (Ok (RejectedStale StaleRowVersion))
+    expect (put read_version row_version) |> to.equal (Err CacheFull)
+    expect_hit_value (store.get other 105.0) "kept"
   }
 
   test "fails closed on watermark capacity under both policies without dropping fences (VOID-10)" {
