@@ -125,6 +125,7 @@ import Bytes
 import EqHash
 import HashMap
 import HashSet
+import PriorityQueue
 
 /// Failure when parsing a `SlotId`, `StageId`, or `ContributionId`.
 type IdentifierError = EmptyIdentifier | IdentifierTooLong | InvalidIdentifierChar
@@ -327,25 +328,6 @@ contribution_value : Contribution tag item -> item
 let contribution_value (Contribution inner) = inner.value
 
 // ---------------------------------------------------------------------------
-// Deterministic string sorting helpers
-// ---------------------------------------------------------------------------
-
-insert_sorted_string : String -> List String -> List String
-let rec insert_sorted_string item sorted =
-  match sorted with
-  | [] -> [item]
-  | [head, ...tail] ->
-    if item < head then
-      [item] ++ sorted
-    else if item == head then
-      sorted
-    else
-      [head] ++ insert_sorted_string item tail
-
-sort_strings : List String -> List String
-let sort_strings = List.fold_left (fun acc item -> insert_sorted_string item acc) [] _
-
-// ---------------------------------------------------------------------------
 // Resolution validation
 // ---------------------------------------------------------------------------
 
@@ -455,7 +437,6 @@ let validate_contributions expected_slot declared_stages records =
 
 type alias StageGraph item = {
   records_by_id : StringMap (ContributionRecord item)
-  keys : List String
   in_degree : StringMap Int
   outgoing : StringMap (List String)
   seen_edges : StringSet
@@ -464,7 +445,6 @@ type alias StageGraph item = {
 empty_stage_graph : StageGraph item
 let empty_stage_graph = {
   records_by_id = HashMap.empty
-  keys = []
   in_degree = HashMap.empty
   outgoing = HashMap.empty
   seen_edges = HashSet.empty
@@ -476,7 +456,6 @@ let add_stage_node graph record =
   {
     ...graph
     records_by_id = HashMap.insert key record graph.records_by_id
-    keys = [key] ++ graph.keys
     in_degree = HashMap.insert key 0 graph.in_degree
     outgoing = HashMap.insert key [] graph.outgoing
   }
@@ -512,75 +491,70 @@ let build_stage_graph stage_records =
   let with_nodes = List.fold_left add_stage_node empty_stage_graph stage_records
   List.fold_left add_record_edges with_nodes stage_records
 
-initial_ready_keys : List String -> StringMap Int -> List String
-let initial_ready_keys keys in_degree =
-  List.fold_left
-    (fun acc key ->
-      if Option.with_default 0 (HashMap.get key in_degree) == 0 then
-        insert_sorted_string key acc
-      else
-        acc
-    )
-    []
-    keys
+type alias Ready = PriorityQueue.PriorityQueue String Unit
+
+enqueue_if_ready : Ready -> Int -> String -> Ready
+let enqueue_if_ready ready degree key =
+  if degree == 0 then PriorityQueue.push key () ready else ready
 
 type alias KahnState = {
-  ready : List String
+  ready : Ready
   in_degree : StringMap Int
   resolved_rev : List String
 }
 
-decrement_neighbor : String -> KahnState -> KahnState
-let decrement_neighbor neighbor state =
+decrement_neighbor : KahnState -> String -> KahnState
+let decrement_neighbor state neighbor =
   let next_deg = Option.with_default 0 (HashMap.get neighbor state.in_degree) - 1
-  let next_in_degree = HashMap.insert neighbor next_deg state.in_degree
-  let next_ready = if next_deg == 0 then insert_sorted_string neighbor state.ready else state.ready
-  { ...state; ready = next_ready; in_degree = next_in_degree }
+  {
+    ...state
+    ready = enqueue_if_ready state.ready next_deg neighbor
+    in_degree = HashMap.insert neighbor next_deg state.in_degree
+  }
 
 run_kahn : StringMap (List String) -> KahnState -> KahnState
 let rec run_kahn outgoing state =
-  match state.ready with
-  | [] -> state
-  | [head, ...tail] ->
-    let neighbors = Option.with_default [] (HashMap.get head outgoing)
-    let base = {
-      ready = tail
-      in_degree = state.in_degree
-      resolved_rev = [head] ++ state.resolved_rev
-    }
-    let next_state = List.fold_left (fun acc n -> decrement_neighbor n acc) base neighbors
-    run_kahn outgoing next_state
+  match PriorityQueue.pop state.ready with
+  | None -> state
+  | Some ((key, _), ready) ->
+    let neighbors = Option.with_default [] (HashMap.get key outgoing)
+    let base = { ...state; ready; resolved_rev = [key] ++ state.resolved_rev }
+    run_kahn outgoing (List.fold_left decrement_neighbor base neighbors)
 
-can_reach_start_loop :
-  String -> StringMap (List String) -> StringSet -> (List String, StringSet) -> Bool
-let rec can_reach_start_loop start outgoing remaining_set state =
-  let (frontier, visited) = state
+// No edge from an unresolved node can lead to a resolved one: that edge
+// would have kept the destination's in-degree positive.
+can_reach_start_loop : String -> StringMap (List String) -> List String -> StringSet -> Bool
+let rec can_reach_start_loop start outgoing frontier visited =
   match frontier with
   | [] -> false
   | [curr, ...rest] ->
     if curr == start then
       true
-    else if HashSet.member curr visited || not (HashSet.member curr remaining_set) then
-      can_reach_start_loop start outgoing remaining_set (rest, visited)
+    else if HashSet.member curr visited then
+      can_reach_start_loop start outgoing rest visited
     else
       let neighbors = Option.with_default [] (HashMap.get curr outgoing)
       let next_frontier = List.append neighbors rest
       let next_visited = HashSet.insert curr visited
-      can_reach_start_loop start outgoing remaining_set (next_frontier, next_visited)
+      can_reach_start_loop start outgoing next_frontier next_visited
 
-is_cycle_participant : StringMap (List String) -> StringSet -> String -> Bool
-let is_cycle_participant outgoing remaining_set start =
+is_cycle_participant : StringMap (List String) -> String -> Bool
+let is_cycle_participant outgoing start =
   let initial_frontier = Option.with_default [] (HashMap.get start outgoing)
-  can_reach_start_loop start outgoing remaining_set (initial_frontier, HashSet.empty)
+  can_reach_start_loop start outgoing initial_frontier HashSet.empty
 
-extract_cycle_participants : StageGraph item -> StringMap Int -> List ContributionId
-let extract_cycle_participants graph final_in_degree =
-  let remaining_keys =
-    List.filter (fun key -> Option.with_default 0 (HashMap.get key final_in_degree) > 0) graph.keys
-  let remaining_set =
-    List.fold_left (fun acc key -> HashSet.insert key acc) HashSet.empty remaining_keys
-  let cycle_keys = List.filter (is_cycle_participant graph.outgoing remaining_set) remaining_keys
-  List.map ContributionId (sort_strings cycle_keys)
+extract_cycle_participants : StringMap (List String) -> StringMap Int -> List ContributionId
+let extract_cycle_participants outgoing final_in_degree =
+  HashMap.reduce
+    []
+    (fun participants degree key ->
+      if degree > 0 && is_cycle_participant outgoing key then
+        [ContributionId key] ++ participants
+      else
+        participants
+    )
+    final_in_degree
+  |> List.sort
 
 keys_to_entries : StringMap (ContributionRecord item) -> List String -> List (ResolvedEntry item)
 let keys_to_entries records_by_id ordered_keys =
@@ -600,18 +574,18 @@ let resolve_stage stage stage_records =
   else
     let graph = build_stage_graph stage_records
     let initial_state = {
-      ready = initial_ready_keys graph.keys graph.in_degree
+      ready = HashMap.reduce PriorityQueue.empty enqueue_if_ready graph.in_degree
       in_degree = graph.in_degree
       resolved_rev = []
     }
     let finished = run_kahn graph.outgoing initial_state
-    if List.length finished.resolved_rev == List.length graph.keys then
+    if List.length finished.resolved_rev == HashMap.size graph.in_degree then
       Ok (keys_to_entries graph.records_by_id (List.reverse finished.resolved_rev))
     else
       Err
         (CycleDetected {
           stage
-          participants = extract_cycle_participants graph finished.in_degree
+          participants = extract_cycle_participants graph.outgoing finished.in_degree
         })
 
 resolve_stages_loop :
