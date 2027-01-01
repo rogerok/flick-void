@@ -311,19 +311,12 @@ let compute_expiry now ttl =
     | Ok exp -> if expires_at_seconds exp <= now then Err NonAdvancingExpiry else Ok exp
 
 check_expiry : Float -> ExpiresAt -> Result SessionError Unit
-let check_expiry now exp =
-  if not (Float.is_finite now) then
-    Err Malformed
-  else if now >= expires_at_seconds exp then
-    Err Expired
-  else
-    Ok ()
+let check_expiry now exp = if now >= expires_at_seconds exp then Err Expired else Ok ()
 
-decode_subject : SubjectCodec subject -> String -> Result SessionError subject
-let decode_subject codec raw_sub =
-  match codec.decode raw_sub with
-  | Some found -> Ok found
-  | None -> Err Malformed
+verify_subject : SubjectCodec subject -> Float -> ExpiresAt -> String -> Result SessionError subject
+let verify_subject codec now exp raw_sub =
+  check_expiry now exp
+  |> Result.bind (fun () -> codec.decode raw_sub |> Result.from_option Malformed)
 
 verify_signed_token :
   TokenCodec r ->
@@ -332,22 +325,17 @@ verify_signed_token :
   Redacted String ->{r}
   Result SessionError subject
 let verify_signed_token codec verify_claims now raw_token =
-  if not (Float.is_finite now) then
-    Err Malformed
+  if Float.is_finite now then
+    codec.verify raw_token |> Result.bind (verify_claims now)
   else
-    match codec.verify raw_token with
-    | Err err -> Err err
-    | Ok claims -> verify_claims now claims
+    Err Malformed
 
 verify_stateless_claims :
   StatelessConfig subject r -> Float -> TokenClaims -> Result SessionError subject
 let verify_stateless_claims config now claims =
   match claims with
   | VersionedClaims _ -> Err Malformed
-  | StatelessClaims body ->
-    match check_expiry now body.exp with
-    | Err err -> Err err
-    | Ok () -> decode_subject config.subject body.sub
+  | StatelessClaims body -> verify_subject config.subject now body.exp body.sub
 
 /// Builds a stateless bounded-TTL session strategy over an injected `TokenCodec`.
 stateless : StatelessConfig subject r -> StatelessStrategy subject r
@@ -363,8 +351,8 @@ let stateless config =
   { issue; verify }
 
 check_subject_version :
-  VersionedConfig subject r -> subject -> TokenVersion ->{r} Result SessionError subject
-let check_subject_version config subj claimed_ver =
+  VersionedConfig subject r -> TokenVersion -> subject ->{r} Result SessionError subject
+let check_subject_version config claimed_ver subj =
   match config.current_version subj with
   | None -> Err Revoked
   | Some active_ver -> if active_ver == claimed_ver then Ok subj else Err Superseded
@@ -375,12 +363,8 @@ let verify_versioned_claims config now claims =
   match claims with
   | StatelessClaims _ -> Err Malformed
   | VersionedClaims body ->
-    match check_expiry now body.exp with
-    | Err err -> Err err
-    | Ok () ->
-      match decode_subject config.subject body.sub with
-      | Err err -> Err err
-      | Ok subj -> check_subject_version config subj body.ver
+    verify_subject config.subject now body.exp body.sub
+    |> Result.bind (check_subject_version config body.ver)
 
 /// Builds a versioned session strategy supporting mass revocation via `TokenVersion`.
 versioned : VersionedConfig subject r -> VersionedStrategy subject r

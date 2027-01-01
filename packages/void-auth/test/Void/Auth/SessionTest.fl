@@ -325,6 +325,7 @@ suite "Void.Auth.Session SESS01 stateless strategy" {
         | Ok bad_sub ->
           fake.inject_claims "bad-sub" bad_sub
           expect (strat.verify 1000.0 (Redacted.make "bad-sub")) |> to.equal (Err Malformed)
+          expect (strat.verify 2000.0 (Redacted.make "bad-sub")) |> to.equal (Err Expired)
         | Err err -> Test.check (Test.is_true "expected Ok bad_sub claims, got \{show err}" false)
 
         match Session.versioned_claims "42" exp Session.initial_version with
@@ -367,6 +368,9 @@ suite "Void.Auth.Session SESS01 stateless strategy" {
     )
   }
 }
+
+type VerificationCall = VerifyToken | LookupVersion Int
+  deriving Eq, Show
 
 drain_subject_lookups : Ref (List Int) ->{State} List Int
 let drain_subject_lookups lookups =
@@ -416,40 +420,49 @@ suite "Void.Auth.Session SESS02 versioned strategy (mass revocation)" {
     )
   }
 
-  test "SESS02: skips version lookup for stateless claims, expired tokens, and undecodable subjects" {
+  test "SESS02: looks up the decoded subject only after verification, claim kind and expiry" {
     with_ttl 60.0 (fun ttl ->
       with_expiry 2000.0 (fun exp ->
         let fake = make_fake_codec ()
-        let lookups : Ref (List Int) = Ref.make []
+        let calls : Ref (List VerificationCall) = Ref.make []
+        let verify token =
+          Ref.update calls (++ [VerifyToken])
+          fake.codec.verify token
         let strat =
           Session.versioned {
-            codec = fake.codec
-            ttl = ttl
+            codec = { sign = fake.codec.sign; verify }
+            ttl
             subject = int_subject
             current_version = fun subj ->
-              Ref.update lookups (++ [subj])
+              Ref.update calls (++ [LookupVersion subj])
               Some Session.initial_version
           }
+        let trace now token =
+          Ref.set calls []
+          let result = strat.verify now token
+          (result, Ref.get calls)
 
         match Session.stateless_claims "9" exp with
         | Ok st_claims ->
           fake.inject_claims "stateless-only" st_claims
-          expect (strat.verify 1000.0 (Redacted.make "stateless-only")) |> to.equal (Err Malformed)
-          expect (drain_subject_lookups lookups) |> to.equal []
+          let token = Redacted.make "stateless-only"
+          expect (trace 1000.0 token) |> to.equal (Err Malformed, [VerifyToken])
+          expect (trace 2000.0 token) |> to.equal (Err Malformed, [VerifyToken])
         | Err err -> Test.check (Test.is_true "expected Ok st_claims, got \{show err}" false)
 
         match Session.versioned_claims "not-an-int" exp Session.initial_version with
         | Ok bad_sub_claims ->
           fake.inject_claims "bad-sub-versioned" bad_sub_claims
-          expect (strat.verify 1000.0 (Redacted.make "bad-sub-versioned"))
-            |> to.equal (Err Malformed)
-          expect (drain_subject_lookups lookups) |> to.equal []
+          let token = Redacted.make "bad-sub-versioned"
+          expect (trace 1000.0 token) |> to.equal (Err Malformed, [VerifyToken])
+          expect (trace 2000.0 token) |> to.equal (Err Expired, [VerifyToken])
         | Err err -> Test.check (Test.is_true "expected Ok bad_sub_claims, got \{show err}" false)
 
         match strat.issue 1000.0 9 Session.initial_version with
         | Ok tok ->
-          expect (strat.verify 1060.0 tok) |> to.equal (Err Expired)
-          expect (drain_subject_lookups lookups) |> to.equal []
+          expect (trace Float.nan tok) |> to.equal (Err Malformed, [])
+          expect (trace 1060.0 tok) |> to.equal (Err Expired, [VerifyToken])
+          expect (trace 1059.0 tok) |> to.equal (Ok 9, [VerifyToken, LookupVersion 9])
         | Err err -> Test.check (Test.is_true "expected Ok tok, got \{show err}" false)
       )
     )
