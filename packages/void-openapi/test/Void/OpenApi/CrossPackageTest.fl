@@ -3,6 +3,8 @@
 /// `void-policy` + `void-auth` across Flick VM, Go, JS `rt`, and JS `effect`.
 module Void.OpenApi.CrossPackageTest
 
+import Effect
+import Fail
 import Json
 import Test exposing (expect, to)
 import Void.Auth exposing (Viewer(..))
@@ -15,7 +17,7 @@ import Void.OpenApi as OpenApi exposing (
 )
 import Void.OpenApi.CrossPackageArticlesModule as Articles
 import Void.OpenApi.CrossPackageCommentsModule as Comments
-import Void.OpenApi.CrossPackageDomain as Domain
+import Void.OpenApi.CrossPackageDomain as Domain exposing (j_path)
 import Void.OpenApi.JsonDoc as JsonDoc exposing (JValue(..))
 import Void.Rest.Operation as Operation exposing (
   AccessMode(..),
@@ -24,48 +26,75 @@ import Void.Rest.Operation as Operation exposing (
 )
 import Void.Rest.Path as Path
 
-j_get : String -> JValue -> Option JValue
-let j_get key value =
-  match value with
-  | JObject fields ->
-    match List.find (fun (k, _) -> k == key) fields with
-    | Some (_, found) -> Some found
-    | None -> None
-  | _ -> None
-
-j_path : List String -> JValue -> Option JValue
-let rec j_path keys value =
-  match keys with
-  | [] -> Some value
-  | [k, ...rest] ->
-    match j_get k value with
-    | Some next -> j_path rest next
-    | None -> None
+require_ok : Show e => String -> Result e a ->{; Test.AssertionFailed} a
+let require_ok context result =
+  match result with
+  | Ok value -> value
+  | Err err -> Fail.fail (Test.AssertionFailed "\{context}: \{show err}")
 
 must_parse_doc : String ->{; Test.AssertionFailed} JValue
 let must_parse_doc raw =
   expect (Result.is_ok (Json.parse raw)) |> to.be_true
-  match JsonDoc.parse raw with
-  | Ok parsed -> parsed
-  | Err err ->
-    Test.check (Test.is_true "JsonDoc.parse failed: \{err}" false)
-    JNull
+  require_ok "JsonDoc.parse" (JsonDoc.parse raw)
 
-must_viewer : Option String ->{; Test.AssertionFailed} Viewer Domain.AuthKind Domain.Actor
-let must_viewer raw_hdr =
-  match Domain.authenticate_token raw_hdr with
-  | Ok v -> v
-  | Err err ->
-    Test.check (Test.is_true "expected valid viewer, got \{err}" false)
-    Guest
+suite "OpenAPI setup: cross-package fixtures" {
+  test "uses the neutral app slot and the exact declared stage identities in order" {
+    expect (Core.slot_id_to_string (Core.slot_id Domain.app_route_slot))
+      |> to.equal "neutral.app.routes"
+    expect (List.map Core.stage_id_to_string (Core.slot_stages Domain.app_route_slot))
+      |> to.equal ["articles", "comments", "admin"]
+    expect (Core.stage_id_to_string Domain.route_stage_articles) |> to.equal "articles"
+    expect (Core.stage_id_to_string Domain.route_stage_comments) |> to.equal "comments"
+    expect (Core.stage_id_to_string Domain.route_stage_admin) |> to.equal "admin"
+  }
 
-must_snapshot : List OpenApi.Publication ->{; Test.AssertionFailed} OpenApi.ContractSnapshot
-let rec must_snapshot pubs =
-  match OpenApi.snapshot Domain.api_export_config OpenApi.public_set pubs with
-  | Ok s -> s
-  | Err err ->
-    Test.check (Test.is_true "expected valid snapshot, got \{show err}" false)
-    must_snapshot []
+  test "refuses invalid paths and identifiers with the original parser error" {
+    let path = Effect.catch_defect identity (task { Path.to_router_pattern (Domain.static_path "items") })
+    let op = Effect.catch_defect identity (task { OpenApi.operation_id_to_string (Domain.static_op_id "") })
+    let cid = Effect.catch_defect identity (task { Core.contribution_id_to_string (Domain.static_cid "bad id") })
+    expect path |> to.equal "fixture path: \{show Path.MissingLeadingSlash}"
+    expect op |> to.equal "fixture operation id: \{show OpenApi.EmptyOperationId}"
+    expect cid |> to.equal "fixture contribution id: \{show Core.InvalidIdentifierChar}"
+  }
+
+  test "refuses invalid problem constants rather than returning an unrelated problem" {
+    let status = Effect.catch_defect identity (task { show (Problem.status_code (Domain.static_status 399)) })
+    let code = Effect.catch_defect identity (task { Problem.code_to_string (Domain.static_code "") })
+    expect status |> to.equal "fixture status: \{show Problem.StatusOutOfRange}"
+    expect code |> to.equal "fixture problem code: \{show Problem.EmptyProblemCode}"
+  }
+
+  test "keeps a protected POST intact and refuses mismatched access without publishing GET /" {
+    let spec = Articles.internal_reindex_spec
+    let opts = {
+      id = Domain.static_op_id "admin.reindex"
+      sets = [OpenApi.admin_set]
+      access = RequiredSecurity [{ scheme_name = "bearerAuth"; scopes = ["admin"] }]
+      summary = None
+      description = None
+      tags = []
+      deprecated = false
+      extra_rules = []
+    }
+    let pub = Domain.static_publish spec opts
+    expect (OpenApi.operation_id_to_string (OpenApi.publication_id pub)) |> to.equal "admin.reindex"
+    expect (OpenApi.publication_spec pub).method |> to.equal Post
+    expect (Path.to_router_pattern (OpenApi.publication_spec pub).path) |> to.equal "/internal/reindex"
+    expect (OpenApi.publication_access pub) |> to.equal opts.access
+    expect (List.map OpenApi.set_to_string (OpenApi.publication_sets pub)) |> to.equal ["admin"]
+
+    let widened = { ...opts; access = PublicAccess }
+    let cause = OpenApi.AccessWideningNotAllowed {
+      operation_access = RequireAuth
+      publication_access = PublicAccess
+    }
+    expect (Result.map OpenApi.publication_id (OpenApi.publish spec widened)) |> to.equal (Err cause)
+    let refused = Effect.catch_defect identity (task {
+      OpenApi.operation_id_to_string (OpenApi.publication_id (Domain.static_publish spec widened))
+    })
+    expect refused |> to.equal "fixture publication: \{show cause}"
+  }
+}
 
 suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
   test "resolves multi-module OpenAPI & app route slots, reserved path segments, and domain operations" {
@@ -74,11 +103,9 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
 
     // 1. Custom app-owned Void.Core.Slot resolves routes from both modules in stage order
     let resolved_routes =
-      match Core.resolve Domain.app_route_slot all_route_contribs with
-      | Ok r -> Core.resolved_items r
-      | Err err ->
-        Test.check (Test.is_true "route slot resolve failed: \{show err}" false)
-        []
+      Core.resolve Domain.app_route_slot all_route_contribs
+      |> require_ok "route slot"
+      |> Core.resolved_items
     expect (List.map .name resolved_routes)
       |> to.equal [
         "feed",
@@ -98,8 +125,8 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
       expect (Path.is_reserved_segment all_templates slug_param "hello-world") |> to.equal false
 
     // 3. Domain operations enforce Auth, 422 wire-optional validation, ScopedLookup & Permit
-    let alice = must_viewer (Some "Bearer alice-token")
-    let bob = must_viewer (Some "Bearer bob-token")
+    let alice = require_ok "alice" (Domain.authenticate_token (Some "Bearer alice-token"))
+    let bob = require_ok "bob" (Domain.authenticate_token (Some "Bearer bob-token"))
 
     // add_comment: Guest -> 401, None -> 422 comment.body_required, blank -> 422 comment.body_blank, valid -> 201
     match Comments.run_add_comment Guest "hello-world" { body = Some "Hi" } with
@@ -152,17 +179,11 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
 
     // 4. Separate public_set and admin_set OpenAPI exports; unpublished internal_health absent from both
     let public_pubs =
-      match OpenApi.resolve_publication_set OpenApi.public_set all_openapi_contribs with
-      | Ok ps -> ps
-      | Err err ->
-        Test.check (Test.is_true "public slot resolve failed: \{show err}" false)
-        []
+      OpenApi.resolve_publication_set OpenApi.public_set all_openapi_contribs
+      |> require_ok "public slot"
     let admin_pubs =
-      match OpenApi.resolve_publication_set OpenApi.admin_set all_openapi_contribs with
-      | Ok ps -> ps
-      | Err err ->
-        Test.check (Test.is_true "admin slot resolve failed: \{show err}" false)
-        []
+      OpenApi.resolve_publication_set OpenApi.admin_set all_openapi_contribs
+      |> require_ok "admin slot"
 
     match OpenApi.export_document Domain.api_export_config OpenApi.public_set public_pubs with
     | Err err -> Test.check (Test.is_true "public export failed: \{show err}" false)
@@ -204,7 +225,11 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
       expect (j_path ["paths", "/internal/reindex", "post", "operationId"] doc)
         |> to.equal (Some (JString "admin.reindex"))
       expect (j_path ["paths", "/internal/reindex", "post", "security"] doc)
-        |> to.equal (Some (JArray [JObject [("adminKey", JArray [])]]))
+        |> to.equal (Some (JArray [JObject [("bearerAuth", JArray [JString "admin"])]]))
+      let schemes = ["components", "securitySchemes"]
+      expect (j_path (schemes ++ ["bearerAuth", "type"]) doc) |> to.equal (Some (JString "http"))
+      expect (j_path (schemes ++ ["bearerAuth", "scheme"]) doc) |> to.equal (Some (JString "bearer"))
+      expect (j_path (schemes ++ ["adminKey"]) doc) |> to.equal None
       expect (j_path ["paths", "/articles/feed"] doc) |> to.equal None
       expect (j_path ["paths", "/internal/health"] doc) |> to.equal None
   }
@@ -212,22 +237,25 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
   test "checks Compat.diff across Compatible, Additive, and Breaking evolutions of the neutral API" {
     let all_contribs = Articles.openapi_contributions ++ Comments.openapi_contributions
     let base_pubs =
-      match OpenApi.resolve_publication_set OpenApi.public_set all_contribs with
-      | Ok ps -> ps
-      | Err _ -> []
+      OpenApi.resolve_publication_set OpenApi.public_set all_contribs
+      |> require_ok "public slot"
 
-    let snap_v1 = must_snapshot base_pubs
+    let snap_v1 =
+      OpenApi.snapshot Domain.api_export_config OpenApi.public_set base_pubs
+      |> require_ok "base snapshot"
 
     // Compatible
     expect (OpenApi.diff snap_v1 snap_v1) |> to.equal { level = Compatible; changes = [] }
 
     // Additive: publish a new public endpoint
+    let tags_path = require_ok "tags path" (Path.parse_path "/tags")
+    let tags_id = require_ok "tags id" (OpenApi.parse_operation_id "tags.list")
     let tags_pub =
-      Domain.static_publish
-        (Operation.operation_spec Get (Domain.static_path "/tags") Public
+      OpenApi.publish
+        (Operation.operation_spec Get tags_path Public
           |> Operation.with_success_kind NoContentSuccess)
         {
-          id = Domain.static_op_id "tags.list"
+          id = tags_id
           sets = [OpenApi.public_set]
           access = PublicAccess
           summary = Some "List tags"
@@ -236,12 +264,13 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
           deprecated = false
           extra_rules = []
         }
+      |> require_ok "tags publication"
     match OpenApi.snapshot Domain.api_export_config OpenApi.public_set (base_pubs ++ [tags_pub]) with
     | Err err -> Test.check (Test.is_true "snap_additive failed: \{show err}" false)
     | Ok snap_additive ->
       let rep = OpenApi.diff snap_v1 snap_additive
       expect rep.level |> to.equal Additive
-      expect rep.changes |> to.equal [OperationAdded (Domain.static_op_id "tags.list")]
+      expect rep.changes |> to.equal [OperationAdded tags_id]
 
     // Breaking: remove delete_comment from public_set
     let without_delete =
@@ -253,6 +282,7 @@ suite "Cross-package neutral articles & comments integration (pure VM/Go/JS)" {
     | Ok snap_breaking ->
       let rep = OpenApi.diff snap_v1 snap_breaking
       expect rep.level |> to.equal Breaking
-      expect rep.changes |> to.equal [OperationRemoved (Domain.static_op_id "comments.delete")]
+      let deleted = require_ok "deleted id" (OpenApi.parse_operation_id "comments.delete")
+      expect rep.changes |> to.equal [OperationRemoved deleted]
   }
 }

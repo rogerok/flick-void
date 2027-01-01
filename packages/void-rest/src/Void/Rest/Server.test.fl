@@ -1,0 +1,67 @@
+@when "go || js"
+module Void.Rest.Server
+
+import Fail
+import Http.ClientRequest
+import Http.Headers
+import Http.Method
+import Http.Router
+import Http.ServerRequest
+import Http.ServerResponse
+import Test exposing (expect, to)
+import Void.Http.Problem as Problem
+import Void.Http.RequestId as RequestId
+import Void.Rest.Operation as Operation exposing (BodyStatus(..), HttpMethod(..), SuccessKind(..))
+import Void.Rest.Path as Path
+
+require_ok : Show e => Result e a ->{; Test.AssertionFailed} a
+let require_ok result =
+  match result with
+  | Ok value -> value
+  | Err err -> Fail.fail (Test.AssertionFailed (show err))
+
+// Operation.HttpMethod does not expose HEAD. Exercise the private route at
+// the same native router boundary as a GET fallback.
+suite "explicit HEAD" {
+  test.each [true, false] "prefers HEAD and binds its own capture, GET first: {0}" (get_first) {
+    let rid = require_ok (RequestId.parse "req-head")
+    let get = route_no_body
+      (simple_route_spec Get (require_ok (Path.parse_path "/items/:id")))
+      (JsonSuccess Ok200 String.json)
+      (fun _ -> Operation.ok "get")
+    let head = MountedRoute {
+      method = Http.Method.HEAD
+      path = require_ok (Path.parse_path "/items/:key")
+      run = fun _ params _ ->
+        let response = Http.ServerResponse.empty { ...Http.ServerResponse.defaults; status = Some 204 }
+        match params with
+        | [(name, value)] -> Http.ServerResponse.set_header (Path.param_name_to_string name) value response
+        | _ -> response
+    }
+    let routes = if get_first then [get, head] else [head, get]
+    let app = Http.Router.router Http.Router.config (require_ok (mount_routes "" default_problem_encoder routes))
+    let send method =
+      let request = Http.ClientRequest.make method "http://app.example/items/book" Http.ClientRequest.defaults
+      RequestId.with_service rid (task { app (Http.ServerRequest.from_client_request request) })
+    let response = send Http.Method.HEAD
+    expect (Http.ServerResponse.status response) |> to.equal 204
+    expect (Http.Headers.get "key" (Http.ServerResponse.headers response)) |> to.equal (Some "book")
+    expect (Http.ServerResponse.status (send Http.Method.GET)) |> to.equal 200
+    let wrong = send Http.Method.POST
+    expect (Http.ServerResponse.status wrong) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers wrong)) |> to.equal (Some "GET, HEAD")
+  }
+}
+
+suite "Body problem fallback" {
+  test "an invalid literal keeps the default document code and all uncoded schema issues in order" {
+    let err = SchemaError [{ path = "title"; message = "missing" }, { path = "count"; message = "invalid" }]
+    let problem = bad_body_problem "invalid code" "Bad body" err
+    expect (Problem.code_to_string (Problem.code problem)) |> to.equal "http.bad_request"
+    expect (Problem.issues problem)
+      |> to.equal [
+        { field = "title"; message = "missing"; code = None },
+        { field = "count"; message = "invalid"; code = None },
+      ]
+  }
+}

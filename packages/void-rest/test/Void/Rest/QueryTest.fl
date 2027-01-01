@@ -99,34 +99,53 @@ suite "Void.Rest.Query strict parsing (№107–109)" {
       |> to.equal (Err (MalformedEncoding "bad%FFkey"))
   }
 
-  test "maps every QueryError to deterministic 400 Problem with stable ProblemCode and FieldIssue" {
-    let p_malformed = Query.query_error_to_problem (MalformedEncoding "q")
-    expect (Problem.status_int p_malformed) |> to.equal 400
-    expect (Problem.code_to_string (Problem.code p_malformed)) |> to.equal "rest.malformed_query"
-    expect (List.length (Problem.issues p_malformed)) |> to.equal 1
-
-    let p_dup = Query.query_error_to_problem (DuplicateScalar "limit")
-    expect (Problem.status_int p_dup) |> to.equal 400
-    expect (Problem.code_to_string (Problem.code p_dup)) |> to.equal "rest.duplicate_query_param"
-    match Problem.issues p_dup with
-    | [issue] ->
-      expect issue.field |> to.equal "limit"
-      expect (Option.map Problem.code_to_string issue.code)
-        |> to.equal (Some "rest.duplicate_query_param")
-    | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
-
-    let p_unknown = Query.query_error_to_problem (UnknownParam "debug")
-    expect (Problem.status_int p_unknown) |> to.equal 400
-    expect (Problem.code_to_string (Problem.code p_unknown)) |> to.equal "rest.unknown_query_param"
-    match Problem.issues p_unknown with
-    | [issue] -> expect issue.field |> to.equal "debug"
-    | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
-
-    let p_missing = Query.query_error_to_problem (MissingRequiredParam "q")
-    expect (Problem.status_int p_missing) |> to.equal 400
-    expect (Problem.code_to_string (Problem.code p_missing)) |> to.equal "rest.missing_query_param"
-    match Problem.issues p_missing with
-    | [issue] -> expect issue.field |> to.equal "q"
-    | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
+  test.each [
+    (
+      "rest.malformed_query",
+      "?q=sample%ZZ",
+      "Malformed query encoding",
+      "Query parameter encoding is invalid",
+      "q",
+      "malformed percent-encoding",
+    ),
+    (
+      "rest.duplicate_query_param",
+      "?q=first&limit=10&limit=20",
+      "Duplicate query parameter",
+      "Query parameter 'limit' must not be repeated",
+      "limit",
+      "duplicate scalar query parameter",
+    ),
+    (
+      "rest.unknown_query_param",
+      "?q=first&debug=sample",
+      "Unknown query parameter",
+      "Unknown query parameter 'debug'",
+      "debug",
+      "unknown query parameter",
+    ),
+    (
+      "rest.missing_query_param",
+      "?limit=10",
+      "Missing required query parameter",
+      "Required query parameter 'q' is missing",
+      "q",
+      "missing required query parameter",
+    ),
+  ] "returns 400 {0} on document and field without echoing values" (code, raw, title, detail, name, message) {
+    match Query.parse_query_string StrictUnknown [scalar_req "q", scalar_opt "limit"] raw with
+    | Ok _ -> Test.check (Test.is_true "expected query refusal" false)
+    | Err err ->
+      let problem = Query.query_error_to_problem err
+      expect (Problem.status_int problem) |> to.equal 400
+      expect (Problem.code_to_string (Problem.code problem)) |> to.equal code
+      expect (Problem.title problem) |> to.equal title
+      expect (Problem.detail problem) |> to.equal (Some detail)
+      match Problem.issues problem with
+      | [issue] ->
+        expect issue.field |> to.equal name
+        expect issue.message |> to.equal message
+        expect (Option.map Problem.code_to_string issue.code) |> to.equal (Some code)
+      | _ -> Test.check (Test.is_true "expected single FieldIssue" false)
   }
 }

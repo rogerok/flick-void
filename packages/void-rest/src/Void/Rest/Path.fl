@@ -18,7 +18,11 @@ module Void.Rest.Path exposing (
   param_names,
   to_router_pattern,
   to_openapi_path,
+  ShapeMatch(..),
+  match_shape,
   match_path,
+  compare_shape,
+  compare_route,
   compare_specificity,
   reserved_segments,
   is_reserved_segment,
@@ -245,36 +249,56 @@ let percent_decode_segment raw =
   | None -> None
   | Some decoded_bytes -> Bytes.to_string decoded_bytes
 
-match_segments_acc :
-  List PathSegment -> List String -> List (ParamName, String) -> Option (List (ParamName, String))
-let rec match_segments_acc tmpl_segs raw_segs acc =
+/// A structural miss, a matching path with invalid encoding, or decoded
+/// captures in segment order, before a method supplies their names.
+type ShapeMatch = NoMatch | MalformedEscape | Matched (List String)
+  deriving Eq, Show
+
+match_segments_acc : List PathSegment -> List String -> Option (List String) -> ShapeMatch
+let rec match_segments_acc tmpl_segs raw_segs captures =
   match (tmpl_segs, raw_segs) with
-  | ([], []) -> Some (List.reverse acc)
+  | ([], []) ->
+    match captures with
+    | None -> MalformedEscape
+    | Some values -> Matched (List.reverse values)
   | ([StaticSegment expected, ...t_rest], [raw_seg, ...r_rest]) ->
-    if raw_seg == expected then match_segments_acc t_rest r_rest acc else None
-  | ([ParamSegment pname, ...t_rest], [raw_seg, ...r_rest]) ->
+    if raw_seg == expected then match_segments_acc t_rest r_rest captures else NoMatch
+  | ([ParamSegment _, ...t_rest], [raw_seg, ...r_rest]) ->
     if raw_seg == "" then
-      None
+      NoMatch
     else
-      match percent_decode_segment raw_seg with
-      | Some decoded -> match_segments_acc t_rest r_rest ([(pname, decoded)] ++ acc)
-      | None -> None
-  | _ -> None
+      // Even after a malformed capture, the rest of the shape must match.
+      let next =
+        match captures with
+        | None -> None
+        | Some values -> Option.map ([_] ++ values) (percent_decode_segment raw_seg)
+      match_segments_acc t_rest r_rest next
+  | _ -> NoMatch
+
+/// Split the raw path once for matching against candidate templates.
+/// Capture spelling is irrelevant until the operation is selected.
+match_shape : String -> PathTemplate -> ShapeMatch
+let match_shape raw_path =
+  if not (String.starts_with "/" raw_path)
+    || String.contains "?" raw_path
+    || String.contains "#" raw_path then
+    fun _ -> NoMatch
+  else
+    let parts =
+      if raw_path == "/" then
+        []
+      else
+        String.split "/" (String.slice 1 (String.length raw_path) raw_path)
+    fun (PathTemplate segs) -> match_segments_acc segs parts (Some [])
 
 /// Matches a raw URL path (without query string or fragment) against a
 /// `PathTemplate`, percent-decoding captured parameter segments safely and
 /// rejecting malformed `%` escapes or invalid UTF-8 sequences.
 match_path : PathTemplate -> String -> Option (List (ParamName, String))
-let match_path (PathTemplate segs) raw_path =
-  if not (String.starts_with "/" raw_path) then
-    None
-  else if String.contains "?" raw_path || String.contains "#" raw_path then
-    None
-  else if raw_path == "/" then
-    if List.is_empty segs then Some [] else None
-  else
-    let parts = String.split "/" (String.slice 1 (String.length raw_path) raw_path)
-    match_segments_acc segs parts []
+let match_path template raw_path =
+  match match_shape raw_path template with
+  | Matched values -> Some (List.zip (param_names template) values)
+  | _ -> None
 
 segment_kind_rank : PathSegment -> Int
 let segment_kind_rank seg =
@@ -293,22 +317,41 @@ let rec compare_segment_kinds left right =
     | EQ -> compare_segment_kinds a_rest b_rest
     | other -> other
 
-segment_label : PathSegment -> String
-let segment_label seg =
+segment_label : (ParamName -> String) -> PathSegment -> String
+let segment_label name seg =
   match seg with
   | StaticSegment text -> text
-  | ParamSegment pname -> param_name_to_string pname
+  | ParamSegment pname -> name pname
 
-compare_segment_labels : List PathSegment -> List PathSegment -> Ordering
-let rec compare_segment_labels left right =
+compare_segment_labels : (ParamName -> String) -> List PathSegment -> List PathSegment -> Ordering
+let rec compare_segment_labels name left right =
   match (left, right) with
   | ([], []) -> EQ
   | ([], _) -> LT
   | (_, []) -> GT
   | ([a, ...a_rest], [b, ...b_rest]) ->
-    match compare (segment_label a) (segment_label b) with
-    | EQ -> compare_segment_labels a_rest b_rest
+    match compare (segment_label name a) (segment_label name b) with
+    | EQ -> compare_segment_labels name a_rest b_rest
     | other -> other
+
+compare_templates : (ParamName -> String) -> PathTemplate -> PathTemplate -> Ordering
+let compare_templates name (PathTemplate left) (PathTemplate right) =
+  match compare_segment_kinds left right with
+  | EQ -> compare_segment_labels name left right
+  | other -> other
+
+/// Specificity order with equal shapes grouped together. Only static text
+/// and parameter positions matter, never the spelling of a capture.
+compare_shape : PathTemplate -> PathTemplate -> Ordering
+let compare_shape = compare_templates (fun _ -> "")
+
+/// Compare routes by shape, then canonical HTTP method. Equal keys conflict
+/// at registration even if their parameter names differ.
+compare_route : (String, PathTemplate) -> (String, PathTemplate) -> Ordering
+let compare_route (left_method, left) (right_method, right) =
+  match compare_shape left right with
+  | EQ -> compare left_method right_method
+  | other -> other
 
 /// Compares two `PathTemplate`s by routing specificity (№9).
 ///
@@ -316,10 +359,7 @@ let rec compare_segment_labels left right =
 /// segment-by-segment regardless of declaration order, forming a deterministic
 /// total order.
 compare_specificity : PathTemplate -> PathTemplate -> Ordering
-let compare_specificity (PathTemplate left) (PathTemplate right) =
-  match compare_segment_kinds left right with
-  | EQ -> compare_segment_labels left right
-  | other -> other
+let compare_specificity = compare_templates param_name_to_string
 
 static_siblings_at : List PathSegment -> Int -> List PathTemplate -> List String
 let static_siblings_at prefix idx templates =
