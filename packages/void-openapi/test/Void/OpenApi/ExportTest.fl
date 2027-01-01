@@ -3,6 +3,7 @@
 module Void.OpenApi.ExportTest
 
 import Codec
+import Fail
 import Int
 import Json
 import Std.Base exposing (field, optional_field)
@@ -408,73 +409,104 @@ suite "Void.OpenApi.Export OpenAPI 3.1.0 structure, sets, and ProblemCode enums 
   }
 }
 
-no_content_get_spec : String ->{; Test.AssertionFailed} Operation.OperationSpec
-let no_content_get_spec path =
-  Operation.operation_spec Get (must_path path) Public
-  |> Operation.with_success_kind NoContentSuccess
+route_publication :
+  Publish.PublicationSet -> String -> HttpMethod -> String ->{; Test.AssertionFailed} Publication
+let route_publication set id method path =
+  let spec =
+    Operation.operation_spec method (must_path path) Public
+    |> Operation.with_success_kind NoContentSuccess
+  must_publish spec {
+    id = must_op_id id
+    sets = [set]
+    access = PublicAccess
+    summary = None
+    description = None
+    tags = []
+    deprecated = false
+    extra_rules = []
+  }
+
+expect_refusal : List Publication -> ExportFailure ->{; Test.AssertionFailed} Unit
+let expect_refusal pubs failure =
+  let cfg = base_config WarnUndocumented
+  expect (OpenApi.export_document cfg Publish.public_set pubs) |> to.equal (Err failure)
+  expect (OpenApi.snapshot cfg Publish.public_set pubs) |> to.equal (Err failure)
+
+published_paths :
+  Publish.PublicationSet ->
+  List Publication ->
+  List String ->
+  List String ->{; Test.AssertionFailed}
+  JValue
+let published_paths set pubs ids keys =
+  let cfg = base_config WarnUndocumented
+  expect (OpenApi.snapshot cfg set pubs |> Result.map OpenApi.snapshot_operation_ids)
+  |> to.equal (Ok (List.map must_op_id ids))
+  match OpenApi.export_document cfg set pubs with
+  | Err err -> Fail.fail (Test.AssertionFailed "expected valid export, got \{show err}")
+  | Ok output ->
+    let Some (JObject paths) = j_get "paths" (must_parse_doc output.json) else
+      Fail.fail (Test.AssertionFailed "expected paths object")
+    expect (List.map (fun (key, _) -> key) paths |> List.sort) |> to.equal keys
+    JObject paths
+
+suite "OpenAPI path identity within a publication set" {
+  test "rejects conflicting path parameters across methods" {
+    let get = route_publication Publish.public_set "read" Get "/articles/:id"
+    let delete = route_publication Publish.public_set "remove" Delete "/articles/:slug"
+    expect_refusal [get, delete]
+      (ConflictingPathParameters { first = "/articles/{id}"; conflicting = "/articles/{slug}" })
+    expect_refusal [delete, get]
+      (ConflictingPathParameters { first = "/articles/{slug}"; conflicting = "/articles/{id}" })
+  }
+
+  test "duplicate routes and IDs take precedence over a parameter conflict" {
+    let get = route_publication Publish.public_set "read" Get "/articles/:id"
+    let delete = route_publication Publish.public_set "remove" Delete "/articles/:slug"
+    let lookup = route_publication Publish.public_set "lookup" Get "/articles/:slug"
+    expect_refusal [get, lookup] (DuplicateRoute { method = Get; path = "/articles/{slug}" })
+    expect_refusal [get, delete, lookup] (DuplicateRoute { method = Get; path = "/articles/{slug}" })
+    expect_refusal [get, delete, get] (DuplicateOperationId (must_op_id "read"))
+  }
+
+  test "preserves each declared path alone and in separate publication sets" {
+    let get = route_publication Publish.public_set "read" Get "/articles/:id"
+    let delete = route_publication Publish.admin_set "remove" Delete "/articles/:slug"
+    let read = published_paths Publish.public_set [get] ["read"] ["/articles/{id}"]
+    let remove = published_paths Publish.admin_set [delete] ["remove"] ["/articles/{slug}"]
+    let Some (JArray [id]) = j_path ["/articles/{id}", "get", "parameters"] read else
+      Fail.fail (Test.AssertionFailed "expected GET path parameter")
+    let Some (JArray [slug]) = j_path ["/articles/{slug}", "delete", "parameters"] remove else
+      Fail.fail (Test.AssertionFailed "expected DELETE path parameter")
+    expect (j_get "name" id) |> to.equal (Some (JString "id"))
+    expect (j_get "name" slug) |> to.equal (Some (JString "slug"))
+    expect (published_paths Publish.public_set [get, delete] ["read"] ["/articles/{id}"]) |> to.equal read
+    expect (published_paths Publish.admin_set [get, delete] ["remove"] ["/articles/{slug}"]) |> to.equal remove
+  }
+
+  test "groups identical templates under one Path Item and keeps the static feed distinct" {
+    let get = route_publication Publish.public_set "read" Get "/articles/:id"
+    let delete = route_publication Publish.public_set "remove" Delete "/articles/:id"
+    let feed = route_publication Publish.public_set "feed" Get "/articles/feed"
+    let paths =
+      published_paths Publish.public_set [delete, feed, get] ["feed", "read", "remove"] ["/articles/feed", "/articles/{id}"]
+    expect (j_path ["/articles/{id}", "get", "operationId"] paths) |> to.equal (Some (JString "read"))
+    expect (j_path ["/articles/{id}", "delete", "operationId"] paths)
+      |> to.equal (Some (JString "remove"))
+    expect (j_path ["/articles/feed", "get", "operationId"] paths) |> to.equal (Some (JString "feed"))
+  }
+}
 
 suite "Void.OpenApi.Export strict errors and schema-before-undocumented precedence (№118)" {
   test "fails on DuplicateOperationId, DuplicateRoute, and UnknownSecurityScheme" {
     let cfg = base_config WarnUndocumented
+    let p1 = route_publication Publish.public_set "same.id" Get "/a"
+    let p2 = route_publication Publish.public_set "same.id" Get "/b"
+    expect_refusal [p1, p2] (DuplicateOperationId (must_op_id "same.id"))
 
-    let p1 =
-      must_publish
-        (no_content_get_spec "/a")
-        {
-          id = must_op_id "same.id"
-          sets = [Publish.public_set]
-          access = PublicAccess
-          summary = None
-          description = None
-          tags = []
-          deprecated = false
-          extra_rules = []
-        }
-    let p2 =
-      must_publish
-        (no_content_get_spec "/b")
-        {
-          id = must_op_id "same.id"
-          sets = [Publish.public_set]
-          access = PublicAccess
-          summary = None
-          description = None
-          tags = []
-          deprecated = false
-          extra_rules = []
-        }
-    expect (Export.export_document cfg Publish.public_set [p1, p2])
-      |> to.equal (Err (DuplicateOperationId (must_op_id "same.id")))
-
-    // Equivalent templated route collision (/items/:slug vs /items/:id)
-    let r1 =
-      must_publish
-        (no_content_get_spec "/items/:slug")
-        {
-          id = must_op_id "items.bySlug"
-          sets = [Publish.public_set]
-          access = PublicAccess
-          summary = None
-          description = None
-          tags = []
-          deprecated = false
-          extra_rules = []
-        }
-    let r2 =
-      must_publish
-        (no_content_get_spec "/items/:id")
-        {
-          id = must_op_id "items.byId"
-          sets = [Publish.public_set]
-          access = PublicAccess
-          summary = None
-          description = None
-          tags = []
-          deprecated = false
-          extra_rules = []
-        }
-    expect (Export.export_document cfg Publish.public_set [r1, r2])
-      |> to.equal (Err (DuplicateRoute { method = Get; path = "/items/{id}" }))
+    let r1 = route_publication Publish.public_set "items.bySlug" Get "/items/:slug"
+    let r2 = route_publication Publish.public_set "items.byId" Get "/items/:id"
+    expect_refusal [r1, r2] (DuplicateRoute { method = Get; path = "/items/{id}" })
 
     // Unknown security scheme reference
     let bad_sec_pub =

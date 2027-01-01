@@ -35,7 +35,7 @@ import Void.Rest.Operation as Operation exposing (
   HttpMethod(..),
   OperationSpec,
 )
-import Void.Rest.Path as Path exposing (PathSegment(..))
+import Void.Rest.Path as Path exposing (PathTemplate)
 import Void.Rest.Query exposing (QueryCardinality(..), QueryParamSpec, QueryPresence(..))
 
 /// OpenAPI `info` and server metadata for an exported contract document.
@@ -67,6 +67,7 @@ type ExportWarning = UndocumentedDomainRule { operation_id : OperationId; field 
 type ExportFailure =
   | DuplicateOperationId OperationId
   | DuplicateRoute { method : HttpMethod; path : String }
+  | ConflictingPathParameters { first : String; conflicting : String }
   | UnknownSecurityScheme { operation_id : OperationId; scheme_name : String }
   | SchemaExportFailed { operation_id : OperationId; part : String; reason : String }
   | UndocumentedRules (List ExportWarning)
@@ -91,35 +92,39 @@ type alias PreparedOperation = {
 // Validation: duplicates, security schemes, strict schema export, rules
 // ---------------------------------------------------------------------------
 
-normalized_route_key : OperationSpec -> (HttpMethod, String)
-let normalized_route_key spec =
-  let segs = Path.segments spec.path
-  let norm_segs =
-    List.map
-      (fun seg ->
-        match seg with
-        | StaticSegment s -> s
-        | ParamSegment _ -> "{}"
-      )
-      segs
-  let norm_path = if List.is_empty norm_segs then "/" else "/" ++ String.join "/" norm_segs
-  (spec.method, norm_path)
+check_path_parameters : PathTemplate -> List (String, PathTemplate) -> Result ExportFailure Unit
+let check_path_parameters path seen_routes =
+  match List.find (fun (_, previous) -> Path.compare_shape previous path == EQ) seen_routes with
+  | Some (_, first) when first != path ->
+    Err
+      (ConflictingPathParameters {
+        first = Path.to_openapi_path first
+        conflicting = Path.to_openapi_path path
+      })
+  | _ -> Ok ()
 
 check_duplicates_loop :
-  List Publication -> List OperationId -> List (HttpMethod, String) -> Result ExportFailure Unit
-let rec check_duplicates_loop remaining seen_ids seen_routes =
+  List Publication ->
+  List OperationId ->
+  List (String, PathTemplate) ->
+  Result ExportFailure Unit ->
+  Result ExportFailure Unit
+let rec check_duplicates_loop remaining seen_ids seen_routes parameters =
   match remaining with
-  | [] -> Ok ()
+  | [] -> parameters
   | [pub, ...rest] ->
     let op_id = Publish.publication_id pub
     let spec = Publish.publication_spec pub
-    let route_key = normalized_route_key spec
+    let route = (Operation.method_to_string spec.method, spec.path)
     if List.any (== op_id) seen_ids then
       Err (DuplicateOperationId op_id)
-    else if List.any (== route_key) seen_routes then
+    else if List.any (fun previous -> Path.compare_route previous route == EQ) seen_routes then
       Err (DuplicateRoute { method = spec.method; path = Path.to_openapi_path spec.path })
     else
-      check_duplicates_loop rest ([op_id] ++ seen_ids) ([route_key] ++ seen_routes)
+      // Keep the first name conflict, but let any duplicate ID or route take precedence.
+      let checked =
+        parameters |> Result.bind (fun () -> check_path_parameters spec.path seen_routes)
+      check_duplicates_loop rest ([op_id] ++ seen_ids) ([route] ++ seen_routes) checked
 
 access_requirements : PublicationAccess -> List SecurityRequirement
 let access_requirements access =
@@ -226,7 +231,7 @@ prepare_operations :
   Result ExportFailure (List PreparedOperation, List ExportWarning)
 let prepare_operations config target_set publications =
   let selected = List.filter (Publish.publication_in_set target_set) publications
-  check_duplicates_loop selected [] []
+  check_duplicates_loop selected [] [] (Ok ())
   |> Result.bind (fun () ->
     check_security_schemes (List.map Publish.security_scheme_name config.security_schemes) selected
   )
@@ -651,8 +656,10 @@ let render_document config prepared defs =
 /// Validation guarantees:
 /// - Unpublished `OperationSpec` values cannot enter because `publications`
 ///   has type `List Publication` (`FLICK-T003`);
-/// - Duplicate `OperationId`, duplicate `(method, path)`, and unknown
-///   `SecurityScheme` names fail explicitly;
+/// - Duplicate `OperationId` and duplicate method + path shape fail first;
+/// - Methods sharing a path shape must use the same parameter names in this
+///   set. `ConflictingPathParameters` reports both paths in declaration order;
+/// - Unknown `SecurityScheme` names fail explicitly;
 /// - Transport schemas are exported strictly via `Codec.json_schema` BEFORE
 ///   evaluating `RejectUndocumented`, so broken schemas always fail with
 ///   `SchemaExportFailed` (№118).
