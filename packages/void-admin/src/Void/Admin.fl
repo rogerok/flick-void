@@ -9,7 +9,7 @@
 /// import Void.Core as Core
 /// import Void.Http.Problem as Problem
 /// import Void.Policy as Policy exposing (ScopedLookup(..))
-/// import Void.Rest.Operation as Operation exposing (AccessMode(..))
+/// import Void.Rest.Operation as Operation
 ///
 /// type Method = Session
 /// type Reason = NotOwner
@@ -42,7 +42,6 @@
 ///   | (Ok name, Ok query, Ok id, Ok (target, stage)) ->
 ///     let publication = Admin.publish {
 ///       name
-///       access = RequirePolicy
 ///       query
 ///       scope_key = .slug
 ///       row_scope = .article
@@ -93,7 +92,7 @@ import Void.Auth exposing (Viewer)
 import Void.Core as Core exposing (Contribution, Slot, StageId)
 import Void.Http.Problem as Problem exposing (Problem)
 import Void.Policy as Policy
-import Void.Rest.Operation as Operation exposing (AccessMode(..), ScopedPolicyOperation)
+import Void.Rest.Operation as Operation exposing (ScopedPolicyOperation)
 
 /// Validated public table name, independent of the contribution's internal id.
 opaque unboxed type TableName = TableName Core.ContributionId
@@ -111,11 +110,7 @@ let table_name (TableName id) = Core.contribution_id_to_string id
 type TableSlotTag = TableSlotTag
 
 /// Assembly is atomic: no table is dispatched from an invalid collection.
-type AssemblyError =
-  | InvalidSlot
-  | SlotFailure Core.ResolveError
-  | DuplicateTable TableName
-  | AccessWideningNotAllowed TableName AccessMode
+type AssemblyError = InvalidSlot | SlotFailure Core.ResolveError | DuplicateTable TableName
   deriving Eq, Show
 
 /// Query failures and missing publications are separate from policy and
@@ -127,7 +122,6 @@ type ReadError = UnknownTable TableName | BadQuery Query.QueryError | OperationF
 /// relation. The key must identify the full scope (e.g. tenant and article).
 type alias Table key resource row columns filter order = {
   name : TableName
-  access : AccessMode
   query : Query.QuerySchema filter order
   scope_key : resource -> key
   row_scope : row -> key
@@ -155,7 +149,6 @@ type alias Request key = { scope_key : key; query : String }
 opaque type Publication (r : ServiceRow) (e : ErrorRow) method subject key columns =
   | Publication {
     name : TableName
-    access : AccessMode
     read : Viewer method subject -> Request key ->{r; e} Result ReadError (List columns)
   }
 
@@ -199,12 +192,7 @@ let publish table operation =
       match operation.execute identity permit (Input authorized query) with
       | Err problem -> Err problem
       | Ok reply -> project table authorized (Query.page query) reply.body
-  let scoped = {
-    policy = operation.policy
-    problems = operation.problems
-    load = operation.load
-    execute
-  }
+  let scoped = { ...operation; execute }
   let read viewer request =
     match Query.parse table.query request.query with
     | Err err -> Err (BadQuery err)
@@ -212,7 +200,7 @@ let publish table operation =
       match Operation.run_require_scoped_policy scoped viewer (Input request.scope_key query) with
       | Err problem -> Err (OperationFailed problem)
       | Ok reply -> Ok reply.body
-  Publication { name = table.name; access = table.access; read }
+  Publication { name = table.name; read }
 
 /// Admin's sole `tables` stage supports `Void.Core` ordering constraints.
 /// Use `Core.contribute` with this slot and stage to opt in.
@@ -238,15 +226,12 @@ let rec index_tables publications index acc =
   | [publication, ...rest] ->
     let (Publication entry) = publication
     let key = table_name entry.name
-    if entry.access != RequirePolicy then
-      Err (AccessWideningNotAllowed entry.name entry.access)
-    else if HashMap.has key index then
+    if HashMap.has key index then
       Err (DuplicateTable entry.name)
     else
       index_tables rest (HashMap.insert key publication index) ([entry.name] ++ acc)
 
-/// Resolve explicit contributions and reject duplicate external names and any
-/// requested access weaker than the mandatory scoped policy runner.
+/// Resolve explicit contributions and reject duplicate external names.
 assemble :
   List (Contribution TableSlotTag (Publication r e method subject key columns)) ->
   Result AssemblyError (Tables r e method subject key columns)
