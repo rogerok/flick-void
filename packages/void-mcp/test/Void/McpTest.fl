@@ -88,6 +88,21 @@ suite "MCP lifecycle and wire" {
     expect (Ref.get trace) |> to.equal []
   }
 
+  test "4096 distinct pings fit; replay takes precedence over exhaustion" {
+    let trace = Ref.make []
+    let send = Mcp.dispatch (registry trace) (caller trace 7 Visible Admit)
+    let request id = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\{show id}}"
+    let rec fill session id =
+      let next = send session (request id)
+      expect next.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":\{show id},\"result\":{}}")
+      if id == 4096 then next.session else fill next.session (id + 1)
+    let notified = send Mcp.start initialized
+    let full = fill notified.session 1
+    let replay = send full (request 1)
+    expect replay.reply |> to.equal invalid
+    expect (send replay.session (request 4097)).reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":4097,\"error\":{\"code\":-32000,\"message\":\"Session exhausted\"}}")
+  }
+
   test "only handshake in order unlocks tools; notifications never execute calls" {
     let trace = Ref.make []
     let tools = registry trace
@@ -96,6 +111,7 @@ suite "MCP lifecycle and wire" {
     expect early.reply |> to.equal None
     let before = send early.session read_comments
     expect before.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32002,\"message\":\"Not initialized\"}}")
+    expect (send before.session read_comments).reply |> to.equal invalid
     let first = send Mcp.start initialize
     expect first.reply |> to.equal (Some "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"void-mcp\",\"version\":\"0.1.0\"}}}")
     expect (send first.session read_comments).reply |> to.equal before.reply
