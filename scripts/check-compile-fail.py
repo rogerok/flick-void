@@ -2828,7 +2828,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_message_substring="body : String; headers : List ResponseHeader",
         extra_message_substrings=("found `PolicyOperation none none String Int Int String Int Int`",),
         expected_span_text="op",
-        expected_line_substring="Grpc.publish_policy spec { ...opts; response = wrong } op",
+        expected_line_substring="Grpc.publish_policy { ...opts; response = wrong } op",
     ),
     CompileFailCase(
         name="grpc-unchecked-handler",
@@ -2838,7 +2838,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_message_substring="expected `Identity String Int -> Permit _ -> Int",
         extra_message_substrings=("found `Identity String Int -> Int -> Int -> OperationOutcome Int`",),
         expected_span_text="unchecked",
-        expected_line_substring="Grpc.publish_policy spec opts { ...op; execute = unchecked }",
+        expected_line_substring="Grpc.publish_policy opts { ...op; execute = unchecked }",
     ),
     CompileFailCase(
         name="grpc-unpublished-operation",

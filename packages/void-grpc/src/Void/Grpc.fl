@@ -32,8 +32,6 @@ import Void.Proto.Codec as Codec exposing (MessageCodec)
 import Void.Proto.Field as Field
 import Void.Proto.Wire as Wire exposing (DecodeLimits, UnknownFieldPolicy(..))
 import Void.Rest.Operation as Operation exposing (
-  AccessMode(..),
-  OperationSpec,
   OperationOutcome,
   PolicyOperation,
   ScopedPolicyOperation,
@@ -42,18 +40,15 @@ import Void.Rest.Operation as Operation exposing (
 /// Publication validation and assembly failures, including native slot errors.
 type AssemblyError =
   | InvalidProcedure
-  | AccessWideningNotAllowed AccessMode AccessMode
-  | PolicyRequired
   | InvalidSlot
   | SlotError Core.ResolveError
   | DuplicateProcedure String
   deriving Eq, Show
 
-/// Explicit wire contract. The message types must match the operation's input
-/// and reply body. Only `RequirePolicy` is supported on this surface.
+/// Explicit wire contract. The codecs must match the policy operation's input
+/// and reply body. The operation alone determines access.
 type alias Options input body = {
   path : String
-  access : AccessMode
   request : MessageCodec input
   response : MessageCodec body
   limits : DecodeLimits
@@ -111,14 +106,6 @@ let parse_procedure path =
       Err InvalidProcedure
   | _ -> Err InvalidProcedure
 
-access_rank : AccessMode -> Int
-let access_rank access =
-  match access with
-  | Public -> 0
-  | OptionalAuth -> 1
-  | RequireAuth -> 2
-  | RequirePolicy -> 3
-
 bind_operation :
   Options input body ->
   (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
@@ -135,25 +122,19 @@ let bind_operation opts run raw =
     )
 
 publish :
-  OperationSpec ->
   Options input body ->
   (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
   Result AssemblyError (Publication r e method subject)
-let publish spec opts run =
-  if access_rank opts.access < access_rank spec.access then
-    Err (AccessWideningNotAllowed spec.access opts.access)
-  else if opts.access != RequirePolicy then
-    Err PolicyRequired
-  else
-    match parse_procedure opts.path with
-    | Err err -> Err err
-    | Ok procedure ->
-      Ok
-        (Publication {
-          procedure
-          max_bytes = Wire.limits_max_message_bytes opts.limits
-          decode_body = bind_operation opts run
-        })
+let publish opts run =
+  match parse_procedure opts.path with
+  | Err err -> Err err
+  | Ok procedure ->
+    Ok
+      (Publication {
+        procedure
+        max_bytes = Wire.limits_max_message_bytes opts.limits
+        decode_body = bind_operation opts run
+      })
 
 /// Publish a protected operation using `Operation.run_require_policy`. Guests
 /// cannot load; only a policy grant issues the `Permit` accepted by `execute`.
@@ -164,17 +145,15 @@ let publish spec opts run =
 /// import Void.Grpc as Grpc
 /// import Void.Proto.Codec as Proto
 /// import Void.Proto.Wire as Wire
-/// import Void.Rest.Operation as Operation exposing (AccessMode(..))
+/// import Void.Rest.Operation as Operation
 ///
 /// publish_update :
-///   Operation.OperationSpec ->
 ///   Operation.PolicyOperation {} {} String Int Int String Int Bool ->
 ///   (Proto.MessageCodec Int)^{} -> (Proto.MessageCodec Bool)^{} ->
 ///   Result Grpc.AssemblyError (Grpc.Publication {} {} String Int)
-/// let publish_update spec operation input output =
-///   Grpc.publish_policy spec {
+/// let publish_update operation input output =
+///   Grpc.publish_policy {
 ///     path = "/shop.v1.Items/Update"
-///     access = RequirePolicy
 ///     request = input
 ///     response = output
 ///     limits = Wire.default_limits
@@ -187,20 +166,18 @@ let publish spec opts run =
 ///   | Ok contribution -> Grpc.assemble [contribution]
 /// ```
 publish_policy :
-  OperationSpec ->
   Options input body ->
   PolicyOperation r e method subject resource reason input body ->
   Result AssemblyError (Publication r e method subject)
-let publish_policy spec opts op = publish spec opts (Operation.run_require_policy op)
+let publish_policy opts op = publish opts (Operation.run_require_policy op)
 
 /// Publish a parent-scoped lookup with `Operation.run_require_scoped_policy`;
 /// missing parent and missing resource follow the operation's own problem map.
 publish_scoped_policy :
-  OperationSpec ->
   Options input body ->
   ScopedPolicyOperation r e method subject resource reason input body ->
   Result AssemblyError (Publication r e method subject)
-let publish_scoped_policy spec opts op = publish spec opts (Operation.run_require_scoped_policy op)
+let publish_scoped_policy opts op = publish opts (Operation.run_require_scoped_policy op)
 
 /// The `void.grpc.publications` slot with one ordered `feature` stage.
 publication_slot :
