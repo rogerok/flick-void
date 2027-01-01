@@ -12,6 +12,8 @@ module Void.OpenApi.Export exposing (
   ExportWarning(..),
   ExportFailure(..),
   ExportOutput,
+  PreparedOperation,
+  prepare_operations,
   export_document,
 )
 
@@ -77,6 +79,7 @@ type alias ExportOutput = {
   operation_count : Int
 }
 
+/// Selected publication with parsed schemas still in their operation-local namespace.
 type alias PreparedOperation = {
   publication : Publication
   openapi_path : String
@@ -149,40 +152,16 @@ let rec check_security_schemes declared pubs =
 export_one_schema :
   OperationId -> String -> String -> Operation.SchemaExporter -> Result ExportFailure JValue
 let export_one_schema op_id part root_name exporter =
-  match exporter root_name with
-  | Err (Codec.ExportError reason) ->
-    Err (SchemaExportFailed { operation_id = op_id; part; reason })
-  | Ok raw_json ->
-    match JsonDoc.parse raw_json with
-    | Err reason -> Err (SchemaExportFailed { operation_id = op_id; part; reason })
-    | Ok parsed -> Ok parsed
+  exporter root_name
+  |> Result.map_err (fun (Codec.ExportError reason) -> reason)
+  |> Result.bind JsonDoc.parse
+  |> Result.map_err (fun reason -> SchemaExportFailed { operation_id = op_id; part; reason })
 
-export_request_schema :
-  OperationId ->
-  OperationSpec ->
-  List (String, JValue) ->
-  Result ExportFailure (Option JValue, List (String, JValue))
-let export_request_schema op_id spec defs =
-  let op_str = Publish.operation_id_to_string op_id
-  match spec.payload_schema with
-  | None -> Ok (None, defs)
-  | Some exporter ->
-    match export_one_schema op_id "request" (op_str ++ "Request") exporter with
-    | Err err -> Err err
-    | Ok parsed ->
-      let (hoisted, next_defs) = JsonDoc.hoist_schema (op_str ++ "_req") parsed defs
-      Ok (Some hoisted, next_defs)
-
-export_response_schema :
-  OperationId ->
-  OperationSpec ->
-  List (String, JValue) ->
-  Result ExportFailure (Option JValue, List (String, JValue))
-let export_response_schema op_id spec defs =
+export_response_schema : OperationId -> OperationSpec -> Result ExportFailure (Option JValue)
+let export_response_schema op_id spec =
   if not spec.has_response_body then
-    Ok (None, defs)
+    Ok None
   else
-    let op_str = Publish.operation_id_to_string op_id
     match spec.response_schema with
     | None ->
       Err
@@ -192,47 +171,39 @@ let export_response_schema op_id spec defs =
           reason = "missing response schema exporter"
         })
     | Some exporter ->
-      match export_one_schema op_id "response" (op_str ++ "Response") exporter with
-      | Err err -> Err err
-      | Ok parsed ->
-        let (hoisted, next_defs) = JsonDoc.hoist_schema (op_str ++ "_res") parsed defs
-        Ok (Some hoisted, next_defs)
+      let root = Publish.operation_id_to_string op_id ++ "Response"
+      Result.map Some (export_one_schema op_id "response" root exporter)
 
-prepare_one :
-  Publication ->
-  List (String, JValue) ->
-  Result ExportFailure (PreparedOperation, List (String, JValue))
-let prepare_one pub defs =
+prepare_one : Publication -> Result ExportFailure PreparedOperation
+let prepare_one pub =
   let op_id = Publish.publication_id pub
   let spec = Publish.publication_spec pub
-  match export_request_schema op_id spec defs with
+  let request =
+    match spec.payload_schema with
+    | None -> Ok None
+    | Some exporter ->
+      let root = Publish.operation_id_to_string op_id ++ "Request"
+      Result.map Some (export_one_schema op_id "request" root exporter)
+  match request with
   | Err err -> Err err
-  | Ok (req_schema, defs_after_req) ->
-    match export_response_schema op_id spec defs_after_req with
-    | Err err -> Err err
-    | Ok (res_schema, defs_after_res) ->
-      Ok (
-        {
-          publication = pub
-          openapi_path = Path.to_openapi_path spec.path
-          request_schema = req_schema
-          response_schema = res_schema
-        },
-        defs_after_res,
-      )
+  | Ok request_schema ->
+    export_response_schema op_id spec
+    |> Result.map (fun response_schema -> {
+      publication = pub
+      openapi_path = Path.to_openapi_path spec.path
+      request_schema
+      response_schema
+    })
 
 prepare_all_loop :
-  List Publication ->
-  List PreparedOperation ->
-  List (String, JValue) ->
-  Result ExportFailure (List PreparedOperation, List (String, JValue))
-let rec prepare_all_loop remaining acc defs =
+  List Publication -> List PreparedOperation -> Result ExportFailure (List PreparedOperation)
+let rec prepare_all_loop remaining acc =
   match remaining with
-  | [] -> Ok (List.reverse acc, defs)
+  | [] -> Ok (List.reverse acc)
   | [pub, ...rest] ->
-    match prepare_one pub defs with
+    match prepare_one pub with
     | Err err -> Err err
-    | Ok (prepared, next_defs) -> prepare_all_loop rest ([prepared] ++ acc) next_defs
+    | Ok prepared -> prepare_all_loop rest ([prepared] ++ acc)
 
 warnings_for_publication : Publication -> List ExportWarning
 let warnings_for_publication pub =
@@ -246,9 +217,59 @@ let warnings_for_publication pub =
     )
     (Publish.publication_rules pub)
 
+/// Shared validation for export and snapshots. Check all selected schemas
+/// before applying the rule policy, without assigning document-wide names.
+prepare_operations :
+  ExportConfig ->
+  PublicationSet ->
+  List Publication ->
+  Result ExportFailure (List PreparedOperation, List ExportWarning)
+let prepare_operations config target_set publications =
+  let selected = List.filter (Publish.publication_in_set target_set) publications
+  check_duplicates_loop selected [] []
+  |> Result.bind (fun () ->
+    check_security_schemes (List.map Publish.security_scheme_name config.security_schemes) selected
+  )
+  |> Result.bind (fun () -> prepare_all_loop selected [])
+  |> Result.bind (fun prepared ->
+    let warnings = List.flat_map warnings_for_publication selected
+    if config.rule_policy == RejectUndocumented && not (List.is_empty warnings) then
+      Err (UndocumentedRules warnings)
+    else
+      Ok (prepared, warnings)
+  )
+
 // ---------------------------------------------------------------------------
 // OpenAPI 3.1.0 JSON rendering
 // ---------------------------------------------------------------------------
+
+hoist_optional :
+  String ->
+  String ->
+  Option JValue ->
+  List (String, JValue) ->
+  (Option JValue, List (String, JValue))
+let hoist_optional id suffix schema defs =
+  match schema with
+  | None -> (None, defs)
+  | Some local ->
+    let (hoisted, next_defs) = JsonDoc.hoist_schema (id ++ suffix) local defs
+    (Some hoisted, next_defs)
+
+hoist_operations :
+  List PreparedOperation ->
+  List PreparedOperation ->
+  List (String, JValue) ->
+  (List PreparedOperation, List (String, JValue))
+let rec hoist_operations remaining acc defs =
+  match remaining with
+  | [] -> (List.reverse acc, defs)
+  | [op, ...rest] ->
+    let id = Publish.operation_id_to_string (Publish.publication_id op.publication)
+    let (request_schema, after_req) = hoist_optional id "_req" op.request_schema defs
+    let (response_schema, after_res) = hoist_optional id "_res" op.response_schema after_req
+    let hoisted = { ...op; request_schema; response_schema }
+    hoist_operations rest ([hoisted] ++ acc) after_res
 
 dedupe_strings : List String -> List String
 let dedupe_strings items =
@@ -638,24 +659,12 @@ let render_document config prepared defs =
 export_document :
   ExportConfig -> PublicationSet -> List Publication -> Result ExportFailure ExportOutput
 let export_document config target_set publications =
-  let selected = List.filter (Publish.publication_in_set target_set) publications
-  let declared_schemes = List.map Publish.security_scheme_name config.security_schemes
-  match check_duplicates_loop selected [] [] with
-  | Err err -> Err err
-  | Ok () ->
-    match check_security_schemes declared_schemes selected with
-    | Err err -> Err err
-    | Ok () ->
-      match prepare_all_loop selected [] [] with
-      | Err err -> Err err
-      | Ok (prepared, defs) ->
-        let warnings = List.flat_map warnings_for_publication selected
-        if config.rule_policy == RejectUndocumented && not (List.is_empty warnings) then
-          Err (UndocumentedRules warnings)
-        else
-          let doc = render_document config prepared defs
-          Ok {
-            json = JsonDoc.stringify doc
-            warnings
-            operation_count = List.length prepared
-          }
+  prepare_operations config target_set publications
+  |> Result.map (fun (prepared, warnings) ->
+    let (operations, defs) = hoist_operations prepared [] []
+    {
+      json = JsonDoc.stringify (render_document config operations defs)
+      warnings
+      operation_count = List.length operations
+    }
+  )

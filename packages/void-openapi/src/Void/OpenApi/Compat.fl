@@ -18,9 +18,8 @@ module Void.OpenApi.Compat exposing (
   diff,
 )
 
-import Codec
 import Void.Http.Problem as Problem exposing (ProblemCode)
-import Void.OpenApi.Export as Export exposing (ExportConfig, ExportFailure(..))
+import Void.OpenApi.Export as Export exposing (ExportConfig, ExportFailure, PreparedOperation)
 import Void.OpenApi.JsonDoc as JsonDoc
 import Void.OpenApi.Publish as Publish exposing (
   OperationId,
@@ -31,7 +30,6 @@ import Void.OpenApi.Publish as Publish exposing (
   SecurityScheme,
 )
 import Void.Rest.Operation as Operation exposing (DomainRule(..), HttpMethod, OperationSpec)
-import Void.Rest.Path as Path
 import Void.Rest.Query exposing (
   QueryCardinality,
   QueryParamSpec,
@@ -135,27 +133,8 @@ type alias CompatibilityReport = {
 // Snapshot construction
 // ---------------------------------------------------------------------------
 
-canonical_schema_string :
-  OperationId -> String -> String -> Operation.SchemaExporter -> Result ExportFailure String
-let canonical_schema_string op_id part root_name exporter =
-  match exporter root_name with
-  | Err (Codec.ExportError reason) ->
-    Err (SchemaExportFailed { operation_id = op_id; part; reason })
-  | Ok raw ->
-    match JsonDoc.parse raw with
-    | Err reason -> Err (SchemaExportFailed { operation_id = op_id; part; reason })
-    | Ok parsed -> Ok (JsonDoc.canonical_stringify (JsonDoc.strip_meta_schema parsed))
-
-snapshot_optional_schema :
-  OperationId ->
-  String ->
-  String ->
-  Option Operation.SchemaExporter ->
-  Result ExportFailure (Option String)
-let snapshot_optional_schema op_id part root_name maybe_exporter =
-  match maybe_exporter with
-  | None -> Ok None
-  | Some exporter -> Result.map Some (canonical_schema_string op_id part root_name exporter)
+canonical_schema_string : JsonDoc.JValue -> String
+let canonical_schema_string schema = JsonDoc.canonical_stringify (JsonDoc.strip_meta_schema schema)
 
 compare_query_param : QueryParamSnapshot -> QueryParamSnapshot -> Ordering
 let compare_query_param a b = compare a.name b.name
@@ -199,59 +178,29 @@ let compare_domain_rule a b = compare (domain_rule_sort_key a) (domain_rule_sort
 normalize_domain_rules : List DomainRule -> List DomainRule
 let normalize_domain_rules rules = rules |> List.sort_by compare_domain_rule |> List.dedupe
 
-snapshot_response_body :
-  OperationId -> String -> OperationSpec -> Result ExportFailure ResponseBodySnapshot
-let snapshot_response_body op_id root_name spec =
-  if not spec.has_response_body then
-    Ok NoResponseBody
-  else
-    match spec.response_schema with
-    | None ->
-      Err
-        (SchemaExportFailed {
-          operation_id = op_id
-          part = "response"
-          reason = "missing response schema exporter"
-        })
-    | Some exporter ->
-      Result.map JsonResponseBody (canonical_schema_string op_id "response" root_name exporter)
-
-snapshot_one : Publication -> Result ExportFailure OperationSnapshot
-let snapshot_one pub =
-  let op_id = Publish.publication_id pub
-  let op_str = Publish.operation_id_to_string op_id
+snapshot_one : PreparedOperation -> OperationSnapshot
+let snapshot_one prepared =
+  let pub = prepared.publication
   let spec = Publish.publication_spec pub
-  match snapshot_optional_schema op_id "request" (op_str ++ "Request") spec.payload_schema with
-  | Err err -> Err err
-  | Ok req_schema ->
-    match snapshot_response_body op_id (op_str ++ "Response") spec with
-    | Err err -> Err err
-    | Ok res_body ->
-      Ok {
-        id = op_id
-        method = spec.method
-        path = Path.to_openapi_path spec.path
-        access = Publish.publication_access pub
-        deprecated = Publish.publication_deprecated pub
-        query_params = normalize_query_params spec.query_params
-        unknown_query_policy = spec.unknown_query_policy
-        success_status = spec.success_status
-        request_schema = req_schema
-        response_body = res_body
-        response_header_names = spec.response_header_names |> List.sort |> List.dedupe
-        error_codes = normalize_error_codes spec
-        domain_rules = normalize_domain_rules (Publish.publication_rules pub)
-      }
-
-snapshot_all_loop :
-  List Publication -> List OperationSnapshot -> Result ExportFailure (List OperationSnapshot)
-let rec snapshot_all_loop remaining acc =
-  match remaining with
-  | [] -> Ok acc
-  | [pub, ...rest] ->
-    match snapshot_one pub with
-    | Err err -> Err err
-    | Ok op_snap -> snapshot_all_loop rest ([op_snap] ++ acc)
+  let response_body =
+    match prepared.response_schema with
+    | None -> NoResponseBody
+    | Some schema -> JsonResponseBody (canonical_schema_string schema)
+  {
+    id = Publish.publication_id pub
+    method = spec.method
+    path = prepared.openapi_path
+    access = Publish.publication_access pub
+    deprecated = Publish.publication_deprecated pub
+    query_params = normalize_query_params spec.query_params
+    unknown_query_policy = spec.unknown_query_policy
+    success_status = spec.success_status
+    request_schema = Option.map canonical_schema_string prepared.request_schema
+    response_body
+    response_header_names = spec.response_header_names |> List.sort |> List.dedupe
+    error_codes = normalize_error_codes spec
+    domain_rules = normalize_domain_rules (Publish.publication_rules pub)
+  }
 
 compare_op_snapshot : OperationSnapshot -> OperationSnapshot -> Ordering
 let compare_op_snapshot a b = compare a.id b.id
@@ -299,21 +248,15 @@ let normalize_referenced_schemes declared ops =
 snapshot :
   ExportConfig -> PublicationSet -> List Publication -> Result ExportFailure ContractSnapshot
 let snapshot config target_set publications =
-  match Export.export_document config target_set publications with
-  | Err err -> Err err
-  | Ok _ ->
-    let selected = List.filter (Publish.publication_in_set target_set) publications
-    match snapshot_all_loop selected [] with
-    | Err err -> Err err
-    | Ok ops ->
-      let sorted_ops = List.sort_by compare_op_snapshot ops
-      let used_schemes = normalize_referenced_schemes config.security_schemes sorted_ops
-      Ok
-        (ContractSnapshot {
-          set = target_set
-          security_schemes = used_schemes
-          operations = sorted_ops
-        })
+  Export.prepare_operations config target_set publications
+  |> Result.map (fun (prepared, _) ->
+    let operations = List.map snapshot_one prepared |> List.sort_by compare_op_snapshot
+    ContractSnapshot {
+      set = target_set
+      security_schemes = normalize_referenced_schemes config.security_schemes operations
+      operations
+    }
+  )
 
 /// Returns the `PublicationSet` captured in a `ContractSnapshot`.
 snapshot_set : ContractSnapshot -> PublicationSet
