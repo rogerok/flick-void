@@ -6,11 +6,14 @@
 @when "go || js"
 module Void.OpenApi.CrossPackageServerTest
 
+import Fail
 import Http.Body
 import Http.ClientRequest
 import Http.Headers
 import Http.Method
+import Http.Middleware exposing (Handler)
 import Http.Router
+import Http.ServerError
 import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
 import Json
@@ -23,19 +26,18 @@ import Void.Http.RequestIdHandler as RequestIdHandler
 import Void.OpenApi as OpenApi
 import Void.OpenApi.CrossPackageArticlesModule as Articles
 import Void.OpenApi.CrossPackageCommentsModule as Comments
-import Void.OpenApi.CrossPackageDomain as Domain
+import Void.OpenApi.CrossPackageDomain as Domain exposing (j_path)
+import Void.OpenApi.JsonDoc as JsonDoc exposing (JValue(..))
 import Void.OpenApi.Server as OpenApiServer exposing (OpenApiAccessGuard(..))
 import Void.Rest.Operation exposing (BodyStatus(..), SuccessKind(..))
 import Void.Rest.Query as Query
 import Void.Rest.Server as RestServer
 
 must_rid : String ->{; Test.AssertionFailed} RequestId
-let rec must_rid raw =
+let must_rid raw =
   match RequestId.parse raw with
   | Ok parsed -> parsed
-  | Err err ->
-    Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
-    must_rid "req-cross-fallback"
+  | Err err -> Fail.fail (Test.AssertionFailed "request id: \{show err}")
 
 make_req : Http.Method.Method -> String -> List (String, String) -> ServerRequest
 let make_req method path headers =
@@ -65,14 +67,10 @@ export_set_json : OpenApi.PublicationSet ->{; Test.AssertionFailed} String
 let export_set_json target_set =
   let all_contribs = Articles.openapi_contributions ++ Comments.openapi_contributions
   match OpenApi.resolve_publication_set target_set all_contribs with
-  | Err err ->
-    Test.check (Test.is_true "slot resolve failed: \{show err}" false)
-    "{}"
+  | Err err -> Fail.fail (Test.AssertionFailed "slot resolve failed: \{show err}")
   | Ok pubs ->
     match OpenApi.export_document Domain.api_export_config target_set pubs with
-    | Err err ->
-      Test.check (Test.is_true "export_document failed: \{show err}" false)
-      "{}"
+    | Err err -> Fail.fail (Test.AssertionFailed "export_document failed: \{show err}")
     | Ok output -> output.json
 
 admin_spec_guard : ServerRequest -> Result ServerResponse Unit
@@ -148,25 +146,38 @@ let build_comment_routes () =
 build_mounted_routes : Unit -> List (RestServer.MountedRoute {Async} {})
 let build_mounted_routes () = build_article_routes () ++ build_comment_routes ()
 
+build_app : Unit ->{Alloc; Test.AssertionFailed} Handler {Async} {Http.ServerError.HttpServerError}
+let build_app () =
+  let public_spec_json = export_set_json OpenApi.public_set
+  let admin_spec_json = export_set_json OpenApi.admin_set
+  let fallback_rid = must_rid "req-cross-gen-01"
+  let rest_routes =
+    match
+      RestServer.mount_routes "/api" RestServer.default_problem_encoder (build_mounted_routes ())
+    with
+    | Ok routes -> routes
+    | Err err -> Fail.fail (Test.AssertionFailed (show err))
+  let openapi_routes = [
+    OpenApiServer.openapi_route "/openapi.json" PublicSpec public_spec_json,
+    OpenApiServer.openapi_route
+      "/admin/openapi.json"
+      (GuardedSpec admin_spec_guard)
+      admin_spec_json,
+  ]
+  let router_handler = Http.Router.router Http.Router.config (openapi_routes ++ rest_routes)
+  let rid_config = {
+    header = RequestId.default_header
+    policy = TrustValidHeader
+    generate = fun () -> fallback_rid
+  }
+  RequestIdHandler.with_request_id rid_config router_handler
+
+type ReindexCaller = Anonymous | DocumentKeyOnly | OrdinaryUser | Administrator
+  deriving Show
+
 suite "Cross-package HTTP router splicing: REST + OpenAPI Public/Guarded + RequestId" {
   test "serves REST operations, public OpenAPI, guarded admin OpenAPI, and x-request-id end-to-end" {
-    let public_spec_json = export_set_json OpenApi.public_set
-    let admin_spec_json = export_set_json OpenApi.admin_set
-    let fallback_rid = must_rid "req-cross-gen-01"
-
-    let rest_routes =
-      RestServer.mount_routes "/api" RestServer.default_problem_encoder (build_mounted_routes ())
-    let openapi_routes = [
-      OpenApiServer.openapi_route "/openapi.json" PublicSpec public_spec_json,
-      OpenApiServer.openapi_route "/admin/openapi.json" (GuardedSpec admin_spec_guard) admin_spec_json,
-    ]
-    let router_handler = Http.Router.router Http.Router.config (openapi_routes ++ rest_routes)
-    let rid_config = {
-      header = RequestId.default_header
-      policy = TrustValidHeader
-      generate = fun () -> fallback_rid
-    }
-    let app = RequestIdHandler.with_request_id rid_config router_handler
+    let app = build_app ()
 
     // 1. Static /api/articles/feed beats /api/articles/:slug and preserves x-request-id
     let r_feed =
@@ -261,14 +272,49 @@ suite "Cross-package HTTP router splicing: REST + OpenAPI Public/Guarded + Reque
       expect (String.contains "/internal/reindex" body) |> to.equal false
     | None -> Test.check (Test.is_true "expected 403 Problem body" false)
 
-    let r_admin_ok =
-      app (make_req Http.Method.GET "/admin/openapi.json" [("x-admin-key", "admin-secret-key")])
-    expect (Http.ServerResponse.status r_admin_ok) |> to.equal 200
-    match Http.Body.to_text (Http.ServerResponse.body r_admin_ok) with
-    | Some body ->
-      expect (Result.is_ok (Json.parse body)) |> to.be_true
-      expect (String.contains "admin.reindex" body) |> to.be_true
-      expect (String.contains "/internal/health" body) |> to.equal false
-    | None -> Test.check (Test.is_true "expected admin OpenAPI JSON" false)
+    let bearer_only =
+      app (make_req Http.Method.GET "/admin/openapi.json" [("authorization", "Bearer admin-token")])
+    expect (Http.ServerResponse.status bearer_only) |> to.equal 403
+  }
+
+  test.each [
+    (Anonymous, 401),
+    (DocumentKeyOnly, 401),
+    (OrdinaryUser, 403),
+    (Administrator, 200),
+  ] "reindex from the guarded document as {0}" (caller, status) {
+    let app = build_app ()
+    let key = [("x-admin-key", "admin-secret-key")]
+    let response = app (make_req Http.Method.GET "/admin/openapi.json" key)
+    expect (Http.ServerResponse.status response) |> to.equal 200
+    let Some body = Http.Body.to_text (Http.ServerResponse.body response) else
+      Test.check (Test.is_true "expected admin OpenAPI JSON" false)
+    expect (Result.is_ok (Json.parse body)) |> to.be_true
+    let Ok doc = JsonDoc.parse body else
+      Test.check (Test.is_true "invalid admin OpenAPI document" false)
+    expect (j_path ["paths", "/internal/health"] doc) |> to.equal None
+
+    // Follow the single published POST and resolve its security reference, not the document key.
+    let Some (JObject [(path, JObject [("post", op)])]) = j_path ["paths"] doc else
+      Test.check (Test.is_true "expected one admin POST" false)
+    expect (j_path ["operationId"] op) |> to.equal (Some (JString "admin.reindex"))
+    expect (j_path ["requestBody"] op) |> to.equal None
+    let Some (JArray [JObject [(name, JArray [JString "admin"])]]) = j_path ["security"] op else
+      Test.check (Test.is_true "expected one required scheme with the admin role" false)
+    let scheme = ["components", "securitySchemes", name]
+    expect (j_path (scheme ++ ["type"]) doc) |> to.equal (Some (JString "http"))
+    let Some (JString "bearer") = j_path (scheme ++ ["scheme"]) doc else
+      Test.check (Test.is_true "expected HTTP Bearer for reindex" false)
+    let Some (JObject _) = j_path ["responses", Int.to_string status] op else
+      Test.check (Test.is_true "missing documented reindex response" false)
+
+    let headers =
+      match caller with
+      | Anonymous -> []
+      | DocumentKeyOnly -> key
+      | OrdinaryUser -> [("authorization", "Bearer alice-token")]
+      | Administrator -> [("authorization", "Bearer admin-token")]
+    let result = app (make_req Http.Method.POST ("/api" ++ path) headers)
+    expect (Http.ServerResponse.status result) |> to.equal status
   }
 }

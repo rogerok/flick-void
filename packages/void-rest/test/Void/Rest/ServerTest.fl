@@ -7,6 +7,7 @@
 module Void.Rest.ServerTest
 
 import Codec
+import Fail
 import Http.Body
 import Http.ClientRequest
 import Http.Headers
@@ -15,6 +16,7 @@ import Http.Router
 import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
 import Int
+import Json
 import Ref
 import Std.Base exposing (field)
 import Test exposing (expect, to)
@@ -53,6 +55,12 @@ let item_reply_codec = codec ItemReply.schema {
   title = field "title" String.json
 }
 
+must_mount : Result Server.MountError a ->{; Test.AssertionFailed} a
+let must_mount result =
+  match result with
+  | Ok routes -> routes
+  | Err err -> Fail.fail (Test.AssertionFailed (show err))
+
 must_path : String ->{; Test.AssertionFailed} PathTemplate
 let rec must_path raw =
   match Path.parse_path raw with
@@ -90,6 +98,16 @@ let make_json_req method path raw_body =
   |> Http.ClientRequest.set_body (Http.Body.text raw_body (Some "application/json"))
   |> Http.ServerRequest.from_client_request
 
+check_bad_body : String -> ServerResponse ->{; Test.AssertionFailed} Unit
+let check_bad_body expected response =
+  expect (Http.ServerResponse.status response) |> to.equal 400
+  let Some body = Http.Body.to_text (Http.ServerResponse.body response) else
+    Test.check (Test.is_true "expected problem body" false)
+  let Ok problem = Json.parse body |> Result.bind Problem.from_json else
+    Test.check (Test.is_true "expected valid problem document" false)
+  expect (Problem.code_to_string (Problem.code problem)) |> to.equal expected
+  expect (List.map .code (Problem.issues problem)) |> to.equal [Some (Problem.code problem)]
+
 spa_fallback : ServerRequest -> ServerResponse
 let spa_fallback _req =
   Http.ServerResponse.text "spa-index" { ...Http.ServerResponse.defaults; status = Some 200 }
@@ -108,7 +126,53 @@ let custom_problem_encoder problem =
   }
 
 suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
-  test "static route outranks param route regardless of declaration order, and enforces 405 + HEAD + 404" {
+  test.each [true, false] "equivalent paths bind the selected method's names, GET first: {0}" (get_first) {
+    let rid = must_rid "req-rest-items"
+    let calls = Ref.make []
+    let get =
+      Server.route_no_body
+        (Server.simple_route_spec Get (must_path "/items/:id"))
+        (JsonSuccess Ok200 String.json)
+        (fun input ->
+          let _ = Ref.modify calls ((), _ ++ [(Get, input.path_params)])
+          Operation.ok "found"
+        )
+    let delete =
+      Server.route_no_body
+        (Server.simple_route_spec Delete (must_path "/items/:slug"))
+        NoContentSuccess
+        (fun input ->
+          let _ = Ref.modify calls ((), _ ++ [(Delete, input.path_params)])
+          Operation.no_content []
+        )
+    let routes = if get_first then [get, delete] else [delete, get]
+    let rest = must_mount (Server.mount_routes "/api" Server.default_problem_encoder routes)
+    let app = Http.Router.router Http.Router.config rest
+    let send method path = RequestId.with_service rid (task { app (make_req method path) })
+    expect (Http.ServerResponse.status (send Http.Method.GET "/api/items/a%20b")) |> to.equal 200
+    expect (Http.ServerResponse.status (send Http.Method.DELETE "/api/items/c")) |> to.equal 204
+    expect (Http.ServerResponse.status (send Http.Method.HEAD "/api/items/d")) |> to.equal 200
+    let wrong = send Http.Method.POST "/api/items/e"
+    expect (Http.ServerResponse.status wrong) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers wrong))
+      |> to.equal (Some "DELETE, GET, HEAD")
+    expect (Http.ServerResponse.status (send Http.Method.DELETE "/api/items/%00")) |> to.equal 400
+    expect (Http.ServerResponse.status (send Http.Method.POST "/api/items/%00")) |> to.equal 400
+    expect (Http.ServerResponse.status (send Http.Method.GET "/api/items/x/y")) |> to.equal 404
+    let names (method, params) =
+      (method, List.map (fun (name, value) -> (Path.param_name_to_string name, value)) params)
+    expect (List.map names (Ref.get calls))
+      |> to.equal [(Get, [("id", "a b")]), (Delete, [("slug", "c")]), (Get, [("id", "d")])]
+  }
+
+  test.each [("/items/:id", "/items/:slug"), ("/items/:slug", "/items/:id"), ("/items/:id", "/items/:id")] "rejects duplicate GET shapes {0} and {1} at mount" (a, b) {
+    let get path =
+      Server.route_no_body (Server.simple_route_spec Get (must_path path)) NoContentSuccess (fun _ -> Operation.no_content [])
+    let mounted = Server.mount_routes "/api" Server.default_problem_encoder [get a, get "/items/feed", get b]
+    expect (Result.map (fun _ -> ()) mounted) |> to.equal (Err Server.DuplicateRoute)
+  }
+
+  test.each [true, false] "static route outranks param route and enforces 405 + HEAD + 404, static first: {0}" (static_first) {
     let rid = must_rid "req-rest-01"
     let slug_path = must_path "/articles/:slug"
     let feed_path = must_path "/articles/feed"
@@ -124,7 +188,6 @@ suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
         ]
       |> Server.route_spec
 
-    // Intentionally declare :slug BEFORE /articles/feed to prove specificity sorting (№9)
     let slug_route =
       Server.route_no_body
         (Server.simple_route_spec Get slug_path)
@@ -155,8 +218,9 @@ suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
           Operation.ok ("feed:" ++ limit ++ ":" ++ tags)
         )
 
-    let rest =
-      Server.mount_routes "/api" Server.default_problem_encoder [slug_route, slug_post_route, feed_route]
+    let routes =
+      if static_first then [feed_route, slug_route, slug_post_route] else [slug_route, slug_post_route, feed_route]
+    let rest = must_mount (Server.mount_routes "/api" Server.default_problem_encoder routes)
     let fallback = [Http.Router.route (Some Http.Method.GET) "/*" spa_fallback]
     let app = Http.Router.router Http.Router.config (rest ++ fallback)
 
@@ -280,6 +344,7 @@ suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom Prob
         "/api"
         Server.default_problem_encoder
         [create_route, delete_route, redirect_route]
+      |> must_mount
     let app = Http.Router.router Http.Router.config rest
 
     let (r_201, r_bad_json, r_bad_schema, r_204, r_303) =
@@ -306,15 +371,8 @@ suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom Prob
     | Some body -> expect (String.contains "\"title\":\"Book\"" body) |> to.be_true
     | None -> Test.check (Test.is_true "expected 201 JSON body" false)
 
-    expect (Http.ServerResponse.status r_bad_json) |> to.equal 400
-    match Http.Body.to_text (Http.ServerResponse.body r_bad_json) with
-    | Some body -> expect (String.contains "rest.invalid_json" body) |> to.be_true
-    | None -> Test.check (Test.is_true "expected 400 invalid_json body" false)
-
-    expect (Http.ServerResponse.status r_bad_schema) |> to.equal 400
-    match Http.Body.to_text (Http.ServerResponse.body r_bad_schema) with
-    | Some body -> expect (String.contains "rest.invalid_payload" body) |> to.be_true
-    | None -> Test.check (Test.is_true "expected 400 invalid_payload body" false)
+    check_bad_body "rest.invalid_json" r_bad_json
+    check_bad_body "rest.invalid_payload" r_bad_schema
 
     expect (Http.ServerResponse.status r_204) |> to.equal 204
     expect (Http.Body.to_text (Http.ServerResponse.body r_204)) |> to.equal None
@@ -338,7 +396,7 @@ suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom Prob
         (JsonSuccess Ok200 String.json)
         (fun _input -> Err (Problem.unprocessable "Invalid title"))
 
-    let rest = Server.mount_routes "/api" custom_problem_encoder [fail_route]
+    let rest = must_mount (Server.mount_routes "/api" custom_problem_encoder [fail_route])
     let app = Http.Router.router Http.Router.config rest
 
     let (r_422, r_404) =

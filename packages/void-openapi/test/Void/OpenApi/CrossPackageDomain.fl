@@ -27,10 +27,9 @@ module Void.OpenApi.CrossPackageDomain exposing (
   health_dto_codec,
   comment_author_policy,
   bearer_scheme,
-  admin_key_scheme,
   bearer_req,
-  admin_key_req,
   api_export_config,
+  j_path,
   static_path,
   static_op_id,
   static_cid,
@@ -41,22 +40,23 @@ module Void.OpenApi.CrossPackageDomain exposing (
 )
 
 import Codec
+import Effect
 import Int
 import Std.Base exposing (field, optional_field)
 import Void.Auth as Auth exposing (Viewer(..))
-import Void.Core as Core exposing (ContributionId, Slot, SlotId, StageId)
+import Void.Core as Core exposing (ContributionId, Slot, StageId)
 import Void.Http.Problem as Problem exposing (ErrorStatus, ProblemCode)
 import Void.OpenApi.Export exposing (ExportConfig, RuleDocPolicy(..))
+import Void.OpenApi.JsonDoc exposing (JValue(..))
 import Void.OpenApi.Publish as Publish exposing (
   OperationId,
   Publication,
-  PublicationAccess(..),
   PublishOptions,
   SecurityRequirement,
   SecurityScheme(..),
 )
 import Void.Policy as Policy exposing (Policy)
-import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..), OperationSpec)
+import Void.Rest.Operation exposing (OperationSpec)
 import Void.Rest.Path as Path exposing (PathTemplate)
 
 type AuthKind = BearerToken
@@ -157,14 +157,8 @@ let comment_author_policy = Policy.owner .id .author_id NotCommentAuthor
 bearer_scheme : SecurityScheme
 let bearer_scheme = HttpBearer { name = "bearerAuth"; bearer_format = Some "JWT" }
 
-admin_key_scheme : SecurityScheme
-let admin_key_scheme = ApiKeyHeader { name = "adminKey"; header_name = "X-Admin-Key" }
-
 bearer_req : SecurityRequirement
 let bearer_req = { scheme_name = "bearerAuth"; scopes = [] }
-
-admin_key_req : SecurityRequirement
-let admin_key_req = { scheme_name = "adminKey"; scopes = [] }
 
 api_export_config : ExportConfig
 let api_export_config = {
@@ -174,90 +168,59 @@ let api_export_config = {
     description = Some "Cross-package integration contract"
     servers = ["https://neutral.example.test/api"]
   }
-  security_schemes = [bearer_scheme, admin_key_scheme]
+  security_schemes = [bearer_scheme]
   rule_policy = RejectUndocumented
 }
 
-static_slot_id : String -> SlotId
-let rec static_slot_id raw =
-  match Core.parse_slot_id raw with
-  | Ok parsed -> parsed
-  | Err _ -> static_slot_id "app.routes"
+j_path : List String -> JValue -> Option JValue
+let rec j_path keys value =
+  match (keys, value) with
+  | ([], _) -> Some value
+  | ([key, ...rest], JObject fields) ->
+    let Some (_, next) = List.find (fun (k, _) -> k == key) fields else None
+    j_path rest next
+  | _ -> None
 
-static_stage_id : String -> StageId
-let rec static_stage_id raw =
-  match Core.parse_stage_id raw with
-  | Ok parsed -> parsed
-  | Err _ -> static_stage_id "articles"
+// The feature modules declare pure, top-level fixtures. Never substitute
+// a different operation, identifier or route if a declaration is invalid.
+fixture_value : Show e => String -> Result e a -> a
+let fixture_value context result =
+  match result with
+  | Ok value -> value
+  | Err err -> Effect.die "fixture \{context}: \{show err}"
 
 route_stage_articles : StageId
-let route_stage_articles = static_stage_id "articles"
+let route_stage_articles = fixture_value "articles stage" (Core.parse_stage_id "articles")
 
 route_stage_comments : StageId
-let route_stage_comments = static_stage_id "comments"
+let route_stage_comments = fixture_value "comments stage" (Core.parse_stage_id "comments")
 
 route_stage_admin : StageId
-let route_stage_admin = static_stage_id "admin"
-
-build_route_slot : SlotId -> List StageId -> Slot RouteSlotTag RouteEntry
-let rec build_route_slot sid stages =
-  match Core.slot sid stages with
-  | Ok s -> s
-  | Err _ -> build_route_slot sid [route_stage_articles]
+let route_stage_admin = fixture_value "admin stage" (Core.parse_stage_id "admin")
 
 app_route_slot : Slot RouteSlotTag RouteEntry
 let app_route_slot =
-  build_route_slot (static_slot_id "neutral.app.routes") [
-    route_stage_articles,
-    route_stage_comments,
-    route_stage_admin,
-  ]
+  let sid = fixture_value "route slot id" (Core.parse_slot_id "neutral.app.routes")
+  Core.slot sid [route_stage_articles, route_stage_comments, route_stage_admin]
+  |> fixture_value "route slot stages"
 
 static_path : String -> PathTemplate
-let rec static_path raw =
-  match Path.parse_path raw with
-  | Ok parsed -> parsed
-  | Err _ -> static_path "/"
+let static_path raw = fixture_value "path" (Path.parse_path raw)
 
 static_op_id : String -> OperationId
-let rec static_op_id raw =
-  match Publish.parse_operation_id raw with
-  | Ok parsed -> parsed
-  | Err _ -> static_op_id "fallback.op"
+let static_op_id raw = fixture_value "operation id" (Publish.parse_operation_id raw)
 
 static_cid : String -> ContributionId
-let rec static_cid raw =
-  match Core.parse_contribution_id raw with
-  | Ok parsed -> parsed
-  | Err _ -> static_cid "fallback"
+let static_cid raw = fixture_value "contribution id" (Core.parse_contribution_id raw)
 
 static_status : Int -> ErrorStatus
-let rec static_status code =
-  match Problem.parse_status code with
-  | Ok parsed -> parsed
-  | Err _ -> static_status 400
+let static_status code = fixture_value "status" (Problem.parse_status code)
 
 static_code : String -> ProblemCode
-let rec static_code raw =
-  match Problem.parse_code raw with
-  | Ok parsed -> parsed
-  | Err _ -> static_code "neutral.fallback"
+let static_code raw = fixture_value "problem code" (Problem.parse_code raw)
 
 static_publish : OperationSpec -> PublishOptions -> Publication
-let rec static_publish spec opts =
-  match Publish.publish spec opts with
-  | Ok pub -> pub
-  | Err _ ->
-    static_publish (Operation.operation_spec Get (static_path "/") Public) {
-      id = static_op_id "fallback"
-      sets = [Publish.public_set]
-      access = PublicAccess
-      summary = None
-      description = None
-      tags = []
-      deprecated = false
-      extra_rules = []
-    }
+let static_publish spec opts = fixture_value "publication" (Publish.publish spec opts)
 
 verify_bearer : String -> Result String Actor
 let verify_bearer raw =

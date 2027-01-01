@@ -5,8 +5,8 @@
 /// Gated to `@when "go || js"` because Flick `0.5.0` VM lowering lacks
 /// `flick:http/*` bindings (`FLICK-P012`). Intentionally NEVER wraps
 /// `Http.Router.router`, `Layer.merge`, `provide`, `scope`, or
-/// `Http.Server.serve`: `mount_routes` returns plain
-/// `List (Http.Router.Route ...)` for direct splicing into an application's
+/// `Http.Server.serve`: on successful registration `mount_routes` returns a
+/// plain `List (Http.Router.Route ...)` for direct splicing into an application's
 /// `Http.Router.router Http.Router.config ([api] ++ rest ++ ui ++ [live] ++ client)`.
 @when "go || js"
 module Void.Rest.Server exposing (
@@ -14,6 +14,7 @@ module Void.Rest.Server exposing (
   RouteInput,
   RouteSpec,
   MountedRoute,
+  MountError(..),
   json_content_type,
   default_problem_encoder,
   to_http_method,
@@ -34,7 +35,7 @@ import Http.ServerError
 import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
 import Json
-import Void.Http.Problem as Problem exposing (FieldIssue, Problem)
+import Void.Http.Problem as Problem exposing (Problem)
 import Void.Http.ProblemResponse as ProblemResponse
 import Void.Http.RequestId as RequestId exposing (CurrentRequestId, RequestId)
 import Void.Rest.Operation as Operation exposing (
@@ -45,7 +46,7 @@ import Void.Rest.Operation as Operation exposing (
   ResponseHeader,
   SuccessKind,
 )
-import Void.Rest.Path as Path exposing (ParamName, PathSegment(..), PathTemplate)
+import Void.Rest.Path as Path exposing (ParamName, PathTemplate)
 import Void.Rest.Query as Query exposing (ParsedQuery, QueryParamSpec, UnknownFieldPolicy(..))
 
 /// Canonical JSON media type with UTF-8 charset for REST success bodies.
@@ -189,21 +190,14 @@ let problem_with_code raw_code base =
   | Ok parsed -> Problem.with_code parsed base
   | Err _ -> base
 
-schema_error_to_issues : String -> SchemaError -> List FieldIssue
-let schema_error_to_issues raw_code (SchemaError raw_issues) =
-  let parsed_code =
-    match Problem.parse_code raw_code with
-    | Ok c -> Some c
-    | Err _ -> None
-  List.map
-    (fun item -> { field = item.path; message = item.message; code = parsed_code })
-    raw_issues
-
 bad_body_problem : String -> String -> SchemaError -> Problem
-let bad_body_problem raw_code summary err =
-  Problem.bad_request summary
-  |> problem_with_code raw_code
-  |> Problem.with_issues (schema_error_to_issues raw_code err)
+let bad_body_problem raw_code summary (SchemaError raw_issues) =
+  let code = Problem.parse_code raw_code |> Result.to_option
+  let issues = List.map (fun item -> { field = item.path; message = item.message; code }) raw_issues
+  let base = Problem.bad_request summary |> Problem.with_issues issues
+  match code with
+  | Some parsed -> Problem.with_code parsed base
+  | None -> base
 
 apply_response_headers : List ResponseHeader -> ServerResponse -> ServerResponse
 let apply_response_headers headers resp =
@@ -329,73 +323,41 @@ let route_json_body spec wire_codec success handler =
         render_outcome encoder success req (handler input)
   MountedRoute { method = to_http_method spec.method; path = spec.path; run }
 
+/// A method may be registered only once for a given structural path.
+type MountError = DuplicateRoute
+  deriving Eq, Show
+
+type alias RouteGroup (r : ServiceRow) (e : ErrorRow) = {
+  path : PathTemplate
+  routes : List (MountedRoute r e)
+}
+
 compare_mounted_routes : MountedRoute r e -> MountedRoute r e -> Ordering
 let compare_mounted_routes (MountedRoute left) (MountedRoute right) =
-  match Path.compare_specificity left.path right.path with
-  | EQ -> compare (Http.Method.to_string left.method) (Http.Method.to_string right.method)
-  | other -> other
+  Path.compare_route (Http.Method.to_string left.method, left.path) (
+    Http.Method.to_string right.method,
+    right.path,
+  )
 
-collect_unique_templates_acc : List (MountedRoute r e) -> List PathTemplate -> List PathTemplate
-let rec collect_unique_templates_acc routes acc =
-  match routes with
-  | [] -> acc
-  | [MountedRoute item, ...rest] ->
-    let next = if List.any (== item.path) acc then acc else acc ++ [item.path]
-    collect_unique_templates_acc rest next
-
-structurally_matches_segments : List PathSegment -> List String -> Bool
-let rec structurally_matches_segments tmpl_segs raw_segs =
-  match (tmpl_segs, raw_segs) with
-  | ([], []) -> true
-  | ([StaticSegment expected, ...t_rest], [raw_seg, ...r_rest]) ->
-    raw_seg == expected && structurally_matches_segments t_rest r_rest
-  | ([ParamSegment _, ...t_rest], [raw_seg, ...r_rest]) ->
-    raw_seg != "" && structurally_matches_segments t_rest r_rest
-  | _ -> false
-
-structurally_matches_path : PathTemplate -> String -> Bool
-let structurally_matches_path tmpl raw_path =
-  let segs = Path.segments tmpl
-  if not (String.starts_with "/" raw_path) then
-    false
-  else if raw_path == "/" then
-    List.is_empty segs
-  else
-    let parts = String.split "/" (String.slice 1 (String.length raw_path) raw_path)
-    structurally_matches_segments segs parts
-
-type PathLookup =
-  | MatchedPath { template : PathTemplate; params : List (ParamName, String) }
-  | MalformedPathEscape
-  | UnmatchedPath
-
-find_matching_template : List PathTemplate -> String -> PathLookup
-let rec find_matching_template templates rel_path =
-  match templates with
-  | [] -> UnmatchedPath
-  | [tmpl, ...rest] ->
-    match Path.match_path tmpl rel_path with
-    | Some params -> MatchedPath { template = tmpl; params }
-    | None ->
-      if structurally_matches_path tmpl rel_path then
-        MalformedPathEscape
-      else
-        find_matching_template rest rel_path
-
-routes_for_template : PathTemplate -> List (MountedRoute r e) -> List (MountedRoute r e)
-let routes_for_template target routes =
-  List.filter (fun (MountedRoute item) -> item.path == target) routes
+// Consume in reverse order so prepending keeps both specificity and Allow order.
+group_routes :
+  List (MountedRoute r e) -> List (RouteGroup r e) -> Result MountError (List (RouteGroup r e))
+let rec group_routes remaining groups =
+  match remaining with
+  | [] -> Ok groups
+  | [route, ...rest] ->
+    let (MountedRoute item) = route
+    match groups with
+    | [{ routes = [first, ..._] }, ..._] when compare_mounted_routes route first == EQ ->
+      Err DuplicateRoute
+    | [group, ...prior] when Path.compare_shape item.path group.path == EQ ->
+      group_routes rest ([{ ...group; routes = [route] ++ group.routes }] ++ prior)
+    | _ -> group_routes rest ([{ path = item.path; routes = [route] }] ++ groups)
 
 allowed_methods_for_routes : List (MountedRoute r e) -> List Http.Method.Method
 let allowed_methods_for_routes matching =
-  let explicit =
-    List.fold_left
-      (fun acc (MountedRoute item) ->
-        if List.any (== item.method) acc then acc else acc ++ [item.method]
-      )
-      []
-      matching
-  if List.any (== Http.Method.GET) explicit && not (List.any (== Http.Method.HEAD) explicit) then
+  let explicit = List.map (fun (MountedRoute item) -> item.method) matching
+  if List.contains Http.Method.GET explicit && not (List.contains Http.Method.HEAD explicit) then
     explicit ++ [Http.Method.HEAD]
   else
     explicit
@@ -437,35 +399,38 @@ let normalize_prefix raw =
 
 dispatch_mounted :
   ProblemEncoder ->
-  List PathTemplate ->
-  List (MountedRoute r e) ->
+  List (RouteGroup r e) ->
   ServerRequest ->{CurrentRequestId | r; e}
   ServerResponse
-let dispatch_mounted encoder templates sorted_routes req =
+let dispatch_mounted encoder groups req =
   let rid = RequestId.current ()
-  let rel_path = extract_relative_path req
-  match find_matching_template templates rel_path with
-  | UnmatchedPath -> Problem.not_found "Not Found" |> encode_problem encoder rid req
-  | MalformedPathEscape ->
-    Problem.bad_request "Malformed percent-encoding in URL path"
-    |> problem_with_code "rest.malformed_path"
-    |> encode_problem encoder rid req
-  | MatchedPath matched ->
-    let matching_routes = routes_for_template matched.template sorted_routes
-    let req_method = Http.ServerRequest.method req
-    match find_route_for_method req_method matching_routes with
-    | Some (MountedRoute route_item) -> route_item.run encoder matched.params req
-    | None ->
-      let allowed = allowed_methods_for_routes matching_routes
-      method_not_allowed_response encoder rid allowed req
+  let lookup = Path.match_shape (extract_relative_path req)
+  let rec dispatch remaining =
+    match remaining with
+    | [] -> Problem.not_found "Not Found" |> encode_problem encoder rid req
+    | [group, ...rest] ->
+      match lookup group.path with
+      | Path.NoMatch -> dispatch rest
+      | Path.MalformedEscape ->
+        Problem.bad_request "Malformed percent-encoding in URL path"
+        |> problem_with_code "rest.malformed_path"
+        |> encode_problem encoder rid req
+      | Path.Matched values ->
+        match find_route_for_method (Http.ServerRequest.method req) group.routes with
+        | Some (MountedRoute item) ->
+          item.run encoder (List.zip (Path.param_names item.path) values) req
+        | None ->
+          method_not_allowed_response encoder rid (allowed_methods_for_routes group.routes) req
+  dispatch groups
 
-/// Mounts `MountedRoute`s under `prefix` and returns plain
-/// `List (Http.Router.Route {CurrentRequestId | r} e)` for direct splicing into
+/// Mounts `MountedRoute`s under `prefix`. On success, splice the resulting
+/// `List (Http.Router.Route {CurrentRequestId | r} e)` directly into
 /// `Http.Router.router Http.Router.config ([api] ++ rest ++ ui ++ [live] ++ client)`.
 ///
 /// Guarantees:
-/// - routes are sorted by `Void.Rest.Path.compare_specificity` so static
-///   segments always win over `:param` regardless of declaration order (№9);
+/// - registering the same method twice for one shape returns `Err DuplicateRoute`;
+/// - the most specific shape wins before method selection (№9); captures use
+///   the selected operation's names, with `GET` as a fallback for `HEAD`;
 /// - raw query strings are validated via `Void.Rest.Query` before invoking any
 ///   operation handler (`400 Problem` on duplicate scalar or unknown param);
 /// - wrong HTTP methods on a matched path return `405 Problem` with an accurate
@@ -485,23 +450,24 @@ let dispatch_mounted encoder templates sorted_routes req =
 ///
 /// mount_health_router :
 ///   Path.PathTemplate ->{Alloc}
-///   ServerRequest ->{CurrentRequestId; HttpServerError}
-///   ServerResponse
+///   Result Server.MountError (ServerRequest ->{CurrentRequestId; HttpServerError} ServerResponse)
 /// let mount_health_router health_path =
 ///   let spec = Server.simple_route_spec Get health_path
 ///   let route = Server.route_no_body spec (JsonSuccess Ok200 String.json) (fun _input -> Operation.ok "ok")
-///   let rest = Server.mount_routes "/api" Server.default_problem_encoder [route]
-///   Http.Router.router Http.Router.config rest
+///   match Server.mount_routes "/api" Server.default_problem_encoder [route] with
+///   | Err err -> Err err
+///   | Ok rest -> Ok (Http.Router.router Http.Router.config rest)
 /// ```
 mount_routes :
   String ->
   ProblemEncoder ->
   List (MountedRoute r e) ->{Alloc}
-  List (Http.Router.Route {CurrentRequestId | r} e)
+  Result MountError (List (Http.Router.Route {CurrentRequestId | r} e))
 let mount_routes prefix encoder routes =
-  let sorted = List.sort_by compare_mounted_routes routes
-  let templates = collect_unique_templates_acc sorted []
-  let handler = dispatch_mounted encoder templates sorted
-  let base_route = Http.Router.route None "/*" handler
-  let norm = normalize_prefix prefix
-  if norm == "" then [base_route] else [Http.Router.prefix_route norm base_route]
+  let descending = List.sort_by (fun a b -> compare_mounted_routes b a) routes
+  match group_routes descending [] with
+  | Err err -> Err err
+  | Ok groups ->
+    let base_route = Http.Router.route None "/*" (dispatch_mounted encoder groups)
+    let norm = normalize_prefix prefix
+    Ok (if norm == "" then [base_route] else [Http.Router.prefix_route norm base_route])

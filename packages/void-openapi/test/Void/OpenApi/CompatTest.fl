@@ -13,7 +13,12 @@ import Void.OpenApi.Compat as Compat exposing (
   ContractChange(..),
   ContractSnapshot,
 )
-import Void.OpenApi.Export exposing (ExportConfig, ExportFailure(..), RuleDocPolicy(..))
+import Void.OpenApi.Export exposing (
+  ExportConfig,
+  ExportFailure(..),
+  ExportWarning(..),
+  RuleDocPolicy(..),
+)
 import Void.OpenApi.Publish as Publish exposing (
   OperationId,
   Publication,
@@ -160,6 +165,22 @@ suite "Void.OpenApi.Compat Compatible and Additive changes (№129)" {
     let s2 = must_snapshot [pub_b, pub_a]
     expect (Compat.snapshot_operation_ids s1) |> to.equal [must_op_id "op.a", must_op_id "op.b"]
     expect (Compat.diff s1 s2) |> to.equal { level = Compatible; changes = [] }
+  }
+
+  test "compares local Inner definitions independently of hoisting order" {
+    let write =
+      Operation.operation_spec Post (must_path "/write") Public
+      |> Operation.with_success_kind NoContentSuccess
+    let read = Operation.operation_spec Get (must_path "/read") Public
+    let writer = make_pub "write" { ...write; payload_schema = Some nested_exp_v1 } PublicAccess
+    let reader = make_pub "read" { ...read; response_schema = Some nested_exp_v2 } PublicAccess
+    let changed = make_pub "read" { ...read; response_schema = Some nested_exp_v1 } PublicAccess
+
+    let original = must_snapshot [writer, reader]
+    expect (Compat.diff original (must_snapshot [reader, writer]))
+      |> to.equal { level = Compatible; changes = [] }
+    expect (Compat.diff original (must_snapshot [writer, changed]))
+      |> to.equal { level = Breaking; changes = [ResponseSchemaChanged (must_op_id "read")] }
   }
 
   test "classifies all non-breaking additions and relaxations as Additive" {
@@ -327,6 +348,29 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
           after = RequiredSecurity [api_key_req]
           breaking = true
         })
+  }
+
+  test "snapshot checks later schemas before rejecting earlier undocumented rules" {
+    let strict = { ...compat_config; rule_policy = RejectUndocumented }
+    let spec =
+      Operation.operation_spec Post (must_path "/write") Public
+      |> Operation.with_success_kind NoContentSuccess
+      |> Operation.with_domain_rule (UndocumentedCustomRule { field = "slug" })
+    let writer = make_pub "write" spec PublicAccess
+    let read = Operation.operation_spec Get (must_path "/read") Public
+    let broken = make_pub "read" { ...read; response_schema = Some (fun _ -> Ok "{") } PublicAccess
+    let warning = UndocumentedDomainRule { operation_id = must_op_id "write"; field = "slug" }
+
+    expect (Compat.snapshot strict Publish.public_set [writer])
+      |> to.equal (Err (UndocumentedRules [warning]))
+    expect (Compat.snapshot strict Publish.public_set [writer, broken])
+      |> to.equal
+        (Err
+          (SchemaExportFailed {
+            operation_id = must_op_id "read"
+            part = "response"
+            reason = "expected JSON object key string"
+          }))
   }
 
   test "snapshot propagates ExportFailure on invalid sets" {
