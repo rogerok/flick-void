@@ -65,7 +65,6 @@ import Bytes
 import EqHash
 import Float
 import HashMap
-import Int
 import Ref
 import Std.Base exposing (into)
 import Void.Storage as Storage exposing (
@@ -218,22 +217,22 @@ let is_safe_to_retry err =
 // Internal helpers for in-memory store
 // ---------------------------------------------------------------------------
 
+type alias StoreKey = (String, String)
+
 type alias StoreState = {
-  entries : HashMap.HashMap EqHash.Canonical String StoredObject
+  entries : HashMap.HashMap EqHash.Canonical StoreKey StoredObject
   used_bytes : BigInt
+  next_version : ObjectVersion
 }
 
 int_to_bigint : Int -> BigInt
 let int_to_bigint = into
 
-store_key : StorageScope -> ObjectKey -> String
-let store_key storage_scope key =
-  let scope_text = Storage.storage_scope_text storage_scope
-  Int.to_string (String.length scope_text)
-    ++ ":"
-    ++ scope_text
-    ++ ":"
-    ++ Storage.object_key_text key
+store_key : StorageScope -> ObjectKey -> StoreKey
+let store_key storage_scope key = (
+  Storage.storage_scope_text storage_scope,
+  Storage.object_key_text key,
+)
 
 step_failure_mode : FailureMode -> (Option StorageError, FailureMode)
 let step_failure_mode mode =
@@ -282,41 +281,20 @@ let validate_put_request policy req now =
 check_capacity_and_quota :
   StoragePolicy -> StoreState -> Option StoredObject -> Int -> Result StorageError BigInt
 let check_capacity_and_quota policy state existing new_bytes =
-  let max_objs = Storage.max_objects_value (Storage.storage_policy_max_objects policy)
-  let quota_bi = Storage.storage_quota_value (Storage.storage_policy_quota_bytes policy)
-  match existing with
-  | None ->
-    if HashMap.size state.entries >= max_objs then
-      Err (StoreFull { max_objects = max_objs })
+  let max_objects = Storage.max_objects_value (Storage.storage_policy_max_objects policy)
+  if Option.is_none existing && HashMap.size state.entries >= max_objects then
+    Err (StoreFull { max_objects })
+  else
+    let old_bytes =
+      match existing with
+      | None -> 0n
+      | Some prev -> int_to_bigint (stored_object_meta prev).size_bytes
+    let needed_bytes = state.used_bytes - old_bytes + int_to_bigint new_bytes
+    let quota_bytes = Storage.storage_quota_value (Storage.storage_policy_quota_bytes policy)
+    if needed_bytes > quota_bytes then
+      Err (QuotaExceeded { used_bytes = state.used_bytes; needed_bytes; quota_bytes })
     else
-      let next_used = state.used_bytes + int_to_bigint new_bytes
-      if next_used > quota_bi then
-        Err
-          (QuotaExceeded {
-            used_bytes = state.used_bytes
-            needed_bytes = next_used
-            quota_bytes = quota_bi
-          })
-      else
-        Ok next_used
-  | Some prev ->
-    let old_bytes = int_to_bigint (stored_object_meta prev).size_bytes
-    let next_used = state.used_bytes - old_bytes + int_to_bigint new_bytes
-    if next_used > quota_bi then
-      Err
-        (QuotaExceeded {
-          used_bytes = state.used_bytes
-          needed_bytes = next_used
-          quota_bytes = quota_bi
-        })
-    else
-      Ok next_used
-
-next_version_for : Option StoredObject -> ObjectVersion
-let next_version_for existing =
-  match existing with
-  | None -> Storage.initial_object_version
-  | Some prev -> Storage.next_object_version (stored_object_meta prev).version
+      Ok needed_bytes
 
 apply_put :
   StoragePolicy ->
@@ -341,60 +319,20 @@ let apply_put policy state req now =
           key = req.key
           content_type = req.content_type
           size_bytes
-          version = next_version_for existing
+          version = state.next_version
           updated_at = now
         }
         let obj = StoredObject { meta; content = req.content }
         let next_state = {
           entries = HashMap.insert map_key obj state.entries
           used_bytes = next_used
+          next_version = Storage.next_object_version meta.version
         }
         Ok (next_state, meta)
 
 // ---------------------------------------------------------------------------
-// Deterministic ascending ObjectKey merge sort & prefix listing
+// Deterministic ascending ObjectKey prefix listing
 // ---------------------------------------------------------------------------
-
-split_metas :
-  List StoredObjectMeta ->
-  List StoredObjectMeta ->
-  List StoredObjectMeta ->
-  (List StoredObjectMeta, List StoredObjectMeta)
-let rec split_metas remaining left right =
-  match remaining with
-  | [] -> (left, right)
-  | [a] -> ([a] ++ left, right)
-  | [a, b, ...rest] -> split_metas rest ([a] ++ left) ([b] ++ right)
-
-merge_sorted_metas :
-  List StoredObjectMeta -> List StoredObjectMeta -> List StoredObjectMeta -> List StoredObjectMeta
-let rec merge_sorted_metas left right acc =
-  match (left, right) with
-  | ([], ys) -> List.reverse acc ++ ys
-  | (xs, []) -> List.reverse acc ++ xs
-  | ([x, ...xs], [y, ...ys]) ->
-    if Storage.object_key_text x.key <= Storage.object_key_text y.key then
-      merge_sorted_metas xs right ([x] ++ acc)
-    else
-      merge_sorted_metas left ys ([y] ++ acc)
-
-sort_metas_by_key : List StoredObjectMeta -> List StoredObjectMeta
-let rec sort_metas_by_key metas =
-  match metas with
-  | [] -> []
-  | [single] -> [single]
-  | _ ->
-    let (left, right) = split_metas metas [] []
-    merge_sorted_metas (sort_metas_by_key left) (sort_metas_by_key right) []
-
-take_metas : Int -> List StoredObjectMeta -> List StoredObjectMeta -> List StoredObjectMeta
-let rec take_metas remaining items acc =
-  if remaining <= 0 then
-    List.reverse acc
-  else
-    match items with
-    | [] -> List.reverse acc
-    | [x, ...xs] -> take_metas (remaining - 1) xs ([x] ++ acc)
 
 matches_scope_and_prefix : StorageScope -> Option ObjectPrefix -> StoredObjectMeta -> Bool
 let matches_scope_and_prefix storage_scope prefix_opt meta =
@@ -409,18 +347,17 @@ collect_matching_metas :
   StorageScope ->
   Option ObjectPrefix ->
   ListLimit ->
-  HashMap.HashMap EqHash.Canonical String StoredObject ->
+  HashMap.HashMap EqHash.Canonical StoreKey StoredObject ->
   List StoredObjectMeta
 let collect_matching_metas storage_scope prefix_opt limit entries =
-  let matched =
-    HashMap.reduce
-      ([] : List StoredObjectMeta)
-      (fun acc obj _ ->
-        let meta = stored_object_meta obj
-        if matches_scope_and_prefix storage_scope prefix_opt meta then [meta] ++ acc else acc
-      )
-      entries
-  take_metas (Storage.list_limit_value limit) (sort_metas_by_key matched) []
+  HashMap.to_seq entries
+  |> Seq.filter_map (fun (_, obj) ->
+    let meta = stored_object_meta obj
+    if matches_scope_and_prefix storage_scope prefix_opt meta then Some meta else None
+  )
+  |> Seq.to_list
+  |> List.sort_by (fun a b -> compare a.key b.key)
+  |> List.take (Storage.list_limit_value limit)
 
 // ---------------------------------------------------------------------------
 // Bounded Ref-backed in_memory_object_store
@@ -444,13 +381,14 @@ let put_in_state policy req now current =
   | Err err -> (Err err, current)
   | Ok (next_state, meta) -> (Ok meta, next_state)
 
-delete_in_state : String -> StoreState -> (Result StorageError DeleteOutcome, StoreState)
+delete_in_state : StoreKey -> StoreState -> (Result StorageError DeleteOutcome, StoreState)
 let delete_in_state map_key current =
   match HashMap.get map_key current.entries with
   | None -> (Ok NotFound, current)
   | Some existing ->
     let freed = int_to_bigint (stored_object_meta existing).size_bytes
     let next_state = {
+      ...current
       entries = HashMap.remove map_key current.entries
       used_bytes = current.used_bytes - freed
     }
@@ -459,10 +397,16 @@ let delete_in_state map_key current =
 /// Creates a bounded, deterministic `Ref`-backed `InMemoryObjectStore` enforcing
 /// MIME allow-lists, per-object byte limits, `WriteCondition` fencing, `MaxObjects`
 /// capacity (allowing in-place overwrites at capacity), exact `BigInt` quota deltas,
-/// and deterministic failure injection.
+/// and deterministic failure injection. Only successful puts advance the store-wide
+/// version sequence, so deleting and recreating a key never reuses a version.
 new_in_memory_object_store : StoragePolicy ->{Alloc} InMemoryObjectStore
 let new_in_memory_object_store policy =
-  let state_ref : Ref StoreState = Ref.make { entries = HashMap.empty; used_bytes = 0n }
+  let state_ref : Ref StoreState =
+    Ref.make {
+      entries = HashMap.empty
+      used_bytes = 0n
+      next_version = Storage.initial_object_version
+    }
   let mode_ref : Ref FailureMode = Ref.make AlwaysSucceed
   let put req now =
     run_with_failure_mode mode_ref (fun () -> Ref.modify state_ref (put_in_state policy req now))
