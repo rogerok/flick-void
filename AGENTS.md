@@ -15,7 +15,7 @@ Before editing, inspect the branch, working tree and other worktrees. Use a dedi
 ## Repository map
 
 - [ADR-0004](docs/adr/0004-backend-and-contract-scope-over-flick-ui.md) defines ownership. `flick-lang` owns the language, runtimes, stdlib and low-level HTTP/SQL/RPC. `flick-ui` owns UI, rendering, routing, forms, widgets and UI tools. Do not build competing UI, HTML, HTMX or Datastar layers here. Void owns backend architecture, shared contracts, thin server-side SSR integration and the optional UI-agnostic reliable-write core. `packages/void-submit-ui` is temporary until #57.
-- [Void.Submit](docs/submit/README.md) is complete (#1–8); [T01–T12](docs/submit/acceptance.md) remain the regression baseline for [s0-v3](docs/submit/S0.md). See the [module roadmap](docs/modules.md) and epics #9–14 for future slices.
+- [Void.Submit](docs/submit/README.md) is complete (#1–8); [T01–T12](docs/submit/acceptance.md) remain the regression baseline for [s0-v4](docs/submit/S0.md). See the [module roadmap](docs/modules.md) and epics #9–14 for future slices.
 
 ## Issues, Proposals, ADRs, and Glossary
 

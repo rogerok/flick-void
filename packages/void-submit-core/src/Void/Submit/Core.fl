@@ -1,7 +1,7 @@
 /// Pure MVU core for `Void.Submit` (`S1`).
 ///
 /// Provides deterministic `init`, `update`, and `to_view` transitions against
-/// the pinned `s0-v3` contract with zero network, DOM, DB, timer, or `foreign`
+/// the pinned `s0-v4` contract with zero network, DOM, DB, timer, or `foreign`
 /// coupling.
 ///
 /// ## Portable deferred delivery (`SendWrite` -> `WriteCompleted`)
@@ -312,6 +312,16 @@ let clear_without_output binding attempt_rev model =
   else
     model.draft
 
+/// Reads reuse the write attempt, including its original draft revision.
+reload_scope :
+  AttemptRef ->
+  SubmitModel scope_key draft field op_err ->
+  Transition scope_key draft wire_in output field op_err
+let reload_scope attempt model = {
+  model
+  effects = [ReloadScope { attempt; scope_key = model.scope_key }]
+}
+
 apply_write_outcome :
   Binding draft valid wire_in wire_out output field ->
   AttemptRef ->
@@ -348,20 +358,11 @@ let apply_write_outcome binding active outcome model =
     }
     no_change next_model
   | CommittedWithoutPayload ->
-    let next_model = {
-      ...model
-      phase = RefreshingCommitted { attempt = active; reload = ReloadInFlight }
-    }
-    let effect = ReloadScope { attempt = active; scope_key = model.scope_key }
-    { model = next_model; effects = [effect] }
+    let phase = RefreshingCommitted { attempt = active; reload = ReloadInFlight }
+    reload_scope active { ...model; phase }
   | UncertainOutcome err ->
-    let next_model = {
-      ...model
-      phase = ReconcilingUncertain { attempt = active; reason = err; reload = ReloadInFlight }
-      operation_error = Some err
-    }
-    let effect = ReloadScope { attempt = active; scope_key = model.scope_key }
-    { model = next_model; effects = [effect] }
+    let phase = ReconcilingUncertain { attempt = active; reason = err; reload = ReloadInFlight }
+    reload_scope active { ...model; phase; operation_error = Some err }
 
 handle_write_completed :
   Binding draft valid wire_in wire_out output field ->
@@ -431,48 +432,22 @@ handle_reload_completed :
   Transition scope_key draft wire_in output field op_err
 let handle_reload_completed binding incoming outcome model =
   match model.phase with
-  | ReconcilingUncertain state ->
-    match state.reload with
-    | ReloadInFlight ->
-      if state.attempt == incoming then
-        handle_reload_uncertain state.attempt state.reason outcome model
-      else
-        no_change model
-    | ReloadAwaitingRetry _ -> no_change model
-  | RefreshingCommitted state ->
-    match state.reload with
-    | ReloadInFlight ->
-      if state.attempt == incoming then
-        handle_reload_committed binding state.attempt outcome model
-      else
-        no_change model
-    | ReloadAwaitingRetry _ -> no_change model
+  | ReconcilingUncertain { attempt; reason; reload = ReloadInFlight } when attempt == incoming ->
+    handle_reload_uncertain attempt reason outcome model
+  | RefreshingCommitted { attempt; reload = ReloadInFlight } when attempt == incoming ->
+    handle_reload_committed binding attempt outcome model
   | _ -> no_change model
-
-/// Passes the stored `AttemptRef` directly into `ReloadScope` without
-/// reconstructing its fields; a monomorphic `AttemptRef` parameter keeps
-/// `op_err` captures from `SubmitPhase op_err` out of `SubmitEffect` (`FLICK-G001`).
-reload_effect : AttemptRef -> scope_key -> SubmitEffect scope_key wire_in output
-let reload_effect attempt scope_key = ReloadScope { attempt; scope_key }
 
 handle_retry_reload :
   SubmitModel scope_key draft field op_err -> Transition scope_key draft wire_in output field op_err
 let handle_retry_reload model =
   match model.phase with
-  | ReconcilingUncertain { attempt; reason; reload } ->
-    match reload with
-    | ReloadAwaitingRetry _ ->
-      let next_phase = ReconcilingUncertain { attempt; reason; reload = ReloadInFlight }
-      let effect = reload_effect attempt model.scope_key
-      { model = { ...model; phase = next_phase }; effects = [effect] }
-    | ReloadInFlight -> no_change model
-  | RefreshingCommitted { attempt; reload } ->
-    match reload with
-    | ReloadAwaitingRetry _ ->
-      let next_phase = RefreshingCommitted { attempt; reload = ReloadInFlight }
-      let effect = reload_effect attempt model.scope_key
-      { model = { ...model; phase = next_phase }; effects = [effect] }
-    | ReloadInFlight -> no_change model
+  | ReconcilingUncertain { attempt; reason; reload = ReloadAwaitingRetry _ } ->
+    let phase = ReconcilingUncertain { attempt; reason; reload = ReloadInFlight }
+    reload_scope attempt { ...model; phase }
+  | RefreshingCommitted { attempt; reload = ReloadAwaitingRetry _ } ->
+    let phase = RefreshingCommitted { attempt; reload = ReloadInFlight }
+    reload_scope attempt { ...model; phase }
   | _ -> no_change model
 
 handle_resume_editing :
@@ -693,14 +668,8 @@ let view_status_of phase =
 recovery_actions_for : SubmitPhase op_err -> List RecoveryAction
 let recovery_actions_for phase =
   match phase with
-  | ReconcilingUncertain state ->
-    match state.reload with
-    | ReloadAwaitingRetry _ -> [ActionRetryReload]
-    | ReloadInFlight -> []
-  | RefreshingCommitted state ->
-    match state.reload with
-    | ReloadAwaitingRetry _ -> [ActionRetryReload]
-    | ReloadInFlight -> []
+  | ReconcilingUncertain { reload = ReloadAwaitingRetry _ } -> [ActionRetryReload]
+  | RefreshingCommitted { reload = ReloadAwaitingRetry _ } -> [ActionRetryReload]
   | AwaitingUserDecision _ -> [ActionResumeEditingKeepDraft, ActionConfirmAlreadySaved]
   | _ -> []
 

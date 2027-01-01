@@ -103,7 +103,7 @@ let first_attempt = {
 suite "Void.Submit.Core contract pin" {
   test "links pinned S0 contract version" {
     expect pinned_contract_version |> to.equal contract_version
-    expect pinned_contract_version |> to.equal "s0-v3"
+    expect pinned_contract_version |> to.equal "s0-v4"
   }
 }
 
@@ -613,6 +613,10 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
         (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
         tr_retry.model
     expect tr_loaded.effects |> to.equal []
+    expect (update sample_binding RetryReload tr_loaded.model) |> to.equal {
+      model = tr_loaded.model
+      effects = []
+    }
     expect (to_view tr_loaded.model).status |> to.equal (
       StatusAwaitingUserDecision { reason = Offline }
     )
@@ -654,7 +658,9 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
         sample_binding
         (ReloadCompleted { attempt = first_attempt; outcome = ReloadFailed ReadFailed })
         tr_committed.model
+    expect tr_fail.effects |> to.equal []
     expect (to_view tr_fail.model).recovery_actions |> to.equal [ActionRetryReload]
+    expect (submit_model tr_fail.model) |> to.equal { model = tr_fail.model; effects = [] }
     let tr_awaiting_reply =
       update
         sample_binding
@@ -676,6 +682,10 @@ suite "Void.Submit.Core: UncertainOutcome and CommittedWithoutPayload (T07, T08)
     expect tr_done.effects |> to.equal []
     expect tr_done.model.phase |> to.equal Editing
     expect tr_done.model.draft |> to.equal ""
+    expect (update sample_binding RetryReload tr_done.model) |> to.equal {
+      model = tr_done.model
+      effects = []
+    }
   }
 
   test "T08: CommittedWithoutPayload preserves draft under KeepServerValue when output is absent" {
@@ -1033,24 +1043,89 @@ suite "Void.Submit.Core: stale replies and remounts (T09)" {
     )
   }
 
-  test "T09: stale ReloadCompleted from old attempt is ignored" {
-    let m1 = edit_body "maybe" (init_sample default_edit_policy)
-    let tr_send = submit_model m1
-    let tr_uncertain =
+  test "T09: old reload cannot settle a new scope with matching generation and revision" {
+    let old = submit_model (edit_body "old" (init_sample AllowEditDuringSubmit))
+    let pending =
       update
         sample_binding
-        (WriteCompleted { attempt = first_attempt; outcome = UncertainOutcome Offline })
-        tr_send.model
-    let other_attempt = {
-      ...first_attempt
-      generation = next_command_generation first_attempt.generation
+        (WriteCompleted { attempt = first_attempt; outcome = CommittedWithoutPayload })
+        old.model
+    expect pending.effects |> to.equal [
+      ReloadScope { attempt = first_attempt; scope_key = "article-1" }
+    ]
+    let reset = update sample_binding (ContextReset { scope_key = "article-2" }) pending.model
+    let current = submit_model (edit_body "new" reset.model)
+    let attempt = { ...first_attempt; form_instance = next_form_instance initial_form_instance }
+    let edited = edit_body "newer" current.model
+    let reloading =
+      update sample_binding (WriteCompleted { attempt; outcome = CommittedWithoutPayload }) edited
+    expect reloading.effects |> to.equal [ReloadScope { attempt; scope_key = "article-2" }]
+
+    let stale =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = first_attempt; outcome = ReloadSucceeded })
+        reloading.model
+    expect stale.effects |> to.equal []
+    expect stale.model |> to.equal reloading.model
+
+    let fresh =
+      update sample_binding (ReloadCompleted { attempt; outcome = ReloadSucceeded }) stale.model
+    expect fresh.effects |> to.equal []
+    expect fresh.model.phase |> to.equal Editing
+    expect fresh.model.draft |> to.equal "newer"
+  }
+
+  test.each [UncertainOutcome Offline, CommittedWithoutPayload] "T09: reload and retry keep the exact write attempt across edits ({0})" (outcome) {
+    let reset =
+      update sample_binding (ContextReset { scope_key = "article-2" }) (init_sample AllowEditDuringSubmit)
+    let first = { ...first_attempt; form_instance = next_form_instance initial_form_instance }
+    let sent = submit_model (edit_body "same" reset.model)
+    let rejected =
+      update
+        sample_binding
+        (WriteCompleted { attempt = first; outcome = ConfirmedFailure (OperationRejected Offline) })
+        sent.model
+    let second = { ...first; generation = next_command_generation first.generation }
+    let resent = submit_model rejected.model
+    expect resent.effects |> to.equal [
+      SendWrite { attempt = second; scope_key = "article-2"; payload = "wire:same" }
+    ]
+    let edited = edit_body "newer" resent.model
+    let read = update sample_binding (WriteCompleted { attempt = second; outcome }) edited
+    expect read.effects |> to.equal [ReloadScope { attempt = second; scope_key = "article-2" }]
+    expect read.model.generation |> to.equal second.generation
+
+    let future = { ...second; generation = next_command_generation second.generation }
+    let wrong_form = { ...second; form_instance = initial_form_instance }
+    let wrong_revision = { ...second; revision = next_draft_revision second.revision }
+    let succeed = fun attempt -> ReloadCompleted { attempt; outcome = ReloadSucceeded }
+    let unchanged = { model = read.model; effects = [] }
+    expect (update sample_binding (succeed first) read.model) |> to.equal unchanged
+    expect (update sample_binding (succeed future) read.model) |> to.equal unchanged
+    expect (update sample_binding (succeed wrong_form) read.model) |> to.equal unchanged
+    expect (update sample_binding (succeed wrong_revision) read.model) |> to.equal unchanged
+    expect (update sample_binding RetryReload read.model) |> to.equal unchanged
+
+    let failed =
+      update
+        sample_binding
+        (ReloadCompleted { attempt = second; outcome = ReloadFailed ReadFailed })
+        read.model
+    expect failed.effects |> to.equal []
+    expect (to_view failed.model).recovery_actions |> to.equal [ActionRetryReload]
+    let retry = update sample_binding RetryReload failed.model
+    expect retry.model |> to.equal read.model
+    expect retry.effects |> to.equal [ReloadScope { attempt = second; scope_key = "article-2" }]
+    expect (to_view retry.model).recovery_actions |> to.equal []
+    expect (update sample_binding RetryReload retry.model) |> to.equal unchanged
+    let done = update sample_binding (succeed second) retry.model
+    expect done.effects |> to.equal []
+    expect done.model.draft |> to.equal "newer"
+    expect done.model.generation |> to.equal second.generation
+    expect (update sample_binding (succeed second) done.model) |> to.equal {
+      model = done.model
+      effects = []
     }
-    let tr_stale =
-      update
-        sample_binding
-        (ReloadCompleted { attempt = other_attempt; outcome = ReloadSucceeded })
-        tr_uncertain.model
-    expect tr_stale.effects |> to.equal []
-    expect tr_stale.model |> to.equal tr_uncertain.model
   }
 }
