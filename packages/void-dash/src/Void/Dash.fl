@@ -147,10 +147,10 @@ type alias RouteView = {
 }
 
 /// Pre-approval metadata is sealed and always redacted, including on failure.
-opaque type Info = Info RouteView
+opaque type Info = Info RouteView (String, PathTemplate)
 
 instance Show Info =
-  let show (Info view) = show (Redacted.make view)
+  let show (Info view _) = show (Redacted.make view)
 
 /// Dispatch-only fields; structurally compatible with Void.Rest.Server.RouteSpec.
 type alias Routing = {
@@ -218,7 +218,8 @@ let bind named enforced execute =
         query_params = List.map (fun p -> { ...p; description = None }) spec.query_params
         unknown_query_policy = spec.unknown_query_policy
       }
-      Ok (Handler { info = Info view; routing = dispatch; run = execute })
+      let info = Info view (Op.method_to_string spec.method, spec.path)
+      Ok (Handler { info; routing = dispatch; run = execute })
 
 /// Bind an unguarded operation. Rejects any non-public declaration.
 public_handler :
@@ -283,20 +284,21 @@ type alias EntryView = { stage : StageId; id : ContributionId; route : Option Ro
 /// Includes empty stages in declaration order, not just stages with contributions.
 type alias SlotView = { id : SlotId; stages : List StageId; entries : List EntryView }
 
-/// Pending inspection. Never retains the original extension values.
-opaque type Slot = Slot SlotView
+type alias PendingEntry = { stage : StageId; id : ContributionId; route : Option Info }
+
+/// Pending inspection. Keep typed route keys, never the original extension values.
+opaque type Slot = Slot SlotId (List StageId) (List PendingEntry)
 
 instance Show Slot =
-  let show (Slot view) = show (Redacted.make view)
+  let show (Slot id _ _) = show (Redacted.make id)
 
-project : (item -> Option RouteView) -> Core.Slot tag item -> Core.Resolved tag item -> Slot
-let project describe target resolved =
+pending : (item -> Option Info) -> Core.Slot tag item -> Core.Resolved tag item -> Slot
+let pending describe target resolved =
   let entry item = { stage = item.stage; id = item.id; route = describe item.value }
-  Slot {
-    id = Core.resolved_slot_id resolved
-    stages = Core.slot_stages target
-    entries = List.map entry (Core.resolved_entries resolved)
-  }
+  Slot
+    (Core.resolved_slot_id resolved)
+    (Core.slot_stages target)
+    (List.map entry (Core.resolved_entries resolved))
 
 /// Resolve once for both the inspection projection and executable registrations.
 /// HTTP callers use Void.Dash.Server.resolve_routes, which fixes the projection.
@@ -308,18 +310,14 @@ resolve_routes :
 let resolve_routes describe target contributions =
   match Core.resolve target contributions with
   | Err _ -> Err InvalidSlot
-  | Ok resolved ->
-    let view item =
-      let (Info route) = describe item
-      Some route
-    Ok (project view target resolved, resolved)
+  | Ok resolved -> Ok (pending (fun item -> Some (describe item)) target resolved, resolved)
 
 /// Inspect any other typed extension slot without inspecting or storing values.
 resolve_extensions : Core.Slot tag item -> List (Contribution tag item) -> Result Error Slot
 let resolve_extensions target contributions =
   match Core.resolve target contributions with
   | Err _ -> Err InvalidSlot
-  | Ok resolved -> Ok (project (fun _ -> None) target resolved)
+  | Ok resolved -> Ok (pending (fun _ -> None) target resolved)
 
 /// The only renderable projection. No allow-list, handler or request retained.
 opaque type Snapshot = Snapshot (List SlotView)
@@ -343,65 +341,64 @@ let permitted_visibility allow visibility =
   | Unpublished -> true
   | Published sets -> List.all (List.contains _ allow.sets) sets
 
-permitted_entry : AllowList -> EntryView -> Bool
+permitted_entry : AllowList -> PendingEntry -> Bool
 let permitted_entry allow entry =
   if not (List.contains entry.id allow.contributions) then
     false
   else
     match entry.route with
     | None -> true
-    | Some route ->
+    | Some (Info route _) ->
       List.contains route.handler allow.handlers
         && List.contains route.operation allow.operations
         && List.contains route.template allow.templates
         && permitted_check allow route.enforced
         && permitted_visibility allow route.visibility
 
-permitted_slot : AllowList -> SlotView -> Bool
-let permitted_slot allow view =
-  List.contains view.id allow.slots
-    && List.all (List.contains _ allow.stages) view.stages
-    && List.all (permitted_entry allow) view.entries
+permitted_slot : AllowList -> Slot -> Bool
+let permitted_slot allow (Slot id stages entries) =
+  List.contains id allow.slots
+    && List.all (List.contains _ allow.stages) stages
+    && List.all (permitted_entry allow) entries
 
-// REST chooses the path before the method. Differently named captures with
-// identical shapes shadow one another even if the methods differ.
-shape : RouteTemplate -> List String
-let shape template =
-  Route.route_template_text template
-  |> String.split "/"
-  |> List.map (fun part -> if String.starts_with ":" part then ":" else part)
-
-validate_routes : List (RouteView, List String) -> List RouteView -> Result Error Unit
+validate_routes : List Info -> List Info -> Result Error Unit
 let rec validate_routes seen remaining =
   match remaining with
   | [] -> Ok ()
-  | [route, ...rest] ->
-    let pattern = shape route.template
-    let shadows (other, prior) =
-      pattern == prior && (route.template != other.template || route.method == other.method)
-    if List.any (fun (other, _) -> other.handler == route.handler) seen then
+  | [item, ...rest] ->
+    let (Info route key) = item
+    if List.any (fun (Info other _) -> other.handler == route.handler) seen then
       Err DuplicateHandler
-    else if List.any (fun (other, _) -> other.operation == route.operation) seen then
+    else if List.any (fun (Info other _) -> other.operation == route.operation) seen then
       Err DuplicateOperation
-    else if List.any shadows seen then
+    else if List.any (fun (Info _ prior) -> Path.compare_route key prior == EQ) seen then
       Err AmbiguousRoute
     else
-      validate_routes ([(route, pattern)] ++ seen) rest
+      validate_routes ([item] ++ seen) rest
 
-/// Approve only static metadata. Reject collisions across *all* resolved slots.
+project_entry : PendingEntry -> EntryView
+let project_entry item =
+  let route =
+    match item.route with
+    | None -> None
+    | Some (Info view _) -> Some view
+  { stage = item.stage; id = item.id; route }
+
+project : Slot -> SlotView
+let project (Slot id stages entries) = { id; stages; entries = List.map project_entry entries }
+
+/// Approve only static metadata. Reject repeated methods on the same path
+/// shape across all slots, regardless of capture spelling.
 snapshot : AllowList -> List Slot -> Result Error Snapshot
 let snapshot allow groups =
-  let views = List.map (fun (Slot view) -> view) groups
-  let ids = List.map .id views
-  if not (List.all (permitted_slot allow) views) then
+  let ids = List.map (fun (Slot id _ _) -> id) groups
+  if not (List.all (permitted_slot allow) groups) then
     Err NotAllowed
   else if List.length (List.dedupe ids) != List.length ids then
     Err DuplicateSlot
   else
-    let routes = List.flat_map (List.filter_map .route _.entries) views
-    match validate_routes [] routes with
-    | Err err -> Err err
-    | Ok () -> Ok (Snapshot views)
+    let routes = List.flat_map (fun (Slot _ _ entries) -> List.filter_map .route entries) groups
+    validate_routes [] routes |> Result.map (fun _ -> Snapshot (List.map project groups))
 
 render_check : Enforcement -> String
 let render_check check =

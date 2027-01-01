@@ -123,6 +123,26 @@ suite "resolved local diagnostics" {
   }
 }
 
+note_slot : String -> Action^{} -> Dash.Slot
+let note_slot name action =
+  let target : Core.Slot Unit Action =
+    must (Core.slot (must (Core.parse_slot_id name)) approved.stages)
+  let item =
+    Core.contribute target {
+      stage = must (Core.parse_stage_id "start")
+      id = must (Core.parse_contribution_id name)
+      constraints = []
+      value = action
+    }
+  let (group, _) = must (Dash.resolve_routes Dash.info target [item])
+  group
+
+templates : Dash.Snapshot -> List String
+let templates view =
+  Dash.slots view
+  |> List.flat_map (List.filter_map .route _.entries)
+  |> List.map (Route.route_template_text _.template)
+
 suite "ambiguity at assembly" {
   test "duplicate handler or operation IDs are rejected independently of paths" {
     let other = spec Patch "/notes/:id" Public
@@ -134,16 +154,39 @@ suite "ambiguity at assembly" {
       |> to.equal (Err DuplicateOperation)
   }
 
-  test "same path with distinct methods works; parameter aliases shadow even across methods" {
-    let allowed = {
+  test "a single slot rejects duplicate methods but permits aliases across methods" {
+    let allow = {
       ...approved
       templates = [must (Route.parse_route_template "/notes/:slug")] ++ approved.templates
     }
-    let other method path = public_action "health" "getHealth" (spec method path Public)
-    let result method path = Dash.snapshot allowed [route_slot (other method path) edit]
-    expect (result Patch "/notes/:id") |> to.equal (Err AmbiguousRoute)
-    expect (result Patch "/notes/:slug") |> to.equal (Err AmbiguousRoute)
-    expect (result Get "/notes/:slug") |> to.equal (Err AmbiguousRoute)
-    expect (Result.map (fun _ -> ()) (result Get "/notes/:id")) |> to.equal (Ok ())
+    let snapshot method =
+      let action = public_action "health" "getHealth" (spec method "/notes/:slug" Public)
+      Dash.snapshot allow [route_slot action edit]
+    expect (snapshot Patch) |> to.equal (Err AmbiguousRoute)
+    expect (Result.map templates (snapshot Get)) |> to.equal (Ok ["/notes/:slug", "/notes/:id"])
+  }
+
+  test.each [true, false] "route identity across slots, GET first: {0}" (get_first) {
+    let allowed = {
+      ...approved
+      slots = List.map (fun name -> must (Core.parse_slot_id name)) ["status", "edit"]
+      templates = [must (Route.parse_route_template "/notes/:slug")] ++ approved.templates
+    }
+    let get = public_action "health" "getHealth" (spec Get "/notes/:id" Public)
+    let read = note_slot "status" get
+    let snapshot allow action =
+      let other = note_slot "edit" action
+      Dash.snapshot allow (if get_first then [read, other] else [other, read])
+    let other method path = public_action "edit.note" "editNote" (spec method path Public)
+    let paths = if get_first then ["/notes/:id", "/notes/:slug"] else ["/notes/:slug", "/notes/:id"]
+    expect (Result.map templates (snapshot allowed (other Patch "/notes/:slug"))) |> to.equal (Ok paths)
+    expect (Result.map templates (snapshot allowed edit)) |> to.equal (Ok ["/notes/:id", "/notes/:id"])
+    expect (snapshot allowed (other Get "/notes/:slug")) |> to.equal (Err AmbiguousRoute)
+    expect (snapshot allowed (other Get "/notes/:id")) |> to.equal (Err AmbiguousRoute)
+    expect (snapshot { ...allowed; templates = approved.templates } (other Get "/notes/:slug"))
+      |> to.equal (Err NotAllowed)
+    expect (snapshot allowed get) |> to.equal (Err DuplicateHandler)
+    let repeated = public_action "edit.note" "getHealth" (spec Get "/notes/:slug" Public)
+    expect (snapshot allowed repeated) |> to.equal (Err DuplicateOperation)
   }
 }

@@ -50,6 +50,42 @@ suite "Explicit operations and opt-in contracts" {
     expect (Routes.url cross_method show_article.id [("slug", "feed")] []) |> to.equal (Err ReservedSegment)
   }
 
+  test.each [true, false] "route identity and reverse routing, GET first: {0}" (get_first) {
+    let read = named "read" (spec Get "/notes/:id")
+    let feed = named "feed" (spec Get "/notes/feed")
+    let catalog method path =
+      let other = named "edit" (spec method path)
+      Routes.operations (if get_first then [read, other, feed] else [feed, other, read])
+    let routes = must (catalog Patch "/notes/:slug")
+    expect (Routes.routes routes)
+      |> to.equal "GET /notes/feed feed\nGET /notes/:id read\nPATCH /notes/:slug edit"
+    let edit = must (Publish.parse_operation_id "edit")
+    let link id key value = Routes.url routes id [(key, value)] [] |> Result.map Routes.url_to_string
+    expect (link read.id "id" "a") |> to.equal (Ok "/notes/a")
+    expect (link edit "slug" "b") |> to.equal (Ok "/notes/b")
+    expect (link edit "id" "b") |> to.equal (Err ExtraPathArgument)
+    expect (link edit "slug" "feed") |> to.equal (Err ReservedSegment)
+    expect (Result.map Routes.routes (catalog Patch "/notes/:id"))
+      |> to.equal (Ok "GET /notes/feed feed\nGET /notes/:id read\nPATCH /notes/:id edit")
+    expect (Result.map Routes.routes (catalog Get "/notes/:slug")) |> to.equal (Err AmbiguousRoute)
+    expect (Result.map Routes.routes (catalog Get "/notes/:id")) |> to.equal (Err AmbiguousRoute)
+  }
+
+  test.each [true, false] "route identity includes hidden and mounted guards, visible first: {0}" (visible_first) {
+    let visible = publish Publish.public_set (named "read" (spec Get "/notes/:id"))
+    let hidden method =
+      let admin = publish Publish.admin_set (named "edit" (spec method "/notes/:slug"))
+      let pubs = if visible_first then [visible, admin] else [admin, visible]
+      Routes.published Publish.public_set [] pubs |> Result.map Routes.routes
+    let mounted method path =
+      Routes.published Publish.public_set [spec method path] [visible] |> Result.map Routes.routes
+    expect (hidden Patch) |> to.equal (Ok "GET /notes/:id read")
+    expect (hidden Get) |> to.equal (Err AmbiguousRoute)
+    expect (mounted Patch "/notes/:slug") |> to.equal (Ok "GET /notes/:id read")
+    expect (mounted Get "/notes/:slug") |> to.equal (Err AmbiguousRoute)
+    expect (mounted Get "/notes/:id") |> to.equal (Err AmbiguousRoute)
+  }
+
   test "hidden static routes guard the selected set but are never listed or addressable" {
     let article_route = named "show" (spec Get "/articles/:slug")
     let admin = named "admin" (spec Get "/articles/admin")
