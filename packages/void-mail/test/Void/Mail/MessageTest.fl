@@ -30,8 +30,17 @@ suite "Void.Mail.Message EmailBody" {
     expect (Message.text_only "   \r\n\t ") |> to.equal (Err EmptyTextBody)
     expect (Message.html_only "") |> to.equal (Err EmptyHtmlBody)
     expect (Message.html_only "   \n ") |> to.equal (Err EmptyHtmlBody)
+    expect (Message.multipart "" "") |> to.equal (Err EmptyTextBody)
     expect (Message.multipart "  " "<p>ok</p>") |> to.equal (Err EmptyTextBody)
     expect (Message.multipart "ok" "  \t ") |> to.equal (Err EmptyHtmlBody)
+  }
+
+  test "body equality distinguishes variants and both multipart fields" {
+    expect (Message.text_only "same" == Message.html_only "same") |> to.equal false
+    let body = Message.multipart "text" "html"
+    expect body |> to.equal (Message.multipart "text" "html")
+    expect (body == Message.multipart "other" "html") |> to.equal false
+    expect (body == Message.multipart "text" "other") |> to.equal false
   }
 
   test "preserves valid bodies via body_view and redacts them in Show" {
@@ -54,6 +63,8 @@ suite "Void.Mail.Message EmailBody" {
         (Message.body_view m
           == MultipartView { text = "Plain SECRET-MULTI-1"; html = "<p>HTML SECRET-MULTI-2</p>" })
       |> to.be_true
+      expect (Message.body_text m) |> to.equal (Some "Plain SECRET-MULTI-1")
+      expect (Message.body_html m) |> to.equal (Some "<p>HTML SECRET-MULTI-2</p>")
 
       expect (String.contains "SECRET-TEXT-999" (show t)) |> to.equal false
       expect (String.contains "<redacted>" (show t)) |> to.be_true
@@ -70,66 +81,50 @@ suite "Void.Mail.Message EmailMessage & Show redaction" {
   test "requires at least one recipient and deduplicates duplicate addresses per list" {
     match (
       mk_mailbox "noreply@example.com",
-      mk_mailbox "Alice@Example.COM",
-      mk_mailbox "Alice@example.com",
+      Address.parse_email_address "Alice@Example.COM",
+      Address.parse_email_address "Alice@example.com",
+      Address.parse_display_name "Alice",
+      Address.parse_display_name "Ally",
       mk_mailbox "bob@example.com",
       Header.parse_subject "Hello",
       Message.text_only "Body text",
     ) with
-    | (Some sender, Some alice1, Some alice2, Some bob, Ok subject, Ok body) ->
-      let no_rcpt =
-        Message.email_message {
-          sender
-          to = []
-          cc = []
-          bcc = []
-          reply_to = None
-          subject
-          body
-          headers = []
-          attachments = []
-          sensitivity = Standard
-        }
-      expect no_rcpt |> to.equal (Err NoRecipients)
+    | (Some sender, Ok a1, Ok a2, Ok name1, Ok name2, Some bob, Ok subject, Ok body) ->
+      let alice1 = Address.mailbox_with_name name1 a1
+      let alice2 = Address.mailbox_with_name name2 a2
+      let spec : Message.EmailMessageSpec = {
+        sender
+        to = []
+        cc = []
+        bcc = []
+        reply_to = None
+        subject
+        body
+        headers = []
+        attachments = []
+        sensitivity = Standard
+      }
+      expect (Message.email_message spec) |> to.equal (Err NoRecipients)
 
-      // BCC-only message is valid.
-      let bcc_only =
-        Message.email_message {
-          sender
-          to = []
-          cc = []
-          bcc = [bob]
-          reply_to = None
-          subject
-          body
-          headers = []
-          attachments = []
-          sensitivity = Standard
-        }
-      match bcc_only with
+      match Message.email_message { ...spec; bcc = [bob] } with
       | Err err -> expect (show err) |> to.equal "expected Ok"
       | Ok msg -> expect (Message.message_recipient_count msg) |> to.equal 1
 
       // Duplicates within a list are deduplicated preserving first-seen order.
       let deduped =
         Message.email_message {
-          sender
+          ...spec
           to = [alice1, bob, alice2]
-          cc = [bob, bob]
-          bcc = []
-          reply_to = None
-          subject
-          body
-          headers = []
-          attachments = []
-          sensitivity = Standard
+          cc = [bob, alice2, alice1, bob]
+          bcc = [alice2, alice1, bob]
         }
       match deduped with
       | Err err -> expect (show err) |> to.equal "expected Ok"
       | Ok msg ->
         expect (Message.message_to msg) |> to.equal [alice1, bob]
-        expect (Message.message_cc msg) |> to.equal [bob]
-        expect (Message.message_recipient_count msg) |> to.equal 3
+        expect (Message.message_cc msg) |> to.equal [bob, alice2]
+        expect (Message.message_bcc msg) |> to.equal [alice2, bob]
+        expect (Message.message_recipient_count msg) |> to.equal 6
     | _ -> expect false |> to.be_true
   }
 

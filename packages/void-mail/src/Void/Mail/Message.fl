@@ -33,6 +33,7 @@ module Void.Mail.Message exposing (
   message_recipient_count,
 )
 
+import Chunk
 import HashSet
 import Void.Mail.Address as Address exposing (Mailbox)
 import Void.Mail.Attachment exposing (Attachment)
@@ -58,18 +59,15 @@ type EmailBodyView =
 
 /// Opaque validated email body making empty text or HTML unrepresentable (`VOID-06`).
 /// `Show` always redacts body text and HTML as `<redacted>` (`VOID-04`).
-opaque type EmailBody =
-  | TextOnlyBody String
-  | HtmlOnlyBody String
-  | MultipartBody { text : String; html : String }
+opaque unboxed type EmailBody = EmailBody EmailBodyView
   deriving Eq
 
 instance Show EmailBody =
-  let show body =
-    match body with
-    | TextOnlyBody _ -> "EmailBody(TextOnly <redacted>)"
-    | HtmlOnlyBody _ -> "EmailBody(HtmlOnly <redacted>)"
-    | MultipartBody _ -> "EmailBody(Multipart <redacted>)"
+  let show (EmailBody view) =
+    match view with
+    | TextOnlyView _ -> "EmailBody(TextOnly <redacted>)"
+    | HtmlOnlyView _ -> "EmailBody(HtmlOnly <redacted>)"
+    | MultipartView _ -> "EmailBody(Multipart <redacted>)"
 
 /// Diagnostic visibility classification for an `EmailMessage` (`VOID-04`).
 ///
@@ -132,11 +130,13 @@ instance Show EmailMessage =
 
 /// Constructs a plain-text-only `EmailBody`, rejecting empty or whitespace-only text.
 text_only : String -> Result BodyError EmailBody
-let text_only text = if String.trim text == "" then Err EmptyTextBody else Ok (TextOnlyBody text)
+let text_only text =
+  if String.trim text == "" then Err EmptyTextBody else Ok (EmailBody (TextOnlyView text))
 
 /// Constructs an HTML-only `EmailBody`, rejecting empty or whitespace-only HTML.
 html_only : String -> Result BodyError EmailBody
-let html_only html = if String.trim html == "" then Err EmptyHtmlBody else Ok (HtmlOnlyBody html)
+let html_only html =
+  if String.trim html == "" then Err EmptyHtmlBody else Ok (EmailBody (HtmlOnlyView html))
 
 /// Constructs a multipart plain-text + HTML `EmailBody`, rejecting empty or
 /// whitespace-only content in either part.
@@ -147,63 +147,46 @@ let multipart text html =
   else if String.trim html == "" then
     Err EmptyHtmlBody
   else
-    Ok (MultipartBody { text; html })
+    Ok (EmailBody (MultipartView { text; html }))
 
 /// Projects a validated `EmailBody` into its `EmailBodyView` for transport adapters.
 body_view : EmailBody -> EmailBodyView
-let body_view body =
-  match body with
-  | TextOnlyBody text -> TextOnlyView text
-  | HtmlOnlyBody html -> HtmlOnlyView html
-  | MultipartBody parts -> MultipartView parts
+let body_view (EmailBody view) = view
 
 /// Extracts the plain-text part of an `EmailBody`, if present.
 body_text : EmailBody -> Option String
-let body_text body =
-  match body with
-  | TextOnlyBody text -> Some text
-  | HtmlOnlyBody _ -> None
-  | MultipartBody parts -> Some parts.text
+let body_text (EmailBody view) =
+  match view with
+  | TextOnlyView text -> Some text
+  | HtmlOnlyView _ -> None
+  | MultipartView parts -> Some parts.text
 
 /// Extracts the HTML part of an `EmailBody`, if present.
 body_html : EmailBody -> Option String
-let body_html body =
-  match body with
-  | TextOnlyBody _ -> None
-  | HtmlOnlyBody html -> Some html
-  | MultipartBody parts -> Some parts.html
+let body_html (EmailBody view) =
+  match view with
+  | TextOnlyView _ -> None
+  | HtmlOnlyView html -> Some html
+  | MultipartView parts -> Some parts.html
 
-type MailboxAcc = EmptyMailboxes | ConsMailbox Mailbox MailboxAcc
-
-acc_to_mailboxes : MailboxAcc -> List Mailbox
-let acc_to_mailboxes acc =
-  List.reverse
-    (Seq.to_list
-      (Seq.unfold
-        (fun current ->
-          match current with
-          | EmptyMailboxes -> None
-          | ConsMailbox head tail -> Some (head, tail)
-        )
-        acc))
-
-dedupe_mailbox_loop : List Mailbox -> HashSet.HashSet w String -> MailboxAcc -> List Mailbox
+dedupe_mailbox_loop :
+  List Mailbox -> HashSet.HashSet w String -> Chunk.Chunk Mailbox -> List Mailbox
 let rec dedupe_mailbox_loop remaining seen acc =
   match remaining with
-  | [] -> acc_to_mailboxes acc
+  | [] -> Chunk.to_list acc
   | [box, ...rest] ->
     let key = Address.address_text (Address.mailbox_address box)
     if HashSet.member key seen then
       dedupe_mailbox_loop rest seen acc
     else
-      dedupe_mailbox_loop rest (HashSet.insert key seen) (ConsMailbox box acc)
+      dedupe_mailbox_loop rest (HashSet.insert key seen) (Chunk.append box acc)
 
 dedupe_mailboxes : List Mailbox -> List Mailbox
 let dedupe_mailboxes boxes =
   match boxes with
-  | [] -> []
-  | [only] -> [only]
-  | _ -> dedupe_mailbox_loop boxes HashSet.empty EmptyMailboxes
+  | [] -> boxes
+  | [_] -> boxes
+  | _ -> dedupe_mailbox_loop boxes HashSet.empty Chunk.empty
 
 find_duplicate_header : List EmailHeader -> HashSet.HashSet w String -> Option String
 let rec find_duplicate_header headers seen =
