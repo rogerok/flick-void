@@ -35,9 +35,13 @@ Two independent judges separately record reasons and verdicts in opposite order 
 
 ### A · six paired outcomes
 
-Use two S, two M and two L tasks, two independent authors per task. Freeze all **12 first submissions** after self-check and required validation, before external review, hidden checks or rework. Judge each initial pair against the same scenario and targets and seal that assessment first. Then give separate fresh developers one frozen source each and the same hidden change, neutral instructions and limits. Both judges reassess the whole scenario, retaining the initial and final evidence.
+Predetermine and retain all **12 first-submission slots**, including non-runs: two independent authors for each of two S, two M and two L tasks. Only the selected L task starts in the joint batch. The other five tasks cannot start until the reserve check passes.
 
-Check correctness, security and promised effects first. Compare demonstrated differences in model and algorithm, reasoning burden, idiomatic Flick, rule ownership, caller work, runtime work and only then brevity. Record a preferred side only for demonstrated gain without material loss. Preserve conflicting gains and losses across stages as a trade-off; distinguish proven equivalence from insufficient proof. Attribute follow-up maintainability only to an identified relevant difference in the original sources. Different correct follow-ups to identical originals cannot yield a win. A candidate guarantee loss at either stage still vetoes.
+For **each released pair independently**, freeze each first submission after self-check and required validation, before external review, hidden checks or rework. Once both are frozen, both judges assess that pair against the same scenario and targets and seal their initial judgments. Only then give separate fresh developers one frozen source each and the same hidden change, neutral instructions and limits. Both judges reassess the whole scenario, retaining the initial and final evidence.
+
+Check correctness, security and promised effects first. A candidate safety or guarantee loss at either stage vetoes immediately. Compare model and algorithm, reasoning burden, idiomatic Flick, rule ownership, caller work, runtime work and only then brevity. Attribute follow-up maintainability only to an identified relevant difference in the original sources. Different correct follow-ups to identical originals cannot yield a win.
+
+Record every demonstrated gain and loss, however small. Oriented to the candidate at reveal, gains alone mean `BETTER`, losses alone `WORSE`, and both `TRADEOFF`, whether within one stage or across stages. An allegation alone is not a demonstrated loss. `EQUIVALENT` requires evidence of equivalence; insufficient evidence means `UNPROVEN`. Retain every proven deterioration for investigation even if the comparison is incomplete.
 
 ### B · six other defect/control pairs
 
