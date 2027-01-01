@@ -65,18 +65,24 @@ suite "Void.Ws.Hub atomic delivery outcomes and close_subscriber" {
     expect (topic_count hub) |> to.equal 0
   }
 
-  test "DisconnectSlowClient counts disconnected_slow exactly once across repeated overflows on one subscriber" {
+  test "DisconnectSlowClient counts one disconnect when concurrent deliveries share a full subscriber" {
     let cfg = { capacity = must_cap 1; overflow = DisconnectSlowClient }
     let hub : Hub String String = make cfg
     let sub = register_subscriber hub cfg "order:race"
 
     expect (deliver_to_subscriber hub "order:race" "m1" sub)
       |> to.equal { delivered = 1; dropped = 0; disconnected_slow = 0 }
-    expect (deliver_to_subscriber hub "order:race" "m2" sub)
-      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 1 }
-    expect (deliver_to_subscriber hub "order:race" "m3" sub)
-      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    // Both publishers already hold the same subscriber, even if one unregisters it first.
+    let (a, b) =
+      parallel (task { deliver_to_subscriber hub "order:race" "m2" sub }) (task {
+        deliver_to_subscriber hub "order:race" "m3" sub
+      })
+    let (winner, other) = if a.disconnected_slow == 1 then (a, b) else (b, a)
+    expect winner |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 1 }
+    expect other |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
     expect (subscriber_count hub "order:race") |> to.equal 0
     expect (topic_count hub) |> to.equal 0
+    expect (deliver_to_subscriber hub "order:race" "late" sub)
+      |> to.equal { delivered = 0; dropped = 0; disconnected_slow = 0 }
   }
 }

@@ -55,8 +55,6 @@ type alias PublishReport = {
 
 type SubscriberPhase = SubOpen | SubClosed
 
-type QueueFailOutcome = QueueFailedNow | QueueAlreadyEnded
-
 type DeliveryOutcome =
   | Delivered
   | DeliveredAfterEviction
@@ -210,7 +208,7 @@ let subscribe_stream_with cfg hub topic =
   let (_, stream) = acquired
   stream
 
-fail_slow_subscriber_queue : Queue.Queue {WsError} msg ->{State} QueueFailOutcome
+fail_slow_subscriber_queue : Queue.Queue {WsError} msg ->{State} (DeliveryOutcome, SubscriberPhase)
 let fail_slow_subscriber_queue queue =
   let _ =
     try
@@ -218,7 +216,10 @@ let fail_slow_subscriber_queue queue =
       ()
     with
     | WsError _ -> ()
-  if Queue.fail (WsError WsBackpressureExceeded) queue then QueueFailedNow else QueueAlreadyEnded
+  if Queue.fail (WsError WsBackpressureExceeded) queue then
+    (SlowClientDisconnected, SubClosed)
+  else
+    (SubscriberAlreadyGone, SubClosed)
 
 deliver_drop_oldest :
   Send msg => msg -> Queue.Queue {WsError} msg ->{State, Async} (DeliveryOutcome, SubscriberPhase)
@@ -243,12 +244,7 @@ let deliver_drop_newest msg queue =
 deliver_disconnect_slow :
   Send msg => msg -> Queue.Queue {WsError} msg ->{State, Async} (DeliveryOutcome, SubscriberPhase)
 let deliver_disconnect_slow msg queue =
-  if Queue.offer msg queue then
-    (Delivered, SubOpen)
-  else
-    match fail_slow_subscriber_queue queue with
-    | QueueFailedNow -> (SlowClientDisconnected, SubClosed)
-    | QueueAlreadyEnded -> (SubscriberAlreadyGone, SubClosed)
+  if Queue.offer msg queue then (Delivered, SubOpen) else fail_slow_subscriber_queue queue
 
 deliver_while_open :
   Send msg => msg -> Subscriber msg ->{State, Async} (DeliveryOutcome, SubscriberPhase)
@@ -293,29 +289,16 @@ let add_reports left right = {
   disconnected_slow = left.disconnected_slow + right.disconnected_slow
 }
 
-publish_to_list :
-  (Subscriber msg ->{State, Async} PublishReport) ->
-  List (Subscriber msg) ->
-  PublishReport ->{State, Async}
-  PublishReport
-let rec publish_to_list deliver subs acc =
-  match subs with
-  | [] -> acc
-  | [sub, ...rest] ->
-    let step = deliver sub
-    publish_to_list deliver rest (add_reports acc step)
-
 /// Publishes `msg` non-blockingly to every active subscriber on `topic` and
 /// returns an explicit `PublishReport`.
 publish : (Eq k, Send msg) => Hub k msg -> k -> msg ->{State, Async} PublishReport
 let publish (Hub inner) topic msg =
   let hub = Hub inner
   let subs = find_topic_subscribers topic (SynchronizedRef.get inner.state).topics
-  publish_to_list (deliver_to_subscriber hub topic msg) subs {
-    delivered = 0
-    dropped = 0
-    disconnected_slow = 0
-  }
+  List.fold_left
+    (fun acc sub -> add_reports acc (deliver_to_subscriber hub topic msg sub))
+    { delivered = 0; dropped = 0; disconnected_slow = 0 }
+    subs
 
 /// Returns the number of active subscribers currently registered on `topic`.
 subscriber_count : Eq k => Hub k msg -> k ->{Async} Int
@@ -326,12 +309,10 @@ let subscriber_count (Hub inner) topic =
 topic_count : Hub k msg ->{Async} Int
 let topic_count (Hub inner) = List.length (SynchronizedRef.get inner.state).topics
 
-count_all_subscribers : List (TopicEntry k msg) -> Int -> Int
-let rec count_all_subscribers topics acc =
-  match topics with
-  | [] -> acc
-  | [entry, ...rest] -> count_all_subscribers rest (acc + List.length entry.subscribers)
-
 /// Returns the total number of active subscribers across all topics in `hub`.
 total_subscribers : Hub k msg ->{Async} Int
-let total_subscribers (Hub inner) = count_all_subscribers (SynchronizedRef.get inner.state).topics 0
+let total_subscribers (Hub inner) =
+  List.fold_left
+    (fun acc entry -> acc + List.length entry.subscribers)
+    0
+    (SynchronizedRef.get inner.state).topics

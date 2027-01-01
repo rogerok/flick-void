@@ -28,6 +28,7 @@ module Void.Security.Origin exposing (
 )
 
 import Bytes
+import Chunk
 import HashSet
 import Void.Security exposing (
   MethodSafety(..),
@@ -313,28 +314,14 @@ let parse_origin raw =
           })
       | _ -> Err InvalidOrigin
 
-type ParsedOriginList = EmptyParsedOrigins | ConsParsedOrigin TrustedOrigin ParsedOriginList
-
-parsed_origins_to_list : ParsedOriginList -> List TrustedOrigin
-let parsed_origins_to_list acc =
-  List.reverse
-    (Seq.to_list
-      (Seq.unfold
-        (fun current ->
-          match current with
-          | EmptyParsedOrigins -> None
-          | ConsParsedOrigin head tail -> Some (head, tail)
-        )
-        acc))
-
 parse_trusted_loop :
   List String ->
   HashSet.HashSet w String ->
-  ParsedOriginList ->
+  Chunk.Chunk TrustedOrigin ->
   Result OriginError (List TrustedOrigin)
 let rec parse_trusted_loop remaining seen acc =
   match remaining with
-  | [] -> Ok (parsed_origins_to_list acc)
+  | [] -> Ok (Chunk.to_list acc)
   | [raw, ...rest] ->
     match parse_origin raw with
     | Err err -> Err err
@@ -343,26 +330,26 @@ let rec parse_trusted_loop remaining seen acc =
       if HashSet.member key seen then
         parse_trusted_loop rest seen acc
       else
-        parse_trusted_loop rest (HashSet.insert key seen) (ConsParsedOrigin parsed acc)
+        parse_trusted_loop rest (HashSet.insert key seen) (Chunk.append parsed acc)
 
 dedupe_trusted_loop :
-  List TrustedOrigin -> HashSet.HashSet w String -> ParsedOriginList -> List TrustedOrigin
+  List TrustedOrigin -> HashSet.HashSet w String -> Chunk.Chunk TrustedOrigin -> List TrustedOrigin
 let rec dedupe_trusted_loop remaining seen acc =
   match remaining with
-  | [] -> parsed_origins_to_list acc
+  | [] -> Chunk.to_list acc
   | [origin, ...rest] ->
     let key = origin_text origin
     if HashSet.member key seen then
       dedupe_trusted_loop rest seen acc
     else
-      dedupe_trusted_loop rest (HashSet.insert key seen) (ConsParsedOrigin origin acc)
+      dedupe_trusted_loop rest (HashSet.insert key seen) (Chunk.append origin acc)
 
 dedupe_trusted_origins : List TrustedOrigin -> List TrustedOrigin
 let dedupe_trusted_origins origins =
   match origins with
   | [] -> []
   | [only] -> [only]
-  | _ -> dedupe_trusted_loop origins HashSet.empty EmptyParsedOrigins
+  | _ -> dedupe_trusted_loop origins HashSet.empty Chunk.empty
 
 /// Parses a list of origin strings into deduplicated `TrustedOrigin` values,
 /// preserving first-seen canonical order and failing fast on the first error.
@@ -371,7 +358,7 @@ let parse_trusted_origins raws =
   match raws with
   | [] -> Ok []
   | [only] -> Result.map List.singleton (parse_origin only)
-  | _ -> parse_trusted_loop raws HashSet.empty EmptyParsedOrigins
+  | _ -> parse_trusted_loop raws HashSet.empty Chunk.empty
 
 /// Returns the canonical `scheme://host[:port]` string of a `TrustedOrigin`.
 origin_text : TrustedOrigin -> String
