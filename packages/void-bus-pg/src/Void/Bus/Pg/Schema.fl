@@ -1,6 +1,6 @@
 /// Static PostgreSQL objects for operations outside the Flick 0.5 SQL grammar.
 @when "go"
-module Void.Bus.Pg.Schema exposing (statements)
+module Void.Bus.Pg.Schema exposing (statements, reservation_statements)
 
 // The sequence has no column default: defaults (including identity) run before
 // BEFORE INSERT triggers and could allocate a lower number to a later commit.
@@ -117,4 +117,73 @@ let statements = [
   claim_trigger,
   "create trigger void_bus_claim instead of insert on void_bus_claim for each row execute function void_bus_pick()",
   "create view void_bus_committed as select seq, version, attempts from void_bus_outbox where pg_current_xact_id_if_assigned() is null and dispatched_to <> ''",
+]
+
+// Lock the exact generation before testing the consumer key. Use the same
+// try-lock as relay_one; the following reads see its committed reservation or
+// mark even if the caller's earlier processed-event lookup missed it. Hold
+// both locks through the adapter's CAS in the same transaction.
+batch_guard : String
+let batch_guard = """
+create function void_bus_guard() returns trigger language plpgsql as $$
+declare event_key text;
+begin
+  -- With a fixed snapshot a finished owner and its mark can both be invisible
+  -- even after acquiring the advisory lock.
+  if current_setting('transaction_isolation') <> 'read committed' then
+    new.verdict := 'unsupported_isolation';
+    return new;
+  end if;
+  select e.event_id into event_key from void_bus_outbox e
+    where e.seq = new.seq and e.version = new.version and e.attempts = new.attempts
+      and e.state = new.state
+    for update;
+  if not found then
+    new.verdict := 'stale';
+  elsif not pg_try_advisory_xact_lock(1881172, hashtext(new.subscriber || chr(31) || event_key)) then
+    new.verdict := 'held';
+  elsif exists (select 1 from void_bus_outbox d
+                where d.dispatched_to <> '' and d.dispatched_to = new.subscriber and d.event_id = event_key) then
+    new.verdict := 'held';
+  elsif exists (select 1 from void_bus_processed p
+                where p.subscriber = new.subscriber and p.event_id = event_key) then
+    new.verdict := 'applied';
+  else
+    new.verdict := 'open';
+  end if;
+  return new;
+end $$
+"""
+
+/// Forward-only upgrade. Keep v1's dispatched `uncertain` rows and the
+/// relay_one commit view intact. Both workers share the in-flight unique key.
+reservation_statements : List String
+let reservation_statements = [
+  """
+  alter table void_bus_outbox
+    drop constraint void_bus_outbox_state_check,
+    drop constraint void_bus_outbox_check,
+    add constraint void_bus_outbox_state_check
+      check (state in ('pending','retry','ack','dead','uncertain','reserved')),
+    add constraint void_bus_outbox_dispatch_check check (
+      case state
+        when 'reserved' then attempts > 0 and version > 1 and reason = '' and next_at = 0
+          and octet_length(dispatched_to) between 1 and 256
+          and dispatched_to !~ '[[:space:][:cntrl:]]'
+        when 'uncertain' then true
+        else dispatched_to = ''
+      end)
+  """,
+  """
+  create view void_bus_reserved as
+    select seq, version, attempts, dispatched_to from void_bus_outbox
+    where state = 'reserved' and pg_current_xact_id_if_assigned() is null
+  """,
+  """
+  create view void_bus_admission as
+    select 0::bigint seq, 0::bigint version, 0::integer attempts, ''::text state,
+           ''::text subscriber, ''::text verdict where false
+  """,
+  batch_guard,
+  "create trigger void_bus_admission instead of insert on void_bus_admission for each row execute function void_bus_guard()",
 ]

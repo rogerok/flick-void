@@ -2,6 +2,11 @@
 /// FIFO `relay_batch`, operator reconciliation helpers, and bounded in-memory
 /// reference stores (`VOID-01`, `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`, №147).
 module Void.Bus.Outbox exposing (
+  Admission(..),
+  AdmissionRequest,
+  EventGuard(..),
+  prepare_admission,
+  apply_reserved_transition,
   OutboxStore,
   ProcessedEventStore,
   InMemoryOutboxStore,
@@ -9,6 +14,7 @@ module Void.Bus.Outbox exposing (
   RelayRequest,
   RelayReport,
   empty_relay_report,
+  recover_reservation,
   mark_reconciled_ack,
   requeue_reconciled,
   relay_batch,
@@ -46,15 +52,80 @@ import Void.Bus as Bus exposing (
   TopicName,
 )
 
+/// Reserve a new delivery or acknowledge an event without consuming an
+/// attempt. Request `Deduplicate` only after a positive processed-store
+/// lookup or `EventAlreadyProcessed`. Both actions still check ownership.
+type Admission = Reserve | Deduplicate
+
+/// Attempt an action for this subscriber at a finite clock. An in-flight
+/// or applied key is a store verdict, not a `ReservationRejected` plan error.
+type alias AdmissionRequest = { subscriber : SubscriberName; action : Admission; now : Float }
+
+/// State of a consumer key in the outbox itself. A held key takes precedence
+/// over any processed mark until the owner settles.
+type EventGuard = Held | Applied
+
+/// Reject a stale snapshot before acquiring its replacement's locks. The
+/// returned planner uses the stored row, never caller-supplied payload. Apply
+/// it to the locked key before writing with the same generation check.
+prepare_admission :
+  AdmissionRequest ->
+  OutboxEntry payload ->
+  OutboxEntry payload ->
+  Result BusStoreError (Option EventGuard -> Result BusStoreError (OutboxEntry payload))
+let prepare_admission req expected current =
+  if Bus.entry_seq current != Bus.entry_seq expected
+    || Bus.entry_version current != Bus.entry_version expected
+    || Bus.entry_attempts current != Bus.entry_attempts expected
+    || Bus.entry_status current != Bus.entry_status expected
+    || Bus.envelope_id (Bus.entry_envelope current) != Bus.envelope_id (Bus.entry_envelope expected) then
+    Err StaleTransition
+  else
+    let decide guard =
+      let planned =
+        match (guard, req.action) with
+        | (Some Held, _) -> Err EventInFlight
+        | (Some Applied, Reserve) -> Err EventAlreadyProcessed
+        | (None, Reserve) ->
+          Bus.plan_reservation current req.subscriber req.now |> Result.map_err ReservationRejected
+        | (_, Deduplicate) -> Bus.plan_deduplicated_ack current req.now
+      planned |> Result.bind (Bus.apply_planned_transition current)
+    Ok decide
+
+/// Only an existing reservation can be settled or recovered. A pure delivery
+/// or deduplication plan for an unreserved row is not a guard bypass.
+apply_reserved_transition :
+  OutboxEntry payload -> PlannedTransition -> Result BusStoreError (OutboxEntry payload)
+let apply_reserved_transition current plan =
+  match Bus.apply_planned_transition current plan with
+  | Err err -> Err err
+  | Ok updated ->
+    let Reserved _ = Bus.entry_status current else Err InvalidStatusTransition
+    Ok updated
+
 /// Persistence port for durable outbox storage (in-memory, PostgreSQL, or broker-backed).
 ///
 /// Delivery transitions accept an opaque `PlannedTransition` and operator
 /// reconciliation transitions accept a distinct opaque `ReconcilePlan`, both
 /// constructed exclusively by `Void.Bus` planners (`VOID-03`, `VOID-06`, `VOID-10`).
+/// `transition` can only settle or recover the exact reserved generation. A
+/// successful reservation consumes the attempt. `confirm_reservation` must
+/// observe that exact sequence, version, attempts and reserved subscriber
+/// *committed*, never a provisional write in an enclosing transaction. Return
+/// `StaleTransition` on lost ownership, a store error on ambiguous durability.
+///
+/// `admit` must check the generation and `(subscriber, event_id)` across
+/// topics in the same atomic operation as the write. Use `prepare_admission`
+/// for both actions. A busy key is `EventInFlight`, even after a processed
+/// mark. `EventAlreadyProcessed` permits deduplication but not reservation.
+/// Keep the key through recovery and reconciliation; complete it on ACK,
+/// release it on confirmed retry, dead letter or explicit requeue.
 type alias OutboxStore payload r = {
   append : EventEnvelope payload -> Float ->{r} Result BusStoreError (OutboxEntry payload)
   list_entries : TopicName ->{r} Result BusStoreError (List (OutboxEntry payload))
+  admit : AdmissionRequest -> OutboxEntry payload ->{r} Result BusStoreError (OutboxEntry payload)
   transition : PlannedTransition ->{r} Result BusStoreError (OutboxEntry payload)
+  confirm_reservation : OutboxEntry payload ->{r} Result BusStoreError Unit
   reconcile_ack : ReconcilePlan ->{r} Result BusStoreError (OutboxEntry payload)
   reconcile_requeue : ReconcilePlan ->{r} Result BusStoreError (OutboxEntry payload)
 }
@@ -92,7 +163,7 @@ type alias RelayRequest = {
 ///
 /// `blocked_by_partition_fifo` counts eligible (`Pending` or due `RetryScheduled`)
 /// entries skipped because an earlier entry in the same `PartitionKey` is waiting
-/// on retry backoff, halted in `NeedsReconciliation`, or hit a `StaleTransition`.
+/// on retry backoff, reserved, halted in `NeedsReconciliation`, or stale.
 type alias RelayReport = {
   acknowledged : Int
   deduplicated : Int
@@ -118,6 +189,18 @@ let empty_relay_report = {
 // ---------------------------------------------------------------------------
 // Operator reconciliation helpers (VOID-04, VOID-10)
 // ---------------------------------------------------------------------------
+
+/// Only after establishing the prior worker can no longer finish, move its
+/// stranded `Reserved` attempt into `NeedsReconciliation`. Time is not proof.
+/// Check the external effect before calling `mark_reconciled_ack` if applied
+/// or `requeue_reconciled` if definitely not applied. Otherwise leave it halted.
+recover_reservation :
+  OutboxStore payload r ->
+  OutboxEntry payload ->
+  Float ->{r}
+  Result BusStoreError (OutboxEntry payload)
+let recover_reservation outbox entry now =
+  Bus.plan_reservation_recovery entry now |> Result.bind outbox.transition
 
 /// Explicitly settles a `NeedsReconciliation` outbox entry as `Acknowledged`
 /// after an operator verifies downstream state took effect (`VOID-04`).
@@ -174,7 +257,7 @@ let classify_entry now entry =
   match Bus.entry_status entry with
   | Acknowledged -> Ok SkipTerminal
   | DeadLettered _ -> Ok SkipTerminal
-  | NeedsReconciliation _ -> Ok BlockReconciliation
+  | Reserved _ | NeedsReconciliation _ -> Ok BlockReconciliation
   | Pending -> Ok Deliverable
   | RetryScheduled info ->
     if not (Float.is_finite info.next_attempt_at) then
@@ -217,43 +300,11 @@ let record_transition_outcome partition status state =
     report = { ...rep; needs_reconciliation = rep.needs_reconciliation + 1 }
     acted = state.acted + 1
   }
-  | Pending -> {
+  | Pending | Reserved _ -> {
     ...state
     blocked = block_partition partition state.blocked
     acted = state.acted + 1
   }
-
-apply_deduplicated_ack :
-  OutboxStore payload r ->
-  OutboxEntry payload ->
-  Float ->
-  RelayLoopState ->{r}
-  Result BusRelayError RelayLoopState
-let apply_deduplicated_ack outbox entry now state =
-  let partition = Bus.envelope_partition_key (Bus.entry_envelope entry)
-  match Bus.plan_deduplicated_ack entry now with
-  | Err err -> Err (RelayStoreError err)
-  | Ok planned ->
-    match outbox.transition planned with
-    | Ok _ ->
-      let rep = state.report
-      Ok {
-        ...state
-        report = { ...rep; deduplicated = rep.deduplicated + 1 }
-        acted = state.acted + 1
-      }
-    | Err StaleTransition -> Ok (record_stale_conflict partition state)
-    | Err err -> Err (RelayStoreError err)
-
-fence_after_processed_store_failure :
-  OutboxStore payload r ->
-  { entry : OutboxEntry payload; now : Float; err : BusStoreError } ->{r}
-  Unit
-let fence_after_processed_store_failure outbox info =
-  let reason = "processed store failed after handler Ack: " ++ show info.err
-  match Bus.plan_processed_store_fence info.entry reason info.now with
-  | Ok planned -> ignore (outbox.transition planned)
-  | Err _ -> ()
 
 commit_planned_delivery :
   OutboxStore payload r ->
@@ -268,6 +319,29 @@ let commit_planned_delivery outbox entry planned state =
   | Err StaleTransition -> Ok (record_stale_conflict partition state)
   | Err err -> Err (RelayStoreError err)
 
+// Only a stale outbox reservation is a lost race. A failed processed
+// mark is a store error even if the two ports use the same error variant.
+settle_ack :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  { req : RelayRequest; entry : OutboxEntry payload; planned : PlannedTransition } ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let settle_ack outbox processed ctx state =
+  let envelope = Bus.entry_envelope ctx.entry
+  match outbox.confirm_reservation ctx.entry with
+  | Err StaleTransition -> Ok (record_stale_conflict (Bus.envelope_partition_key envelope) state)
+  | Err err -> Err (RelayStoreError err)
+  | Ok () ->
+    match processed.mark_processed ctx.req.subscriber (Bus.envelope_id envelope) ctx.req.now with
+    | Ok () -> commit_planned_delivery outbox ctx.entry ctx.planned state
+    | Err err ->
+      // The durable reservation still prevents redelivery if the fence fails.
+      let reason = "processed store failed after handler Ack"
+      ignore (Bus.plan_processed_store_fence ctx.entry reason ctx.req.now
+        |> Result.bind outbox.transition)
+      Err (RelayStoreError err)
+
 settle_handler_outcome :
   OutboxStore payload r ->
   ProcessedEventStore r ->
@@ -275,59 +349,87 @@ settle_handler_outcome :
   RelayLoopState ->{r}
   Result BusRelayError RelayLoopState
 let settle_handler_outcome outbox processed ctx state =
-  match Bus.plan_delivery_transition ctx.req.policy ctx.entry ctx.outcome ctx.req.now with
+  match Bus.plan_reserved_outcome ctx.req.policy ctx.entry ctx.outcome ctx.req.now with
   | Err err -> Err (RelayTransitionError err)
   | Ok planned ->
-    let env = Bus.entry_envelope ctx.entry
     match ctx.outcome with
-    | Ack ->
-      match processed.mark_processed ctx.req.subscriber (Bus.envelope_id env) ctx.req.now with
-      | Ok () -> commit_planned_delivery outbox ctx.entry planned state
-      | Err store_err ->
-        fence_after_processed_store_failure outbox {
-          entry = ctx.entry
-          now = ctx.req.now
-          err = store_err
-        }
-        Err (RelayStoreError store_err)
-    | NackRetry _ -> commit_planned_delivery outbox ctx.entry planned state
-    | DeadLetter _ -> commit_planned_delivery outbox ctx.entry planned state
-    | UncertainOutcome _ -> commit_planned_delivery outbox ctx.entry planned state
+    | Ack -> settle_ack outbox processed { req = ctx.req; entry = ctx.entry; planned } state
+    | _ -> commit_planned_delivery outbox ctx.entry planned state
+
+type alias DeliveryContext payload r = {
+  req : RelayRequest
+  entry : OutboxEntry payload
+  handler : EventEnvelope payload ->{r} DeliveryOutcome
+}
+
+dispatch_reserved :
+  OutboxStore payload r ->
+  ProcessedEventStore r ->
+  DeliveryContext payload r ->
+  RelayLoopState ->{r}
+  Result BusRelayError RelayLoopState
+let dispatch_reserved outbox processed ctx state =
+  let env = Bus.entry_envelope ctx.entry
+  match outbox.confirm_reservation ctx.entry with
+  | Err StaleTransition -> Ok (record_stale_conflict (Bus.envelope_partition_key env) state)
+  | Err err -> Err (RelayStoreError err)
+  | Ok () ->
+    let Ok delivery = Bus.envelope_with_attempt (Bus.entry_attempts ctx.entry) env else
+      Err (RelayTransitionError AttemptOverflow)
+    let outcome = ctx.handler delivery
+    settle_handler_outcome outbox processed { req = ctx.req; entry = ctx.entry; outcome } state
+
+// Only admission can report a key conflict. A failed processed-store read
+// is a backend refusal even if it happens to use the same error variant.
+admit_entry :
+  OutboxStore payload r ->
+  RelayRequest ->
+  OutboxEntry payload ->
+  Bool ->{r}
+  Result BusStoreError (OutboxEntry payload)
+let admit_entry outbox req entry known =
+  let admit action = outbox.admit { subscriber = req.subscriber; action; now = req.now } entry
+  if known then
+    admit Deduplicate
+  else
+    match admit Reserve with
+    | Err EventAlreadyProcessed -> admit Deduplicate
+    | other -> other
 
 deliver_entry :
   OutboxStore payload r ->
   ProcessedEventStore r ->
-  {
-    req : RelayRequest
-    entry : OutboxEntry payload
-    handler : EventEnvelope payload ->{r} DeliveryOutcome
-  } ->
+  DeliveryContext payload r ->
   RelayLoopState ->{r}
   Result BusRelayError RelayLoopState
 let deliver_entry outbox processed ctx state =
   let env = Bus.entry_envelope ctx.entry
+  let partition = Bus.envelope_partition_key env
   match processed.has_processed ctx.req.subscriber (Bus.envelope_id env) with
   | Err err -> Err (RelayStoreError err)
-  | Ok true -> apply_deduplicated_ack outbox ctx.entry ctx.req.now state
-  | Ok false ->
-    let attempts = Bus.entry_attempts ctx.entry
-    if attempts >= Bus.max_attempt_count then
-      Err (RelayTransitionError AttemptOverflow)
-    else
-      match Bus.envelope_with_attempt (attempts + 1) env with
-      | Err _ -> Err (RelayTransitionError AttemptOverflow)
-      | Ok delivery_env ->
-        let outcome = ctx.handler delivery_env
-        settle_handler_outcome outbox processed { req = ctx.req; entry = ctx.entry; outcome } state
+  | Ok known ->
+    match admit_entry outbox ctx.req ctx.entry known with
+    | Err EventInFlight -> Ok { ...state; blocked = block_partition partition state.blocked }
+    | Err StaleTransition -> Ok (record_stale_conflict partition state)
+    | Err (ReservationRejected err) -> Err (RelayTransitionError err)
+    | Err err -> Err (RelayStoreError err)
+    | Ok entry ->
+      match Bus.entry_status entry with
+      | Reserved owner when owner == ctx.req.subscriber ->
+        dispatch_reserved outbox processed { ...ctx; entry } state
+      | Acknowledged ->
+        let rep = state.report
+        Ok {
+          ...state
+          report = { ...rep; deduplicated = rep.deduplicated + 1 }
+          acted = state.acted + 1
+        }
+      | _ -> Err (RelayStoreError InvalidStatusTransition)
 
 step_relay_entry :
   OutboxStore payload r ->
   ProcessedEventStore r ->
-  {
-    req : RelayRequest
-    entry : OutboxEntry payload
-    handler : EventEnvelope payload ->{r} DeliveryOutcome
-  } ->
+  DeliveryContext payload r ->
   RelayLoopState ->{r}
   Result BusRelayError RelayLoopState
 let step_relay_entry outbox processed ctx state =
@@ -377,11 +479,17 @@ let rec relay_loop outbox processed ctx (state, remaining) =
 /// `OutboxSeq` order while enforcing per-`PartitionKey` FIFO and subscriber
 /// idempotency.
 ///
-/// - Entries in `NeedsReconciliation` or future `RetryScheduled` (`next_attempt_at > now`)
+/// - A handler runs only after a confirmed, committed `Reserved` transition.
+///   An interruption, ambiguous reservation or failed settlement may leave it
+///   stranded. Never retry by age; see `recover_reservation`. External effects
+///   are not exactly once. Use one serial batch worker per subscriber stream.
+/// - Entries in `Reserved`, `NeedsReconciliation` or future `RetryScheduled` (`next_attempt_at > now`)
 ///   block all subsequent entries sharing their `PartitionKey` without blocking
 ///   other partitions.
-/// - Entries already present in `processed` for `(req.subscriber, event_id)` settle
-///   to `Acknowledged` without invoking `handler`.
+/// - An unresolved `(req.subscriber, event_id)` blocks a duplicate's partition
+///   even across topics. The duplicate itself costs no report count or batch
+///   slot. Once resolved as applied, duplicates settle without a handler or
+///   delivery attempt, even if only the outbox recorded the operator ACK.
 /// - `UncertainOutcome` transitions to `NeedsReconciliation`, blocks its partition,
 ///   and is **never** auto-retried (`VOID-04`).
 ///
@@ -450,65 +558,116 @@ let validate_reconcile_plan expected_next plan existing =
   else
     Bus.apply_reconcile_plan existing plan
 
+// NeedsReconciliation does not expose a subscriber. Keep its original owner
+// with the row, so operator settlement affects exactly the key it reserved.
+type alias StoredEntry payload = { entry : OutboxEntry payload; owner : Option SubscriberName }
+
+type alias EventIndex = HashMap.HashMap EqHash.Canonical (String, String) EventGuard
+
+// A reservation keeps its key through uncertain settlement. ACK completes it;
+// successful retry, dead-letter and explicit requeue release it.
+settle_guard :
+  StoredEntry payload -> OutboxEntry payload -> EventIndex -> (EventIndex, Option SubscriberName)
+let settle_guard stored updated index =
+  let Some owner = stored.owner else (index, None)
+  let key = processed_key owner (Bus.envelope_id (Bus.entry_envelope updated))
+  match Bus.entry_status updated with
+  | NeedsReconciliation _ -> (index, Some owner)
+  | Acknowledged -> (HashMap.insert key Applied index, None)
+  | _ -> (HashMap.remove key index, None)
+
 collect_topic_entries :
   TopicName ->
-  HashMap.HashMap EqHash.Canonical String (OutboxEntry payload) ->
+  HashMap.HashMap EqHash.Canonical String (StoredEntry payload) ->
   List (OutboxEntry payload)
 let collect_topic_entries topic table =
   HashMap.reduce
     Chunk.empty
-    (fun acc entry _ ->
-      if Bus.envelope_topic (Bus.entry_envelope entry) == topic then Chunk.append entry acc else acc
+    (fun acc row _ ->
+      if Bus.envelope_topic (Bus.entry_envelope row.entry) == topic then
+        Chunk.append row.entry acc
+      else
+        acc
     )
     table
   |> Chunk.to_list
   |> List.sort_with Bus.entry_seq
+
+confirm_memory_reservation :
+  (OutboxSeq ->{State} Option (OutboxEntry payload)) ->
+  OutboxEntry payload ->{State}
+  Result BusStoreError Unit
+let confirm_memory_reservation get_entry held =
+  let Reserved _ = Bus.entry_status held else Err InvalidStatusTransition
+  let Some current = get_entry (Bus.entry_seq held) else Err EntryNotFound
+  if Bus.entry_version current == Bus.entry_version held
+    && Bus.entry_attempts current == Bus.entry_attempts held
+    && Bus.entry_status current == Bus.entry_status held then
+    Ok ()
+  else
+    Err StaleTransition
 
 /// Creates a bounded `Ref`-backed in-memory `OutboxStore` enforcing `MaxEntries`
 /// fail-closed (`StoreFull`) and optimistic concurrency fencing (`StaleTransition`).
 new_in_memory_outbox_store : MaxEntries ->{Alloc} InMemoryOutboxStore payload
 let new_in_memory_outbox_store capacity =
   let limit = Bus.max_entries_value capacity
-  let table : Ref (HashMap.HashMap EqHash.Canonical String (OutboxEntry payload)) =
-    Ref.make HashMap.empty
-  let next_seq_ref : Ref OutboxSeq = Ref.make Bus.first_outbox_seq
+  // Each index key is backed by a held or acknowledged row, hence bounded by limit.
+  let state =
+    Ref.make { next = Bus.first_outbox_seq; entries = HashMap.empty; index = HashMap.empty }
   let append envelope now =
-    if not (Float.is_finite now) then
-      Err InvalidStoreTimestamp
-    else
-      let current = Ref.get table
-      if HashMap.size current >= limit then
-        Err StoreFull
+    Ref.modify state (fun current ->
+      if not (Float.is_finite now) then
+        (Err InvalidStoreTimestamp, current)
+      else if HashMap.size current.entries >= limit then
+        (Err StoreFull, current)
       else
-        let seq = Ref.get next_seq_ref
+        let seq = current.next
         match Bus.new_pending_entry seq envelope now with
-        | Err err -> Err err
+        | Err err -> (Err err, current)
         | Ok entry ->
-          Ref.set next_seq_ref (Bus.next_outbox_seq seq)
-          Ref.set table (HashMap.insert (seq_key seq) entry current)
-          Ok entry
-  let list_entries topic = Ok (collect_topic_entries topic (Ref.get table))
+          let entries = HashMap.insert (seq_key seq) { entry; owner = None } current.entries
+          (Ok entry, { ...current; next = Bus.next_outbox_seq seq; entries })
+    )
+  let get_entry seq = HashMap.get (seq_key seq) (Ref.get state).entries |> Option.map .entry
   let update_entry seq fn =
     let key = seq_key seq
-    let current = Ref.get table
-    match HashMap.get key current with
-    | None -> Err EntryNotFound
-    | Some existing ->
-      match fn existing with
-      | Err err -> Err err
-      | Ok updated ->
-        Ref.set table (HashMap.insert key updated current)
-        Ok updated
-  let transition plan = update_entry (Bus.planned_seq plan) (Bus.apply_planned_transition _ plan)
-  let reconcile_ack plan =
-    update_entry (Bus.reconcile_seq plan) (validate_reconcile_plan Acknowledged plan)
-  let reconcile_requeue plan =
-    update_entry (Bus.reconcile_seq plan) (validate_reconcile_plan Pending plan)
-  let entry_count () = HashMap.size (Ref.get table)
-  let get_entry seq = HashMap.get (seq_key seq) (Ref.get table)
+    Ref.modify state (fun current ->
+      let Some existing = HashMap.get key current.entries else (Err EntryNotFound, current)
+      match fn existing current.index with
+      | Err err -> (Err err, current)
+      | Ok (entry, (index, owner)) ->
+        let entries = HashMap.insert key { entry; owner } current.entries
+        (Ok entry, { ...current; entries; index })
+    )
+  let admit req expected =
+    update_entry (Bus.entry_seq expected) (fun stored index ->
+      let Ok decide = prepare_admission req expected stored.entry else Err StaleTransition
+      let key = processed_key req.subscriber (Bus.envelope_id (Bus.entry_envelope stored.entry))
+      decide (HashMap.get key index)
+      |> Result.map (fun entry ->
+        match req.action with
+        | Reserve -> (entry, (HashMap.insert key Held index, Some req.subscriber))
+        | Deduplicate -> (entry, (HashMap.insert key Applied index, None))
+      )
+    )
+  let settle seq apply =
+    update_entry seq (fun stored index ->
+      apply stored.entry |> Result.map (fun entry -> (entry, settle_guard stored entry index))
+    )
+  let transition plan = settle (Bus.planned_seq plan) (apply_reserved_transition _ plan)
+  let reconcile status plan = settle (Bus.reconcile_seq plan) (validate_reconcile_plan status plan)
   {
-    store = { append; list_entries; transition; reconcile_ack; reconcile_requeue }
-    entry_count
+    store = {
+      append
+      list_entries = fun topic -> Ok (collect_topic_entries topic (Ref.get state).entries)
+      admit
+      transition
+      confirm_reservation = confirm_memory_reservation get_entry
+      reconcile_ack = reconcile Acknowledged
+      reconcile_requeue = reconcile Pending
+    }
+    entry_count = fun () -> HashMap.size (Ref.get state).entries
     get_entry
   }
 

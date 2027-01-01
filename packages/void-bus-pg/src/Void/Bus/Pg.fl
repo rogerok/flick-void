@@ -1,12 +1,13 @@
 /// PostgreSQL 17 outbox and processed-event ports. Append in the caller's
 /// transaction. For competing consumers use `relay_one`, not the serial
-/// `Void.Bus.Outbox.relay_batch` (which invokes the handler before its CAS).
+/// `Void.Bus.Outbox.relay_batch`. Both require confirmed commit before dispatch.
 @when "go"
 module Void.Bus.Pg exposing (
   PayloadCodec,
   RelayRequest,
   RelayResult(..),
   migration,
+  reservation_migration,
   outbox_store,
   processed_event_store,
   relay_request,
@@ -28,7 +29,12 @@ import Void.Bus as Bus exposing (
   SubscriberName,
   TopicName,
 )
-import Void.Bus.Outbox exposing (OutboxStore, ProcessedEventStore)
+import Void.Bus.Outbox as Outbox exposing (
+  AdmissionRequest,
+  EventGuard(..),
+  OutboxStore,
+  ProcessedEventStore,
+)
 import Void.Bus.Pg.Schema as Schema
 import Void.Db.Pg as Db exposing (TransactionError(..))
 
@@ -42,6 +48,15 @@ type alias PayloadCodec payload = {
 /// Assign one permanent slot in the application's ordered `Void.Db.Pg.migrate` plan.
 migration : Int -> Migration
 let migration version = { version; name = "void_bus_v1"; statements = Schema.statements }
+
+/// Append after the original `migration` in both new and existing plans.
+/// Do not change any already-applied version or run batch workers before upgrade.
+reservation_migration : Int -> Migration
+let reservation_migration version = {
+  version
+  name = "void_bus_reservations_v2"
+  statements = Schema.reservation_statements
+}
 
 sql table Entries "void_bus_outbox" {
   seq : bigint primary key generated always as BigInt
@@ -79,6 +94,22 @@ sql table Committed "void_bus_committed" {
   attempts : integer not null as Int
 }
 
+sql table BatchReservation "void_bus_reserved" {
+  seq : bigint not null as BigInt
+  version : bigint not null as BigInt
+  attempts : integer not null as Int
+  dispatched_to : text not null as String
+}
+
+sql table Admission "void_bus_admission" {
+  seq : bigint not null as BigInt
+  version : bigint not null as BigInt
+  attempts : integer not null as Int
+  state : text not null as String
+  subscriber : text not null as String
+  verdict : text not null default as String
+}
+
 type alias Row = {
   seq : BigInt
   version : BigInt
@@ -93,6 +124,7 @@ type alias Row = {
   reason : String
   next_at : Float
   updated_at : Float
+  dispatched_to : String
 }
 
 max_bigint : BigInt
@@ -101,62 +133,79 @@ let max_bigint = 9223372036854775807n
 invalid_row : BusStoreError
 let invalid_row = StoreBackendError "invalid_outbox_row"
 
+// SQL locks and unique keys use persisted bytes, not trimmed identifiers.
+canonical :
+  (String -> Result Bus.BusKeyError a) -> (a -> String) -> String -> Result BusStoreError a
+let canonical parse text raw =
+  let Ok key = parse raw else Err invalid_row
+  if text key == raw then Ok key else Err invalid_row
+
+// A reservation needs a consumed attempt and an exact, unnormalized CAS owner.
+decode_reservation : Row -> Result BusStoreError OutboxStatus
+let decode_reservation row =
+  if row.attempts < 1 || row.version <= 1n || row.reason != "" || row.next_at != 0.0 then
+    Err invalid_row
+  else
+    canonical Bus.parse_subscriber_name Bus.subscriber_name_text row.dispatched_to
+    |> Result.map Reserved
+
 decode_status : Row -> Result BusStoreError OutboxStatus
 let decode_status row =
   match row.state with
   | "pending" -> Ok Pending
-  | "retry" -> Ok (RetryScheduled { next_attempt_at = row.next_at; last_reason = row.reason })
+  | "retry" when Float.is_finite row.next_at ->
+    Ok (RetryScheduled { next_attempt_at = row.next_at; last_reason = row.reason })
   | "ack" -> Ok Acknowledged
   | "dead" -> Ok (DeadLettered { reason = row.reason })
-  | "uncertain" -> Ok (NeedsReconciliation { reason = row.reason })
+  | "reserved" -> decode_reservation row
+  | "uncertain" ->
+    let status = NeedsReconciliation { reason = row.reason }
+    if row.dispatched_to == "" then
+      Ok status
+    else
+      canonical Bus.parse_subscriber_name Bus.subscriber_name_text row.dispatched_to
+      |> Result.map (fun _ -> status)
   | _ -> Err invalid_row
 
-decode_envelope : PayloadCodec a -> Row -> Result BusStoreError (EventEnvelope a)
-let decode_envelope codec row =
-  match
-    (
-      Bus.parse_event_id row.event_id,
-      Bus.parse_topic_name row.topic,
-      Bus.parse_partition_key row.partition_key,
-    )
-  with
-  | (Ok id, Ok topic, Ok partition_key) ->
-    match codec.decode row.payload with
-    | None -> Err (StoreBackendError "payload_decode")
-    | Some payload ->
-      Bus.parse_envelope {
-        id
-        topic
-        partition_key
-        occurred_at = row.occurred_at
-        attempt = row.envelope_attempt
-        payload
-      }
-      |> Result.map_err (fun _ -> invalid_row)
-  | _ -> Err invalid_row
+decode_envelope : (String ->{r} Option a) -> Row ->{r} Result BusStoreError (EventEnvelope a)
+let decode_envelope decode row =
+  let Ok id = canonical Bus.parse_event_id Bus.event_id_text row.event_id else Err invalid_row
+  let Ok topic = canonical Bus.parse_topic_name Bus.topic_name_text row.topic else Err invalid_row
+  let Ok partition_key =
+    canonical Bus.parse_partition_key Bus.partition_key_text row.partition_key
+  else
+    Err invalid_row
+  let Some payload = decode row.payload else Err (StoreBackendError "payload_decode")
+  Bus.parse_envelope {
+    id
+    topic
+    partition_key
+    occurred_at = row.occurred_at
+    attempt = row.envelope_attempt
+    payload
+  }
+  |> Result.map_err (fun _ -> invalid_row)
 
-decode_entry : PayloadCodec a -> Row -> Result BusStoreError (OutboxEntry a)
-let decode_entry codec row =
+decode_entry : (String ->{r} Option a) -> Row ->{r} Result BusStoreError (OutboxEntry a)
+let decode_entry decode row =
   if row.seq > max_bigint || row.version > max_bigint then
     Err invalid_row
   else
-    match
-      (Bus.parse_outbox_seq row.seq, Bus.parse_outbox_version row.version, decode_status row)
-    with
-    | (Ok seq, Ok version, Ok status) ->
-      match decode_envelope codec row with
-      | Err err -> Err err
-      | Ok envelope ->
-        Bus.parse_outbox_entry {
-          seq
-          version
-          status
-          envelope
-          attempts = row.attempts
-          updated_at = row.updated_at
-        }
-        |> Result.map_err (fun _ -> invalid_row)
-    | _ -> Err invalid_row
+    let Ok seq = Bus.parse_outbox_seq row.seq else Err invalid_row
+    let Ok version = Bus.parse_outbox_version row.version else Err invalid_row
+    let Ok status = decode_status row else Err invalid_row
+    match decode_envelope decode row with
+    | Err err -> Err err
+    | Ok envelope ->
+      Bus.parse_outbox_entry {
+        seq
+        version
+        status
+        envelope
+        attempts = row.attempts
+        updated_at = row.updated_at
+      }
+      |> Result.map_err (fun _ -> invalid_row)
 
 backend_error : DbError -> BusStoreError
 let backend_error (DbError err) =
@@ -239,7 +288,7 @@ let by_topic = sql p {
     seq = e.seq; version = e.version; event_id = e.event_id; topic = e.topic;
     partition_key = e.partition_key; occurred_at = e.occurred_at; envelope_attempt = e.envelope_attempt;
     payload = e.payload; attempts = e.attempts; state = e.state; reason = e.reason;
-    next_at = e.next_at; updated_at = e.updated_at
+    next_at = e.next_at; updated_at = e.updated_at; dispatched_to = e.dispatched_to
   }
 }
 
@@ -251,7 +300,7 @@ let by_seq = sql p {
     seq = e.seq; version = e.version; event_id = e.event_id; topic = e.topic;
     partition_key = e.partition_key; occurred_at = e.occurred_at; envelope_attempt = e.envelope_attempt;
     payload = e.payload; attempts = e.attempts; state = e.state; reason = e.reason;
-    next_at = e.next_at; updated_at = e.updated_at
+    next_at = e.next_at; updated_at = e.updated_at; dispatched_to = e.dispatched_to
   }
 }
 
@@ -262,7 +311,7 @@ let load codec seq =
   else
     match rows by_seq { seq } with
     | Err err -> Err err
-    | Ok [row] -> decode_entry codec row
+    | Ok [row] -> decode_entry codec.decode row
     | Ok _ -> Err EntryNotFound
 
 type alias StatusFields = { state : String; reason : String; next_at : Float }
@@ -271,6 +320,7 @@ status_fields : OutboxStatus -> StatusFields
 let status_fields status =
   match status with
   | Pending -> { state = "pending"; reason = ""; next_at = 0.0 }
+  | Reserved _ -> { state = "reserved"; reason = ""; next_at = 0.0 }
   | Acknowledged -> { state = "ack"; reason = ""; next_at = 0.0 }
   | DeadLettered info -> { state = "dead"; reason = info.reason; next_at = 0.0 }
   | RetryScheduled info -> {
@@ -287,6 +337,8 @@ cas :
       seq : BigInt
       expected : BigInt
       prior : Int
+      expected_state : String
+      expected_owner : String
       version : BigInt
       attempts : Int
       state : String
@@ -303,7 +355,15 @@ let cas = sql p {
     next_at = p.next_at; updated_at = p.updated_at; dispatched_to = p.dispatched_to
   }
   where Entries.seq == p.seq && Entries.version == p.expected && Entries.attempts == p.prior
+    && Entries.state == p.expected_state
+    && (Entries.state != "reserved" || Entries.dispatched_to == p.expected_owner)
 }
+
+reservation_owner : OutboxStatus -> String
+let reservation_owner status =
+  match status with
+  | Reserved owner -> Bus.subscriber_name_text owner
+  | _ -> ""
 
 persist :
   OutboxEntry a -> String -> OutboxEntry a ->{Async, Database} Result BusStoreError (OutboxEntry a)
@@ -317,6 +377,8 @@ let persist current dispatched_to updated =
       seq = Bus.outbox_seq_value (Bus.entry_seq current)
       expected = Bus.outbox_version_value (Bus.entry_version current)
       prior = Bus.entry_attempts current
+      expected_state = (status_fields (Bus.entry_status current)).state
+      expected_owner = reservation_owner (Bus.entry_status current)
       version
       attempts = Bus.entry_attempts updated
       state = fields.state
@@ -330,6 +392,76 @@ let persist current dispatched_to updated =
     | Ok _ -> Err StaleTransition
     | Err err -> Err err
 
+admission :
+  Sql.Template
+    Pg
+    { seq : BigInt; version : BigInt; attempts : Int; state : String; subscriber : String }
+    { verdict : String }
+let admission = sql p {
+  insert_into Admission
+  values {
+    seq = p.seq; version = p.version; attempts = p.attempts; state = p.state;
+    subscriber = p.subscriber
+  }
+  returning { verdict = Admission.verdict }
+}
+
+lock_event :
+  SubscriberName -> OutboxEntry a ->{Async, Database} Result BusStoreError (Option EventGuard)
+let lock_event subscriber current =
+  let params = {
+    seq = Bus.outbox_seq_value (Bus.entry_seq current)
+    version = Bus.outbox_version_value (Bus.entry_version current)
+    attempts = Bus.entry_attempts current
+    state = (status_fields (Bus.entry_status current)).state
+    subscriber = Bus.subscriber_name_text subscriber
+  }
+  match rows admission params with
+  | Err err -> Err err
+  | Ok [row] ->
+    match row.verdict with
+    | "stale" -> Err StaleTransition
+    | "held" -> Ok (Some Held)
+    | "applied" -> Ok (Some Applied)
+    | "open" -> Ok None
+    | "unsupported_isolation" -> Err (StoreBackendError "unsupported_isolation")
+    | _ -> Err invalid_row
+  | Ok _ -> Err invalid_row
+
+admit :
+  PayloadCodec a ->
+  AdmissionRequest ->
+  OutboxEntry a ->{Async, Database}
+  Result BusStoreError (OutboxEntry a)
+let admit codec req expected =
+  let save current key updated =
+    let owner = reservation_owner (Bus.entry_status updated)
+    // Leave space for recovery *and* the operator decision after a crash.
+    if owner != "" && Bus.outbox_version_value (Bus.entry_version updated) > max_bigint - 2n then
+      Err StoreFull
+    else
+      match (key, req.action) with
+      | (None, Outbox.Deduplicate) ->
+        // The positive lookup came from a different consumer ledger. There
+        // is no old reservation owner for the ACK trigger to mark.
+        let id = Bus.envelope_id (Bus.entry_envelope current)
+        mark_processed req.subscriber id req.now
+        |> Result.bind (fun () -> persist current "" updated)
+      | _ -> persist current owner updated
+  match load codec (Bus.outbox_seq_value (Bus.entry_seq expected)) with
+  | Err err -> Err err
+  | Ok current ->
+    let Ok decide = Outbox.prepare_admission req expected current else Err StaleTransition
+    let admit_locked () =
+      match lock_event req.subscriber current with
+      | Err err -> Err err
+      | Ok key -> decide key |> Result.bind (save current key)
+    match Db.transaction admit_locked with
+    | Ok saved -> Ok saved
+    | Err (Aborted err) -> Err err
+    | Err CommitUnknown -> Err (StoreBackendError "commit_unknown")
+    | Err _ -> Err (StoreBackendError "database")
+
 change :
   PayloadCodec a ->
   OutboxSeq ->
@@ -338,7 +470,40 @@ change :
 let change codec seq apply =
   match load codec (Bus.outbox_seq_value seq) with
   | Err err -> Err err
-  | Ok current -> apply current |> Result.bind (persist current "")
+  | Ok current ->
+    match apply current with
+    | Err err -> Err err
+    | Ok updated ->
+      let owner =
+        match Bus.entry_status updated with
+        | NeedsReconciliation _ -> reservation_owner (Bus.entry_status current)
+        | _ -> ""
+      persist current owner updated
+
+batch_committed :
+  Sql.Template
+    Pg
+    { seq : BigInt; version : BigInt; attempts : Int; owner : String }
+    { seq : BigInt }
+let batch_committed = sql p {
+  from r in BatchReservation
+  where r.seq == p.seq && r.version == p.version && r.attempts == p.attempts && r.dispatched_to == p.owner
+  select { seq = r.seq }
+}
+
+confirm_reservation : OutboxEntry a ->{Async, Database} Result BusStoreError Unit
+let confirm_reservation held =
+  let Reserved subscriber = Bus.entry_status held else Err InvalidStatusTransition
+  let params = {
+    seq = Bus.outbox_seq_value (Bus.entry_seq held)
+    version = Bus.outbox_version_value (Bus.entry_version held)
+    attempts = Bus.entry_attempts held
+    owner = Bus.subscriber_name_text subscriber
+  }
+  match rows batch_committed params with
+  | Ok [_] -> Ok ()
+  | Ok _ -> Err StaleTransition
+  | Err err -> Err err
 
 /// No connection or transaction is opened here. Propagate `append` errors as
 /// `Err` from `Void.Db.Pg.transaction` to abort the enclosing domain write.
@@ -346,8 +511,9 @@ outbox_store : PayloadCodec a -> OutboxStore a {Async, Database}
 let outbox_store codec =
   let list_entries topic =
     rows by_topic { topic = Bus.topic_name_text topic }
-    |> Result.bind (fun found -> Result.all (List.map (decode_entry codec) found))
-  let transition plan = change codec (Bus.planned_seq plan) (Bus.apply_planned_transition _ plan)
+    |> Result.bind (fun found -> Result.all (List.map (decode_entry codec.decode) found))
+  let transition plan =
+    change codec (Bus.planned_seq plan) (Outbox.apply_reserved_transition _ plan)
   let reconcile status plan =
     if Bus.reconcile_next_status plan != status then
       Err InvalidStatusTransition
@@ -356,7 +522,9 @@ let outbox_store codec =
   {
     append = append codec
     list_entries
+    admit = admit codec
     transition
+    confirm_reservation
     reconcile_ack = reconcile Acknowledged
     reconcile_requeue = reconcile Pending
   }
@@ -421,7 +589,7 @@ let relay_request subscriber topic policy now =
 type RelayResult = Idle | Deduplicated OutboxSeq | Dispatched OutboxSeq OutboxStatus
   deriving Eq, Show
 
-type Selection a = NoHead | Duplicate (OutboxEntry a) | Reserved (OutboxEntry a) (OutboxEntry a)
+type Selection a = NoHead | Duplicate (OutboxEntry a) | Claimed (OutboxEntry a) (OutboxEntry a)
 
 pick : Sql.Template Pg { topic : String; subscriber : String; as_of : Float } { seq : BigInt }
 let pick = sql p {
@@ -463,7 +631,7 @@ let reserve req entry =
           |> Result.bind (persist entry (Bus.subscriber_name_text req.subscriber))
         match reserved with
         | Err err -> Err (RelayStoreError err)
-        | Ok saved -> Ok (Reserved entry saved)
+        | Ok saved -> Ok (Claimed entry saved)
 
 claim : PayloadCodec a -> RelayFields ->{Async, Database} Result BusRelayError (Selection a)
 let claim codec req =
@@ -513,7 +681,7 @@ let dispatch req handler selection =
   match selection with
   | NoHead -> Ok Idle
   | Duplicate entry -> Ok (Deduplicated (Bus.entry_seq entry))
-  | Reserved original fence ->
+  | Claimed original fence ->
     let seq = Bus.outbox_seq_value (Bus.entry_seq fence)
     let version = Bus.outbox_version_value (Bus.entry_version fence)
     let attempts = Bus.entry_attempts fence

@@ -55,6 +55,9 @@ let steps = [
   },
 ]
 
+current_steps : List Migration
+let current_steps = steps ++ [Adapter.reservation_migration 4]
+
 sql table Orders "orders" {
   id : bigint primary key generated always as BigInt
   label : text not null as String
@@ -180,13 +183,27 @@ let entries name = must (store.list_entries (must (Bus.parse_topic_name name)))
 blocked : Bus.OutboxEntry Created -> Bool
 let blocked entry =
   match Bus.entry_status entry with
+  | Reserved _ -> true
   | NeedsReconciliation _ -> true
   | _ -> false
 
 resolve : String -> String ->{Async, Database} Unit
 let resolve name action =
   match List.filter blocked (entries name) with
-  | [entry] ->
+  | [held] ->
+    let entry =
+      match Bus.entry_status held with
+      | Reserved owner ->
+        require "subscriber round trip" (owner == subscriber)
+        require
+          "no direct requeue"
+          (Outbox.requeue_reconciled store held 109.0 == Err InvalidStatusTransition)
+        let recovered = must (Outbox.recover_reservation store held 109.0)
+        require
+          "stale recovery"
+          (Outbox.recover_reservation store held 109.0 == Err StaleTransition)
+        recovered
+      | _ -> held
     let plan = must (Bus.plan_reconcile_ack entry 110.0)
     require "wrong reconcile method" (store.reconcile_requeue plan == Err InvalidStatusTransition)
     if action == "ack" then
@@ -196,21 +213,90 @@ let resolve name action =
     require "stale reconcile" (store.reconcile_ack plan == Err StaleTransition)
   | _ -> Effect.die "expected one fenced dispatch"
 
+batch : Bus.SubscriberName -> Int -> String -> String ->{Async, Database, Host.Console} Unit
+let batch owner limit name action =
+  let req = {
+    topic = must (Bus.parse_topic_name name)
+    subscriber = owner
+    policy = Bus.default_retry_policy
+    limit = must (Bus.batch_limit limit)
+    now = 100.25
+  }
+  match Outbox.relay_batch store Adapter.processed_event_store req (handle action) with
+  | Ok report ->
+    Platform.stdout_line
+      ("batch \{show report.acknowledged} \{show report.blocked_by_partition_fifo} \{show report.stale_conflicts}")
+  | Err (Bus.RelayStoreError (StoreBackendError code)) -> Platform.stdout_line code
+  | Err (Bus.RelayStoreError StoreFull) -> Platform.stdout_line "full"
+  | Err (Bus.RelayTransitionError Bus.AttemptOverflow) -> Platform.stdout_line "attempt_overflow"
+  | Err _ -> Effect.die "batch failure"
+
+check_upgrade : Unit ->{Async, Database} Unit
+let check_upgrade () =
+  let statuses = List.map Bus.entry_status (entries "legacy")
+  require
+    "preserve v1 states"
+    (statuses
+      == [
+        Pending,
+        RetryScheduled { next_attempt_at = 103.5; last_reason = "later" },
+        Acknowledged,
+        DeadLettered { reason = "bad" },
+        NeedsReconciliation { reason = "lost" },
+        NeedsReconciliation { reason = "dispatch not settled" },
+      ])
+
+check_reservation : String ->{Async, Database} Unit
+let check_reservation name =
+  let [entry] = entries name else Effect.die "missing entry"
+  let reserve = { subscriber; action = Outbox.Reserve; now = 100.25 }
+  let held = must (store.admit reserve entry)
+  require "committed" (store.confirm_reservation held == Ok ())
+  require "lost competition" (store.admit reserve entry == Err StaleTransition)
+  require "round trip" (entries name == [held])
+  let snap = Bus.outbox_entry_snapshot held
+  let wrong = Reserved (must (Bus.parse_subscriber_name "other"))
+  let forged = must (Bus.parse_outbox_entry { ...snap; status = wrong })
+  require "wrong owner" (store.confirm_reservation forged == Err StaleTransition)
+  let stale = must (Bus.plan_reserved_outcome Bus.default_retry_policy forged Ack 101.0)
+  require "wrong settlement" (store.transition stale == Err StaleTransition)
+  require "unchanged" (entries name == [held])
+
+// Bypass the relay's processed lookup: admission must defend a caller that
+// observed a miss before another worker committed its reservation or ACK.
+check_guard : String -> String ->{Async, Database} Unit
+let check_guard name verdict =
+  let [entry] = entries name else Effect.die "missing duplicate"
+  let admit action = store.admit { subscriber; action; now = 100.25 } entry
+  let expected = if verdict == "held" then EventInFlight else EventAlreadyProcessed
+  require "guarded reservation" (admit Outbox.Reserve == Err expected)
+  let dedup = must (Bus.plan_deduplicated_ack entry 100.25)
+  require "no unscoped dedup" (store.transition dedup == Err InvalidStatusTransition)
+  let unreserved = must (Bus.plan_delivery_transition Bus.default_retry_policy entry Ack 100.25)
+  require "no unreserved ACK" (store.transition unreserved == Err InvalidStatusTransition)
+  let reserve = must (Bus.plan_reservation entry subscriber 100.25)
+  require "no unguarded reservation" (store.transition reserve == Err InvalidStatusTransition)
+  if verdict == "held" then require "busy dedup" (admit Outbox.Deduplicate == Err EventInFlight)
+  require "no mutation on refusal" (entries name == [entry])
+
 check_cas : Unit ->{Async, Database} Unit
 let check_cas () =
   let entry = must (store.append (envelope "cas" "a" "stale" 9n) 11.25)
   let snapshot = Bus.outbox_entry_snapshot entry
   let forged = must (Bus.parse_outbox_entry { ...snapshot; attempts = 1 })
-  let bad = must (Bus.plan_deduplicated_ack forged 12.0)
-  require "stale attempts" (store.transition bad == Err StaleTransition)
+  let dedup = { subscriber; action = Outbox.Deduplicate; now = 12.0 }
+  require "stale attempts" (store.admit dedup forged == Err StaleTransition)
+  let changed =
+    must (Bus.parse_outbox_entry { ...snapshot; envelope = envelope "cas" "a" "new-id" 9n })
+  require "wrong event" (store.admit dedup changed == Err StaleTransition)
   let huge = must (Bus.parse_outbox_seq 9223372036854775808n)
   let missing = must (Bus.parse_outbox_entry { ...snapshot; seq = huge })
-  require
-    "out of range"
-    (store.transition (must (Bus.plan_deduplicated_ack missing 12.0)) == Err EntryNotFound)
-  let plan = must (Bus.plan_deduplicated_ack entry 12.0)
-  ignore (must (store.transition plan))
-  require "stale version" (store.transition plan == Err StaleTransition)
+  require "out of range" (store.admit dedup missing == Err EntryNotFound)
+  let id = Bus.envelope_id (Bus.entry_envelope entry)
+  ignore (must (Adapter.processed_event_store.mark_processed subscriber id 11.5))
+  let saved = must (store.admit dedup entry)
+  require "no attempt" (Bus.entry_status saved == Acknowledged && Bus.entry_attempts saved == 0)
+  require "stale version" (store.admit dedup entry == Err StaleTransition)
   require
     "invalid time"
     (store.append (Bus.entry_envelope entry) Float.infinity == Err InvalidStoreTimestamp)
@@ -248,28 +334,80 @@ let check_nested_relay () =
     )
   require "expected rollback" (result == Err (Aborted DomainRejected))
 
-run :
-  List String ->{Async, Database, Host.Console; MigrationError, DbError, EncodeError, DecodeError}
-  Unit
-let run args =
+// A consumer can own a separate ledger. Its affirmative lookup is not
+// evidence that this outbox or a later relay_one can already see that mark.
+external_dedup : String ->{Alloc, State, Async, Database, Host.Console} Unit
+let external_dedup name =
+  let [entry] = entries name else Effect.die "one external entry"
+  let ledger = Outbox.in_memory_processed_store (must (Bus.max_entries 1))
+  let id = Bus.envelope_id (Bus.entry_envelope entry)
+  ignore (must (ledger.mark_processed subscriber id 10.0))
+  let req = {
+    topic = must (Bus.parse_topic_name name)
+    subscriber
+    policy = Bus.default_retry_policy
+    limit = must (Bus.batch_limit 1)
+    now = 111.5
+  }
+  match Outbox.relay_batch store ledger req (handle "forbidden") with
+  | Ok report ->
+    require "external dedup" (report == { ...Outbox.empty_relay_report; deduplicated = 1 })
+  | Err (Bus.RelayStoreError (StoreBackendError code)) -> Platform.stdout_line code
+  | Err _ -> Effect.die "external ledger refusal"
+
+stale_admission : String ->{Async, Database} Unit
+let stale_admission name =
+  let [row] = entries name else Effect.die "one stale entry"
+  let expected = must (Bus.new_pending_entry (Bus.entry_seq row) (Bus.entry_envelope row) 100.25)
+  let request = { subscriber; action = Outbox.Reserve; now = 111.5 }
+  require "stale before locking replacement" (store.admit request expected == Err StaleTransition)
+
+run_worker : List String ->{Async, Database, Host.Console} Unit
+let run_worker args =
   match args with
-  | ["migrate"] ->
-    require "composed plan" (Db.migrate steps == [1, 2, 3])
-    require "already applied" (Db.migrate steps == [])
-  | ["write", label, mode] -> write_order label mode
-  | ["savepoint"] -> ignore (must (Db.transaction savepoint))
-  | ["append", topic, key, id] ->
-    ignore (must (store.append (envelope topic key id 9007199254740993n) 100.25))
+  | ["reserve", name] -> check_reservation name
+  | ["guard", name, verdict] -> check_guard name verdict
+  | ["stale", name] -> stale_admission name
+  | ["batch", name, action] -> batch subscriber 10 name action
+  | ["batch-one", name, owner, action] ->
+    batch (must (Bus.parse_subscriber_name owner)) 1 name action
+  | ["nested-batch"] ->
+    let result =
+      Db.transaction (fun () ->
+        batch subscriber 10 "provisional" "forbidden"
+        (Err DomainRejected : Result Refusal Unit)
+      )
+    require "rolled back" (result == Err (Aborted DomainRejected))
   | ["relay", name, action, clock] -> relay name action clock
   | ["resolve", name, action] -> resolve name action
   | ["checks"] ->
     check_cas ()
     check_processed ()
-  | ["nested"] -> check_nested_relay ()
-  | ["sequence"] -> check_sequence_limit ()
   | _ -> Effect.die "unknown fixture command"
 
-main : Unit ->{Async, Host.Environment, Host.Console, Host.Arguments} Unit
+run :
+  List String ->{Alloc, State, Async, Database, Host.Console; MigrationError, DbError, EncodeError, DecodeError}
+  Unit
+let run args =
+  match args with
+  | ["external", name] -> external_dedup name
+  | ["migrate"] ->
+    require "composed plan" (Db.migrate current_steps == [1, 2, 3, 4])
+    require "already applied" (Db.migrate current_steps == [])
+  | ["legacy"] -> require "v1 plan" (Db.migrate steps == [1, 2, 3])
+  | ["upgrade"] ->
+    require "forward step only" (Db.migrate current_steps == [4])
+    require "already upgraded" (Db.migrate current_steps == [])
+    check_upgrade ()
+  | ["nested"] -> check_nested_relay ()
+  | ["sequence"] -> check_sequence_limit ()
+  | ["write", label, mode] -> write_order label mode
+  | ["savepoint"] -> ignore (must (Db.transaction savepoint))
+  | ["append", topic, key, id] ->
+    ignore (must (store.append (envelope topic key id 9007199254740993n) 100.25))
+  | _ -> run_worker args
+
+main : Unit ->{Alloc, State, Async, Host.Environment, Host.Console, Host.Arguments} Unit
 let main () =
   let url = Option.with_default "" (Platform.env "DATABASE_URL")
   require "missing DATABASE_URL" (not (String.is_empty url))
