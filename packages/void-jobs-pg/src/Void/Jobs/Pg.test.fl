@@ -5,6 +5,26 @@ import Float
 import Test exposing (expect, to)
 import Void.Jobs as Jobs
 
+leased_row : Records
+let leased_row = {
+  job_id = "job-1"
+  queue_name = "mail"
+  idem_key = None
+  payload = "\"hello\""
+  attempts = 1
+  max_attempts = 3
+  base_delay = 1.0
+  max_delay = 30.0
+  created_at = 90.0
+  updated_at = 100.0
+  phase = "leased"
+  state_at = 110.0
+  worker_id = Some "worker-a"
+  lease_token = Some 9007199254740993n
+  leased_at = Some 100.0
+  reason = None
+}
+
 suite "PostgreSQL job boundaries" {
   test "rejects non-advancing and nonfinite lease deadlines" {
     match Jobs.lease_ttl_seconds 1.0 with
@@ -14,6 +34,36 @@ suite "PostgreSQL job boundaries" {
       expect (expiry_at ttl Float.infinity) |> to.equal None
       expect (expiry_at ttl 0.125) |> to.equal (Some 1.125)
     | Err _ -> Test.check (Test.is_true "valid TTL" false)
+  }
+
+  test "invalid metadata takes precedence over malformed JSON" {
+    let bad = { ...leased_row; payload = "not JSON" }
+    expect (decode String.json { ...bad; lease_token = None }) |> to.equal (Err InvalidRecord)
+    expect (decode String.json { ...bad; idem_key = Some "" }) |> to.equal (Err InvalidRecord)
+    expect (decode String.json bad) |> to.equal (Err InvalidPayload)
+  }
+
+  test.each ["\"hello\"", "not JSON"] "requires exact persisted identities before decoding {0}" (payload) {
+    let row = { ...leased_row; payload }
+    expect (decode String.json { ...row; job_id = " job-1 " }) |> to.equal (Err InvalidRecord)
+    expect (decode String.json { ...row; queue_name = "mail " }) |> to.equal (Err InvalidRecord)
+    expect (decode String.json { ...row; worker_id = Some " worker-a" }) |> to.equal (Err InvalidRecord)
+    expect (decode String.json { ...row; idem_key = Some " key " }) |> to.equal (Err InvalidRecord)
+  }
+
+  test "deduplication cannot return another job's normalized primary key" {
+    expect (insert [{ job_id = Some " job-1 "; deduplicated = true }]) |> to.equal (Err InvalidRecord)
+  }
+
+  test.each [None, Some "dedup"] "decodes an exact lease token with idempotency key {0}" (key) {
+    match decode String.json { ...leased_row; idem_key = key } with
+    | Ok job ->
+      expect (Option.map Jobs.idempotency_key_text job.idempotency_key) |> to.equal key
+      expect job.payload |> to.equal "hello"
+      match job.state with
+      | Jobs.Leased lease -> expect (Jobs.lease_token_value lease.lease_token) |> to.equal 9007199254740993n
+      | _ -> Test.check (Test.is_true "expected a leased job" false)
+    | Err _ -> Test.check (Test.is_true "valid leased row" false)
   }
 
   test "rejects invalid stored JSON and wrong application payloads without disclosing them" {

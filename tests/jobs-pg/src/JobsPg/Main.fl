@@ -8,6 +8,7 @@ import Database.Migrate exposing (MigrationError(..))
 import Float
 import Host
 import Platform
+import Ref
 import Sql exposing (DbError(..), DecodeError(..), EncodeError(..))
 import Void.Db.Pg as Db
 import Void.Jobs as Jobs exposing (EnqueueOutcome(..), JobError(..), JobResult(..), JobState(..))
@@ -232,7 +233,7 @@ let limits store mode =
     App.fail "database failure was a miss"
   | _ -> App.fail "unknown action"
 
-exercise : Store -> String ->{Async, Database, Storage; AppError} String
+exercise : Store -> String ->{Async, Database, Storage, Alloc, State; AppError} String
 let exercise store mode =
   match mode with
   | "seed" -> seed store
@@ -251,30 +252,146 @@ let exercise store mode =
   | "other" -> other_queue store
   | _ -> transitions store mode
 
-runner : Store ->{Async, Database, Storage; AppError} String
-let runner store =
-  let req = request "runner" "run"
-  let job_id = insert store req
+type alias Runner = Jobs.RunNextRequest Mail {Async, Database, Storage, State}
+
+run_traced :
+  Store ->
+  Runner ->{Async, Database, Alloc, State}
+  (Result Pg.Failure (Result JobError Jobs.RunNextOutcome), List String)
+let run_traced store req =
+  let trace = Ref.make []
+  let observed : Jobs.JobStore Mail {Async, Database, Storage, State} = {
+    ...store
+    claim_next = fun q worker ttl now ->
+      Ref.update trace (++ ["claim"])
+      store.claim_next q worker ttl now
+    settle = fun id token result now ->
+      Ref.update trace (++ ["settle"])
+      store.settle id token result now
+  }
   let outcome =
-    Jobs.run_next store {
-      queue = req.queue
-      worker = must (Jobs.parse_worker_id "runner")
-      lease_ttl = must (Jobs.lease_ttl_seconds 10.0)
-      now = 100.0
+    Pg.attempt (fun () ->
+      Jobs.run_next observed {
+        ...req
+        handle = fun claimed ->
+          let result = req.handle claimed
+          Ref.update trace (++ ["handled"])
+          result
+        completion_time = fun () ->
+          Ref.update trace (++ ["clock"])
+          req.completion_time ()
+      }
+    )
+  (outcome, Ref.get trace)
+
+runner_retry : Store -> Runner ->{Async, Database, Storage, Alloc, State; AppError} Unit
+let runner_retry store req =
+  let job_id = insert store (request "runner" "slow")
+  let ttl = must (Jobs.lease_ttl_seconds 30.0)
+  let outcome =
+    run_traced store {
+      ...req
+      lease_ttl = ttl
       handle = fun c ->
-        if c.job.payload.message == "run" then Completed else PermanentFailure { reason = "wrong" }
+        match store.heartbeat job_id c.lease_token ttl 120.0 with
+        | Ok job when c.lease_expires_at == 130.0 && job.updated_at == 120.0 ->
+          RetryableFailure { reason = "slow"; delay_seconds = Some 5.0 }
+        | _ -> PermanentFailure { reason = "expected claim at 100 and heartbeat at 120" }
     }
-  let state = Succeeded { completed_at = 100.0 }
-  check (outcome == Ok (Jobs.Executed { job_id; state })) "run_next"
+  let state = RetryScheduled { next_attempt_at = 130.0; last_reason = "slow" }
+  let expected = Ok (Ok (Jobs.Executed { job_id; state }))
+  check (outcome == (expected, ["claim", "handled", "clock", "settle"])) "retry completion"
+  check
+    (Option.map (fun job -> (job.state, job.updated_at)) (store.get_job job_id)
+      == Some (state, 125.0))
+    "stored completion"
+  empty store "runner" 105.0
+  empty store "runner" 125.0
+  empty store "runner" 129.99
+  let c = claim store "runner" "retry" 130.0
+  check (c.job.id == job_id && c.job.attempts == 2) "retry at 130"
+
+runner_stale : Store -> Runner ->{Async, Database, Storage, Alloc, State; AppError} Unit
+let runner_stale store req =
+  let job = request "runner-race" "stale"
+  let job_id = insert store job
+  let newer = Ref.make None
+  let other = must (Jobs.parse_worker_id "other")
+  let ttl = must (Jobs.lease_ttl_seconds 30.0)
+  let outcome =
+    run_traced store {
+      ...req
+      queue = job.queue
+      handle = fun c ->
+        match store.claim_next job.queue other ttl 110.0 with
+        | Ok (Some c2) when c2.lease_token > c.lease_token ->
+          Ref.set newer (Some c2.job)
+          Completed
+        | _ -> PermanentFailure { reason = "reclaim unexpectedly failed" }
+    }
+  let expected = Ok (Ok (Jobs.SettledStaleLease { job_id }))
+  check (outcome == (expected, ["claim", "handled", "clock", "settle"])) "stale completion"
+  check (Option.map .attempts (Ref.get newer) == Some 2) "newer claim"
+  check (store.get_job job_id == Ref.get newer) "newer lease overwritten"
+
+runner : Store ->{Async, Database, Storage, Alloc, State; AppError} String
+let runner store =
+  let job = request "runner" "run"
+  let req : Runner = {
+    queue = job.queue
+    worker = must (Jobs.parse_worker_id "runner")
+    lease_ttl = must (Jobs.lease_ttl_seconds 10.0)
+    now = 100.0
+    completion_time = fun () -> 125.0
+    handle = fun c ->
+      if c.job.payload.message == "run" then Completed else PermanentFailure { reason = "wrong" }
+  }
+  check (run_traced store req == (Ok (Ok Jobs.NoJobAvailable), ["claim"])) "empty runner"
+  let job_id = insert store job
+  check
+    (run_traced store { ...req; now = Float.nan } == (Ok (Err InvalidTimestamp), ["claim"]))
+    "claim failure"
+  let state = Succeeded { completed_at = 125.0 }
+  let expected = Ok (Ok (Jobs.Executed { job_id; state }))
+  check (run_traced store req == (expected, ["claim", "handled", "clock", "settle"])) "run_next"
+  // Lose the acknowledgement after a real commit. Never replay the settlement.
+  let lost : Store = {
+    ...store
+    settle = fun id token result now ->
+      ignore (store.settle id token result now)
+      Storage.unavailable Db.CommitUnknown
+  }
+  let lost_id = insert store (request "runner" "lost")
+  let outcome = run_traced lost { ...req; handle = fun _ -> Completed }
+  check (outcome == (Err Db.CommitUnknown, ["claim", "handled", "clock", "settle"])) "lost commit"
+  check (Option.map .state (store.get_job lost_id) == Some state) "committed settlement"
+  runner_retry store req
+  runner_stale store req
   "ran"
 
-transitions : Store -> String ->{Async, Database, Storage; AppError} String
+malformed_claim : Store ->{Async, Database, Alloc, State; AppError} String
+let malformed_claim store =
+  let req : Runner = {
+    queue = must (Jobs.parse_queue_name "bounds")
+    worker = must (Jobs.parse_worker_id "guard")
+    lease_ttl = must (Jobs.lease_ttl_seconds 10.0)
+    now = 100.0
+    completion_time = fun () -> 101.0
+    handle = fun _ -> Completed
+  }
+  let (outcome, events) = run_traced store req
+  check (events == ["claim"]) "handler reached with a noncanonical stored identity"
+  check (outcome == Err (Db.Aborted Pg.InvalidRecord)) "wrong malformed metadata refusal"
+  "rejected"
+
+transitions : Store -> String ->{Async, Database, Storage, Alloc, State; AppError} String
 let transitions store mode =
   match mode with
   | "reconcile" -> reconcile store
   | "retry" -> retry store
   | "ordering" -> ordering store
   | "runner" -> runner store
+  | "malformed-claim" -> malformed_claim store
   | _ -> limits store mode
 
 migrate : Unit ->{Async, Database; AppError} String
@@ -291,7 +408,7 @@ let migrate () =
 mail_codec : PureCodec Json Mail
 let mail_codec = Codec.json Mail.schema
 
-run : String ->{Async, Database; AppError} String
+run : String ->{Async, Database, Alloc, State; AppError} String
 let run mode =
   if mode == "migrate" then
     migrate ()
@@ -303,7 +420,7 @@ let run mode =
     | Err (Db.DatabaseFailure code) -> "database:" ++ code
     | Err _ -> App.fail "store failure"
 
-main : Unit ->{IO, Host.Environment, Host.Console, Async; AppError} Unit
+main : Unit ->{IO, Host.Environment, Host.Console, Async, Alloc, State; AppError} Unit
 let main () =
   let (url, mode) =
     match (Platform.env "DATABASE_URL", Platform.env "JOBS_MODE") with

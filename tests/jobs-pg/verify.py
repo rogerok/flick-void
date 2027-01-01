@@ -136,7 +136,14 @@ def lifecycle() -> None:
 
 def limits() -> None:
     equal(worker("bounds"), "inserted")
-    sql("UPDATE void_jobs_records SET payload='{}' WHERE job_id='bounds'")
+    sql("UPDATE void_jobs_records SET job_id=' bounds ' WHERE job_id='bounds'")
+    lease = "SELECT phase,attempts,lease_token FROM void_jobs_records WHERE job_id=' bounds '"
+    equal(worker("malformed-claim"), "rejected")
+    equal(sql(lease), "queued|0|")
+    sql("UPDATE void_jobs_records SET payload='{}' WHERE job_id=' bounds '")
+    equal(worker("malformed-claim"), "rejected")
+    equal(sql(lease), "queued|0|")
+    sql("UPDATE void_jobs_records SET job_id='bounds' WHERE job_id=' bounds '")
     equal(worker("broken-payload"), "invalid payload")
     equal(sql("SELECT phase,attempts,lease_token FROM void_jobs_records WHERE job_id='bounds'"), "queued|0|")
     sql("""UPDATE void_jobs_records SET payload='{"message":"bounds"}', attempts=1000000000

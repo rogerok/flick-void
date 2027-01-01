@@ -4,6 +4,7 @@ module Void.JobsTest
 
 import Float
 import Int
+import Ref
 import Test exposing (expect, to)
 import Void.Jobs as Jobs exposing (
   ClaimedJob,
@@ -723,6 +724,34 @@ suite "retries, permanent failure, and uncertain failure reconciliation" {
   }
 }
 
+run_traced :
+  Jobs.JobStore String {State} ->
+  Jobs.RunNextRequest String {State} ->{Alloc, State}
+  (Result JobError RunNextOutcome, List String)
+let run_traced store req =
+  let trace = Ref.make []
+  let observed = {
+    ...store
+    claim_next = fun q worker ttl now ->
+      Ref.update trace (++ ["claim"])
+      store.claim_next q worker ttl now
+    settle = fun id token result now ->
+      Ref.update trace (++ ["settle"])
+      store.settle id token result now
+  }
+  let outcome =
+    Jobs.run_next observed {
+      ...req
+      handle = fun claimed ->
+        let result = req.handle claimed
+        Ref.update trace (++ ["handled"])
+        result
+      completion_time = fun () ->
+        Ref.update trace (++ ["clock"])
+        req.completion_time ()
+    }
+  (outcome, Ref.get trace)
+
 suite "explicit clock guards and run_next helper" {
   test "rejects non-finite and precision-collapsing timestamps across all operations (VOID-08)" {
     let store = Jobs.in_memory_job_store (must_max_jobs 10)
@@ -773,56 +802,109 @@ suite "explicit clock guards and run_next helper" {
     expect (store.requeue_after_reconciliation job_id Float.nan) |> to.equal (Err InvalidTimestamp)
   }
 
-  test "run_next handles empty queue, execution outcomes, and stale-lease fencing during handler" {
+  test "run_next skips the clock on empty or failed claims and settles once after handling" {
     let store = Jobs.in_memory_job_store (must_max_jobs 10)
     let q = must_queue "runner"
-    let w1 = must_worker "w1"
+    let req : Jobs.RunNextRequest String {State} = {
+      queue = q
+      worker = must_worker "w1"
+      lease_ttl = must_ttl 10.0
+      now = 100.0
+      completion_time = fun () -> 106.0
+      handle = fun claimed ->
+        if claimed.job.payload == "ok-job" then Completed else PermanentFailure { reason = "wrong" }
+    }
+    expect (run_traced store req) |> to.equal (Ok NoJobAvailable, ["claim"])
+    let job_id = must_enqueued (store.enqueue (simple_req q "ok-job") 100.0)
+    expect (run_traced store { ...req; now = Float.nan })
+      |> to.equal (Err InvalidTimestamp, ["claim"])
+    let state = Succeeded { completed_at = 106.0 }
+    expect (run_traced store req)
+      |> to.equal (Ok (Executed { job_id; state }), ["claim", "handled", "clock", "settle"])
+
+    let bad_id = must_enqueued (store.enqueue (simple_req q "bad-delay") 100.0)
+    let bad = RetryableFailure { reason = "bad delay"; delay_seconds = Some (-1.0) }
+    expect (run_traced store { ...req; handle = fun _ -> bad })
+      |> to.equal (Err InvalidRetryDelay, ["claim", "handled", "clock", "settle"])
+    expect (Option.map .attempts (store.get_job bad_id)) |> to.equal (Some 1)
+  }
+
+  test "run_next starts the retry delay at completion, not at claim or heartbeat" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let queue = must_queue "retry-clock"
+    let worker = must_worker "w1"
+    let ttl = must_ttl 30.0
+    let job_id = must_enqueued (store.enqueue (simple_req queue "slow") 100.0)
+    let outcome =
+      run_traced store {
+        queue
+        worker
+        lease_ttl = ttl
+        now = 100.0
+        completion_time = fun () -> 125.0
+        handle = fun c ->
+          match store.heartbeat job_id c.lease_token ttl 120.0 with
+          | Ok job when c.lease_expires_at == 130.0 && job.updated_at == 120.0 ->
+            RetryableFailure { reason = "slow"; delay_seconds = Some 5.0 }
+          | _ -> PermanentFailure { reason = "expected claim at 100 and heartbeat at 120" }
+      }
+    let state = RetryScheduled { next_attempt_at = 130.0; last_reason = "slow" }
+    expect outcome
+      |> to.equal (Ok (Executed { job_id; state }), ["claim", "handled", "clock", "settle"])
+    expect (Option.map (fun job -> (job.state, job.updated_at)) (store.get_job job_id))
+      |> to.equal (Some (state, 125.0))
+    expect (store.claim_next queue worker ttl 105.0) |> to.equal (Ok None)
+    expect (store.claim_next queue worker ttl 125.0) |> to.equal (Ok None)
+    expect (store.claim_next queue worker ttl 129.99) |> to.equal (Ok None)
+    let retry = must_claimed (store.claim_next queue worker ttl 130.0)
+    expect (retry.job.id, retry.job.attempts) |> to.equal (job_id, 2)
+  }
+
+  test "run_next reads completion once even when a newer lease or completion fences settlement" {
+    let store = Jobs.in_memory_job_store (must_max_jobs 10)
+    let queue = must_queue "runner-race"
     let w2 = must_worker "w2"
     let ttl = must_ttl 10.0
+    let job_id = must_enqueued (store.enqueue (simple_req queue "raced-job") 200.0)
+    let newer = Ref.make None
+    let req : Jobs.RunNextRequest String {State} = {
+      queue
+      worker = must_worker "w1"
+      lease_ttl = ttl
+      now = 200.0
+      completion_time = fun () -> 215.0
+      handle = fun c ->
+        match store.claim_next queue w2 ttl 210.0 with
+        | Ok (Some c2) when c2.lease_token > c.lease_token ->
+          Ref.set newer (Some c2.job)
+          PermanentFailure { reason = "stale worker 1 must not overwrite w2" }
+        | _ -> PermanentFailure { reason = "reclaim unexpectedly failed" }
+    }
+    expect (run_traced store req)
+      |> to.equal (Ok (SettledStaleLease { job_id }), ["claim", "handled", "clock", "settle"])
+    expect (Option.map .attempts (Ref.get newer)) |> to.equal (Some 2)
+    expect (store.get_job job_id) |> to.equal (Ref.get newer)
 
-    // Empty queue -> NoJobAvailable.
-    expect
-      (Jobs.run_next store {
-        queue = q
-        worker = w1
-        lease_ttl = ttl
-        now = 100.0
-        handle = fun _ -> Completed
-      })
-      |> to.equal (Ok NoJobAvailable)
-
-    // Happy path -> Executed with Succeeded state.
-    let ok_id = must_enqueued (store.enqueue (simple_req q "ok-job") 100.0)
-    expect
-      (Jobs.run_next store {
-        queue = q
-        worker = w1
-        lease_ttl = ttl
-        now = 100.0
-        handle = fun claimed ->
-          if claimed.job.payload == "ok-job" then Completed else PermanentFailure { reason = "wrong" }
-      })
-      |> to.equal (Ok (Executed { job_id = ok_id; state = Succeeded { completed_at = 100.0 } }))
-
-    // Controlled interleaving: while w1's handler runs, w2 reclaims after expiry and completes.
-    let raced_id = must_enqueued (store.enqueue (simple_req q "raced-job") 200.0)
+    let completed = must_queue "runner-completed"
+    let raced_id = must_enqueued (store.enqueue (simple_req completed "completed-job") 216.0)
     let outcome =
-      Jobs.run_next store {
-        queue = q
-        worker = w1
-        lease_ttl = ttl
-        now = 200.0
-        handle = fun _claimed ->
-          // Simulate w2 reclaiming after w1's 10s lease expires at t=210 and completing at t=212.
-          match store.claim_next q w2 ttl 210.0 with
+      run_traced store {
+        ...req
+        queue = completed
+        now = 216.0
+        completion_time = fun () -> 229.0
+        handle = fun _ ->
+          match store.claim_next completed w2 ttl 226.0 with
           | Ok (Some c2) ->
-            ignore (store.settle raced_id c2.lease_token Completed 212.0)
+            ignore (store.settle raced_id c2.lease_token Completed 228.0)
             PermanentFailure { reason = "stale worker 1 must not overwrite w2" }
           | _ -> PermanentFailure { reason = "reclaim unexpectedly failed" }
       }
-    expect outcome |> to.equal (Ok (SettledStaleLease { job_id = raced_id }))
+    expect outcome
+      |> to.equal
+        (Ok (SettledStaleLease { job_id = raced_id }), ["claim", "handled", "clock", "settle"])
     expect (Option.map .state (store.get_job raced_id))
-      |> to.equal (Some (Succeeded { completed_at = 212.0 }))
+      |> to.equal (Some (Succeeded { completed_at = 228.0 }))
   }
 
   test "delayed or shorter-TTL heartbeat never shrinks an already-extended lease (VOID-10)" {
