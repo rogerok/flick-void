@@ -1,6 +1,7 @@
 /// Pure `std`-only tests for `Void.Http.Problem` across VM, Go, JS `rt`, and JS `effect`.
 module Void.Http.ProblemTest
 
+import Codec
 import Fail
 import Json
 import Test exposing (expect, to)
@@ -98,6 +99,21 @@ suite "Void.Http.Problem opaque ProblemCode and ErrorStatus boundaries" {
   }
 }
 
+check_problem_json : String -> Problem.Problem ->{; Test.AssertionFailed} Unit
+let check_problem_json text expected =
+  let Ok rendered = Problem.to_json_string expected else
+    Fail.fail (Test.AssertionFailed "expected JSON")
+  expect rendered |> to.equal text
+  let Ok raw = Json.parse text else Fail.fail (Test.AssertionFailed "invalid JSON fixture")
+  let Ok direct = Problem.from_json raw else Fail.fail (Test.AssertionFailed "expected a Problem")
+  expect direct |> to.equal expected
+  let Ok decoded = Codec.decode_result Problem.json raw else
+    Fail.fail (Test.AssertionFailed "expected a Problem from the codec")
+  expect decoded |> to.equal expected
+  let Ok encoded = Codec.encode_result Problem.json expected else
+    Fail.fail (Test.AssertionFailed "expected JSON from the codec")
+  expect (Json.stringify encoded) |> to.equal text
+
 suite "Void.Http.Problem standard constructors, builders, and RFC 9457 JSON" {
   test "standard constructors assign canonical statuses and stable machine codes" {
     let cases = [
@@ -122,14 +138,10 @@ suite "Void.Http.Problem standard constructors, builders, and RFC 9457 JSON" {
   test "encodes and decodes minimal RFC 9457 JSON without optional fields" {
     let p = Problem.not_found "Not Found"
     let text = "{\"status\":404,\"code\":\"http.not_found\",\"title\":\"Not Found\"}"
-    let Ok encoded = Problem.to_json_string p else Fail.fail (Test.AssertionFailed "expected JSON")
-    expect encoded |> to.equal text
-    let Ok raw = Json.parse text else Fail.fail (Test.AssertionFailed "invalid JSON fixture")
-    let Ok decoded = Problem.from_json raw else Fail.fail (Test.AssertionFailed "expected a Problem")
-    expect decoded |> to.equal p
+    check_problem_json text p
   }
 
-  test "encodes full Problem with custom ProblemCode, request_id, and issues and round-trips via from_json" {
+  test "encodes and decodes a full Problem with custom ProblemCode, request_id, and issues" {
     let order_code = must_code "order.invalid"
     let qty_code = must_code "qty.min"
     let rid = must_request_id "req-42"
@@ -156,16 +168,7 @@ suite "Void.Http.Problem standard constructors, builders, and RFC 9457 JSON" {
     let expected_json =
       "{\"status\":422,\"code\":\"order.invalid\",\"title\":\"Validation failed\",\"detail\":\"Check fields\",\"instance\":\"/orders\",\"request_id\":\"req-42\",\"issues\":[{\"field\":\"qty\",\"message\":\"must be positive\",\"code\":\"qty.min\"},{\"field\":\"note\",\"message\":\"too long\"}]}"
 
-    match Problem.to_json_string p with
-    | Err err -> Test.check (Test.is_true "expected Problem JSON, got \{show err}" false)
-    | Ok raw ->
-      expect raw |> to.equal expected_json
-      match Json.parse raw with
-      | Err err -> Test.check (Test.is_true "expected valid JSON text, got \{show err}" false)
-      | Ok parsed ->
-        match Problem.from_json parsed with
-        | Ok decoded -> expect decoded |> to.equal p
-        | Err err -> Test.check (Test.is_true "expected from_json round-trip, got \{show err}" false)
+    check_problem_json expected_json p
   }
 
   test "from_json checks wire structure before domain constraints" {
@@ -191,21 +194,22 @@ suite "Void.Http.Problem standard constructors, builders, and RFC 9457 JSON" {
     let Err (SchemaError errors) = Problem.from_json raw else
       Fail.fail (Test.AssertionFailed "expected a domain error")
     expect errors |> to.equal [{ path; message }]
+    let Err (SchemaError codec_errors) = Codec.decode_result Problem.json raw else
+      Fail.fail (Test.AssertionFailed "expected a codec domain error")
+    expect (List.map .message codec_errors) |> to.equal [message]
   }
 
-  test "from_json accepts omitted optionals and preserves field issue order" {
+  test "direct and codec JSON omit absent fields and preserve field issue order" {
     let text =
       "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\","
       ++ "\"issues\":[{\"field\":\"qty\",\"message\":\"low\"},{\"field\":\"name\",\"message\":\"empty\",\"code\":\"required\"}]}"
-    let Ok raw = Json.parse text else Fail.fail (Test.AssertionFailed "invalid JSON fixture")
-    let Ok decoded = Problem.from_json raw else Fail.fail (Test.AssertionFailed "expected a Problem")
     let expected =
       Problem.bad_request "Bad"
       |> Problem.with_issues [
         { field = "qty"; message = "low"; code = None },
         { field = "name"; message = "empty"; code = Some (must_code "required") },
       ]
-    expect decoded |> to.equal expected
+    check_problem_json text expected
   }
 
   test "from_json rejects out-of-range status, invalid code, invalid instance, and invalid request_id" {

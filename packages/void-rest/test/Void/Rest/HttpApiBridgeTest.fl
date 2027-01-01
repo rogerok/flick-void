@@ -3,6 +3,7 @@
 module Void.Rest.HttpApiBridgeTest
 
 import Codec
+import Fail
 import HttpApi
 import Json
 import Test exposing (expect, to)
@@ -22,7 +23,44 @@ let rec must_rid raw =
     Test.check (Test.is_true "expected valid RequestId, got \{show err}" false)
     must_rid "req-bridge-fallback"
 
+check_bridge_json : String -> Problem.Problem ->{; Test.AssertionFailed} Unit
+let check_bridge_json text problem =
+  let Ok raw = Json.parse text else Fail.fail (Test.AssertionFailed "invalid JSON fixture")
+  let Ok decoded = Codec.decode_result Bridge.problem_wire_codec raw else
+    Fail.fail (Test.AssertionFailed "expected a Problem")
+  expect decoded |> to.equal problem
+  let Ok encoded = Codec.encode_result Bridge.problem_wire_codec problem else
+    Fail.fail (Test.AssertionFailed "expected JSON")
+  expect (Json.stringify encoded) |> to.equal text
+
 suite "Void.Rest.HttpApiBridge" {
+  test "problem_wire_codec omits absent fields and preserves issue order" {
+    check_bridge_json
+      "{\"status\":404,\"code\":\"http.not_found\",\"title\":\"Not Found\"}"
+      (Problem.not_found "Not Found")
+    let Ok code = Problem.parse_code "required" else Fail.fail (Test.AssertionFailed "invalid code")
+    let problem =
+      Problem.bad_request "Bad"
+      |> Problem.with_issues [
+        { field = "qty"; message = "low"; code = None },
+        { field = "name"; message = "empty"; code = Some code },
+      ]
+    let text =
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\","
+      ++ "\"issues\":[{\"field\":\"qty\",\"message\":\"low\"},{\"field\":\"name\",\"message\":\"empty\",\"code\":\"required\"}]}"
+    check_bridge_json text problem
+  }
+
+  test "problem_wire_codec rejects an invalid request_id before an invalid issue code" {
+    let text =
+      "{\"status\":400,\"code\":\"http.bad_request\",\"title\":\"Bad\",\"request_id\":\"bad id\","
+      ++ "\"issues\":[{\"field\":\"qty\",\"message\":\"low\",\"code\":\"BAD\"}]}"
+    let Ok raw = Json.parse text else Fail.fail (Test.AssertionFailed "invalid JSON fixture")
+    let Err (SchemaError errors) = Codec.decode_result Bridge.problem_wire_codec raw else
+      Fail.fail (Test.AssertionFailed "expected a domain error")
+    expect (List.map .message errors) |> to.equal ["invalid request_id"]
+  }
+
   test "round-trips Problem through problem_wire_codec and rejects invalid wire payloads" {
     let rid = must_rid "req-bridge-01"
     let base =
