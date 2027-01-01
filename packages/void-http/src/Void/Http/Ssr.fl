@@ -199,33 +199,18 @@ let normalize_relative_path raw =
   else
     "/" ++ trimmed
 
-collect_unique_paths_acc : List (UiRoute r e) -> List String -> List String
-let rec collect_unique_paths_acc routes acc =
-  match routes with
-  | [] -> acc
-  | [item, ...rest] ->
-    let path = normalize_relative_path item.path
-    let next = if List.any (== path) acc then acc else acc ++ [path]
-    collect_unique_paths_acc rest next
+type alias RouteKey = { path : String; method : Http.Method.Method }
 
-collect_unique_paths : List (UiRoute r e) -> List String
-let collect_unique_paths = collect_unique_paths_acc _ []
+route_key : UiRoute r e -> RouteKey
+let route_key item = { path = normalize_relative_path item.path; method = item.method }
 
-explicit_methods_for_path :
-  String -> List (UiRoute r e) -> List Http.Method.Method -> List Http.Method.Method
-let rec explicit_methods_for_path target routes acc =
-  match routes with
-  | [] -> acc
-  | [item, ...rest] ->
-    let same_path = normalize_relative_path item.path == target
-    let next =
-      if same_path && not (List.any (== item.method) acc) then acc ++ [item.method] else acc
-    explicit_methods_for_path target rest next
-
-methods_for_path : String -> List (UiRoute r e) -> List Http.Method.Method
-let methods_for_path target routes =
-  let explicit = explicit_methods_for_path target routes []
-  if List.any (== Http.Method.GET) explicit && not (List.any (== Http.Method.HEAD) explicit) then
+methods_for_path : String -> List RouteKey -> List Http.Method.Method
+let methods_for_path path keys =
+  let explicit =
+    keys
+    |> List.filter_map (fun key -> if key.path == path then Some key.method else None)
+    |> List.dedupe
+  if List.contains Http.Method.GET explicit && not (List.contains Http.Method.HEAD explicit) then
     explicit ++ [Http.Method.HEAD]
   else
     explicit
@@ -265,42 +250,32 @@ let method_not_allowed_response allow_header req =
   |> ProblemResponse.to_response
   |> Http.ServerResponse.set_header "allow" allow_header
 
-build_method_guards_for_methods :
-  String -> String -> List Http.Method.Method -> List (Http.Router.Route r e)
-let rec build_method_guards_for_methods path allow_header methods =
-  match methods with
-  | [] -> []
-  | [m, ...rest] ->
-    let route : Http.Router.Route r e =
-      Http.Router.route (Some m) path (method_not_allowed_response allow_header)
-    [route] ++ build_method_guards_for_methods path allow_header rest
-
-build_method_guards_for_path : String -> List (UiRoute r e) -> List (Http.Router.Route r e)
-let build_method_guards_for_path path routes =
-  let allowed = methods_for_path path routes
+build_method_guards_for_path : String -> List RouteKey -> List (Http.Router.Route r e)
+let build_method_guards_for_path path keys =
+  let allowed = methods_for_path path keys
   let allow_header = String.join ", " (List.map Http.Method.to_string allowed)
-  let disallowed = List.filter (fun m -> not (List.any (== m) allowed)) Http.Method.all
-  build_method_guards_for_methods path allow_header disallowed
+  let guard = method_not_allowed_response allow_header
+  Http.Method.all
+  |> List.filter_map (fun method ->
+    if List.contains method allowed then None else Some (Http.Router.route (Some method) path guard)
+  )
 
-build_all_method_guards : List String -> List (UiRoute r e) -> List (Http.Router.Route r e)
-let rec build_all_method_guards paths routes =
+build_all_method_guards : List String -> List RouteKey -> List (Http.Router.Route r e)
+let rec build_all_method_guards paths keys =
   match paths with
   | [] -> []
-  | [path, ...rest] ->
-    build_method_guards_for_path path routes ++ build_all_method_guards rest routes
-
-build_direct_routes : List (UiRoute r e) -> List (Http.Router.Route r e)
-let rec build_direct_routes routes =
-  match routes with
-  | [] -> []
-  | [item, ...rest] ->
-    let route =
-      Http.Router.route (Some item.method) (normalize_relative_path item.path) item.handler
-    [route] ++ build_direct_routes rest
+  | [path, ...rest] -> build_method_guards_for_path path keys ++ build_all_method_guards rest keys
 
 build_inner_routes : List (UiRoute r e) -> List (Http.Router.Route r e)
 let build_inner_routes routes =
-  build_direct_routes routes ++ build_all_method_guards (collect_unique_paths routes) routes
+  let keys = List.map route_key routes
+  let direct : List (Http.Router.Route r e) =
+    routes
+    |> List.zip_with keys (fun item key ->
+      Http.Router.route (Some key.method) key.path item.handler
+    )
+  let paths = List.map .path keys |> List.dedupe
+  direct ++ build_all_method_guards paths keys
 
 map_router_error : Http.ServerError.ServerErrorReason -> ServerRequest -> ServerResponse
 let map_router_error reason req =
