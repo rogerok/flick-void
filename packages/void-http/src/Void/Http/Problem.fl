@@ -369,88 +369,38 @@ let to_json_string problem = Result.map Json.stringify (to_json problem)
 schema_err : String -> String -> SchemaError
 let schema_err path message = SchemaError [{ path; message }]
 
-decode_optional_code : Option String -> Result SchemaError (Option ProblemCode)
-let decode_optional_code raw =
-  match raw with
-  | None -> Ok None
-  | Some text ->
-    match parse_code text with
-    | Ok parsed -> Ok (Some parsed)
-    | Err _ -> Err (schema_err "issues.code" "invalid problem code")
-
-decode_issue_wire : FieldIssueWire -> Result SchemaError FieldIssue
-let decode_issue_wire wire =
-  match decode_optional_code wire.code with
-  | Err err -> Err err
-  | Ok parsed_code -> Ok { field = wire.field; message = wire.message; code = parsed_code }
-
-decode_issues_wire : Option (List FieldIssueWire) -> Result SchemaError (List FieldIssue)
-let decode_issues_wire raw =
-  match raw with
-  | None -> Ok []
-  | Some items -> decode_issue_list items []
-
 decode_issue_list : List FieldIssueWire -> List FieldIssue -> Result SchemaError (List FieldIssue)
 let rec decode_issue_list remaining acc =
   match remaining with
   | [] -> Ok (List.reverse acc)
   | [item, ...rest] ->
-    match decode_issue_wire item with
-    | Ok decoded -> decode_issue_list rest ([decoded] ++ acc)
-    | Err err -> Err err
-
-decode_optional_instance : Option String -> Result SchemaError (Option InstanceUri)
-let decode_optional_instance raw =
-  match raw with
-  | None -> Ok None
-  | Some text ->
-    match parse_instance text with
-    | Ok uri -> Ok (Some uri)
-    | Err _ -> Err (schema_err "instance" "invalid instance URI")
-
-decode_optional_request_id : Option String -> Result SchemaError (Option RequestId)
-let decode_optional_request_id raw =
-  match raw with
-  | None -> Ok None
-  | Some text ->
-    match RequestId.parse text with
-    | Ok rid -> Ok (Some rid)
-    | Err _ -> Err (schema_err "request_id" "invalid request_id")
-
-validate_problem_optionals : ProblemWire -> ErrorStatus -> ProblemCode -> Result SchemaError Problem
-let validate_problem_optionals wire err_status err_code =
-  match
-    (
-      decode_optional_instance wire.instance_uri,
-      decode_optional_request_id wire.request_id,
-      decode_issues_wire wire.issues,
-    )
-  with
-  | (Err err, _, _) -> Err err
-  | (_, Err err, _) -> Err err
-  | (_, _, Err err) -> Err err
-  | (Ok parsed_instance, Ok rid, Ok decoded_issues) ->
-    Ok
-      (Problem {
-        status = err_status
-        code = err_code
-        title = wire.title
-        detail = wire.detail
-        instance_uri = parsed_instance
-        request_id = rid
-        issues = decoded_issues
-      })
+    let Ok parsed_code = Result.transpose_map_option parse_code item.code else
+      Err (schema_err "issues.code" "invalid problem code")
+    let issue = { field = item.field; message = item.message; code = parsed_code }
+    decode_issue_list rest ([issue] ++ acc)
 
 validate_problem_wire : ProblemWire -> Result SchemaError Problem
 let validate_problem_wire wire =
-  match (parse_status wire.status, parse_code wire.code) with
-  | (Err _, _) -> Err (schema_err "status" "status must be between 400 and 599")
-  | (_, Err _) -> Err (schema_err "code" "invalid problem code")
-  | (Ok err_status, Ok err_code) -> validate_problem_optionals wire err_status err_code
+  let Ok err_status = parse_status wire.status else
+    Err (schema_err "status" "status must be between 400 and 599")
+  let Ok err_code = parse_code wire.code else Err (schema_err "code" "invalid problem code")
+  let Ok uri = Result.transpose_map_option parse_instance wire.instance_uri else
+    Err (schema_err "instance" "invalid instance URI")
+  let Ok rid = Result.transpose_map_option RequestId.parse wire.request_id else
+    Err (schema_err "request_id" "invalid request_id")
+  decode_issue_list (Option.with_default [] wire.issues) []
+  |> Result.map (fun decoded_issues ->
+    Problem {
+      status = err_status
+      code = err_code
+      title = wire.title
+      detail = wire.detail
+      instance_uri = uri
+      request_id = rid
+      issues = decoded_issues
+    }
+  )
 
 /// Decodes and validates an RFC 9457 `Problem` from parsed JSON `Unknown`.
 from_json : Unknown -> Result SchemaError Problem
-let from_json raw =
-  match Codec.decode_result problem_wire_codec raw with
-  | Ok wire -> validate_problem_wire wire
-  | Err err -> Err err
+let from_json raw = Codec.decode_result problem_wire_codec raw |> Result.bind validate_problem_wire
