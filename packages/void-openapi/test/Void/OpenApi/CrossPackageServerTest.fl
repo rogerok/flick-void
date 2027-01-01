@@ -29,7 +29,7 @@ import Void.OpenApi.CrossPackageCommentsModule as Comments
 import Void.OpenApi.CrossPackageDomain as Domain exposing (j_path)
 import Void.OpenApi.JsonDoc as JsonDoc exposing (JValue(..))
 import Void.OpenApi.Server as OpenApiServer exposing (OpenApiAccessGuard(..))
-import Void.Rest.Operation exposing (BodyStatus(..), SuccessKind(..))
+import Void.Rest.Operation as Operation
 import Void.Rest.Query as Query
 import Void.Rest.Server as RestServer
 
@@ -82,65 +82,50 @@ let admin_spec_guard req =
 build_article_routes : Unit -> List (RestServer.MountedRoute {Async} {})
 let build_article_routes () =
   let get_article_route =
-    RestServer.route_no_body
-      (RestServer.route_spec Articles.get_article_spec)
-      (JsonSuccess Ok200 Domain.article_dto_codec)
-      (fun input ->
-        let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
-        Articles.run_get_article slug
-      )
+    Operation.bind_public Articles.get_article (fun input ->
+      Articles.run_get_article (Option.with_default "" (RestServer.path_param_by_name "slug" input))
+    )
+    |> RestServer.mount_no_body
   let feed_route =
-    RestServer.route_no_body
-      (RestServer.route_spec Articles.feed_spec)
-      (JsonSuccess Ok200 Domain.feed_dto_codec)
-      (fun input ->
-        match viewer_from_request input.request with
-        | Err p -> Err p
-        | Ok viewer -> Articles.run_feed viewer (Query.values "tag" input.query)
-      )
+    Operation.bind_optional Articles.feed (viewer_from_request _.request) (fun viewer input ->
+      Articles.run_feed viewer (Query.values "tag" input.query)
+    )
+    |> RestServer.mount_no_body
   let reindex_route =
-    RestServer.route_no_body
-      (RestServer.route_spec Articles.internal_reindex_spec)
-      (JsonSuccess Ok200 Domain.reindex_dto_codec)
-      (fun input ->
-        match viewer_from_request input.request with
-        | Err p -> Err p
-        | Ok viewer -> Articles.run_internal_reindex viewer
-      )
+    Operation.bind_authenticated
+      Articles.internal_reindex
+      (viewer_from_request _.request)
+      (fun id _ -> Articles.run_internal_reindex id)
+    |> RestServer.mount_no_body
   let health_route =
-    RestServer.route_no_body
-      (RestServer.route_spec Articles.internal_health_spec)
-      (JsonSuccess Ok200 Domain.health_dto_codec)
-      (fun _input -> Articles.run_internal_health ())
-  // Intentionally register get_article (:slug) BEFORE feed (static) to verify specificity sorting
+    Operation.bind_public Articles.internal_health (fun _ -> Articles.run_internal_health ())
+    |> RestServer.mount_no_body
+  // Deliberately register :slug before feed to verify specificity sorting.
   [get_article_route, feed_route, reindex_route, health_route]
+
+keys : RestServer.RouteInput Unit -> (String, String)
+let keys input = (
+  Option.with_default "" (RestServer.path_param_by_name "slug" input),
+  Option.with_default "" (RestServer.path_param_by_name "comment_id" input),
+)
 
 build_comment_routes : Unit -> List (RestServer.MountedRoute {Async} {})
 let build_comment_routes () =
   let add_comment_route =
-    RestServer.route_json_body
-      (RestServer.route_spec Comments.add_comment_spec)
-      Domain.comment_input_codec
-      (JsonSuccess Created201 Domain.comment_dto_codec)
-      (fun input ->
-        match viewer_from_request input.request with
-        | Err p -> Err p
-        | Ok viewer ->
-          let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
-          Comments.run_add_comment viewer slug input.payload
+    Operation.bind_authenticated
+      Comments.add_comment
+      (viewer_from_request _.request)
+      (fun id input ->
+        let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
+        Comments.create id slug input.payload
       )
+    |> RestServer.mount_json
   let delete_comment_route =
-    RestServer.route_no_body
-      (RestServer.route_spec Comments.delete_comment_spec)
-      NoContentSuccess
-      (fun input ->
-        match viewer_from_request input.request with
-        | Err p -> Err p
-        | Ok viewer ->
-          let slug = Option.with_default "" (RestServer.path_param_by_name "slug" input)
-          let cid = Option.with_default "" (RestServer.path_param_by_name "comment_id" input)
-          Comments.run_delete_comment viewer slug cid
-      )
+    Operation.bind_scoped_policy
+      Comments.delete_comment
+      (viewer_from_request _.request)
+      (Comments.deletion keys)
+    |> RestServer.mount_no_body
   [add_comment_route, delete_comment_route]
 
 build_mounted_routes : Unit -> List (RestServer.MountedRoute {Async} {})
@@ -176,6 +161,27 @@ type ReindexCaller = Anonymous | DocumentKeyOnly | OrdinaryUser | Administrator
   deriving Show
 
 suite "Cross-package HTTP router splicing: REST + OpenAPI Public/Guarded + RequestId" {
+  test "comments POST returns the documented 201, never 200" {
+    let app = build_app ()
+    let document = app (make_req Http.Method.GET "/openapi.json" [])
+    let Some text = Http.Body.to_text (Http.ServerResponse.body document) else
+      Test.check (Test.is_true "missing OpenAPI document" false)
+    let Ok doc = JsonDoc.parse text else
+      Test.check (Test.is_true "invalid OpenAPI document" false)
+    let responses = ["paths", "/articles/{slug}/comments", "post", "responses"]
+    expect (j_path (responses ++ ["200"]) doc) |> to.equal None
+    expect (Option.is_some (j_path (responses ++ ["201", "content", "application/json", "schema"]) doc))
+      |> to.be_true
+    let response =
+      app
+        (make_json_req
+          Http.Method.POST
+          "/api/articles/hello-world/comments"
+          [("authorization", "Bearer alice-token")]
+          "{\"body\":\"Created\"}")
+    expect (Http.ServerResponse.status response) |> to.equal 201
+  }
+
   test "serves REST operations, public OpenAPI, guarded admin OpenAPI, and x-request-id end-to-end" {
     let app = build_app ()
 

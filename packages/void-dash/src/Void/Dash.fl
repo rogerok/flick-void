@@ -27,14 +27,10 @@ module Void.Dash exposing (
   Visibility(..),
   AllowList,
   Handler,
-  Resolver,
-  public_handler,
-  optional_handler,
-  authenticated_handler,
-  policy_handler,
+  bind,
+  bound,
+  publication,
   run,
-  Routing,
-  routing,
   Info,
   info,
   Slot,
@@ -50,9 +46,7 @@ module Void.Dash exposing (
 )
 
 import Redacted
-import Void.Auth exposing (Identity, Viewer)
 import Void.Core as Core exposing (Contribution, ContributionId, SlotId, StageId)
-import Void.Http.Problem exposing (Problem)
 import Void.Obs.Http.Route as Route exposing (RouteTemplate)
 import Void.Obs.Labels as Labels exposing (MetricName)
 import Void.OpenApi.Publish as Publish exposing (OperationId, Publication, PublicationSet)
@@ -61,9 +55,9 @@ import Void.Rest.Operation as Op exposing (
   HttpMethod,
   OperationOutcome,
   OperationSpec,
+  Bound,
 )
 import Void.Rest.Path as Path exposing (PathTemplate)
-import Void.Rest.Query exposing (QueryParamSpec, UnknownFieldPolicy)
 
 /// No source identifier, parser failure, policy reason or arbitrary value is echoed.
 type Error =
@@ -76,7 +70,22 @@ type Error =
   | DuplicateHandler
   | DuplicateOperation
   | AmbiguousRoute
-  deriving Eq, Show
+  | PublicationFailed Publish.PublishError
+  deriving Eq
+
+instance Show Error =
+  let show err =
+    match err with
+    | InvalidName -> "InvalidName"
+    | InvalidTemplate -> "InvalidTemplate"
+    | AccessMismatch -> "AccessMismatch"
+    | InvalidSlot -> "InvalidSlot"
+    | NotAllowed -> "NotAllowed"
+    | DuplicateSlot -> "DuplicateSlot"
+    | DuplicateHandler -> "DuplicateHandler"
+    | DuplicateOperation -> "DuplicateOperation"
+    | AmbiguousRoute -> "AmbiguousRoute"
+    | PublicationFailed _ -> "PublicationFailed"
 
 /// Nominal identity of one handler in an assembly.
 opaque type HandlerId = HandlerId MetricName
@@ -106,12 +115,12 @@ let parse_policy_id raw =
   | Ok name -> Ok (PolicyId name)
   | Err _ -> Err InvalidName
 
-/// An exported operation gets both its identity and its spec from the same
-/// actual Publication. Local operations need no OpenAPI publication at all.
-type Source = Local OperationId OperationSpec | Exported Publication
+/// Publication is opt-in. Exported options are validated against the bound
+/// declaration, never an independently supplied spec or publication.
+type Source = Local OperationId | Exported Publish.PublishOptions
 
-/// The handler name is bound at registration, not supplied to the renderer.
-type alias NamedOperation = { handler : HandlerId; source : Source }
+/// A policy label is required exactly when the bound runner enforces a Permit.
+type alias NamedOperation = { handler : HandlerId; source : Source; policy : Option PolicyId }
 
 /// Checks installed by the handler factory, distinct from declared AccessMode.
 type Enforcement = PublicHandler | OptionalViewer | RequiredIdentity | PermitCheck PolicyId
@@ -152,131 +161,76 @@ opaque type Info = Info RouteView (String, PathTemplate)
 instance Show Info =
   let show (Info view _) = show (Redacted.make view)
 
-/// Dispatch-only fields; structurally compatible with Void.Rest.Server.RouteSpec.
-type alias Routing = {
-  method : HttpMethod
-  path : PathTemplate
-  query_params : List QueryParamSpec
-  unknown_query_policy : UnknownFieldPolicy
-}
+/// The executable and optional publication remain separate from the sealed
+/// inspection projection. Only Info enters diagnostics.
+opaque type Handler (r : ServiceRow) (e : ErrorRow) request input body =
+  | Handler Info (Bound r e request input body) (Option Publication)
 
-/// An operation and its executable authorization path, inseparable after binding.
-opaque type Handler (r : ServiceRow) (e : ErrorRow) input body =
-  | Handler {
-    info : Info
-    routing : Routing
-    run : input ->{r; e} OperationOutcome body
-  }
-
-/// Application-owned authentication. Failure short-circuits the operation.
-type alias Resolver (r : ServiceRow) (e : ErrorRow) method subject input =
-  input ->{r; e} Result Problem (Viewer method subject)
-
-source_details : Source^{} -> (OperationId, OperationSpec, Visibility)
-let source_details source =
+source_details :
+  Source -> OperationSpec -> Result Error (OperationId, Visibility, Option Publication)
+let source_details source spec =
   match source with
-  | Local id spec -> (id, spec, Unpublished)
-  | Exported pub -> (
-    Publish.publication_id pub,
-    Publish.publication_spec pub,
-    Published (Publish.publication_sets pub),
-  )
+  | Local id -> Ok (id, Unpublished, None)
+  | Exported options ->
+    Publish.publish spec options
+    |> Result.map_err PublicationFailed
+    |> Result.map (fun pub -> (
+      Publish.publication_id pub,
+      Published (Publish.publication_sets pub),
+      Some pub,
+    ))
 
-required_mode : Enforcement -> AccessMode
-let required_mode check =
-  match check with
-  | PublicHandler -> Public
-  | OptionalViewer -> OptionalAuth
-  | RequiredIdentity -> RequireAuth
-  | PermitCheck _ -> RequirePolicy
+enforcement : AccessMode -> Option PolicyId -> Result Error Enforcement
+let enforcement mode policy =
+  match (mode, policy) with
+  | (Public, None) -> Ok PublicHandler
+  | (OptionalAuth, None) -> Ok OptionalViewer
+  | (RequireAuth, None) -> Ok RequiredIdentity
+  | (RequirePolicy, Some id) -> Ok (PermitCheck id)
+  | _ -> Err AccessMismatch
 
+/// Name an already authorized execution path. A label cannot turn a public
+/// handler into a protected operation or replace the declaration's policy.
 bind :
   NamedOperation^{} ->
-  Enforcement ->
-  (input ->{r; e} OperationOutcome body) ->
-  Result Error (Handler r e input body)
-let bind named enforced execute =
-  let (operation, spec, visibility) = source_details named.source
-  if spec.access != required_mode enforced then
-    Err AccessMismatch
-  else
-    match Route.parse_route_template (Path.to_router_pattern spec.path) with
-    | Err _ -> Err InvalidTemplate
-    | Ok template ->
-      let view = {
-        handler = named.handler
-        operation
-        method = spec.method
-        template
-        declared = spec.access
-        enforced
-        visibility
-      }
-      let dispatch = {
-        method = spec.method
-        path = spec.path
-        query_params = List.map (fun p -> { ...p; description = None }) spec.query_params
-        unknown_query_policy = spec.unknown_query_policy
-      }
-      let info = Info view (Op.method_to_string spec.method, spec.path)
-      Ok (Handler { info; routing = dispatch; run = execute })
+  (Bound r e request input body)^{} ->
+  Result Error (Handler r e request input body)
+let bind named action =
+  let spec = Op.bound_spec action
+  let metadata = Op.view spec
+  let Ok enforced = enforcement metadata.access named.policy else Err AccessMismatch
+  let Ok template = Route.parse_route_template (Path.to_router_pattern metadata.path) else
+    Err InvalidTemplate
+  match source_details named.source spec with
+  | Err err -> Err err
+  | Ok (operation, visibility, exported) ->
+    let view = {
+      handler = named.handler
+      operation
+      method = metadata.method
+      template
+      declared = metadata.access
+      enforced
+      visibility
+    }
+    let projection = Info view (Op.method_to_string metadata.method, metadata.path)
+    Ok (Handler projection action exported)
 
-/// Bind an unguarded operation. Rejects any non-public declaration.
-public_handler :
-  NamedOperation^{} ->
-  (input ->{r; e} OperationOutcome body) ->
-  Result Error (Handler r e input body)
-let public_handler named execute = bind named PublicHandler execute
+/// The same checked operation supplies the HTTP mount and local execution.
+bound : Handler r e request input body -> Bound r e request input body
+let bound (Handler _ action _) = action
 
-with_viewer :
-  Resolver r e method subject input ->
-  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
-  input ->{r; e}
-  OperationOutcome body
-let with_viewer resolve execute input =
-  match resolve input with
-  | Err problem -> Err problem
-  | Ok viewer -> execute viewer input
+/// Publish only the validated opt-in contract, never a local registration.
+publication : (Handler r e request input body)^{} -> Option Publication
+let publication (Handler _ _ exported) = exported
 
-/// Resolve optional authentication; rejected credentials do not become guests.
-optional_handler :
-  NamedOperation^{} ->
-  Resolver r e method subject input ->
-  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
-  Result Error (Handler r e input body)
-let optional_handler named resolve execute = bind named OptionalViewer (with_viewer resolve execute)
-
-/// Require an authenticated Identity before invoking the bound handler.
-authenticated_handler :
-  NamedOperation^{} ->
-  Resolver r e method subject input ->
-  (Identity method subject -> input ->{r; e} OperationOutcome body) ->
-  Result Error (Handler r e input body)
-let authenticated_handler named resolve execute =
-  bind named RequiredIdentity (with_viewer resolve (Op.run_require_auth execute))
-
-/// Bind a named policy with its loader and Permit-gated executor. No caller
-/// can attach a policy label to an arbitrary unguarded callback.
-policy_handler :
-  NamedOperation^{} ->
-  PolicyId ->
-  Resolver r e method subject input ->
-  Op.PolicyOperation r e method subject resource reason input body ->
-  Result Error (Handler r e input body)
-let policy_handler named policy resolve operation =
-  bind named (PermitCheck policy) (with_viewer resolve (Op.run_require_policy operation))
-
-/// Execute the bound checks and operation with the caller's concrete effects.
-run : (Handler r e input body)^{} -> input ->{r; e} OperationOutcome body
-let run (Handler inner) input = inner.run input
-
-/// Extract dispatch fields from the same handler used for inspection.
-routing : Handler r e input body -> Routing
-let routing (Handler inner) = inner.routing
+/// Run the checked operation with its original effects.
+run : (Handler r e request input body)^{} -> input ->{r; e} OperationOutcome body
+let run handler input = Op.run (bound handler) input
 
 /// Extract only sealed, non-executable registration metadata.
-info : Handler r e input body -> Info
-let info (Handler inner) = inner.info
+info : (Handler r e request input body)^{} -> Info
+let info (Handler projection _ _) = projection
 
 /// A contribution in resolution order, optionally associated with a route.
 type alias EntryView = { stage : StageId; id : ContributionId; route : Option RouteView }

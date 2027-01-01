@@ -33,7 +33,7 @@ import Void.Rest.Operation as Operation exposing (
   DomainRule(..),
   ErrorSpec,
   HttpMethod(..),
-  OperationSpec,
+  OperationView,
 )
 import Void.Rest.Path as Path exposing (PathTemplate)
 import Void.Rest.Query exposing (QueryCardinality(..), QueryParamSpec, QueryPresence(..))
@@ -114,7 +114,7 @@ let rec check_duplicates_loop remaining seen_ids seen_routes parameters =
   | [] -> parameters
   | [pub, ...rest] ->
     let op_id = Publish.publication_id pub
-    let spec = Publish.publication_spec pub
+    let spec = Operation.view (Publish.publication_spec pub)
     let route = (Operation.method_to_string spec.method, spec.path)
     if List.any (== op_id) seen_ids then
       Err (DuplicateOperationId op_id)
@@ -162,27 +162,18 @@ let export_one_schema op_id part root_name exporter =
   |> Result.bind JsonDoc.parse
   |> Result.map_err (fun reason -> SchemaExportFailed { operation_id = op_id; part; reason })
 
-export_response_schema : OperationId -> OperationSpec -> Result ExportFailure (Option JValue)
+export_response_schema : OperationId -> OperationView -> Result ExportFailure (Option JValue)
 let export_response_schema op_id spec =
-  if not spec.has_response_body then
-    Ok None
-  else
-    match spec.response_schema with
-    | None ->
-      Err
-        (SchemaExportFailed {
-          operation_id = op_id
-          part = "response"
-          reason = "missing response schema exporter"
-        })
-    | Some exporter ->
-      let root = Publish.operation_id_to_string op_id ++ "Response"
-      Result.map Some (export_one_schema op_id "response" root exporter)
+  match spec.response_schema with
+  | None -> Ok None
+  | Some exporter ->
+    let root = Publish.operation_id_to_string op_id ++ "Response"
+    Result.map Some (export_one_schema op_id "response" root exporter)
 
 prepare_one : Publication -> Result ExportFailure PreparedOperation
 let prepare_one pub =
   let op_id = Publish.publication_id pub
-  let spec = Publish.publication_spec pub
+  let spec = Operation.view (Publish.publication_spec pub)
   let request =
     match spec.payload_schema with
     | None -> Ok None
@@ -449,7 +440,7 @@ let render_error_response_entry all_errors err_status =
     ]
   (Int.to_string err_status, body)
 
-render_success_response_entry : OperationSpec -> Option JValue -> (String, JValue)
+render_success_response_entry : OperationView -> Option JValue -> (String, JValue)
 let render_success_response_entry spec res_schema =
   let base = [("description", JString (status_description spec.success_status))]
   let sorted_headers = spec.response_header_names |> List.sort |> List.dedupe
@@ -468,7 +459,7 @@ let render_success_response_entry spec res_schema =
         ++ [("content", JObject [("application/json", JObject [("schema", schema_val)])])]
   (Int.to_string spec.success_status, JObject with_content)
 
-render_responses : OperationSpec -> Option JValue -> JValue
+render_responses : OperationView -> Option JValue -> JValue
 let render_responses spec res_schema =
   let success_entry = render_success_response_entry spec res_schema
   let declared_statuses = List.map (Problem.status_code _.status) spec.declared_errors
@@ -504,7 +495,7 @@ let render_operation_meta pub =
 render_operation : PreparedOperation -> JValue
 let render_operation prep =
   let pub = prep.publication
-  let spec = Publish.publication_spec pub
+  let spec = Operation.view (Publish.publication_spec pub)
   let meta = render_operation_meta pub
   let sec = render_security_field (Publish.publication_access pub)
   let params =
@@ -532,8 +523,8 @@ let render_operation prep =
 compare_prepared_by_method : PreparedOperation -> PreparedOperation -> Ordering
 let compare_prepared_by_method a b =
   compare
-    (method_rank (Publish.publication_spec a.publication).method)
-    (method_rank (Publish.publication_spec b.publication).method)
+    (method_rank (Operation.view (Publish.publication_spec a.publication)).method)
+    (method_rank (Operation.view (Publish.publication_spec b.publication)).method)
 
 render_paths : List PreparedOperation -> JValue
 let render_paths prepared =
@@ -548,7 +539,7 @@ let render_paths prepared =
         let method_entries =
           List.map
             (fun op -> (
-              method_key (Publish.publication_spec op.publication).method,
+              method_key (Operation.view (Publish.publication_spec op.publication)).method,
               render_operation op,
             ))
             ops

@@ -12,18 +12,15 @@
 module Void.Rest.Server exposing (
   ProblemEncoder,
   RouteInput,
-  RouteSpec,
   MountedRoute,
   MountError(..),
   json_content_type,
   default_problem_encoder,
   to_http_method,
-  route_spec,
-  simple_route_spec,
   path_param,
   path_param_by_name,
-  route_no_body,
-  route_json_body,
+  mount_no_body,
+  mount_json,
   mount_routes,
 )
 
@@ -42,12 +39,13 @@ import Void.Rest.Operation as Operation exposing (
   EncodedSuccess(..),
   HttpMethod(..),
   OperationOutcome,
-  OperationSpec,
+  Bound,
+  OperationView,
   ResponseHeader,
   SuccessKind,
 )
 import Void.Rest.Path as Path exposing (ParamName, PathTemplate)
-import Void.Rest.Query as Query exposing (ParsedQuery, QueryParamSpec, UnknownFieldPolicy(..))
+import Void.Rest.Query as Query exposing (ParsedQuery)
 
 /// Canonical JSON media type with UTF-8 charset for REST success bodies.
 json_content_type : String
@@ -66,15 +64,6 @@ type alias RouteInput payload = {
   query : ParsedQuery
   payload : payload
   request : ServerRequest
-}
-
-/// Route matching and query specification combining method, validated
-/// `PathTemplate`, and strict query settings.
-type alias RouteSpec = {
-  method : HttpMethod
-  path : PathTemplate
-  query_params : List QueryParamSpec
-  unknown_query_policy : UnknownFieldPolicy
 }
 
 /// A REST route ready to be mounted via `mount_routes` without wrapping
@@ -98,24 +87,6 @@ let to_http_method m =
   | Put -> Http.Method.PUT
   | Patch -> Http.Method.PATCH
   | Delete -> Http.Method.DELETE
-
-/// Derives a `RouteSpec` from a shared `OperationSpec`.
-route_spec : OperationSpec -> RouteSpec
-let route_spec spec = {
-  method = spec.method
-  path = spec.path
-  query_params = spec.query_params
-  unknown_query_policy = spec.unknown_query_policy
-}
-
-/// Builds a `RouteSpec` with no query parameters and `StrictUnknown` query policy.
-simple_route_spec : HttpMethod -> PathTemplate -> RouteSpec
-let simple_route_spec method path = {
-  method
-  path
-  query_params = []
-  unknown_query_policy = StrictUnknown
-}
 
 /// Looks up a captured path parameter by validated `ParamName`.
 path_param : ParamName -> RouteInput payload -> Option String
@@ -244,37 +215,34 @@ let render_outcome encoder success req outcome =
       |> problem_with_code "rest.response_encode_error"
       |> encode_problem encoder rid req
 
-parse_route_query : RouteSpec -> ServerRequest -> Result Problem ParsedQuery
+parse_route_query : OperationView -> ServerRequest -> Result Problem ParsedQuery
 let parse_route_query spec req =
   let raw_query = extract_raw_query req
   match Query.parse_query_string spec.unknown_query_policy spec.query_params raw_query with
   | Ok parsed -> Ok parsed
   | Err qerr -> Err (Query.query_error_to_problem qerr)
 
-/// Builds a `MountedRoute` for an operation without a JSON request body.
-///
-/// Query parameters are strictly validated via `Void.Rest.Query` before
-/// `handler` is ever called; `CurrentRequestId` is attached to all `Problem`
-/// responses automatically.
-route_no_body :
-  RouteSpec ->
-  SuccessKind body ->
-  (RouteInput Unit ->{CurrentRequestId | r; e} OperationOutcome body) ->
+mount :
+  (Bound {CurrentRequestId | r} e request (RouteInput payload) body)^{} ->
+  (Operation.Request request -> ServerRequest ->{r} Result Problem payload) ->
   MountedRoute r e
-let route_no_body spec success handler =
+let mount operation decode =
+  let spec = Operation.view (Operation.bound_spec operation)
   let run encoder params req =
     let rid = RequestId.current ()
     match parse_route_query spec req with
     | Err problem -> encode_problem encoder rid req problem
-    | Ok parsed_query ->
-      let input : RouteInput Unit = {
-        path_params = params
-        query = parsed_query
-        payload = ()
-        request = req
-      }
-      render_outcome encoder success req (handler input)
+    | Ok query ->
+      match decode (Operation.request operation) req with
+      | Err problem -> encode_problem encoder rid req problem
+      | Ok payload ->
+        let input = { path_params = params; query; payload; request = req }
+        render_outcome encoder (Operation.success operation) req (Operation.run operation input)
   MountedRoute { method = to_http_method spec.method; path = spec.path; run }
+
+/// Mount a body-free operation. Decoding adds no Async requirement.
+mount_no_body : (Bound {CurrentRequestId | r} e Unit (RouteInput Unit) body)^{} -> MountedRoute r e
+let mount_no_body operation = mount operation (fun _ _ -> Ok ())
 
 decode_json_payload : PureCodec Json payload -> ServerRequest ->{Async} Result Problem payload
 let decode_json_payload wire_codec req =
@@ -294,34 +262,15 @@ let decode_json_payload wire_codec req =
       | Err err -> Err (bad_body_problem "rest.invalid_payload" "Invalid request payload" err)
       | Ok decoded -> Ok decoded
 
-/// Builds a `MountedRoute` for an operation accepting a JSON request payload
-/// decoded by `wire_codec`.
-///
-/// Query validation runs before body decoding, and malformed JSON or schema
-/// mismatches return `400 Problem` via `ProblemEncoder` before `handler` runs.
-route_json_body :
-  RouteSpec ->
-  PureCodec Json payload ->
-  SuccessKind body ->
-  (RouteInput payload ->{CurrentRequestId, Async | r; e} OperationOutcome body) ->
+/// Decode with the declaration's codec after query parsing, before resolving a viewer.
+mount_json :
+  (Bound {CurrentRequestId, Async | r} e (PureCodec Json payload) (RouteInput payload) body)^{} ->
   MountedRoute {Async | r} e
-let route_json_body spec wire_codec success handler =
-  let run encoder params req =
-    let rid = RequestId.current ()
-    match parse_route_query spec req with
-    | Err problem -> encode_problem encoder rid req problem
-    | Ok parsed_query ->
-      match decode_json_payload wire_codec req with
-      | Err problem -> encode_problem encoder rid req problem
-      | Ok decoded ->
-        let input : RouteInput payload = {
-          path_params = params
-          query = parsed_query
-          payload = decoded
-          request = req
-        }
-        render_outcome encoder success req (handler input)
-  MountedRoute { method = to_http_method spec.method; path = spec.path; run }
+let mount_json operation =
+  mount operation (fun body req ->
+    match body with
+    | Operation.JsonBody wire -> decode_json_payload wire req
+  )
 
 /// A method may be registered only once for a given structural path.
 type MountError = DuplicateRoute
@@ -452,8 +401,11 @@ let dispatch_mounted encoder groups req =
 ///   Path.PathTemplate ->{Alloc}
 ///   Result Server.MountError (ServerRequest ->{CurrentRequestId; HttpServerError} ServerResponse)
 /// let mount_health_router health_path =
-///   let spec = Server.simple_route_spec Get health_path
-///   let route = Server.route_no_body spec (JsonSuccess Ok200 String.json) (fun _input -> Operation.ok "ok")
+///   let health = Operation.declare Get health_path Operation.Open {
+///     request = Operation.NoBody
+///     success = JsonSuccess Ok200 String.json
+///   }
+///   let route = Server.mount_no_body (Operation.bind_public health (fun _input -> Operation.ok "ok"))
 ///   match Server.mount_routes "/api" Server.default_problem_encoder [route] with
 ///   | Err err -> Err err
 ///   | Ok rest -> Ok (Http.Router.router Http.Router.config rest)
