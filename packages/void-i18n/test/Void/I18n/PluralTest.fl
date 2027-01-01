@@ -4,6 +4,7 @@ import Int64
 import Test exposing (expect, to)
 import Void.I18n.Locale as Locale exposing (Locale)
 import Void.I18n.Plural as Plural exposing (PluralCategory(..))
+import Void.I18n.Template as Template
 
 must_locale : String ->{; Test.AssertionFailed} Locale
 let rec must_locale raw =
@@ -33,9 +34,83 @@ suite "Void.I18n.Plural overflow-safe magnitude (VOID-08)" {
   }
 }
 
-suite "Void.I18n.Plural CLDR cardinal rules" {
-  test "English, Germanic, and simple Romance locales use n == 1 -> One | Other" {
-    let tags = ["en", "en-US", "de-DE", "nl", "sv", "es-419", "it", "pt-BR", "he", "bg"]
+category_forms : Plural.PluralForms (Template.Template p)
+let category_forms =
+  Plural.plural_forms (Template.literal "other")
+  |> Plural.with_zero (Template.literal "zero")
+  |> Plural.with_one (Template.literal "one")
+  |> Plural.with_two (Template.literal "two")
+  |> Plural.with_few (Template.literal "few")
+  |> Plural.with_many (Template.literal "many")
+
+// Unicode CLDR release-44, common/supplemental/plurals.xml (plain integers: v = e = 0)
+// and supplementalData.xml (parentLocale pt_PT). Unlisted languages use Void's fallback.
+suite "Void.I18n.Plural CLDR 44 cardinal rules" {
+  test.each [
+    ("he", 2, Two, "two"),
+    ("he-IL", -2, Two, "two"),
+    ("he", 0, Other, "other"),
+    ("he", 1, One, "one"),
+    ("he", 20, Other, "other"),
+    ("pt", 0, One, "one"),
+    ("pt-BR", 0, One, "one"),
+    ("pt-PT", 0, Other, "other"),
+    ("pt-AO", 0, Other, "other"),
+    ("PT-latn-mz-1990", 0, Other, "other"),
+    ("pt-US", 0, One, "one"),
+    ("pt-PT", 1, One, "one"),
+    ("pt-BR", 2, Other, "other"),
+    ("pt", 1000000, Many, "many"),
+    ("pt-PT", -2000000, Many, "many"),
+    ("sr", 5, Other, "other"),
+    ("ru", 5, Many, "many"),
+    ("es", 1000000, Many, "many"),
+    ("es-419", 999999, Other, "other"),
+    ("es", 0, Other, "other"),
+    ("it", 1000000, Many, "many"),
+    ("it-IT", 1000001, Other, "other"),
+    ("it", 0, Other, "other"),
+    ("tr", 1, One, "one"),
+    ("ka", 1, One, "one"),
+    ("ar", Int.min_value, Many, "many"),
+    ("fil", 1, Other, "other"),
+  ] "{0} classifies and renders {1}" (tag, count, category, text) {
+    let loc = must_locale tag
+    let tmpl = Template.plural_param (fun n -> n) category_forms
+    expect (Plural.cardinal_category loc count, Template.render_template loc tmpl count)
+    |> to.equal (category, text)
+  }
+
+  test.each [
+    ("ar", Int64.min_value, Few, "few"),
+    ("sr", Int64.min_value, Other, "other"),
+    ("pt-MO", 0i64, Other, "other"),
+    ("pt-BR", 0i64, One, "one"),
+    ("he", -2i64, Two, "two"),
+    ("es", 9007199255000000i64, Many, "many"),
+    ("es", 9007199255000001i64, Other, "other"),
+  ] "{0} classifies and renders Int64 {1} exactly" (tag, count, category, text) {
+    let loc = must_locale tag
+    let tmpl = Template.plural_int64_param (fun n -> n) category_forms
+    expect (Plural.cardinal_category_int64 loc count, Template.render_template loc tmpl count)
+    |> to.equal (category, text)
+  }
+
+  test "missing Hebrew Two uses the required other template, not One" {
+    let forms = Plural.plural_forms (Template.literal "items") |> Plural.with_one (Template.literal "item")
+    let tmpl = Template.plural_param (fun n -> n) forms
+    expect (Template.render_template (must_locale "he") tmpl 2) |> to.equal "items"
+  }
+
+  test.each ["pt-AO", "pt-CH", "pt-CV", "pt-FR", "pt-GQ", "pt-GW", "pt-LU", "pt-MO", "pt-MZ", "pt-ST", "pt-TL"]
+  "{0} inherits the pt-PT rule for zero and exact millions" (tag) {
+    let rule = Plural.cardinal_rule (must_locale tag)
+    expect (Plural.eval_plural_rule rule 0) |> to.equal Other
+    expect (Plural.eval_plural_rule rule 1000000) |> to.equal Many
+  }
+
+  test "one-other locales use One only for magnitude 1" {
+    let tags = ["en", "en-US", "de-DE", "nl", "sv", "da", "no", "nb", "nn", "el", "fi", "hu", "et", "bg", "tr", "ka"]
     List.each
       (fun tag ->
         let loc = must_locale tag
@@ -50,15 +125,17 @@ suite "Void.I18n.Plural CLDR cardinal rules" {
       tags
   }
 
-  test "French follows CLDR v44+ cardinal rule (0/1 -> One, exact millions -> Many, else Other)" {
-    let fr = must_locale "fr-CA"
+  test.each [("fr-CA", One), ("pt-BR", One), ("pt-PT", Other), ("es-419", Other), ("it", Other)]
+  "{0} selects {1} at zero and Many only at exact nonzero millions" (tag, zero) {
+    let loc = must_locale tag
     let cases =
       [
-        (0, One),
+        (0, zero),
         (1, One),
         (-1, One),
         (2, Other),
         (5, Other),
+        (21, Other),
         (999999, Other),
         (1000000, Many),
         (-1000000, Many),
@@ -67,54 +144,25 @@ suite "Void.I18n.Plural CLDR cardinal rules" {
         (Int.min_value, Other),
       ]
     List.each
-      (fun (n, expected) -> expect (Plural.cardinal_category fr n) |> to.equal expected)
+      (fun (n, expected) -> expect (Plural.cardinal_category loc n) |> to.equal expected)
       cases
-    expect (Plural.cardinal_category_int64 fr 1000000000000i64) |> to.equal Many
-    expect (Plural.cardinal_category_int64 fr Int64.min_value) |> to.equal Other
+    expect (Plural.cardinal_category_int64 loc 1000000000000i64) |> to.equal Many
+    expect (Plural.cardinal_category_int64 loc Int64.min_value) |> to.equal Other
   }
 
-  test "East and South Slavic locales classify One, Few, and Many across teen exceptions and min_value" {
-    let tags = ["ru-RU", "uk", "be", "sr-Cyrl-RS", "hr", "bs"]
-    let cases =
-      [
-        (0, Many),
-        (1, One),
-        (2, Few),
-        (3, Few),
-        (4, Few),
-        (5, Many),
-        (10, Many),
-        (11, Many),
-        (12, Many),
-        (13, Many),
-        (14, Many),
-        (20, Many),
-        (21, One),
-        (22, Few),
-        (24, Few),
-        (25, Many),
-        (101, One),
-        (102, Few),
-        (111, Many),
-        (112, Many),
-        (114, Many),
-        (121, One),
-        (-1, One),
-        (-2, Few),
-        (-5, Many),
-        (-11, Many),
-        (-21, One),
-        (Int.min_value, Many),
-      ]
+  test.each [("ru-RU", Many), ("uk", Many), ("be", Many), ("sr-Cyrl-RS", Other), ("hr", Other), ("bs", Other)]
+  "{0} uses {1} outside One and Few, including teens and signed minima" (tag, rest) {
+    let loc = must_locale tag
     List.each
-      (fun tag ->
-        let loc = must_locale tag
-        List.each
-          (fun (n, expected) -> expect (Plural.cardinal_category loc n) |> to.equal expected)
-          cases
-        expect (Plural.cardinal_category_int64 loc Int64.min_value) |> to.equal Many
-      )
-      tags
+      (fun n -> expect (Plural.cardinal_category loc n) |> to.equal One)
+      [1, 21, 101, 121, -1, -21]
+    List.each
+      (fun n -> expect (Plural.cardinal_category loc n) |> to.equal Few)
+      [2, 3, 4, 22, 24, 102, -2]
+    List.each
+      (fun n -> expect (Plural.cardinal_category loc n) |> to.equal rest)
+      [0, 5, 10, 11, 12, 13, 14, 20, 25, 111, 112, 114, -5, -11, Int.min_value]
+    expect (Plural.cardinal_category_int64 loc Int64.min_value) |> to.equal rest
   }
 
   test "Polish restricts One strictly to 1 while 21 is Many" {
@@ -185,8 +233,8 @@ suite "Void.I18n.Plural CLDR cardinal rules" {
     expect (Plural.cardinal_category_int64 ar Int64.min_value) |> to.equal Few
   }
 
-  test "East Asian, Turkic, and unlisted locales always classify as Other" {
-    let tags = ["ja-JP", "zh-Hans-CN", "ko", "vi", "th", "id", "ms", "tr", "ka", "fil", "eo"]
+  test "other-only and unsupported languages always classify as Other" {
+    let tags = ["ja-JP", "zh-Hans-CN", "ko", "vi", "th", "id", "ms", "fil", "eo"]
     List.each
       (fun tag ->
         let loc = must_locale tag
