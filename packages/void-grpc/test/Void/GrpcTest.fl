@@ -11,7 +11,6 @@ import Void.Grpc.Protocol as Protocol exposing (ConnectError(..))
 import Void.Http.Problem as Problem
 import Void.Policy exposing (ScopedLookup(..))
 import Void.Proto.Wire as Wire
-import Void.Rest.Operation exposing (AccessMode(..))
 
 invoke :
   Grpc.Registry {State} {} Method Int ->
@@ -25,28 +24,20 @@ let invoke registry caller raw =
   | Ok run -> Result.map Bytes.to_list (run caller)
 
 suite "Explicit Connect publications" {
-  test "a weaker spec cannot bypass policy; auth cannot be republished as optional" {
-    let opts = F.options ()
-    let op = F.operation (Ref.make [])
-    let spec = F.spec ()
-    let auth = { ...spec; access = RequireAuth }
-    let publish access = Grpc.publish_policy auth { ...opts; access } op
-    expect (Result.get_failure (publish OptionalAuth))
-      |> to.equal (Some (AccessWideningNotAllowed RequireAuth OptionalAuth))
-    expect (Result.get_failure (publish RequireAuth)) |> to.equal (Some PolicyRequired)
-    expect (Result.get_failure (publish RequirePolicy)) |> to.equal None
-  }
-
-  test.each [Public, OptionalAuth, RequireAuth] "policy cannot be published as {0}" (access) {
-    let opts = F.options ()
-    let op = F.operation (Ref.make [])
-    let publish = Grpc.publish_policy (F.spec ()) { ...opts; access } op
-    expect (Result.get_failure publish) |> to.equal (Some (AccessWideningNotAllowed RequirePolicy access))
+  test "only an explicitly contributed policy operation is callable" {
+    let trace = Ref.make []
+    let pub = must (Grpc.publish_policy (F.options ()) (F.operation trace))
+    let empty : Grpc.Registry {State} {} Method Int = must (Grpc.assemble [])
+    expect (Result.get_failure (Grpc.prepare empty request)) |> to.equal (Some Unimplemented)
+    let id = must (Core.parse_contribution_id "shop.update")
+    let registry = must (Grpc.assemble [must (Grpc.contribute id [] pub)])
+    expect (invoke registry (F.viewer 7) request_bytes) |> to.equal (Ok F.response_bytes)
+    expect (Ref.get trace) |> to.equal [Load 7 150, Execute 7 150]
   }
 
   test.each ["/Items/Read", "/a..Items/Read", "/a.Items/1", "/a.Items/:id", "/a.Items/Read/", "/a.Items/Read?q=x", "/a.Items/*", "a.Items/Read"] "invalid procedure {0}" (path) {
     let opts = F.options ()
-    let result = Grpc.publish_policy (F.spec ()) { ...opts; path } (F.operation (Ref.make []))
+    let result = Grpc.publish_policy { ...opts; path } (F.operation (Ref.make []))
     expect (Result.get_failure result) |> to.equal (Some InvalidProcedure)
   }
 
@@ -55,8 +46,8 @@ suite "Explicit Connect publications" {
     let b = must (Core.parse_contribution_id "b")
     let opts = F.options ()
     let op = F.operation (Ref.make [])
-    let first = must (Grpc.publish_policy (F.spec ()) opts op)
-    let second = must (Grpc.publish_policy (F.spec ()) { ...opts; path = "/shop.Other/Read" } op)
+    let first = must (Grpc.publish_policy opts op)
+    let second = must (Grpc.publish_policy { ...opts; path = "/shop.Other/Read" } op)
     let ca = must (Grpc.contribute a [After b] first)
     let cb = must (Grpc.contribute b [] first)
     let other = must (Grpc.contribute b [] second)
@@ -72,7 +63,7 @@ suite "Bare unary Protobuf and policy execution" {
     let trace = Ref.make []
     let opts = F.options ()
     let limits = must (Wire.make_limits { max_message_bytes = 4; max_depth = 1; max_fields = 1 })
-    let pub = must (Grpc.publish_policy (F.spec ()) { ...opts; limits } (F.operation trace))
+    let pub = must (Grpc.publish_policy { ...opts; limits } (F.operation trace))
     let id = must (Core.parse_contribution_id "shop.bounded")
     let registry = must (Grpc.assemble [must (Grpc.contribute id [] pub)])
     expect (invoke registry (F.viewer 7) [8, 1, 8, 2]) |> to.equal (Err ResourceExhausted)
@@ -120,7 +111,7 @@ suite "Bare unary Protobuf and policy execution" {
         | 2 -> ResourceMissing
         | _ -> ScopedFound 7
     }
-    let pub = must (Grpc.publish_scoped_policy (F.spec ()) (F.options ()) scoped)
+    let pub = must (Grpc.publish_scoped_policy (F.options ()) scoped)
     let id = must (Core.parse_contribution_id "shop.scoped")
     let registry = must (Grpc.assemble [must (Grpc.contribute id [] pub)])
     let owner = F.viewer 7
@@ -130,8 +121,15 @@ suite "Bare unary Protobuf and policy execution" {
     expect (invoke registry (F.viewer 8) request_bytes) |> to.equal (Err PermissionDenied)
     expect (Ref.get trace) |> to.equal [Load 7 1, Load 7 2, Load 8 150]
     Ref.set trace []
-    expect (invoke registry owner request_bytes) |> to.equal (Ok F.response_bytes)
+    let call = must (Grpc.prepare registry request)
+    let run = must (Grpc.decode call (must (Bytes.from_list request_bytes)))
+    expect (Result.map Bytes.to_list (run owner)) |> to.equal (Ok F.response_bytes)
     expect (Ref.get trace) |> to.equal [Load 7 150, Execute 7 150]
+    Ref.set trace []
+    expect (Result.get_failure (run Guest)) |> to.equal (Some Unauthenticated)
+    expect (Ref.get trace) |> to.equal []
+    expect (Result.get_failure (run (F.viewer 8))) |> to.equal (Some PermissionDenied)
+    expect (Ref.get trace) |> to.equal [Load 8 150]
   }
 
   test "truncated varint, unknown field, oversized message and gRPC envelope never reach lookup" {
