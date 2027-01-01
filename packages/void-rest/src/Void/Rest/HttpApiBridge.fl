@@ -14,176 +14,23 @@ module Void.Rest.HttpApiBridge exposing (
   run_in_httpapi_default,
 )
 
-import Codec
 import HttpApi
-import Int
-import Std.Base exposing (field, optional_field)
-import Void.Http.Problem as Problem exposing (
-  ErrorStatus,
-  FieldIssue,
-  InstanceUri,
-  Problem,
-  ProblemCode,
-)
-import Void.Http.RequestId as RequestId exposing (CurrentRequestId, RequestId)
+import Void.Http.Problem as Problem exposing (Problem)
+import Void.Http.RequestId as RequestId exposing (CurrentRequestId)
 import Void.Rest.Operation exposing (HttpMethod(..), OperationOutcome)
 
-type alias FieldIssueWire = {
-  field : String
-  message : String
-  code : Option String
-} deriving Schema
-
-type alias ProblemWire = {
-  status : Int
-  code : String
-  title : String
-  detail : Option String
-  instance_uri : Option String
-  request_id : Option String
-  issues : Option (List FieldIssueWire)
-} deriving Schema
-
-field_issue_wire_codec : PureCodec Json FieldIssueWire
-let field_issue_wire_codec = codec FieldIssueWire.schema {
-  field = field "field" String.json
-  message = field "message" String.json
-  code = optional_field "code" String.json
-}
-
-raw_problem_wire_codec : PureCodec Json ProblemWire
-let raw_problem_wire_codec = codec ProblemWire.schema {
-  status = field "status" Int.json
-  code = field "code" String.json
-  title = field "title" String.json
-  detail = optional_field "detail" String.json
-  instance_uri = optional_field "instance" String.json
-  request_id = optional_field "request_id" String.json
-  issues = optional_field "issues" (Codec.list field_issue_wire_codec)
-}
-
-schema_err : String -> String -> SchemaError
-let schema_err path message = SchemaError [{ path; message }]
-
-decode_optional_code : Option String -> Result SchemaError (Option ProblemCode)
-let decode_optional_code raw =
-  match raw with
-  | None -> Ok None
-  | Some text ->
-    match Problem.parse_code text with
-    | Ok parsed -> Ok (Some parsed)
-    | Err _ -> Err (schema_err "issues.code" "invalid problem code")
-
-decode_issue_list : List FieldIssueWire -> List FieldIssue -> Result SchemaError (List FieldIssue)
-let rec decode_issue_list remaining acc =
-  match remaining with
-  | [] -> Ok (List.reverse acc)
-  | [item, ...rest] ->
-    match decode_optional_code item.code with
-    | Err err -> Err err
-    | Ok parsed_code ->
-      let decoded = { field = item.field; message = item.message; code = parsed_code }
-      decode_issue_list rest ([decoded] ++ acc)
-
-decode_issues : Option (List FieldIssueWire) -> Result SchemaError (List FieldIssue)
-let decode_issues raw =
-  match raw with
-  | None -> Ok []
-  | Some items -> decode_issue_list items []
-
-decode_optional_instance : Option String -> Result SchemaError (Option InstanceUri)
-let decode_optional_instance raw =
-  match raw with
-  | None -> Ok None
-  | Some text ->
-    match Problem.parse_instance text with
-    | Ok uri -> Ok (Some uri)
-    | Err _ -> Err (schema_err "instance" "invalid instance URI")
-
-decode_optional_request_id : Option String -> Result SchemaError (Option RequestId)
-let decode_optional_request_id raw =
-  match raw with
-  | None -> Ok None
-  | Some text ->
-    match RequestId.parse text with
-    | Ok rid -> Ok (Some rid)
-    | Err _ -> Err (schema_err "request_id" "invalid request_id")
-
-attach_optional_detail : Option String -> Problem -> Problem
-let attach_optional_detail maybe_detail base =
-  match maybe_detail with
-  | Some text -> Problem.with_detail text base
-  | None -> base
-
-attach_optional_instance : Option InstanceUri -> Problem -> Problem
-let attach_optional_instance maybe_uri base =
-  match maybe_uri with
-  | Some uri -> Problem.with_instance uri base
-  | None -> base
-
-attach_optional_rid : Option RequestId -> Problem -> Problem
-let attach_optional_rid maybe_rid base =
-  match maybe_rid with
-  | Some rid -> Problem.with_request_id rid base
-  | None -> base
-
-build_problem_from_wire : ProblemWire -> ErrorStatus -> ProblemCode -> Result SchemaError Problem
-let build_problem_from_wire wire err_status err_code =
-  match
-    (
-      decode_optional_instance wire.instance_uri,
-      decode_optional_request_id wire.request_id,
-      decode_issues wire.issues,
-    )
-  with
-  | (Err err, _, _) -> Err err
-  | (_, Err err, _) -> Err err
-  | (_, _, Err err) -> Err err
-  | (Ok parsed_uri, Ok parsed_rid, Ok parsed_issues) ->
-    Ok
-      (Problem.make err_status err_code wire.title
-        |> attach_optional_detail wire.detail
-        |> attach_optional_instance parsed_uri
-        |> attach_optional_rid parsed_rid
-        |> Problem.with_issues parsed_issues)
-
-decode_problem_wire : ProblemWire -> Result SchemaError Problem
-let decode_problem_wire wire =
-  match (Problem.parse_status wire.status, Problem.parse_code wire.code) with
-  | (Err _, _) -> Err (schema_err "status" "status must be between 400 and 599")
-  | (_, Err _) -> Err (schema_err "code" "invalid problem code")
-  | (Ok err_status, Ok err_code) -> build_problem_from_wire wire err_status err_code
-
-encode_issue_wire : FieldIssue -> FieldIssueWire
-let encode_issue_wire item = {
-  field = item.field
-  message = item.message
-  code = Option.map Problem.code_to_string item.code
-}
-
-encode_problem_wire : Problem -> ProblemWire
-let encode_problem_wire problem =
-  let raw_issues = Problem.issues problem
-  let wire_issues =
-    if List.is_empty raw_issues then None else Some (List.map encode_issue_wire raw_issues)
-  {
-    status = Problem.status_int problem
-    code = Problem.code_to_string (Problem.code problem)
-    title = Problem.title problem
-    detail = Problem.detail problem
-    instance_uri = Option.map Problem.instance_uri_to_string (Problem.instance_uri problem)
-    request_id = Option.map RequestId.to_string (Problem.request_id problem)
-    issues = wire_issues
-  }
-
-/// Portable RFC 9457 `PureCodec Json Void.Http.Problem.Problem` for native
-/// `HttpApi.error_case` and `HttpApi.Derive.Problem` codecs.
+/// The RFC 9457 `Void.Http.Problem.json` codec for native `HttpApi` integrations.
 ///
-/// Uses `Codec.transform_result` (without `Codec.transform_as`) so it runs
-/// cleanly on Go, plain JS `rt`, and JS `effect`.
+/// ```flick
+/// import Codec
+/// import Void.Http.Problem as Problem
+/// import Void.Rest.HttpApiBridge as Bridge
+///
+/// decode_problem : Unknown -> Result SchemaError Problem.Problem
+/// let decode_problem raw = Codec.decode_result Bridge.problem_wire_codec raw
+/// ```
 problem_wire_codec : PureCodec Json Problem
-let problem_wire_codec =
-  Codec.transform_result decode_problem_wire encode_problem_wire raw_problem_wire_codec
+let problem_wire_codec = Problem.json
 
 /// Converts a `Void.Rest.Operation.HttpMethod` to native `HttpApi.Method`.
 to_httpapi_method : HttpMethod -> HttpApi.Method
