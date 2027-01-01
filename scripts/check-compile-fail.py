@@ -2614,7 +2614,7 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Admin.Publication` is a type, not a constructor or a service",
         expected_span_text="Admin.Publication",
-        expected_line_substring="let reject name = Admin.Publication { name; access = RequirePolicy; read = fun _ _ -> Ok [42] }",
+        expected_line_substring="let reject name = Admin.Publication { name; read = fun _ _ -> Ok [42] }",
     ),
     CompileFailCase(
         name="admin-private-schema-ctor",
