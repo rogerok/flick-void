@@ -1,4 +1,4 @@
-/// Pure CLDR cardinal pluralization rules and total `PluralForms` selection
+/// Pure CLDR 44 integer cardinal rules and total `PluralForms` selection
 /// with overflow-safe magnitude handling (`VOID-01`, `VOID-06`, `VOID-08`).
 ///
 /// All integer cardinal rules compute magnitude in `BigInt` (`abs_int64`) so
@@ -120,19 +120,44 @@ let abs_int64 n = BigInt.abs (Int64.to_bigint n)
 one_other_rule : BigInt -> PluralCategory
 let one_other_rule n = if n == 1n then One else Other
 
-// CLDR v44+ French integer cardinal rule:
-// - `One`: i = 0, 1
-// - `Many`: e = 0, i != 0, i % 1_000_000 == 0, v = 0 (exact non-zero millions)
-// - `Other`: all other integers
-french_rule : BigInt -> PluralCategory
-let french_rule n = if n == 0n || n == 1n then One else if n % 1000000n == 0n then Many else Other
+// CLDR 44 supplementalData.xml: pt_PT and its explicit parentLocale children.
+// All other regions inherit pt, including when a script or variants are present.
+portuguese_zero : Locale -> PluralCategory
+let portuguese_zero locale =
+  match Locale.locale_region locale with
+  | Some "PT"
+    | Some "AO"
+    | Some "CH"
+    | Some "CV"
+    | Some "FR"
+    | Some "GQ"
+    | Some "GW"
+    | Some "LU"
+    | Some "MO"
+    | Some "MZ"
+    | Some "ST"
+    | Some "TL" ->
+    Other
+  | _ -> One
 
-// East/South Slavic integer cardinal rule (`ru`, `uk`, `be`, `sr`, `hr`, `bs`):
-// - `One`: n % 10 == 1 && n % 100 != 11
-// - `Few`: n % 10 in 2..4 && n % 100 not in 12..14
-// - `Many`: all other integers (in CLDR East Slavic, `Other` is for decimals)
-slavic_rule : BigInt -> PluralCategory
-let slavic_rule n =
+// For plain integers (v = e = 0), fr, pt, es and it differ only at zero.
+romance_rule : Locale -> BigInt -> PluralCategory
+let romance_rule locale n =
+  if n == 0n then
+    match Locale.locale_language locale with
+    | "fr" -> One
+    | "pt" -> portuguese_zero locale
+    | _ -> Other
+  else if n < 1000000n then
+    one_other_rule n
+  else if n % 1000000n == 0n then
+    Many
+  else
+    Other
+
+// East and South Slavic share One and Few, but not the remaining category.
+slavic_rule : PluralCategory -> BigInt -> PluralCategory
+let slavic_rule remaining n =
   let mod10 = n % 10n
   let mod100 = n % 100n
   if mod10 == 1n && mod100 != 11n then
@@ -140,7 +165,7 @@ let slavic_rule n =
   else if mod10 >= 2n && mod10 <= 4n && (mod100 < 12n || mod100 > 14n) then
     Few
   else
-    Many
+    remaining
 
 // Polish integer cardinal rule (`pl`):
 // - `One`: n == 1
@@ -187,68 +212,29 @@ let arabic_rule n =
   else
     Other
 
-is_one_other_lang : String -> Bool
-let is_one_other_lang lang =
-  match lang with
-  | "en"
-    | "de"
-    | "nl"
-    | "sv"
-    | "da"
-    | "no"
-    | "nb"
-    | "nn"
-    | "es"
-    | "it"
-    | "pt"
-    | "el"
-    | "fi"
-    | "hu"
-    | "et"
-    | "bg"
-    | "he" ->
-    true
-  | _ -> false
-
-is_slavic_lang : String -> Bool
-let is_slavic_lang lang =
-  match lang with
-  | "ru" | "uk" | "be" | "sr" | "hr" | "bs" -> true
-  | _ -> false
-
-classify_language : String -> BigInt -> PluralCategory
-let classify_language lang mag =
-  if is_one_other_lang lang then
-    one_other_rule mag
-  else if lang == "fr" then
-    french_rule mag
-  else if is_slavic_lang lang then
-    slavic_rule mag
-  else if lang == "pl" then
-    polish_rule mag
-  else if lang == "cs" || lang == "sk" then
-    czech_slovak_rule mag
-  else if lang == "ar" then
-    arabic_rule mag
-  else
-    Other
-
-/// Classifies an `Int64` count into its CLDR integer cardinal `PluralCategory`
-/// for `locale` (dispatching on `Locale.locale_language locale`).
+/// Classifies the exact magnitude of a signed count using the following subset
+/// of Unicode CLDR 44 `common/supplemental/plurals.xml`. Built-in rules cover
+/// plain integer cardinals only, not fractions, compact notation or ordinals.
 ///
-/// Built-in language families:
-/// - `en`, `de`, `nl`, `sv`, `da`, `no`, `nb`, `nn`, `es`, `it`, `pt`, `el`,
-///   `fi`, `hu`, `et`, `bg`, `he`: `n == 1 -> One | _ -> Other`
-/// - `fr` (CLDR v44+ integer cardinal): `0, 1 -> One`, exact non-zero millions
-///   (`n % 1_000_000 == 0`) -> `Many`, `_ -> Other`
+/// - `en`, `de`, `nl`, `sv`, `da`, `no`, `nb`, `nn`, `el`, `fi`, `hu`, `et`,
+///   `bg`, `tr`, `ka`: `One` for 1, `Other` otherwise
+/// - `he`: `One` for 1, `Two` for 2, `Other` otherwise
+/// - `fr`, `pt`, `es`, `it`: `One` for 1, `Many` for nonzero multiples of
+///   1,000,000, `Other` otherwise, except that `fr` and `pt` also use `One` for 0.
+///   `pt-PT` and its CLDR 44 children (`AO`, `CH`, `CV`, `FR`, `GQ`, `GW`,
+///   `LU`, `MO`, `MZ`, `ST`, `TL`) use `Other` for 0. Other regions, including
+///   `BR`, inherit `pt`. Scripts and variants do not change this selection.
 /// - `ru`, `uk`, `be`, `sr`, `hr`, `bs`: `One` (`%10 == 1`, `%100 != 11`),
-///   `Few` (`%10 in 2..4`, `%100 not in 12..14`), `Many` otherwise
+///   `Few` (`%10 in 2..4`, `%100 not in 12..14`), otherwise `Many` for
+///   `ru`, `uk`, `be` and `Other` for `sr`, `hr`, `bs`
 /// - `pl`: `One` (`1`), `Few` (`%10 in 2..4`, `%100 not in 12..14`), `Many` otherwise
 /// - `cs`, `sk`: `One` (`1`), `Few` (`2..4`), `Other` otherwise
 /// - `ar`: `Zero` (`0`), `One` (`1`), `Two` (`2`), `Few` (`%100 in 3..10`),
 ///   `Many` (`%100 in 11..99`), `Other` otherwise
-/// - `ja`, `zh`, `ko`, `vi`, `th`, `id`, `ms`, `tr`, `ka`, and unlisted
-///   languages: always `Other`.
+/// - `ja`, `zh`, `ko`, `vi`, `th`, `id`, `ms`: always `Other`.
+///
+/// Unlisted languages are unsupported and always return `Other`. For any
+/// missing specialized form, `select_form` uses the required `other` form.
 ///
 /// ```flick
 /// import Void.I18n.Locale as Locale
@@ -265,7 +251,32 @@ let classify_language lang mag =
 /// ```
 cardinal_category_int64 : Locale -> Int64 -> PluralCategory
 let cardinal_category_int64 locale count =
-  classify_language (Locale.locale_language locale) (abs_int64 count)
+  let n = abs_int64 count
+  match Locale.locale_language locale with
+  | "en"
+    | "de"
+    | "nl"
+    | "sv"
+    | "da"
+    | "no"
+    | "nb"
+    | "nn"
+    | "el"
+    | "fi"
+    | "hu"
+    | "et"
+    | "bg"
+    | "tr"
+    | "ka" ->
+    one_other_rule n
+  | "he" -> if n == 2n then Two else one_other_rule n
+  | "fr" | "pt" | "es" | "it" -> romance_rule locale n
+  | "ru" | "uk" | "be" -> slavic_rule Many n
+  | "sr" | "hr" | "bs" -> slavic_rule Other n
+  | "pl" -> polish_rule n
+  | "cs" | "sk" -> czech_slovak_rule n
+  | "ar" -> arabic_rule n
+  | _ -> Other
 
 /// Classifies a 32-bit `Int` count into its CLDR integer cardinal `PluralCategory`
 /// for `locale` without overflow on `Int.min_value`.
