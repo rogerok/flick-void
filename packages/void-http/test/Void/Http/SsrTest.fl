@@ -401,6 +401,37 @@ suite "Void.Http.Ssr mount_ui_prefix SPA isolation and HEAD fallback" {
     expect (Http.Body.to_text (Http.ServerResponse.body r_sibling)) |> to.equal (Some "spa-index")
   }
 
+  test "orders Allow by declaration per normalized path and appends only implicit HEAD" {
+    let ui =
+      Ssr.mount_ui_prefix "/orders" [
+        Ssr.ui_route Http.Method.POST " draft " orders_index_handler,
+        Ssr.ui_route Http.Method.HEAD "/published" order_boom_handler,
+        Ssr.ui_get "/draft" orders_index_handler,
+        Ssr.ui_route Http.Method.POST "published" orders_index_handler,
+        Ssr.ui_route Http.Method.PATCH "draft" orders_index_handler,
+        Ssr.ui_get " /published " orders_index_handler,
+      ]
+    let client = [Http.Router.route (Some Http.Method.GET) "/*" spa_fallback_handler]
+    let app = Http.Router.router Http.Router.config (ui ++ client)
+
+    let draft = app (make_req Http.Method.DELETE "/orders/draft" [])
+    expect (Http.ServerResponse.status draft) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers draft))
+      |> to.equal (Some "POST, GET, PATCH, HEAD")
+
+    let published = app (make_req Http.Method.DELETE "/orders/published" [])
+    expect (Http.ServerResponse.status published) |> to.equal 405
+    expect (Http.Headers.get "allow" (Http.ServerResponse.headers published))
+      |> to.equal (Some "HEAD, POST, GET")
+
+    let implicit_head = app (make_req Http.Method.HEAD "/orders/draft" [])
+    let explicit_head = app (make_req Http.Method.HEAD "/orders/published" [])
+    let published_get = app (make_req Http.Method.GET "/orders/published" [])
+    expect (Http.ServerResponse.status implicit_head) |> to.equal 200
+    expect (Http.ServerResponse.status explicit_head) |> to.equal 500
+    expect (Http.ServerResponse.status published_get) |> to.equal 200
+  }
+
   test "strips query strings and fragments from Problem instance on 404 and 405 responses (VOID-04)" {
     let ui = Ssr.mount_ui_prefix "/orders" [Ssr.ui_get "/" orders_index_handler]
     let client = [Http.Router.route (Some Http.Method.GET) "/*" spa_fallback_handler]
