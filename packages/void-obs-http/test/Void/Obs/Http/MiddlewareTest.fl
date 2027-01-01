@@ -6,6 +6,7 @@
 module Void.Obs.Http.MiddlewareTest
 
 import AtomicRef
+import Cause
 import Deferred
 import Effect
 import Exit
@@ -18,6 +19,7 @@ import Http.Headers
 import Http.Method
 import Http.Middleware exposing (Handler)
 import Http.Router
+import Http.ServerError exposing (HttpServerError)
 import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
 import Layer
@@ -32,6 +34,60 @@ import Void.Obs.Http.Route as Route exposing (
   StatusClass(..),
 )
 import Void.Obs.Metrics as Metrics exposing (SeriesIdentity(..))
+import Void.Obs.Timing as Timing
+
+type Path = Plain | Routed
+  deriving Show
+
+type Event = Tick | Gauge BigInt | Enter | Count BigInt | Latency BigInt
+  deriving Eq, Show
+
+record : AtomicRef.AtomicRef (List Event) -> Event ->{State} Unit
+let record trace event =
+  let _ = AtomicRef.update_retry ([event] ++) trace
+  ()
+
+traced_env :
+  AtomicRef.AtomicRef (List Event) ->
+  Metrics.Collector ->{Alloc}
+  Layer {State} none {Metrics.Metrics, Host.Clock}
+let traced_env trace collector =
+  let ticks = AtomicRef.make 1000n
+  let clock =
+    Layer.succeed Host.Clock {
+      current_time_millis = fun () -> Effect.die "unexpected wall clock"
+      current_time_nanos = fun () -> Effect.die "unexpected wall clock"
+      monotonic_time_nanos = fun () ->
+        record trace Tick
+        AtomicRef.modify_retry (fun t -> (t, t + 5000n)) ticks
+    }
+  let metrics =
+    Layer.succeed Metrics.Metrics {
+      counter_add = fun name labels delta ->
+        record trace (Count delta)
+        Metrics.collector_record_counter collector name labels delta |> Result.map (fun _ -> ())
+      gauge_add = fun name labels delta ->
+        record trace (Gauge delta)
+        Metrics.collector_record_gauge_add collector name labels delta |> Result.map (fun _ -> ())
+      gauge_set = fun _ _ _ -> Effect.die "unexpected gauge reset"
+      histogram_observe = fun name labels buckets elapsed ->
+        record trace (Latency (Timing.elapsed_nanos elapsed))
+        Metrics.collector_record_histogram collector name labels (buckets, elapsed)
+        |> Result.map (fun _ -> ())
+      clock_skew = fun _ _ -> Effect.die "unexpected clock skew"
+      snapshot = fun () -> Metrics.collector_snapshot collector
+    }
+  Layer.merge metrics clock
+
+instrument :
+  Path ->
+  ObsHandler.HttpObsConfig ->
+  Handler r {HttpServerError | e} ->
+  Handler {Metrics.Metrics, Host.Clock | r} {HttpServerError | e}
+let instrument path config handler =
+  match path with
+  | Plain -> ObsMiddleware.with_http_metrics config handler
+  | Routed -> ObsMiddleware.with_router_metrics config handler
 
 type error MiddlewareBoom = MiddlewareBoom
   deriving Eq, Show
@@ -104,9 +160,9 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
 
     inspecting : Handler {IO} {}
     let inspecting _req =
-      ObsMiddleware.annotate_route_span article
       let has_route_span =
         List.any (== ("http.route", "/api/articles/:slug")) (References.span_annotations ())
+      ObsMiddleware.annotate_route_span article
       Http.ServerResponse.text (show has_route_span) {
         ...Http.ServerResponse.defaults
         status = Some 200
@@ -133,7 +189,8 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
     | Some sample -> expect sample.sum_nanos |> to.equal 5000000n
   }
 
-  test "observes 404 RouteNotFound via with_router_metrics and 500 failures via with_http_metrics" {
+  test.each [(Plain, Failed), (Routed, Completed ClientError4xx)]
+    "classifies RouteNotFound via {0} as {1} and arbitrary failures as Failed" (path, missing_outcome) {
     let known = must_template "/health"
     let fail_tpl = must_template "/boom"
     let matcher =
@@ -141,24 +198,27 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
     let collector = Metrics.new_collector Metrics.default_collector_config
     let clock = scripted_clock_layer [1000n, 3000n, 4000n, 9000n]
 
+    let decorate = fun _r resp -> Http.ServerResponse.set_header "x-obs-test" "seen" resp
     let empty_router =
       Http.Router.router Http.Router.config []
-      |> ObsMiddleware.with_router_metrics (ObsHandler.default_config matcher)
+      |> instrument path (ObsHandler.default_config matcher)
+      |> Http.Middleware.with_pre_response_handler decorate
 
-    failing : Handler {} {MiddlewareBoom}
+    failing : Handler {} {HttpServerError, MiddlewareBoom}
     let failing _req = Fail.fail MiddlewareBoom
 
     let fail_app =
       failing
-      |> ObsMiddleware.with_http_metrics (ObsHandler.default_config matcher)
-      |> Http.Middleware.with_pre_response_handler
-        (fun _r resp -> Http.ServerResponse.set_header "x-obs-test" "seen" resp)
+      |> instrument path (ObsHandler.default_config matcher)
+      |> Http.Middleware.with_pre_response_handler decorate
 
     let env = Layer.merge (Metrics.collector_layer collector) clock
 
     match provide env { run_handled empty_router (make_req Http.Method.GET "/missing-path-123" []) }
       with
-    | HandledErr _ -> ()
+    | HandledErr resp ->
+      expect (Http.Headers.get "x-obs-test" (Http.ServerResponse.headers resp))
+        |> to.equal (Some "seen")
     | _ -> Test.check (Test.is_true "expected HandledErr for router 404" false)
 
     match provide env { run_handled fail_app (make_req Http.Method.GET "/boom" []) } with
@@ -169,7 +229,7 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
     | _ -> Test.check (Test.is_true "expected HandledErr 500" false)
 
     let snap = Metrics.collector_snapshot collector
-    let missing_ls = Route.request_labels matcher Get Route.unmatched (Completed ClientError4xx)
+    let missing_ls = Route.request_labels matcher Get Route.unmatched missing_outcome
     let fail_ls = Route.request_labels matcher Get fail_tpl Failed
     expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries missing_ls) snap)
       |> to.equal (Some 1n)
@@ -189,13 +249,24 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
       |> to.equal (Some 0n)
   }
 
-  test "preserves 101 Switching Protocols untouched through to_handled" {
+  test "re-fails the original RouteNotFound before to_handled renders it" {
+    let router = Http.Router.router Http.Router.config []
+    let app = ObsMiddleware.with_router_metrics (ObsHandler.default_config Route.empty_route_matcher) router
+    let req = make_req Http.Method.GET "/not-found" []
+    let original = Effect.exit (task { router req })
+    let env = Layer.merge Metrics.noop_layer (scripted_clock_layer [1000n, 3000n])
+    let observed = provide env { Effect.exit (task { app req }) }
+    let err = Exit.find_error_option observed
+    expect (Option.map Http.ServerError.status err) |> to.equal (Some 404)
+    expect err |> to.equal (Exit.find_error_option original)
+  }
+  test.each [Plain, Routed] "preserves 101 Switching Protocols through {0} and to_handled" (path) {
     let ws = must_template "/ws"
     let matcher = must_matcher [{ method = Get; template = ws }]
     let collector = Metrics.new_collector Metrics.default_collector_config
     let clock = scripted_clock_layer [100n, 400n]
 
-    let app = upgrade_101_handler |> ObsMiddleware.with_http_metrics (ObsHandler.default_config matcher)
+    let app = upgrade_101_handler |> instrument path (ObsHandler.default_config matcher)
     let env = Layer.merge (Metrics.collector_layer collector) clock
 
     match
@@ -212,6 +283,8 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
       expect (Http.ServerResponse.status resp) |> to.equal 101
       expect (Http.Headers.get "upgrade" (Http.ServerResponse.headers resp))
         |> to.equal (Some "websocket")
+      expect (Http.Headers.get "connection" (Http.ServerResponse.headers resp))
+        |> to.equal (Some "Upgrade")
     | _ -> Test.check (Test.is_true "expected HandledOk 101" false)
 
     let snap = Metrics.collector_snapshot collector
@@ -226,15 +299,13 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
       |> to.equal (Some 0n)
   }
 
-  test "decrements in_flight to 0n and records Interrupted when handler fiber is interrupted" {
+  test.each [Plain, Routed] "finalizes {0} once and preserves the interrupting fiber" (path) {
     let slow = must_template "/slow"
     let matcher = must_matcher [{ method = Get; template = slow }]
     let collector = Metrics.new_collector Metrics.default_collector_config
-    let clock = scripted_clock_layer [1000n, 6000n]
+    let trace = AtomicRef.make []
     let entered : Deferred.Deferred none Unit = Deferred.make ()
-
-    let obs_cfg = ObsHandler.default_config matcher
-    let env = Layer.merge (Metrics.collector_layer collector) clock
+    let env = traced_env trace collector
     let inflight_ls = Route.in_flight_labels matcher Get slow
 
     let fiber_exit =
@@ -245,13 +316,13 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
               s
               (fun _ -> ())
               (task {
-                ObsMiddleware.with_http_metrics
-                  obs_cfg
-                  (fun _req ->
-                    let _ = Deferred.succeed () entered
-                    Effect.never ()
-                  )
-                  (make_req Http.Method.GET "/slow" [])
+                waiting : Handler {Async, State} {HttpServerError}
+                let waiting _req =
+                  record trace Enter
+                  let _ = Deferred.succeed () entered
+                  Effect.never ()
+                let app = instrument path (ObsHandler.default_config matcher) waiting
+                app (make_req Http.Method.GET "/slow" [])
               })
           Deferred.await_ entered
           let during =
@@ -260,12 +331,18 @@ suite "Void.Obs.Http.Middleware span annotation, status classes, and 101 pass-th
               (BoundedSeries inflight_ls)
               (Metrics.collector_snapshot collector)
           expect during |> to.equal (Some 1n)
-          Fiber.interrupt fiber
+          Fiber.interrupt_as (Some 504.0) fiber
           Fiber.await_ fiber
         }
       }
 
-    expect (Exit.has_interrupts fiber_exit) |> to.be_true
+    match Exit.failure fiber_exit with
+    | None -> Test.check (Test.is_true "expected cancellation" false)
+    | Some cause ->
+      expect (Cause.has_interrupts_only cause) |> to.be_true
+      expect (Cause.interruptors cause) |> to.equal [504.0]
+    expect (List.reverse (AtomicRef.get trace))
+      |> to.equal [Tick, Gauge 1n, Enter, Gauge (-1n), Tick, Count 1n, Latency 5000n]
     let snap = Metrics.collector_snapshot collector
     let int_ls = Route.request_labels matcher Get slow Interrupted
     expect (Metrics.counter_value Route.requests_total_metric (BoundedSeries int_ls) snap)
