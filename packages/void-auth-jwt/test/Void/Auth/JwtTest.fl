@@ -31,9 +31,6 @@ type alias StatelessRawWire = { sub : String; exp : Float }
 type alias VersionedRawWire = { sub : String; exp : Float; ver : Int }
   deriving Schema
 
-type alias BadVersionWire = { sub : String; exp : Float; ver : Int }
-  deriving Schema
-
 type alias ExtraFieldWire = { sub : String; exp : Float; extra : String }
   deriving Schema
 
@@ -42,9 +39,6 @@ let stateless_raw_wire = Codec.json StatelessRawWire.schema
 
 versioned_raw_wire : PureCodec Json VersionedRawWire
 let versioned_raw_wire = Codec.json VersionedRawWire.schema
-
-bad_version_wire : PureCodec Json BadVersionWire
-let bad_version_wire = Codec.json BadVersionWire.schema
 
 extra_field_wire : PureCodec Json ExtraFieldWire
 let extra_field_wire = Codec.json ExtraFieldWire.schema
@@ -119,15 +113,10 @@ let decode_jwt_segment index raw_jwt =
 
 decode_jwt_payload_json : PureCodec Json a -> Redacted String -> Result String a
 let decode_jwt_payload_json wire token =
-  match decode_jwt_segment 1 (Redacted.reveal token) with
-  | None -> Err "expected decodable JWT payload segment"
-  | Some payload_text ->
-    match Json.parse payload_text with
-    | Err _ -> Err "expected valid JSON in JWT payload segment"
-    | Ok payload_json ->
-      match Codec.decode_result wire payload_json with
-      | Err _ -> Err "JWT payload JSON did not match expected schema"
-      | Ok decoded -> Ok decoded
+  let Some text = decode_jwt_segment 1 (Redacted.reveal token) else Err "expected JWT payload text"
+  let Ok json = Json.parse text else Err "expected valid JSON in JWT payload segment"
+  Codec.decode_result wire json
+  |> Result.map_err (fun _ -> "JWT payload JSON did not match expected schema")
 
 tamper_signature : String -> String
 let tamper_signature raw_jwt =
@@ -282,8 +271,10 @@ let check_malformed_tokens key_a =
     expect (AuthJwt.verify_hs256 key_a (now + 600.0) blank_sub_tok) |> to.equal (Err Malformed)
   | Err msg -> Test.check (Test.is_true msg false)
 
-  match sign_raw_wire bad_version_wire key_a { sub = "7"; exp = now + 300.0; ver = 0 } with
+  match sign_raw_wire versioned_raw_wire key_a { sub = "42"; exp = now + 300.0; ver = 0 } with
   | Ok zero_ver_tok ->
+    let payload = decode_jwt_payload_json versioned_raw_wire zero_ver_tok
+    expect (payload |> Result.map .ver) |> to.equal (Ok 0)
     expect (codec_a.verify zero_ver_tok) |> to.equal (Err Malformed)
     expect (AuthJwt.verify_hs256 key_a now zero_ver_tok) |> to.equal (Err Malformed)
   | Err msg -> Test.check (Test.is_true msg false)

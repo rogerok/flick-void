@@ -595,30 +595,27 @@ let parse_matched_value name raw_value =
     | Err _ -> CookieMalformed
     | Ok validated -> CookieAccepted (CookieCredential { name; value = validated })
 
-type ScanMatch = NoMatch | SingleMatch String | DuplicateMatch
+matching_equals : CookieName -> String -> Option Int
+let matching_equals name segment =
+  let Some eq = String.index_of "=" segment else None
+  if trim_ows (String.slice 0 eq segment) == cookie_name_text name then Some eq else None
 
-match_segment_value : String -> String -> Option String
-let match_segment_value target_name segment =
-  match String.index_of "=" segment with
-  | None -> None
-  | Some eq ->
-    if trim_ows (String.slice 0 eq segment) == target_name then
-      Some (String.slice (eq + 1) (String.length segment) segment)
-    else
-      None
-
-scan_cookie_segments : String -> List String -> ScanMatch -> ScanMatch
-let rec scan_cookie_segments target_name segments state =
+scan_cookie_segments : CookieName -> List String -> Option String -> CookieExtraction
+let rec scan_cookie_segments name segments matched_value =
   match segments with
-  | [] -> state
+  | [] ->
+    match matched_value with
+    | None -> CookieAbsent
+    | Some raw_value -> parse_matched_value name raw_value
   | [segment, ...rest] ->
-    match match_segment_value target_name segment with
-    | None -> scan_cookie_segments target_name rest state
-    | Some raw_val ->
-      match state with
-      | NoMatch -> scan_cookie_segments target_name rest (SingleMatch raw_val)
-      | SingleMatch _ -> DuplicateMatch
-      | DuplicateMatch -> DuplicateMatch
+    match matching_equals name segment with
+    | None -> scan_cookie_segments name rest matched_value
+    | Some eq ->
+      match matched_value with
+      | Some _ -> CookieMalformed
+      | None ->
+        let raw_value = String.slice (eq + 1) (String.length segment) segment
+        scan_cookie_segments name rest (Some raw_value)
 
 /// Strictly extracts a single session cookie matching `name` from a raw `Cookie` header.
 ///
@@ -632,12 +629,7 @@ extract_cookie_by_name : CookieName -> Option String -> CookieExtraction
 let extract_cookie_by_name name header =
   match header with
   | None -> CookieAbsent
-  | Some raw ->
-    let target = cookie_name_text name
-    match scan_cookie_segments target (String.split ";" raw) NoMatch with
-    | NoMatch -> CookieAbsent
-    | DuplicateMatch -> CookieMalformed
-    | SingleMatch raw_value -> parse_matched_value name raw_value
+  | Some raw -> scan_cookie_segments name (String.split ";" raw) None
 
 /// Strictly extracts the configured session cookie for `policy` from a raw `Cookie` header.
 extract_cookie : CookiePolicy -> Option String -> CookieExtraction
@@ -654,11 +646,8 @@ let has_auth_cookie policy header =
   match header with
   | None -> false
   | Some raw ->
-    let target = cookie_name_text (policy_name policy)
-    match scan_cookie_segments target (String.split ";" raw) NoMatch with
-    | NoMatch -> false
-    | SingleMatch _ -> true
-    | DuplicateMatch -> true
+    let name = policy_name policy
+    List.any (fun segment -> Option.is_some (matching_equals name segment)) (String.split ";" raw)
 
 /// Builds a fail-fast `Void.Auth` authentication method from a raw `Cookie` header
 /// using a custom error for malformed/duplicated cookies.
