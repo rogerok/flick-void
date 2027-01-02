@@ -33,6 +33,7 @@ import Conduit.Model exposing (
   decode_comments_body_json,
   decode_error_body_json,
   encode_new_comment_json,
+  error_body_codec,
   new_comment,
   new_comment_body,
   new_comment_body_codec,
@@ -71,11 +72,11 @@ let populated_comment = {
   }
 }
 
-expect_decode_err : Result SchemaError a ->{Async; Test.AssertionFailed} Unit
-let expect_decode_err res =
-  match res with
-  | Err _ -> expect true |> to.be_true
-  | Ok _ -> Test.check (Test.is_true "expected Err, got Ok" false)
+expect_parse_error : (String -> Result SchemaError a) -> String ->{Async; Test.AssertionFailed} Unit
+let expect_parse_error decode text =
+  let Err parse_error = Json.parse text else
+    Test.check (Test.is_true "expected malformed JSON fixture" false)
+  expect (Result.get_failure (decode text)) |> to.equal (Some parse_error)
 
 expect_decode_err_with : String -> Result SchemaError a ->{Async; Test.AssertionFailed} Unit
 let expect_decode_err_with expected_fragment res =
@@ -89,29 +90,11 @@ let expect_decode_err_with expected_fragment res =
   | Ok _ ->
     Test.check (Test.is_true "expected decode error containing \{expected_fragment}, got Ok" false)
 
-decode_new_comment_json : String -> Result SchemaError { body : Option String }
-let decode_new_comment_json text =
-  match Json.parse text with
-  | Ok raw -> Codec.decode_result new_comment raw
-  | Err err -> Err err
-
-decode_new_comment_body_json : String -> Result SchemaError { comment : { body : Option String } }
-let decode_new_comment_body_json text =
-  match Json.parse text with
-  | Ok raw -> Codec.decode_result new_comment_body raw
-  | Err err -> Err err
-
 encode_wire : PureCodec Json a -> a -> Result SchemaError String
-let encode_wire wire value =
-  match Codec.encode_result wire value with
-  | Ok json -> Ok (Json.stringify json)
-  | Err err -> Err err
+let encode_wire wire value = Codec.encode_result wire value |> Result.map Json.stringify
 
 decode_wire : PureCodec Json a -> String -> Result SchemaError a
-let decode_wire wire text =
-  match Json.parse text with
-  | Ok raw -> Codec.decode_result wire raw
-  | Err err -> Err err
+let decode_wire wire text = Json.parse text |> Result.bind (Codec.decode_result wire)
 
 suite "Conduit.Model JSON wire contract" {
   test "profile_codec, comment_codec, comment_body_codec, and comments_body_codec match independent JSON across None/Some bio and image (#308)" {
@@ -189,40 +172,35 @@ suite "Conduit.Model JSON wire contract" {
     let with_body = { comment = { body = Some "First comment" } }
     let with_body_json = "{\"comment\":{\"body\":\"First comment\"}}"
     expect (encode_new_comment_json with_body) |> to.equal (Ok with_body_json)
-    expect (decode_new_comment_body_json with_body_json) |> to.equal (Ok with_body)
-    expect (decode_new_comment_json "{\"body\":\"First comment\"}")
+    expect (decode_wire new_comment_body with_body_json) |> to.equal (Ok with_body)
+    expect (decode_wire new_comment "{\"body\":\"First comment\"}")
       |> to.equal (Ok { body = Some "First comment" })
 
     let without_body = { comment = { body = None } }
     let without_body_json = "{\"comment\":{}}"
     expect (encode_new_comment_json without_body) |> to.equal (Ok without_body_json)
-    expect (decode_new_comment_body_json without_body_json) |> to.equal (Ok without_body)
-    expect (decode_new_comment_body_json "{\"comment\":{\"body\":null}}")
+    expect (decode_wire new_comment_body without_body_json) |> to.equal (Ok without_body)
+    expect (decode_wire new_comment_body "{\"comment\":{\"body\":null}}")
       |> to.equal (Ok without_body)
-    expect (decode_new_comment_json "{}") |> to.equal (Ok { body = None })
-    expect (decode_new_comment_json "{\"body\":null}") |> to.equal (Ok { body = None })
-
-    match Json.parse "{\"comment\":{\"body\":null}}" with
-    | Ok raw -> expect (Codec.decode_result new_comment_body_codec raw) |> to.equal (Ok without_body)
-    | Err err -> Test.check (Test.is_true "unexpected json parse error: \{show err}" false)
-
-    match Json.parse "{\"body\":null}" with
-    | Ok raw -> expect (Codec.decode_result new_comment_codec raw) |> to.equal (Ok { body = None })
-    | Err err -> Test.check (Test.is_true "unexpected json parse error: \{show err}" false)
+    expect (decode_wire new_comment "{}") |> to.equal (Ok { body = None })
+    expect (decode_wire new_comment "{\"body\":null}") |> to.equal (Ok { body = None })
+    expect (decode_wire new_comment_body_codec "{\"comment\":{\"body\":null}}")
+      |> to.equal (Ok without_body)
+    expect (decode_wire new_comment_codec "{\"body\":null}") |> to.equal (Ok { body = None })
 
     expect_decode_err_with "path = \"comment.body\""
-      (decode_new_comment_body_json "{\"comment\":{\"body\":123}}")
+      (decode_wire new_comment_body "{\"comment\":{\"body\":123}}")
     expect_decode_err_with "path = \"comment.body\""
-      (decode_new_comment_body_json "{\"comment\":{\"body\":true}}")
+      (decode_wire new_comment_body "{\"comment\":{\"body\":true}}")
     expect_decode_err_with "path = \"comment.body\""
-      (decode_new_comment_body_json "{\"comment\":{\"body\":[]}}")
+      (decode_wire new_comment_body "{\"comment\":{\"body\":[]}}")
     expect_decode_err_with "path = \"comment.body\""
-      (decode_new_comment_body_json "{\"comment\":{\"body\":{}}}")
+      (decode_wire new_comment_body "{\"comment\":{\"body\":{}}}")
     expect_decode_err_with "extra"
-      (decode_new_comment_body_json "{\"comment\":{\"body\":null,\"extra\":1}}")
-    expect_decode_err_with "path = \"comment\""
-      (decode_new_comment_body_json "{\"comment\":null}")
-    expect_decode_err_with "a missing key" (decode_new_comment_body_json "{}")
+      (decode_wire new_comment_body "{\"comment\":{\"body\":null,\"extra\":1}}")
+    expect_decode_err_with "extra" (decode_wire new_comment_body "{\"comment\":{},\"extra\":1}")
+    expect_decode_err_with "path = \"comment\"" (decode_wire new_comment_body "{\"comment\":null}")
+    expect_decode_err_with "a missing key" (decode_wire new_comment_body "{}")
   }
 
   test "exports strict JSON Schema for new_comment and new_comment_body" {
@@ -258,8 +236,8 @@ suite "Conduit.Model JSON wire contract" {
 
   test "rejects malformed, missing-field, and wrong-type CommentBody JSON" {
     let ok_author = "\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}"
-    expect_decode_err (decode_comment_body_json "")
-    expect_decode_err (decode_comment_body_json "{not-json")
+    expect_parse_error decode_comment_body_json ""
+    expect_parse_error decode_comment_body_json "{not-json"
     expect_decode_err_with "object" (decode_comment_body_json "null")
     expect_decode_err_with "object" (decode_comment_body_json "[]")
     expect_decode_err_with "a missing key" (decode_comment_body_json "{}")
@@ -291,8 +269,8 @@ suite "Conduit.Model JSON wire contract" {
   test "rejects malformed, non-array, and invalid-item CommentsBody JSON" {
     let ok_item =
       "{\"id\":42,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":\"First comment\",\"author\":{\"username\":\"alice\",\"bio\":null,\"image\":null,\"following\":false}}"
-    expect_decode_err (decode_comments_body_json "")
-    expect_decode_err (decode_comments_body_json "{\"comments\":[")
+    expect_parse_error decode_comments_body_json ""
+    expect_parse_error decode_comments_body_json "{\"comments\":["
     expect_decode_err_with "object" (decode_comments_body_json "null")
     expect_decode_err_with "object" (decode_comments_body_json "[]")
     expect_decode_err_with "a missing key" (decode_comments_body_json "{}")
@@ -307,15 +285,18 @@ suite "Conduit.Model JSON wire contract" {
 
   test "decodes independent RealWorld ErrorBody JSON fixtures" {
     let wire = "{\"errors\":{\"body\":[\"can't be blank\"]}}"
-    expect (decode_error_body_json wire) |> to.equal (Ok { errors = [("body", ["can't be blank"])] })
+    let problem = { errors = [("body", ["can't be blank"])] }
+    expect (encode_wire error_body_codec problem) |> to.equal (Ok wire)
+    expect (decode_error_body_json wire) |> to.equal (Ok problem)
+    expect (encode_wire error_body_codec { errors = [] }) |> to.equal (Ok "{\"errors\":{}}")
     expect (decode_error_body_json "{\"errors\":{}}") |> to.equal (Ok { errors = [] })
     expect (decode_error_body_json "{\"errors\":{\"body\":[\"can't be blank\",\"is too short\"]}}")
       |> to.equal (Ok { errors = [("body", ["can't be blank", "is too short"])] })
   }
 
   test "rejects malformed, missing-key, and non-object/non-array ErrorBody JSON" {
-    expect_decode_err (decode_error_body_json "")
-    expect_decode_err (decode_error_body_json "{\"errors\":")
+    expect_parse_error decode_error_body_json ""
+    expect_parse_error decode_error_body_json "{\"errors\":"
     expect_decode_err_with "object" (decode_error_body_json "null")
     expect_decode_err_with "object" (decode_error_body_json "[]")
     expect_decode_err_with "a missing key" (decode_error_body_json "{}")
