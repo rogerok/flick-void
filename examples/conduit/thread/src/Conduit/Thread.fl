@@ -18,8 +18,8 @@ module Conduit.Thread exposing (
   snapshot_for,
 )
 
+import Chunk
 import Conduit.Comment exposing (
-  CommentId,
   CommentOperationError,
   article_slug_text,
   comment_id_of,
@@ -69,7 +69,7 @@ type alias ScopeEntry = {
 /// `Authenticated`; within each partition, keys sort by viewer key text then
 /// article slug text using Flick's cross-target `Ord String` order.
 type ScopeKey = AnonScope String | AuthScope String String
-  deriving Eq, Show
+  deriving Eq, Ord, Show
 
 scope_key_of : ThreadScope -> ScopeKey
 let scope_key_of thread_scope =
@@ -77,17 +77,6 @@ let scope_key_of thread_scope =
   match thread_scope.session with
   | Anonymous -> AnonScope slug
   | Authenticated viewer -> AuthScope (viewer_key_text viewer) slug
-
-compare_scope_key : ScopeKey -> ScopeKey -> Ordering
-let compare_scope_key a b =
-  match (a, b) with
-  | (AnonScope sa, AnonScope sb) -> compare sa sb
-  | (AnonScope _, AuthScope _ _) -> LT
-  | (AuthScope _ _, AnonScope _) -> GT
-  | (AuthScope va sa, AuthScope vb sb) ->
-    match compare va vb with
-    | EQ -> compare sa sb
-    | other -> other
 
 /// Monomorphic weight-balanced binary tree (delta 3, ratio 2, matching `std`'s
 /// `OrderedMap` invariants) specialized to `ScopeKey`/`ScopeEntry` so Go avoids
@@ -165,7 +154,7 @@ let rec tree_get key tree =
   match tree with
   | ScopeLeaf -> None
   | ScopeNode n ->
-    match compare_scope_key key n.key with
+    match compare key n.key with
     | LT -> tree_get key n.left
     | GT -> tree_get key n.right
     | EQ -> Some n.entry
@@ -175,7 +164,7 @@ let rec tree_insert key entry tree =
   match tree with
   | ScopeLeaf -> tree_node key entry ScopeLeaf ScopeLeaf
   | ScopeNode n ->
-    match compare_scope_key key n.key with
+    match compare key n.key with
     | LT -> tree_balance n.key n.entry (tree_insert key entry n.left) n.right
     | GT -> tree_balance n.key n.entry n.left (tree_insert key entry n.right)
     | EQ -> ScopeNode { ...n; key; entry }
@@ -215,7 +204,7 @@ let rec tree_remove key tree =
   match tree with
   | ScopeLeaf -> ScopeLeaf
   | ScopeNode n ->
-    match compare_scope_key key n.key with
+    match compare key n.key with
     | LT -> tree_balance n.key n.entry (tree_remove key n.left) n.right
     | GT -> tree_balance n.key n.entry n.left (tree_remove key n.right)
     | EQ -> tree_glue n.left n.right
@@ -230,10 +219,8 @@ let rec tree_fold f acc tree =
     tree_fold f after_mid n.right
 
 tree_to_list : ScopeTree -> List ScopeEntry
-let rec tree_to_list tree =
-  match tree with
-  | ScopeLeaf -> []
-  | ScopeNode n -> List.concat [tree_to_list n.left, [n.entry], tree_to_list n.right]
+let tree_to_list tree =
+  tree_fold (fun acc _ entry -> Chunk.append entry acc) Chunk.empty tree |> Chunk.to_list
 
 type ScopePath = PathDone | PathNext ScopeEntry ScopeTree ScopePath
 
@@ -323,28 +310,24 @@ let start_fetch entry =
   let effect = FetchThread { thread_scope = entry.thread_scope; read_version = entry.read_version }
   (next_entry, [effect], NoReadSettled)
 
-has_comment_id : CommentId -> List Comment -> Bool
-let has_comment_id target comments = List.any (fun item -> comment_id_of item == target) comments
-
-replace_by_id : Comment -> List Comment -> List Comment
-let replace_by_id updated comments =
-  List.map (if comment_id_of _1 == comment_id_of updated then updated else _1) comments
-
 apply_list_mutation : ThreadMutation -> List Comment -> List Comment
 let apply_list_mutation mutation comments =
+  let index_of item =
+    let target = comment_id_of item
+    List.find_index (fun current -> comment_id_of current == target) comments
   match mutation with
   | AppendComment item ->
-    if has_comment_id (comment_id_of item) comments then
-      comments
-    else
-      List.concat [comments, [item]]
+    match index_of item with
+    | Some _ -> comments
+    | None -> List.append comments [item]
   | ReplaceComment item ->
-    if has_comment_id (comment_id_of item) comments then replace_by_id item comments else comments
+    match index_of item with
+    | Some index -> List.set index item comments
+    | None -> comments
   | UpsertComment item ->
-    if has_comment_id (comment_id_of item) comments then
-      replace_by_id item comments
-    else
-      List.concat [comments, [item]]
+    match index_of item with
+    | Some index -> List.set index item comments
+    | None -> List.append comments [item]
   | RemoveComment target -> List.filter (fun item -> comment_id_of item != target) comments
 
 apply_mutation : ThreadMutation -> SnapshotState -> SnapshotState
@@ -372,6 +355,18 @@ let handle_snapshot_requested thread_scope store =
   | ReadLoading _ | ReadLoadingCoalesced _ -> no_change store
   | ReadIdle | ReadFailed _ -> commit_entry store (start_fetch entry)
 
+reload_after_advance : ScopeEntry -> ThreadStore -> ThreadTransition
+let reload_after_advance bumped store =
+  match bumped.read_state with
+  | ReadLoading active_ver ->
+    commit_entry store (
+      { ...bumped; read_state = ReadLoadingCoalesced active_ver },
+      [],
+      NoReadSettled,
+    )
+  | ReadLoadingCoalesced _ -> commit_entry store (bumped, [], NoReadSettled)
+  | ReadIdle | ReadFailed _ -> commit_entry store (start_fetch bumped)
+
 handle_committed_mutation : ThreadScope -> ThreadMutation -> ThreadStore -> ThreadTransition
 let handle_committed_mutation thread_scope mutation store =
   let entry = find_or_init thread_scope store
@@ -381,15 +376,8 @@ let handle_committed_mutation thread_scope mutation store =
     snapshot = apply_mutation mutation entry.snapshot
   }
   match (bumped.read_state, bumped.snapshot) with
-  | (ReadLoading active_ver, _) ->
-    commit_entry store (
-      { ...bumped; read_state = ReadLoadingCoalesced active_ver },
-      [],
-      NoReadSettled,
-    )
-  | (ReadLoadingCoalesced _, _) -> commit_entry store (bumped, [], NoReadSettled)
-  | (ReadIdle, Cold) | (ReadFailed _, Cold) -> commit_entry store (start_fetch bumped)
   | (ReadIdle, Warm _) | (ReadFailed _, Warm _) -> commit_entry store (bumped, [], NoReadSettled)
+  | _ -> reload_after_advance bumped store
 
 resolve_in_flight :
   ThreadScope ->
@@ -398,15 +386,12 @@ resolve_in_flight :
   ThreadStore ->
   ThreadTransition
 let resolve_in_flight thread_scope read_ver on_fresh store =
-  match lookup_entry thread_scope store with
-  | None -> no_change store
-  | Some entry ->
-    match entry.read_state with
-    | ReadIdle | ReadFailed _ -> no_change store
-    | ReadLoading active_ver ->
-      if active_ver == read_ver then commit_entry store (on_fresh entry) else no_change store
-    | ReadLoadingCoalesced active_ver ->
-      if active_ver == read_ver then commit_entry store (start_fetch entry) else no_change store
+  let Some entry = lookup_entry thread_scope store else no_change store
+  match entry.read_state with
+  | ReadLoading active_ver when active_ver == read_ver -> commit_entry store (on_fresh entry)
+  | ReadLoadingCoalesced active_ver when active_ver == read_ver ->
+    commit_entry store (start_fetch entry)
+  | _ -> no_change store
 
 handle_snapshot_loaded :
   ThreadScope -> ReadVersion -> List Comment -> ThreadStore -> ThreadTransition
@@ -458,15 +443,7 @@ request_fresh_snapshot : ThreadScope -> ThreadStore -> ThreadTransition
 let request_fresh_snapshot thread_scope store =
   let entry = find_or_init thread_scope store
   let bumped = { ...entry; read_version = next_read_version entry.read_version }
-  match bumped.read_state with
-  | ReadLoading active_ver ->
-    commit_entry store (
-      { ...bumped; read_state = ReadLoadingCoalesced active_ver },
-      [],
-      NoReadSettled,
-    )
-  | ReadLoadingCoalesced _ -> commit_entry store (bumped, [], NoReadSettled)
-  | ReadIdle | ReadFailed _ -> commit_entry store (start_fetch bumped)
+  reload_after_advance bumped store
 
 evict_matched_entry : ScopeEntry -> Option ScopeEntry
 let evict_matched_entry entry =
