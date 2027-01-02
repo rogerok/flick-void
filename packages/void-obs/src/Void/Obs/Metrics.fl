@@ -34,6 +34,7 @@ module Void.Obs.Metrics exposing (
   collector_record_counter,
   collector_record_gauge_add,
   collector_record_gauge_set,
+  collector_record_gauge_with,
   collector_record_histogram,
   collector_record_clock_skew,
   collector_layer,
@@ -54,6 +55,8 @@ module Void.Obs.Metrics exposing (
 )
 
 import AtomicRef
+import Effect
+import Latch
 import Layer
 import OrderedMap
 import Seq
@@ -134,14 +137,13 @@ type alias MetricsSnapshot = {
   active_series_count : Int
 }
 
-type MetricKey = MetricKey (MetricName, SeriesIdentity)
-  deriving Eq, Ord
+type alias SeriesTable a = OrderedMap.OrderedMap (MetricName, SeriesIdentity) a
 
 type alias CollectorState = {
-  counters : OrderedMap.OrderedMap MetricKey BigInt
-  gauges : OrderedMap.OrderedMap MetricKey BigInt
-  histograms : OrderedMap.OrderedMap MetricKey HistogramSample
-  clock_skew_events : OrderedMap.OrderedMap MetricKey BigInt
+  counters : SeriesTable BigInt
+  gauges : SeriesTable BigInt
+  histograms : SeriesTable HistogramSample
+  clock_skew_events : SeriesTable BigInt
   overflow_events : BigInt
   active_series_count : Int
 }
@@ -152,6 +154,7 @@ opaque type Collector =
   | Collector {
     config : CollectorConfig
     state : AtomicRef.AtomicRef CollectorState
+    gauge_gate : Latch.Latch
   }
 
 /// Concrete Flick service for recording and snapshotting low-cardinality metrics
@@ -224,25 +227,26 @@ let empty_snapshot = {
 
 /// Allocates a fresh, isolated `Collector` backed by its own `AtomicRef`.
 new_collector : CollectorConfig ->{Alloc} Collector
-let new_collector config = Collector { config; state = AtomicRef.make empty_state }
+let new_collector config =
+  Collector { config; state = AtomicRef.make empty_state; gauge_gate = Latch.make true }
 
 state_to_snapshot : CollectorState -> MetricsSnapshot
 let state_to_snapshot st = {
   counters =
     List.map
-      (fun (MetricKey (name, series), value) -> { name; series; value })
+      (fun ((name, series), value) -> { name; series; value })
       (Seq.to_list (OrderedMap.to_seq st.counters))
   gauges =
     List.map
-      (fun (MetricKey (name, series), value) -> { name; series; value })
+      (fun ((name, series), value) -> { name; series; value })
       (Seq.to_list (OrderedMap.to_seq st.gauges))
   histograms =
     List.map
-      (fun (MetricKey (name, series), sample) -> { name; series; sample })
+      (fun ((name, series), sample) -> { name; series; sample })
       (Seq.to_list (OrderedMap.to_seq st.histograms))
   clock_skew_events =
     List.map
-      (fun (MetricKey (name, series), count) -> { name; series; count })
+      (fun ((name, series), count) -> { name; series; count })
       (Seq.to_list (OrderedMap.to_seq st.clock_skew_events))
   overflow_events = st.overflow_events
   active_series_count = st.active_series_count
@@ -256,18 +260,30 @@ let collector_snapshot (Collector c) = state_to_snapshot (AtomicRef.get c.state)
 reset_collector : Collector ->{State} Unit
 let reset_collector (Collector c) = AtomicRef.store empty_state c.state
 
-type SeriesResolution = ExistingBounded | AllocateBounded | RouteOverflow | RejectAtCap
-
-resolve_series_slot : CollectorConfig -> Bool -> Int -> SeriesResolution
-let resolve_series_slot cfg already_exists active_count =
-  if already_exists then
-    ExistingBounded
-  else if active_count < max_series_value cfg.max_series then
-    AllocateBounded
+update_series :
+  (CollectorConfig, CollectorState) ->
+  (MetricName, LabelSet) ->
+  SeriesTable a ->
+  (Option a -> a) ->
+  (Result RecordError (SeriesIdentity, a), SeriesTable a, CollectorState)
+let update_series (cfg, st) (name, labels) table next_value =
+  let store key series previous admitted =
+    let value = next_value previous
+    (Ok (series, value), OrderedMap.insert key value table, admitted)
+  let bounded = BoundedSeries labels
+  let key = (name, bounded)
+  let existing = OrderedMap.get key table
+  if Option.is_some existing then
+    store key bounded existing st
+  else if st.active_series_count < max_series_value cfg.max_series then
+    store key bounded None { ...st; active_series_count = st.active_series_count + 1 }
   else
+    let next = { ...st; overflow_events = st.overflow_events + 1n }
     match cfg.overflow_policy with
-    | RollupToOverflow -> RouteOverflow
-    | RejectOverflow -> RejectAtCap
+    | RejectOverflow -> (Err CardinalityLimitExceeded, table, next)
+    | RollupToOverflow ->
+      let overflow = (name, OverflowSeries)
+      store overflow OverflowSeries (OrderedMap.get overflow table) next
 
 next_min : Option BigInt -> BigInt -> Option BigInt
 let next_min current sample =
@@ -311,39 +327,6 @@ let update_histogram_sample buckets nanos existing =
     max_nanos = next_max base.max_nanos nanos
   }
 
-apply_counter_state :
-  CollectorConfig ->
-  (MetricName, LabelSet) ->
-  BigInt ->
-  CollectorState ->
-  (Result RecordError SeriesIdentity, CollectorState)
-let apply_counter_state cfg (name, labels) delta st =
-  let bounded_key = MetricKey (name, BoundedSeries labels)
-  let existing = OrderedMap.get bounded_key st.counters
-  match resolve_series_slot cfg (Option.is_some existing) st.active_series_count with
-  | RejectAtCap -> (
-    Err CardinalityLimitExceeded,
-    { ...st; overflow_events = st.overflow_events + 1n },
-  )
-  | RouteOverflow ->
-    let ov_key = MetricKey (name, OverflowSeries)
-    let prev = Option.with_default 0n (OrderedMap.get ov_key st.counters)
-    let next_counters = OrderedMap.insert ov_key (prev + delta) st.counters
-    (
-      Ok OverflowSeries,
-      { ...st; counters = next_counters; overflow_events = st.overflow_events + 1n },
-    )
-  | ExistingBounded ->
-    let prev = Option.with_default 0n existing
-    let next_counters = OrderedMap.insert bounded_key (prev + delta) st.counters
-    (Ok (BoundedSeries labels), { ...st; counters = next_counters })
-  | AllocateBounded ->
-    let next_counters = OrderedMap.insert bounded_key delta st.counters
-    (
-      Ok (BoundedSeries labels),
-      { ...st; counters = next_counters; active_series_count = st.active_series_count + 1 },
-    )
-
 /// Records a non-negative counter delta directly into `collector`, returning
 /// the resolved `SeriesIdentity` (`BoundedSeries` or `OverflowSeries`).
 collector_record_counter :
@@ -352,87 +335,82 @@ let collector_record_counter (Collector c) name labels delta =
   if delta < 0n then
     Err NegativeCounterDelta
   else
-    AtomicRef.modify_retry (apply_counter_state c.config (name, labels) delta _) c.state
+    AtomicRef.modify_retry
+      (fun st ->
+        let (result, counters, next) =
+          update_series (c.config, st) (name, labels) st.counters (fun prev ->
+            Option.with_default 0n prev + delta
+          )
+        (Result.map (fun (series, _) -> series) result, { ...next; counters })
+      )
+      c.state
 
 apply_gauge_state :
   CollectorConfig ->
   (MetricName, LabelSet) ->
-  (Option BigInt -> BigInt) ->
-  CollectorState ->
-  (Result RecordError SeriesIdentity, CollectorState)
-let apply_gauge_state cfg (name, labels) next_value st =
-  let bounded_key = MetricKey (name, BoundedSeries labels)
-  let existing = OrderedMap.get bounded_key st.gauges
-  match resolve_series_slot cfg (Option.is_some existing) st.active_series_count with
-  | RejectAtCap -> (
-    Err CardinalityLimitExceeded,
-    { ...st; overflow_events = st.overflow_events + 1n },
-  )
-  | RouteOverflow ->
-    let ov_key = MetricKey (name, OverflowSeries)
-    let prev = OrderedMap.get ov_key st.gauges
-    let next_gauges = OrderedMap.insert ov_key (next_value prev) st.gauges
-    (Ok OverflowSeries, { ...st; gauges = next_gauges; overflow_events = st.overflow_events + 1n })
-  | ExistingBounded ->
-    let next_gauges = OrderedMap.insert bounded_key (next_value existing) st.gauges
-    (Ok (BoundedSeries labels), { ...st; gauges = next_gauges })
-  | AllocateBounded ->
-    let next_gauges = OrderedMap.insert bounded_key (next_value None) st.gauges
-    (
-      Ok (BoundedSeries labels),
-      { ...st; gauges = next_gauges; active_series_count = st.active_series_count + 1 },
-    )
+  (BigInt -> BigInt)^{} ->
+  (CollectorState -> (Result RecordError (SeriesIdentity, BigInt), CollectorState))^{}
+let apply_gauge_state cfg key next_value st =
+  let (result, gauges, next) =
+    update_series (cfg, st) key st.gauges (fun prev -> next_value (Option.with_default 0n prev))
+  (result, { ...next; gauges })
+
+type GaugeAttempt a = Completed a | WaitingFor Latch.Latch
+
+// Only failed acquisition can be retried. Once acquired, keep the exact update,
+// publication and release together, even if the caller is interrupted.
+try_record_gauge :
+  Collector ->
+  (MetricName, LabelSet) ->
+  (BigInt -> BigInt)^{} ->
+  (SeriesIdentity -> BigInt ->{r} a) ->{State | r}
+  GaugeAttempt (Result RecordError a)
+let try_record_gauge (Collector c) key next_value publish =
+  let update () =
+    match AtomicRef.modify_retry (apply_gauge_state c.config key next_value) c.state with
+    | Err err -> Err err
+    | Ok (series, value) -> Ok (publish series value)
+  Effect.uninterruptible
+    (task {
+      if Latch.close c.gauge_gate then
+        Completed (Effect.ensuring (task { Latch.open c.gauge_gate }) (task { update () }))
+      else
+        WaitingFor c.gauge_gate
+    })
+
+// Waiting must inherit the caller's interruption policy, not the writer's mask.
+record_when_ready : (Unit ->{r} GaugeAttempt a) ->{State | r} a
+let rec record_when_ready attempt =
+  match attempt () with
+  | Completed result -> result
+  | WaitingFor gate -> Latch.when_open gate (task { record_when_ready attempt })
+
+/// Updates the resolved gauge from its exact level (initially zero) and publishes
+/// the committed level once before another gauge writer can enter this collector.
+/// Only the pure update can be retried. The publisher must not re-enter gauge
+/// recording on this collector or wait for another such writer.
+collector_record_gauge_with :
+  Collector ->
+  (MetricName, LabelSet) ->
+  (BigInt -> BigInt)^{} ->
+  (SeriesIdentity -> BigInt ->{r} a) ->{State | r}
+  Result RecordError a
+let collector_record_gauge_with collector key next_value publish =
+  record_when_ready (fun () -> try_record_gauge collector key next_value publish)
 
 /// Adds a signed `BigInt` delta to a gauge series in `collector`, returning
 /// the resolved `SeriesIdentity`.
 collector_record_gauge_add :
   Collector -> MetricName -> LabelSet -> BigInt ->{State} Result RecordError SeriesIdentity
-let collector_record_gauge_add (Collector c) name labels delta =
-  AtomicRef.modify_retry
-    (apply_gauge_state c.config (name, labels) (fun prev -> Option.with_default 0n prev + delta) _)
-    c.state
+let collector_record_gauge_add collector name labels delta =
+  collector_record_gauge_with collector (name, labels) (+ delta) (fun series _ -> series)
 
 /// Sets a gauge series in `collector` to an exact `BigInt` value, returning
 /// the resolved `SeriesIdentity`.
 collector_record_gauge_set :
   Collector -> MetricName -> LabelSet -> BigInt ->{State} Result RecordError SeriesIdentity
-let collector_record_gauge_set (Collector c) name labels value =
-  AtomicRef.modify_retry (apply_gauge_state c.config (name, labels) (fun _ -> value) _) c.state
-
-apply_histogram_state :
-  CollectorConfig ->
-  (MetricName, LabelSet) ->
-  (HistogramBuckets, BigInt) ->
-  CollectorState ->
-  (Result RecordError SeriesIdentity, CollectorState)
-let apply_histogram_state cfg (name, labels) (buckets, nanos) st =
-  let bounded_key = MetricKey (name, BoundedSeries labels)
-  let existing = OrderedMap.get bounded_key st.histograms
-  match resolve_series_slot cfg (Option.is_some existing) st.active_series_count with
-  | RejectAtCap -> (
-    Err CardinalityLimitExceeded,
-    { ...st; overflow_events = st.overflow_events + 1n },
-  )
-  | RouteOverflow ->
-    let ov_key = MetricKey (name, OverflowSeries)
-    let prev = OrderedMap.get ov_key st.histograms
-    let updated = update_histogram_sample buckets nanos prev
-    let next_hist = OrderedMap.insert ov_key updated st.histograms
-    (
-      Ok OverflowSeries,
-      { ...st; histograms = next_hist; overflow_events = st.overflow_events + 1n },
-    )
-  | ExistingBounded ->
-    let updated = update_histogram_sample buckets nanos existing
-    let next_hist = OrderedMap.insert bounded_key updated st.histograms
-    (Ok (BoundedSeries labels), { ...st; histograms = next_hist })
-  | AllocateBounded ->
-    let updated = update_histogram_sample buckets nanos None
-    let next_hist = OrderedMap.insert bounded_key updated st.histograms
-    (
-      Ok (BoundedSeries labels),
-      { ...st; histograms = next_hist; active_series_count = st.active_series_count + 1 },
-    )
+let collector_record_gauge_set collector name labels value =
+  collector_record_gauge_with collector (name, labels) (fun _ -> value) (fun series _ -> series)
 
 /// Records a histogram observation in `collector`, returning the resolved
 /// `SeriesIdentity`.
@@ -444,52 +422,66 @@ collector_record_histogram :
   Result RecordError SeriesIdentity
 let collector_record_histogram (Collector c) name labels (buckets, elapsed) =
   let nanos = Timing.elapsed_nanos elapsed
-  AtomicRef.modify_retry (apply_histogram_state c.config (name, labels) (buckets, nanos) _) c.state
-
-apply_clock_skew_state :
-  CollectorConfig ->
-  MetricName ->
-  LabelSet ->
-  (CollectorState -> (Result RecordError SeriesIdentity, CollectorState))^{}
-let apply_clock_skew_state cfg name labels st =
-  let bounded_key = MetricKey (name, BoundedSeries labels)
-  let existing = OrderedMap.get bounded_key st.clock_skew_events
-  match resolve_series_slot cfg (Option.is_some existing) st.active_series_count with
-  | RejectAtCap -> (
-    Err CardinalityLimitExceeded,
-    { ...st; overflow_events = st.overflow_events + 1n },
-  )
-  | RouteOverflow ->
-    let ov_key = MetricKey (name, OverflowSeries)
-    let prev = Option.with_default 0n (OrderedMap.get ov_key st.clock_skew_events)
-    let next_skew = OrderedMap.insert ov_key (prev + 1n) st.clock_skew_events
-    (
-      Ok OverflowSeries,
-      { ...st; clock_skew_events = next_skew; overflow_events = st.overflow_events + 1n },
+  AtomicRef.modify_retry
+    (fun st ->
+      let (result, histograms, next) =
+        update_series
+          (c.config, st)
+          (name, labels)
+          st.histograms
+          (update_histogram_sample buckets nanos)
+      (Result.map (fun (series, _) -> series) result, { ...next; histograms })
     )
-  | ExistingBounded ->
-    let prev = Option.with_default 0n existing
-    let next_skew = OrderedMap.insert bounded_key (prev + 1n) st.clock_skew_events
-    (Ok (BoundedSeries labels), { ...st; clock_skew_events = next_skew })
-  | AllocateBounded ->
-    let next_skew = OrderedMap.insert bounded_key 1n st.clock_skew_events
-    (
-      Ok (BoundedSeries labels),
-      { ...st; clock_skew_events = next_skew; active_series_count = st.active_series_count + 1 },
-    )
+    c.state
 
 /// Records a backwards-clock (`ClockSkew`) event in `collector`, returning the
 /// resolved `SeriesIdentity`.
 collector_record_clock_skew :
   Collector -> MetricName -> LabelSet ->{State} Result RecordError SeriesIdentity
 let collector_record_clock_skew (Collector c) name labels =
-  AtomicRef.modify_retry (apply_clock_skew_state c.config name labels _) c.state
+  AtomicRef.modify_retry
+    (fun st ->
+      let (result, clock_skew_events, next) =
+        update_series (c.config, st) (name, labels) st.clock_skew_events (fun prev ->
+          Option.with_default 0n prev + 1n
+        )
+      (Result.map (fun (series, _) -> series) result, { ...next; clock_skew_events })
+    )
+    c.state
 
 ignore_series_identity : Result RecordError SeriesIdentity -> Result RecordError Unit
 let ignore_series_identity res =
   match res with
   | Ok _ -> Ok ()
   | Err err -> Err err
+
+collector_service :
+  Collector ->
+  {
+    counter_add : MetricName -> LabelSet -> BigInt ->{State} Result RecordError Unit
+    gauge_add : MetricName -> LabelSet -> BigInt ->{State} Result RecordError Unit
+    gauge_set : MetricName -> LabelSet -> BigInt ->{State} Result RecordError Unit
+    histogram_observe : MetricName ->
+      LabelSet ->
+      HistogramBuckets ->
+      ElapsedNanos ->{State}
+      Result RecordError Unit
+    clock_skew : MetricName -> LabelSet ->{State} Result RecordError Unit
+    snapshot : Unit ->{State} MetricsSnapshot
+  }
+let collector_service collector = {
+  counter_add = fun name labels delta ->
+    ignore_series_identity (collector_record_counter collector name labels delta)
+  gauge_add = fun name labels delta ->
+    ignore_series_identity (collector_record_gauge_add collector name labels delta)
+  gauge_set = fun name labels value ->
+    ignore_series_identity (collector_record_gauge_set collector name labels value)
+  histogram_observe = fun name labels buckets elapsed ->
+    ignore_series_identity (collector_record_histogram collector name labels (buckets, elapsed))
+  clock_skew = fun name labels ->
+    ignore_series_identity (collector_record_clock_skew collector name labels)
+  snapshot = fun () -> collector_snapshot collector
+}
 
 /// Provides `Metrics` backed by a caller-owned isolated `Collector`.
 ///
@@ -510,43 +502,12 @@ let ignore_series_identity res =
 ///     Metrics.total_counter_volume name (Metrics.collector_snapshot collector)
 /// ```
 collector_layer : Collector -> Layer {State} none {Metrics}
-let collector_layer collector =
-  Layer.succeed Metrics {
-    counter_add = fun name labels delta ->
-      ignore_series_identity (collector_record_counter collector name labels delta)
-    gauge_add = fun name labels delta ->
-      ignore_series_identity (collector_record_gauge_add collector name labels delta)
-    gauge_set = fun name labels value ->
-      ignore_series_identity (collector_record_gauge_set collector name labels value)
-    histogram_observe = fun name labels buckets elapsed ->
-      ignore_series_identity (collector_record_histogram collector name labels (buckets, elapsed))
-    clock_skew = fun name labels ->
-      ignore_series_identity (collector_record_clock_skew collector name labels)
-    snapshot = fun () -> collector_snapshot collector
-  }
+let collector_layer collector = Layer.succeed Metrics (collector_service collector)
 
 /// Allocates a fresh isolated `Collector` and builds a `Metrics` layer for it.
 isolated_collector_layer : CollectorConfig -> Layer {Alloc, State} none {Metrics}
 let isolated_collector_layer config =
-  Layer.effect
-    Metrics
-    (task {
-      let collector = new_collector config
-      {
-        counter_add = fun name labels delta ->
-          ignore_series_identity (collector_record_counter collector name labels delta)
-        gauge_add = fun name labels delta ->
-          ignore_series_identity (collector_record_gauge_add collector name labels delta)
-        gauge_set = fun name labels value ->
-          ignore_series_identity (collector_record_gauge_set collector name labels value)
-        histogram_observe = fun name labels buckets elapsed ->
-          ignore_series_identity
-            (collector_record_histogram collector name labels (buckets, elapsed))
-        clock_skew = fun name labels ->
-          ignore_series_identity (collector_record_clock_skew collector name labels)
-        snapshot = fun () -> collector_snapshot collector
-      }
-    })
+  Layer.effect Metrics (task { collector_service (new_collector config) })
 
 /// No-op `Metrics` layer discarding recordings while still rejecting negative
 /// counter deltas (`Err NegativeCounterDelta`).

@@ -5,6 +5,10 @@
 module Void.Obs.FlickMetricTest
 
 import AtomicRef
+import Effect
+import Exit
+import Fiber
+import Latch
 import Metric
 import Test exposing (expect, to)
 import Void.Obs.FlickMetric as FlickMetric exposing (FloatNarrowingError(..))
@@ -70,6 +74,17 @@ let find_gauge_value id attrs snaps =
     | _ -> None
   | None -> None
 
+gauge_readings :
+  Metrics.Collector ->
+  Labels.MetricName ->
+  SeriesIdentity ->
+  Metric.Attributes ->{State, IO}
+  (Option BigInt, Option Float)
+let gauge_readings collector name series attrs =
+  let exact = Metrics.gauge_value name series (Metrics.collector_snapshot collector)
+  let native = find_gauge_value (Labels.metric_name_text name) attrs (Metric.snapshot ())
+  (exact, native)
+
 find_histogram_count_sum :
   String -> Metric.Attributes -> List Metric.Snapshot -> Option (Float, Float)
 let find_histogram_count_sum id attrs snaps =
@@ -91,6 +106,221 @@ suite "Void.Obs.FlickMetric VOID-08 safe-integer narrowing" {
       |> to.equal (Err ExceedsSafeIntegerBound)
     expect (FlickMetric.narrow_exact_float (FlickMetric.min_safe_float_int - 1n))
       |> to.equal (Err ExceedsSafeIntegerBound)
+  }
+}
+
+suite "Void.Obs.FlickMetric absolute gauge publication" {
+  test "a skipped fresh set recovers at the positive bound on add" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let skips = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.fresh"
+    let read = fun () -> gauge_readings collector name (BoundedSeries Labels.empty_labels) []
+
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.set_gauge name Labels.empty_labels 9007199254740992n) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some 9007199254740992n, None)
+      expect (AtomicRef.get skips) |> to.equal 1n
+      expect (Metrics.add_gauge name Labels.empty_labels (-1n)) |> to.equal (Ok ())
+    }
+
+    expect (read ()) |> to.equal (Some 9007199254740991n, Some 9007199254740991.0)
+    expect (AtomicRef.get skips) |> to.equal 1n
+  }
+
+  test "unsafe levels leave native untouched until a safe add or set, regardless of delta" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let skips = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.signed"
+    let read = fun () -> gauge_readings collector name (BoundedSeries Labels.empty_labels) []
+
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.set_gauge name Labels.empty_labels (-9007199254740991n)) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some (-9007199254740991n), Some (-9007199254740991.0))
+      expect (Metrics.add_gauge name Labels.empty_labels (-1n)) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some (-9007199254740992n), Some (-9007199254740991.0))
+      expect (Metrics.add_gauge name Labels.empty_labels (-1n)) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some (-9007199254740993n), Some (-9007199254740991.0))
+      expect (AtomicRef.get skips) |> to.equal 2n
+      expect (Metrics.add_gauge name Labels.empty_labels 2n) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some (-9007199254740991n), Some (-9007199254740991.0))
+      expect (Metrics.add_gauge name Labels.empty_labels 18014398509481981n) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some 9007199254740990n, Some 9007199254740990.0)
+      expect (AtomicRef.get skips) |> to.equal 2n
+      expect (Metrics.add_gauge name Labels.empty_labels 3n) |> to.equal (Ok ())
+      expect (read ()) |> to.equal (Some 9007199254740993n, Some 9007199254740990.0)
+      expect (Metrics.set_gauge name Labels.empty_labels 0n) |> to.equal (Ok ())
+    }
+
+    expect (read ()) |> to.equal (Some 0n, Some 0.0)
+    expect (AtomicRef.get skips) |> to.equal 3n
+  }
+
+  test "two excess labels recover one overflow gauge independently of a bounded gauge" {
+    let cfg = { max_series = must_max_series 1; overflow_policy = RollupToOverflow }
+    let collector = Metrics.new_collector cfg
+    let skips = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.rollup"
+    let Ok dim = Labels.finite_dimension (must_key "slot") [(1, "one"), (2, "two")]
+      else Test.check (Test.is_true "expected slot dimension" false)
+    let Ok one = Labels.label_set [Labels.bind dim 1]
+      else Test.check (Test.is_true "expected first slot" false)
+    let Ok two = Labels.label_set [Labels.bind dim 2]
+      else Test.check (Test.is_true "expected second slot" false)
+
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.set_gauge name Labels.empty_labels 5n) |> to.equal (Ok ())
+      expect (Metrics.set_gauge name one 9007199254740993n) |> to.equal (Ok ())
+      expect (Metrics.add_gauge name Labels.empty_labels 2n) |> to.equal (Ok ())
+      expect (Metrics.add_gauge name two (-2n)) |> to.equal (Ok ())
+    }
+
+    expect (gauge_readings collector name (BoundedSeries Labels.empty_labels) [])
+      |> to.equal (Some 7n, Some 7.0)
+    expect (gauge_readings collector name OverflowSeries [("_void_overflow", "true")])
+      |> to.equal (Some 9007199254740991n, Some 9007199254740991.0)
+    expect (gauge_readings collector name (BoundedSeries one) [("slot", "one")])
+      |> to.equal (None, None)
+    expect (gauge_readings collector name (BoundedSeries two) [("slot", "two")])
+      |> to.equal (None, None)
+    expect (Metrics.collector_snapshot collector).overflow_events |> to.equal 2n
+    expect (AtomicRef.get skips) |> to.equal 1n
+  }
+
+  test "cardinality rejection neither publishes nor counts a narrowing skip" {
+    let cfg = { max_series = must_max_series 1; overflow_policy = RejectOverflow }
+    let collector = Metrics.new_collector cfg
+    let skips = AtomicRef.make 0n
+    let first = must_metric "void.obs.bridge_test.first"
+    let next = must_metric "void.obs.bridge_test.rejected"
+
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.set_gauge first Labels.empty_labels 1n) |> to.equal (Ok ())
+      expect (Metrics.set_gauge next Labels.empty_labels 9007199254740992n)
+        |> to.equal (Err Metrics.CardinalityLimitExceeded)
+      expect (Metrics.add_gauge next Labels.empty_labels 1n)
+        |> to.equal (Err Metrics.CardinalityLimitExceeded)
+      expect (Metrics.add_gauge first Labels.empty_labels 1n) |> to.equal (Ok ())
+    }
+
+    expect (gauge_readings collector next (BoundedSeries Labels.empty_labels) [])
+      |> to.equal (None, None)
+    expect (gauge_readings collector first (BoundedSeries Labels.empty_labels) [])
+      |> to.equal (Some 2n, Some 2.0)
+    expect (Metrics.collector_snapshot collector).overflow_events |> to.equal 2n
+    expect (AtomicRef.get skips) |> to.equal 0n
+  }
+}
+
+suite "Void.Obs.FlickMetric shared gauge writers" {
+  test "two bridge handles wait through publication and serialize set with add" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let skips = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.waiters"
+    let key = (name, Labels.empty_labels)
+    let read = fun () -> gauge_readings collector name (BoundedSeries Labels.empty_labels) []
+    let publishing = Latch.make false
+    let resume = Latch.make false
+    let setting = Latch.make false
+    let adding = Latch.make false
+    let publish = fun _ value ->
+      let _ = Latch.open publishing
+      Latch.when_open
+        resume
+        (task {
+          let gauge = Metric.gauge "void.obs.bridge_test.waiters" { description = None; attributes = [] }
+          let Ok level = FlickMetric.narrow_exact_float value else Effect.die "unsafe test level"
+          Metric.update level gauge
+        })
+
+    scope s {
+      let writer =
+        Fiber.spawn s (fun _ -> ()) (task {
+          Metrics.collector_record_gauge_with collector key (fun _ -> 20n) publish
+        })
+      Latch.await_ publishing
+      let setter =
+        Fiber.spawn s (fun _ -> ()) (task {
+          provide (FlickMetric.flick_metric_layer_with collector skips) {
+            let _ = Latch.open setting
+            Metrics.set_gauge name Labels.empty_labels 10n
+          }
+        })
+      let adder =
+        Fiber.spawn s (fun _ -> ()) (task {
+          provide (FlickMetric.flick_metric_layer_with collector skips) {
+            let _ = Latch.open adding
+            Metrics.add_gauge name Labels.empty_labels 3n
+          }
+        })
+      Latch.await_ setting
+      Latch.await_ adding
+      let held = read ()
+      let _ = Latch.open resume
+      expect held |> to.equal (Some 20n, None)
+      expect (Exit.value (Fiber.await_ writer)) |> to.equal (Some (Ok ()))
+      expect (Exit.value (Fiber.await_ setter)) |> to.equal (Some (Ok ()))
+      expect (Exit.value (Fiber.await_ adder)) |> to.equal (Some (Ok ()))
+    }
+
+    expect [(Some 10n, Some 10.0), (Some 13n, Some 13.0)] |> to.contain (read ())
+    expect (AtomicRef.get skips) |> to.equal 0n
+  }
+
+  test "concurrent unsafe adds count each skip once and recover through a shared handle" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let skips = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.concurrent_skips"
+    let read = fun () -> gauge_readings collector name (BoundedSeries Labels.empty_labels) []
+    let start = Latch.make false
+    let add = fun ready ->
+      provide (FlickMetric.flick_metric_layer_with collector skips) {
+        let _ = Latch.open ready
+        Latch.await_ start
+        Metrics.add_gauge name Labels.empty_labels 1n
+      }
+
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.set_gauge name Labels.empty_labels 9007199254740991n) |> to.equal (Ok ())
+    }
+    scope s {
+      let left = Latch.make false
+      let right = Latch.make false
+      let a = Fiber.spawn s (fun _ -> ()) (task { add left })
+      let b = Fiber.spawn s (fun _ -> ()) (task { add right })
+      Latch.await_ left
+      Latch.await_ right
+      let _ = Latch.open start
+      expect (Exit.value (Fiber.await_ a)) |> to.equal (Some (Ok ()))
+      expect (Exit.value (Fiber.await_ b)) |> to.equal (Some (Ok ()))
+    }
+    expect (read ()) |> to.equal (Some 9007199254740993n, Some 9007199254740991.0)
+    expect (AtomicRef.get skips) |> to.equal 2n
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.add_gauge name Labels.empty_labels (-3n)) |> to.equal (Ok ())
+    }
+    expect (read ()) |> to.equal (Some 9007199254740990n, Some 9007199254740990.0)
+    expect (AtomicRef.get skips) |> to.equal 2n
+  }
+
+  test "a failed publisher releases the next bridge writer without losing the committed level" {
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let skips = AtomicRef.make 0n
+    let name = must_metric "void.obs.bridge_test.defect"
+    let failed =
+      Effect.exit (task {
+        Metrics.collector_record_gauge_with
+          collector
+          (name, Labels.empty_labels)
+          (fun _ -> 40n)
+          (fun _ _ -> Effect.die "publisher failed")
+      })
+    expect (Exit.has_dies failed) |> to.be_true
+    provide (FlickMetric.flick_metric_layer_with collector skips) {
+      expect (Metrics.add_gauge name Labels.empty_labels 2n) |> to.equal (Ok ())
+    }
+    expect (gauge_readings collector name (BoundedSeries Labels.empty_labels) [])
+      |> to.equal (Some 42n, Some 42.0)
+    expect (AtomicRef.get skips) |> to.equal 0n
   }
 }
 

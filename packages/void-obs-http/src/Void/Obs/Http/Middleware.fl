@@ -26,11 +26,10 @@ module Void.Obs.Http.Middleware exposing (
 import Effect
 import Exit
 import Fail
-import Failure
 import Host
 import Http.Middleware exposing (Handler)
 import Http.ServerError exposing (HttpServerError(..))
-import Http.ServerRequest
+import Http.ServerRequest exposing (ServerRequest)
 import Http.ServerResponse exposing (ServerResponse)
 import Void.Obs.Http.Handler as ObsHandler exposing (HttpObsConfig)
 import Void.Obs.Http.Route as Route exposing (HttpOutcome(..), RouteTemplate)
@@ -57,25 +56,27 @@ with_route_span : RouteTemplate -> (Eff r e a)^c ->{r; e} a
 let with_route_span route body =
   Effect.annotate_spans "http.route" (Route.route_template_text route) body
 
-finish_observed_exit :
+observe :
   HttpObsConfig ->
-  (Route.HttpMethodLabel, RouteTemplate) ->
-  BigInt ->
-  Exit e ServerResponse ->{Metrics.Metrics, Host.Clock; e}
+  ServerRequest ->
+  (Exit e a -> HttpOutcome, a ->{; e2} ServerResponse) ->
+  (Eff r e a)^c ->{Metrics.Metrics, Host.Clock | r; e + e2}
   ServerResponse
-let finish_observed_exit config (method_lbl, route_tpl) start_ns outcome =
+let observe config req (classify, respond) work =
+  let method_lbl = ObsHandler.method_from_http (Http.ServerRequest.method req)
+  let route_tpl = Route.match_route config.matcher method_lbl (Http.ServerRequest.original_url req)
   let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
-  let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls (-1n)
-  let end_ns = Host.Clock.monotonic_time_nanos ()
-  let http_outcome = ObsHandler.classify_exit outcome
-  let req_ls = Route.request_labels config.matcher method_lbl route_tpl http_outcome
-  ObsHandler.record_completion config req_ls start_ns end_ns
-  match Exit.value outcome with
-  | Some resp -> resp
-  | None ->
-    match Exit.failure outcome with
-    | Some cause -> Failure.rethrow cause
-    | None -> Effect.die "unreachable: Exit without value or failure"
+  Effect.uninterruptible_mask (fun restore ->
+    let start_ns = Host.Clock.monotonic_time_nanos ()
+    let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls 1n
+    let finish = fun outcome ->
+      let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls (-1n)
+      let end_ns = Host.Clock.monotonic_time_nanos ()
+      let req_ls = Route.request_labels config.matcher method_lbl route_tpl (classify outcome)
+      ObsHandler.record_completion config req_ls start_ns end_ns
+    let observed = Effect.on_exit finish (restore (task { with_route_span route_tpl work }))
+    respond observed
+  )
 
 /// Pre-response-composable HTTP observability middleware measuring latency,
 /// status classes (`1xx`–`5xx`), failures, defects, interruptions, and
@@ -100,26 +101,8 @@ let finish_observed_exit config (method_lbl, route_tpl) start_ns outcome =
 /// ```
 with_http_metrics : HttpObsConfig -> Handler r e -> Handler {Metrics.Metrics, Host.Clock | r} e
 let with_http_metrics config handler req =
-  let method_lbl = ObsHandler.method_from_http (Http.ServerRequest.method req)
-  let route_tpl = Route.match_route config.matcher method_lbl (Http.ServerRequest.original_url req)
-  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
-  Effect.uninterruptible_mask (fun restore ->
-    let start_ns = Host.Clock.monotonic_time_nanos ()
-    let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls 1n
-    let outcome =
-      Effect.exit
-        (restore
-          (task {
-            with_route_span
-              route_tpl
-              (task {
-                let wrapped =
-                  Http.Middleware.with_pre_response_handler (fun _r resp -> resp) handler
-                wrapped req
-              })
-          }))
-    finish_observed_exit config (method_lbl, route_tpl) start_ns outcome
-  )
+  let wrapped = Http.Middleware.with_pre_response_handler (fun _r resp -> resp) handler
+  observe config req (ObsHandler.classify_exit, fun resp -> resp) (task { wrapped req })
 
 classify_router_exit : Exit e RouterObservation -> HttpOutcome
 let classify_router_exit outcome =
@@ -138,26 +121,11 @@ let classify_router_exit outcome =
     else
       Defect
 
-finish_router_exit :
-  HttpObsConfig ->
-  (Route.HttpMethodLabel, RouteTemplate) ->
-  BigInt ->
-  Exit e RouterObservation ->{Metrics.Metrics, Host.Clock; HttpServerError | e}
-  ServerResponse
-let finish_router_exit config (method_lbl, route_tpl) start_ns outcome =
-  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
-  let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls (-1n)
-  let end_ns = Host.Clock.monotonic_time_nanos ()
-  let http_outcome = classify_router_exit outcome
-  let req_ls = Route.request_labels config.matcher method_lbl route_tpl http_outcome
-  ObsHandler.record_completion config req_ls start_ns end_ns
-  match Exit.value outcome with
-  | Some (ObservedResponse resp) -> resp
-  | Some (ObservedServerError err) -> Fail.fail err
-  | None ->
-    match Exit.failure outcome with
-    | Some cause -> Failure.rethrow cause
-    | None -> Effect.die "unreachable: Exit without value or failure"
+router_response : RouterObservation ->{; HttpServerError} ServerResponse
+let router_response observation =
+  match observation with
+  | ObservedResponse resp -> resp
+  | ObservedServerError err -> Fail.fail err
 
 /// Router-aware HTTP observability middleware classifying `Http.Router`
 /// `HttpServerError` failures (`404 RouteNotFound`, `400 RequestParseError`,
@@ -174,24 +142,12 @@ with_router_metrics :
   Handler r {HttpServerError | e} ->
   Handler {Metrics.Metrics, Host.Clock | r} {HttpServerError | e}
 let with_router_metrics config handler req =
-  let method_lbl = ObsHandler.method_from_http (Http.ServerRequest.method req)
-  let route_tpl = Route.match_route config.matcher method_lbl (Http.ServerRequest.original_url req)
-  let inflight_ls = Route.in_flight_labels config.matcher method_lbl route_tpl
-  Effect.uninterruptible_mask (fun restore ->
-    let start_ns = Host.Clock.monotonic_time_nanos ()
-    let _ = Metrics.add_gauge Route.requests_in_flight_metric inflight_ls 1n
-    let outcome =
-      Effect.exit
-        (restore
-          (task {
-            with_route_span
-              route_tpl
-              (task {
-                let wrapped =
-                  Http.Middleware.with_pre_response_handler (fun _r resp -> resp) handler
-                try ObservedResponse (wrapped req) with
-                | HttpServerError reason -> ObservedServerError (HttpServerError reason)
-              })
-          }))
-    finish_router_exit config (method_lbl, route_tpl) start_ns outcome
-  )
+  let wrapped = Http.Middleware.with_pre_response_handler (fun _r resp -> resp) handler
+  observe
+    config
+    req
+    (classify_router_exit, router_response)
+    (task {
+      try ObservedResponse (wrapped req) with
+      | HttpServerError reason -> ObservedServerError (HttpServerError reason)
+    })

@@ -1,0 +1,108 @@
+module Void.Obs.Metrics
+
+import AtomicRef
+import Cause
+import Deferred
+import Effect
+import Exit
+import Fail
+import Fiber
+import Latch
+import Test exposing (expect, to)
+import Void.Obs.Labels as Labels
+
+// A fiber starting is not evidence that it contended. Observe the first
+// real attempt before letting the current publisher complete.
+observe_attempt : Deferred.Deferred none Bool -> GaugeAttempt a ->{State} GaugeAttempt a
+let observe_attempt first attempt =
+  let waiting =
+    match attempt with
+    | WaitingFor _ -> true
+    | Completed _ -> false
+  let _ = Deferred.succeed waiting first
+  attempt
+
+suite "collector gauge contention" {
+  test "writers woken together cannot publish overlapping levels" {
+    let collector = new_collector default_collector_config
+    let Ok name = Labels.parse_metric_name "void.obs.bridge_test.exclusion" else Fail.fail (Test.AssertionFailed "invalid gauge name")
+    let key = (name, Labels.empty_labels)
+    let trace = AtomicRef.make []
+    let entered = Latch.make false
+    let resume = Latch.make false
+    let publish _ level =
+      let _ = AtomicRef.update_retry (++ [level]) trace
+      if level == 1n then {
+        let _ = Latch.open entered
+        Latch.await_ resume
+      } else {
+        Effect.yield_now ()
+      }
+      let _ = AtomicRef.update_retry (++ [0n - level]) trace
+      ()
+    let record first =
+      record_when_ready (fun () ->
+        try_record_gauge collector key (+ 1n) publish |> observe_attempt first
+      )
+    scope s {
+      let left = Deferred.make ()
+      let right = Deferred.make ()
+      let a = Fiber.spawn s (fun _ -> ()) (task { collector_record_gauge_with collector key (+ 1n) publish })
+      Latch.await_ entered
+      let b = Fiber.spawn s (fun _ -> ()) (task { record left })
+      let c = Fiber.spawn s (fun _ -> ()) (task { record right })
+      let contended = (Deferred.await_ left, Deferred.await_ right)
+      let _ = Latch.open resume
+      expect contended |> to.equal (true, true)
+      expect (Exit.value (Fiber.await_ a)) |> to.equal (Some (Ok ()))
+      expect (Exit.value (Fiber.await_ b)) |> to.equal (Some (Ok ()))
+      expect (Exit.value (Fiber.await_ c)) |> to.equal (Some (Ok ()))
+    }
+    expect (AtomicRef.get trace) |> to.equal [1n, -1n, 2n, -2n, 3n, -3n]
+    expect (gauge_value name (BoundedSeries Labels.empty_labels) (collector_snapshot collector))
+      |> to.equal (Some 3n)
+  }
+
+  test "cancelling a queued gauge writer leaves no update for a later release" {
+    let collector = new_collector default_collector_config
+    let Ok name = Labels.parse_metric_name "void.obs.bridge_test.cancel_waiter" else Fail.fail (Test.AssertionFailed "invalid gauge name")
+    let key = (name, Labels.empty_labels)
+    let publishing = Latch.make false
+    let resume = Latch.make false
+    let first = Deferred.make ()
+    let published = AtomicRef.make []
+    let record _ level =
+      let _ = AtomicRef.update_retry (++ [level]) published
+      ()
+    scope s {
+      let writer =
+        Fiber.spawn s (fun _ -> ()) (task {
+          collector_record_gauge_with collector key (+ 20n) (fun series level ->
+            let _ = Latch.open publishing
+            Latch.await_ resume
+            record series level
+          )
+        })
+      Latch.await_ publishing
+      let waiter =
+        Fiber.spawn s (fun _ -> ()) (task {
+          record_when_ready (fun () ->
+            try_record_gauge collector key (+ 100n) record |> observe_attempt first
+          )
+        })
+      let contended = Deferred.await_ first
+      Fiber.interrupt_as (Some 503.0) waiter
+      let failure = Exit.failure (Fiber.await_ waiter)
+      let _ = Latch.open resume
+      expect contended |> to.be_true
+      let Some cause = failure else Fail.fail (Test.AssertionFailed "queued writer completed")
+      expect (Cause.has_interrupts_only cause) |> to.be_true
+      expect (Cause.interruptors cause) |> to.equal [503.0]
+      expect (Exit.value (Fiber.await_ writer)) |> to.equal (Some (Ok ()))
+    }
+    expect (collector_record_gauge_with collector key (+ 1n) record) |> to.equal (Ok ())
+    expect (AtomicRef.get published) |> to.equal [20n, 21n]
+    expect (gauge_value name (BoundedSeries Labels.empty_labels) (collector_snapshot collector))
+      |> to.equal (Some 21n)
+  }
+}

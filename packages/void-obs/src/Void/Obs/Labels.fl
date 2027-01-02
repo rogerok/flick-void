@@ -214,7 +214,7 @@ let parse_label_key raw =
 label_key_text : LabelKey -> String
 let label_key_text (LabelKey raw) = raw
 
-validate_label_value : String -> Result DimensionError String
+validate_label_value : String -> Result DimensionError Unit
 let validate_label_value raw =
   let bytes = Bytes.from_string raw
   let len = List.length bytes
@@ -223,24 +223,26 @@ let validate_label_value raw =
   else if len > max_label_value_length then
     Err LabelValueTooLong
   else if List.all is_label_value_byte bytes then
-    Ok raw
+    Ok ()
   else
     Err InvalidLabelValue
 
-validate_dimension_entries :
-  Eq a => List (a, String) -> List (a, String) -> Result DimensionError (List (a, String))
-let rec validate_dimension_entries seen remaining =
-  match remaining with
-  | [] -> Ok (List.reverse seen)
-  | [(domain_val, raw_label), ...rest] ->
-    if List.any (fun (v, _) -> v == domain_val) seen then
-      Err DuplicateDimensionValue
-    else if List.any (fun (_, lbl) -> lbl == raw_label) seen then
-      Err DuplicateDimensionLabel
-    else
-      match validate_label_value raw_label with
-      | Err err -> Err err
-      | Ok valid_label -> validate_dimension_entries ([(domain_val, valid_label)] ++ seen) rest
+appears_before : Int -> (a -> Bool) -> List a -> Bool
+let appears_before index matches entries =
+  match List.find_index matches entries with
+  | Some first -> first < index
+  | None -> false
+
+validate_dimension_entries : Eq a => List (a, String) -> Int -> Result DimensionError Unit
+let rec validate_dimension_entries entries index =
+  let Some (value, label) = List.get index entries else Ok ()
+  if appears_before index (fun (v, _) -> v == value) entries then
+    Err DuplicateDimensionValue
+  else if appears_before index (fun (_, text) -> text == label) entries then
+    Err DuplicateDimensionLabel
+  else
+    validate_label_value label
+    |> Result.bind (fun () -> validate_dimension_entries entries (index + 1))
 
 /// Constructs a bounded `FiniteDimension` from a non-empty list of unique
 /// `(value, label_text)` mappings (`1..=64` entries, printable non-whitespace
@@ -269,9 +271,7 @@ let finite_dimension key entries =
   else if count > max_dimension_values then
     Err DimensionTooLarge
   else
-    match validate_dimension_entries [] entries with
-    | Err err -> Err err
-    | Ok validated -> Ok (FiniteDimension { key; entries = validated })
+    validate_dimension_entries entries 0 |> Result.map (fun () -> FiniteDimension { key; entries })
 
 /// Returns the `LabelKey` owned by a `FiniteDimension`.
 dimension_key : FiniteDimension a -> LabelKey
@@ -316,27 +316,14 @@ let bound_label_value (BoundLabel lbl) = lbl.value
 empty_labels : LabelSet
 let empty_labels = LabelSet []
 
-insert_sorted_label : BoundLabel -> List BoundLabel -> Result LabelSetError (List BoundLabel)
-let rec insert_sorted_label item sorted =
-  match sorted with
-  | [] -> Ok [item]
-  | [head, ...tail] ->
-    match compare (bound_label_key item) (bound_label_key head) with
-    | EQ -> Err (DuplicateLabelKey (bound_label_key item))
-    | LT -> Ok ([item, head] ++ tail)
-    | GT ->
-      match insert_sorted_label item tail with
-      | Err err -> Err err
-      | Ok rest -> Ok ([head] ++ rest)
-
-build_sorted_labels : List BoundLabel -> List BoundLabel -> Result LabelSetError (List BoundLabel)
-let rec build_sorted_labels acc remaining =
-  match remaining with
-  | [] -> Ok acc
-  | [item, ...rest] ->
-    match insert_sorted_label item acc with
-    | Err err -> Err err
-    | Ok next -> build_sorted_labels next rest
+validate_label_keys : List BoundLabel -> Int -> Result LabelSetError Unit
+let rec validate_label_keys labels index =
+  let Some label = List.get index labels else Ok ()
+  let key = bound_label_key label
+  if appears_before index (fun item -> bound_label_key item == key) labels then
+    Err (DuplicateLabelKey key)
+  else
+    validate_label_keys labels (index + 1)
 
 /// Constructs a canonical `LabelSet` from bounded `BoundLabel` entries,
 /// sorting ascending by `LabelKey` and rejecting duplicate keys or sets
@@ -356,9 +343,8 @@ let label_set labels =
   if List.length labels > max_labels_per_set then
     Err TooManyLabels
   else
-    match build_sorted_labels [] labels with
-    | Err err -> Err err
-    | Ok sorted -> Ok (LabelSet sorted)
+    validate_label_keys labels 0
+    |> Result.map (fun () -> LabelSet (List.sort_with bound_label_key labels))
 
 /// Returns the canonical `BoundLabel` entries sorted ascending by `LabelKey`.
 label_set_entries : LabelSet -> List BoundLabel

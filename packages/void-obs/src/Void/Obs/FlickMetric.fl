@@ -103,22 +103,9 @@ let forward_counter overflows name series delta =
       }
     Metric.update f counter
 
-forward_gauge_add :
+forward_gauge :
   AtomicRef.AtomicRef BigInt -> MetricName -> SeriesIdentity -> BigInt ->{State, IO} Unit
-let forward_gauge_add overflows name series delta =
-  match narrow_exact_float delta with
-  | Err _ -> record_narrowing_overflow overflows
-  | Ok f ->
-    let gauge =
-      Metric.gauge (Labels.metric_name_text name) {
-        description = None
-        attributes = series_attributes series
-      }
-    Metric.modify f gauge
-
-forward_gauge_set :
-  AtomicRef.AtomicRef BigInt -> MetricName -> SeriesIdentity -> BigInt ->{State, IO} Unit
-let forward_gauge_set overflows name series value =
+let forward_gauge overflows name series value =
   match narrow_exact_float value with
   | Err _ -> record_narrowing_overflow overflows
   | Ok f ->
@@ -181,17 +168,17 @@ let build_bridge_service collector overflows = {
       forward_counter overflows name series delta
       Ok ()
   gauge_add = fun name labels delta ->
-    match Metrics.collector_record_gauge_add collector name labels delta with
-    | Err err -> Err err
-    | Ok series ->
-      forward_gauge_add overflows name series delta
-      Ok ()
+    Metrics.collector_record_gauge_with
+      collector
+      (name, labels)
+      (+ delta)
+      (forward_gauge overflows name)
   gauge_set = fun name labels value ->
-    match Metrics.collector_record_gauge_set collector name labels value with
-    | Err err -> Err err
-    | Ok series ->
-      forward_gauge_set overflows name series value
-      Ok ()
+    Metrics.collector_record_gauge_with
+      collector
+      (name, labels)
+      (fun _ -> value)
+      (forward_gauge overflows name)
   histogram_observe = fun name labels buckets elapsed ->
     match Metrics.collector_record_histogram collector name labels (buckets, elapsed) with
     | Err err -> Err err
@@ -210,6 +197,9 @@ let build_bridge_service collector overflows = {
 /// Provides `Metrics` backed by `collector` while forwarding every accepted,
 /// exact-float-representable recording into Flick's native `Metric` registry
 /// and counting any `VOID-08` narrowing skips in `overflows`.
+/// Gauge sets and adds publish the resulting absolute level, not a delta.
+/// An unsafe level leaves the native gauge unchanged until the next safe level.
+/// All bridge handles sharing `collector` serialize these publications.
 flick_metric_layer_with :
   Collector -> AtomicRef.AtomicRef BigInt -> Layer {State, IO} none {Metrics}
 let flick_metric_layer_with collector overflows =

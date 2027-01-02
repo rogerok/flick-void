@@ -3,6 +3,7 @@
 /// clock-skew recording, `noop_layer`, and per-collector isolation.
 module Void.Obs.MetricsTest
 
+import Fail
 import Test exposing (expect, to)
 import Void.Obs.Labels as Labels
 import Void.Obs.Metrics as Metrics exposing (
@@ -175,6 +176,56 @@ suite "Void.Obs.Metrics counters, gauges, histograms, and clock skew" {
 }
 
 suite "Void.Obs.Metrics cardinality caps and overflow policies" {
+  test "snapshot orders by metric name then series, not admission order" {
+    let collector =
+      Metrics.new_collector { max_series = must_max_series 3; overflow_policy = RollupToOverflow }
+    let last = must_metric "worker.z"
+    let first = must_metric "worker.a"
+    let [s0, s1, extra] = make_slot_labels 3 else Fail.fail (Test.AssertionFailed "expected 3 slot label sets")
+    let record = Metrics.collector_record_gauge_set collector
+    expect (record last s1 4n) |> to.equal (Ok (BoundedSeries s1))
+    expect (record last s0 5n) |> to.equal (Ok (BoundedSeries s0))
+    expect (record last Labels.empty_labels 2n) |> to.equal (Ok (BoundedSeries Labels.empty_labels))
+    expect (record last extra 3n) |> to.equal (Ok OverflowSeries)
+    expect (record first extra 1n) |> to.equal (Ok OverflowSeries)
+    expect (Metrics.collector_snapshot collector).gauges
+      |> to.equal [
+        { name = first; series = OverflowSeries; value = 1n },
+        { name = last; series = BoundedSeries Labels.empty_labels; value = 2n },
+        { name = last; series = BoundedSeries s0; value = 5n },
+        { name = last; series = BoundedSeries s1; value = 4n },
+        { name = last; series = OverflowSeries; value = 3n },
+      ]
+  }
+
+  test "one cap spans all kinds without merging their same-name series" {
+    let collector =
+      Metrics.new_collector { max_series = must_max_series 1; overflow_policy = RollupToOverflow }
+    let name = must_metric "jobs.shared"
+    let labels = Labels.empty_labels
+    let sample = (must_buckets [10n, 20n], must_elapsed 13n)
+
+    expect (Metrics.collector_record_counter collector name labels 7n)
+      |> to.equal (Ok (BoundedSeries labels))
+    expect (Metrics.collector_record_gauge_set collector name labels 8n)
+      |> to.equal (Ok OverflowSeries)
+    expect (Metrics.collector_record_gauge_add collector name labels (-6n))
+      |> to.equal (Ok OverflowSeries)
+    expect (Metrics.collector_record_histogram collector name labels sample)
+      |> to.equal (Ok OverflowSeries)
+    expect (Metrics.collector_record_clock_skew collector name labels)
+      |> to.equal (Ok OverflowSeries)
+
+    let snap = Metrics.collector_snapshot collector
+    expect snap.active_series_count |> to.equal 1
+    expect snap.overflow_events |> to.equal 4n
+    expect (Metrics.counter_value name (BoundedSeries labels) snap) |> to.equal (Some 7n)
+    expect (Metrics.gauge_value name OverflowSeries snap) |> to.equal (Some 2n)
+    expect (Metrics.histogram_sample name OverflowSeries snap |> Option.map .sum_nanos)
+      |> to.equal (Some 13n)
+    expect (Metrics.clock_skew_count name OverflowSeries snap) |> to.equal (Some 1n)
+  }
+
   test "RollupToOverflow bounds active series, counts overflow_events, and preserves total volume" {
     let cfg = { max_series = must_max_series 2; overflow_policy = RollupToOverflow }
     let collector = Metrics.new_collector cfg
@@ -238,6 +289,29 @@ suite "Void.Obs.Metrics cardinality caps and overflow policies" {
       expect (Metrics.counter_value name (BoundedSeries s1) snap) |> to.equal (Some 1n)
       expect (Metrics.counter_value name OverflowSeries snap) |> to.equal None
     | _ -> Test.check (Test.is_true "expected 3 slot label sets" false)
+  }
+
+  test "shared layers retain writes and each isolated provision starts empty" {
+    let name = must_metric "jobs.completed"
+    let collector = Metrics.new_collector Metrics.default_collector_config
+    let shared = Metrics.collector_layer collector
+    let written = provide shared { Metrics.add_counter name Labels.empty_labels 7n }
+    expect written |> to.equal (Ok ())
+    let read = provide shared { Metrics.snapshot () }
+    expect (Metrics.total_counter_volume name read) |> to.equal 7n
+    expect (Metrics.collector_snapshot collector) |> to.equal read
+
+    let isolated = Metrics.isolated_collector_layer Metrics.default_collector_config
+    let record = fun delta ->
+      provide isolated {
+        let before = Metrics.snapshot ()
+        let result = Metrics.add_counter name Labels.empty_labels delta
+        let after = Metrics.snapshot ()
+        (before, result, Metrics.total_counter_volume name after)
+      }
+    expect (record 3n) |> to.equal (Metrics.empty_snapshot, Ok (), 3n)
+    expect (record 5n) |> to.equal (Metrics.empty_snapshot, Ok (), 5n)
+    expect (Metrics.collector_snapshot collector) |> to.equal read
   }
 
   test "collectors are isolated with zero shared global state and noop_layer enforces non-negative deltas" {
