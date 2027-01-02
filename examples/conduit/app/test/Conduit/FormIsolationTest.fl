@@ -22,6 +22,27 @@ import Void.Submit.Identity exposing (
   next_form_instance,
 )
 
+active_save : Settings.SettingsSettlementCheck
+let active_save =
+  let mount = next_form_instance initial_form_instance
+  let first = next_command_generation initial_command_generation
+  {
+    started_mount = SettingsMounted mount
+    active_mount = mount
+    started_epoch = 3
+    active_epoch = 3
+    active_page = Settings
+    started_attempt = first
+    latest_attempt = first
+    settled_attempt = None
+  }
+
+settings_outcome : Settings.SettingsSettlementCheck -> (Settings.SaveSettlement, Bool)
+let settings_outcome check = (
+  Settings.classify_save_settlement check,
+  Settings.matches_active_settlement check,
+)
+
 suite "Conduit.App.Auth: instance keys, submit lock, and settlement guards (#289)" {
   test "instance_key isolates login and register across session epochs using only non-secret data (VOID-04)" {
     let login_e0 = Auth.instance_key 0 SignIn
@@ -50,99 +71,28 @@ suite "Conduit.App.Auth: instance keys, submit lock, and settlement guards (#289
 
   test "matches_active_settlement requires matching mount, epoch, and auth route (VOID-10)" {
     let inst1 = next_form_instance initial_form_instance
-    let inst2 = next_form_instance inst1
+    let login = {
+      started_mount = AuthMounted inst1
+      active_mount = inst1
+      started_epoch = 0
+      started_mode = SignIn
+      active_epoch = 0
+      active_page = Login
+    }
+    let register = { ...login; started_mode = SignUp; active_page = Register }
 
-    // Exact match for SignIn and SignUp settles.
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst1
-        started_epoch = 0
-        started_mode = SignIn
-        active_epoch = 0
-        active_page = Login
-      })
+    expect (Auth.matches_active_settlement login) |> to.be_true
+    expect (Auth.matches_active_settlement register) |> to.be_true
+    expect (Auth.matches_active_settlement { ...register; started_epoch = 2; active_epoch = 2 })
       |> to.be_true
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst1
-        started_epoch = 2
-        started_mode = SignUp
-        active_epoch = 2
-        active_page = Register
-      })
-      |> to.be_true
-
-    // Navigating /login -> /register or /register -> /login rejects settlement.
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst1
-        started_epoch = 0
-        started_mode = SignIn
-        active_epoch = 0
-        active_page = Register
-      })
+    expect (Auth.matches_active_settlement { ...login; active_page = Register }) |> to.equal false
+    expect (Auth.matches_active_settlement { ...register; active_page = Login }) |> to.equal false
+    expect (Auth.matches_active_settlement { ...login; active_page = Route.home }) |> to.equal false
+    expect (Auth.matches_active_settlement { ...login; active_mount = next_form_instance inst1 })
       |> to.equal false
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst1
-        started_epoch = 0
-        started_mode = SignUp
-        active_epoch = 0
-        active_page = Login
-      })
+    expect (Auth.matches_active_settlement { ...login; started_mount = AuthMounting })
       |> to.equal false
-
-    // Leaving auth routes rejects settlement.
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst1
-        started_epoch = 0
-        started_mode = SignIn
-        active_epoch = 0
-        active_page = Route.home
-      })
-      |> to.equal false
-
-    // Return visit to the same /login route in the same epoch advances active_mount -> rejected.
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst2
-        started_epoch = 0
-        started_mode = SignIn
-        active_epoch = 0
-        active_page = Login
-      })
-      |> to.equal false
-
-    // Unmounted/mounting instance cannot settle.
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounting
-        active_mount = inst1
-        started_epoch = 0
-        started_mode = SignIn
-        active_epoch = 0
-        active_page = Login
-      })
-      |> to.equal false
-
-    // Session epoch change rejects settlement.
-    expect
-      (Auth.matches_active_settlement {
-        started_mount = AuthMounted inst1
-        active_mount = inst1
-        started_epoch = 0
-        started_mode = SignIn
-        active_epoch = 1
-        active_page = Login
-      })
-      |> to.equal false
+    expect (Auth.matches_active_settlement { ...login; active_epoch = 1 }) |> to.equal false
   }
 
   test "Auth.sign_in_page and Auth.sign_up_page render empty initial inputs and zero errors" {
@@ -191,221 +141,45 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
     expect phase2 |> to.equal Settings.Submitting
   }
 
-  test "matches_active_settlement requires matching mount, epoch, save generation, and Settings route (VOID-10)" {
-    let inst1 = next_form_instance initial_form_instance
-    let inst2 = next_form_instance inst1
-    let gen1 = next_command_generation initial_command_generation
-    let gen2 = next_command_generation gen1
-
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.be_true
-
-    // Navigating to /editor, /, or /profile rejects settlement.
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Editor None
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal false
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Route.home
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal false
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Profile "alice" None { page = None }
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal false
-
-    // Return visit in same epoch advances active_mount -> rejected.
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst2
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal false
-
-    // Unmounted/mounting instance cannot settle.
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounting
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal false
-
-    // Superseded or already-settled save generation cannot settle.
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen2
-        settled_attempt = None
-      })
-      |> to.equal false
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = Some gen1
-      })
-      |> to.equal false
-
-    // Logout or session switch bumps epoch -> rejected.
-    expect
-      (Settings.matches_active_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 4
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal false
+  test.each [
+    (Settings, (SettleActive, true)),
+    (Editor None, (SettleBackgroundSameEpoch, false)),
+    (Route.home, (SettleBackgroundSameEpoch, false)),
+    (Profile "alice" None { page = None }, (SettleBackgroundSameEpoch, false)),
+  ] "current Settings save settles on {0} at fixed generation" (page, expected) {
+    expect (settings_outcome { ...active_save; active_page = page }) |> to.equal expected
   }
 
-  test "classify_save_settlement rejects out-of-order older saves and stale epochs while allowing latest same-epoch background refresh (VOID-06, VOID-10)" {
-    let inst1 = next_form_instance initial_form_instance
-    let inst2 = next_form_instance inst1
-    let gen1 = next_command_generation initial_command_generation
-    let gen2 = next_command_generation gen1
+  test "only the exact Settings mount and epoch own a current save" {
+    let next_mount = next_form_instance active_save.active_mount
+    expect (settings_outcome { ...active_save; active_mount = next_mount })
+      |> to.equal (SettleBackgroundSameEpoch, false)
+    expect (settings_outcome { ...active_save; started_mount = SettingsMounting })
+      |> to.equal (SettleBackgroundSameEpoch, false)
+    expect (settings_outcome { ...active_save; active_epoch = 4 }) |> to.equal (DiscardStale, false)
+    expect (settings_outcome { ...active_save; active_epoch = 4; active_page = Route.home })
+      |> to.equal (DiscardStale, false)
+  }
 
-    // Active mount with latest unsettled attempt settles actively.
-    expect
-      (Settings.classify_save_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal SettleActive
+  test "a newer pending save fences the previous reply before success, even in the background" {
+    let first = active_save.started_attempt
+    let second = next_command_generation first
+    let pending = { ...active_save; latest_attempt = second }
+    let remounted = { ...pending; active_mount = next_form_instance active_save.active_mount }
+    let newer = { ...remounted; started_mount = SettingsMounted remounted.active_mount; started_attempt = second }
 
-    // Navigated to /editor while save gen1 is still the latest unsettled save -> background refresh.
-    expect
-      (Settings.classify_save_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Editor None
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal SettleBackgroundSameEpoch
-
-    // Out-of-order save A (gen1) arriving AFTER save B (gen2) already settled -> discarded!
-    expect
-      (Settings.classify_save_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst2
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Editor None
-        started_attempt = gen1
-        latest_attempt = gen2
-        settled_attempt = Some gen2
-      })
-      |> to.equal DiscardStale
-
-    // Older save A (gen1) arriving while newer save B (gen2) is already in flight -> discarded!
-    expect
-      (Settings.classify_save_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst2
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Settings
-        started_attempt = gen1
-        latest_attempt = gen2
-        settled_attempt = None
-      })
-      |> to.equal DiscardStale
-
-    // Newer save B (gen2) arriving after earlier gen1 settled -> still settles cleanly.
-    expect
-      (Settings.classify_save_settlement {
-        started_mount = SettingsMounted inst2
-        active_mount = inst2
-        started_epoch = 3
-        active_epoch = 3
-        active_page = Editor None
-        started_attempt = gen2
-        latest_attempt = gen2
-        settled_attempt = Some gen1
-      })
-      |> to.equal SettleBackgroundSameEpoch
-
-    // Stale epoch after logout/switch -> discarded.
-    expect
-      (Settings.classify_save_settlement {
-        started_mount = SettingsMounted inst1
-        active_mount = inst1
-        started_epoch = 3
-        active_epoch = 4
-        active_page = Route.home
-        started_attempt = gen1
-        latest_attempt = gen1
-        settled_attempt = None
-      })
-      |> to.equal DiscardStale
+    expect (settings_outcome { ...active_save; settled_attempt = Some first })
+      |> to.equal (DiscardStale, false)
+    expect (settings_outcome pending) |> to.equal (DiscardStale, false)
+    expect (settings_outcome { ...pending; active_page = Editor None }) |> to.equal (DiscardStale, false)
+    expect (settings_outcome remounted) |> to.equal (DiscardStale, false)
+    expect (settings_outcome { ...remounted; active_page = Editor None; settled_attempt = Some second })
+      |> to.equal (DiscardStale, false)
+    expect (settings_outcome newer) |> to.equal (SettleActive, true)
+    expect (settings_outcome { ...newer; settled_attempt = Some first })
+      |> to.equal (SettleActive, true)
+    expect (settings_outcome { ...newer; active_page = Editor None; settled_attempt = Some first })
+      |> to.equal (SettleBackgroundSameEpoch, false)
   }
 
   test "Settings.page renders user profile fields with empty password and zero errors" {
@@ -442,28 +216,19 @@ suite "Conduit.App.Settings: instance keys, submit lock, and settlement guards (
 
 suite "Conduit.App.Editor: local error rendering and cross-route settlement guard (#289)" {
   test "Editor.matches_active_settlement rejects settlement after navigating to Settings or Login (VOID-10)" {
-    let inst1 = next_form_instance initial_form_instance
+    let mount = next_form_instance initial_form_instance
+    let active = {
+      started_mount = EditorMounted mount
+      active_mount = mount
+      started_epoch = 1
+      started_target = CreateArticle
+      active_epoch = 1
+      active_page = Editor None
+    }
 
-    expect
-      (Editor.matches_active_settlement {
-        started_mount = EditorMounted inst1
-        active_mount = inst1
-        started_epoch = 1
-        started_target = CreateArticle
-        active_epoch = 1
-        active_page = Settings
-      })
-      |> to.equal false
-    expect
-      (Editor.matches_active_settlement {
-        started_mount = EditorMounted inst1
-        active_mount = inst1
-        started_epoch = 1
-        started_target = CreateArticle
-        active_epoch = 1
-        active_page = Login
-      })
-      |> to.equal false
+    expect (Editor.matches_active_settlement active) |> to.be_true
+    expect (Editor.matches_active_settlement { ...active; active_page = Settings }) |> to.equal false
+    expect (Editor.matches_active_settlement { ...active; active_page = Login }) |> to.equal false
   }
 
   test "Editor.page renders zero error-messages on fresh mount" {
