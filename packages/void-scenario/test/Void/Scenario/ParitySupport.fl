@@ -277,20 +277,20 @@ let run_guest_and_alice_create sc guest alice alice_secret =
   let s1 = Scenario.step sc (must_step_name "guest create denied") guest
   let r1 =
     Scenario.send_json create_input_codec { title = "Blocked" } s1 (Scenario.post "/resources")
-  Scenario.expect_status s1 401 r1
-  Scenario.expect_header s1 "x-frame-options" "DENY" r1
+  Scenario.expect_status 401 r1
+  Scenario.expect_header "x-frame-options" "DENY" r1
   Scenario.expect_no_cookie s1 "sid"
 
   // 2. Alice creates a resource, receives Set-Cookie + security headers.
   let s2 = Scenario.step sc (must_step_name "alice creates resource") alice
   let r2 =
     Scenario.send_json create_input_codec { title = "Shared Spec" } s2 (Scenario.post "/resources")
-  Scenario.expect_status s2 201 r2
-  Scenario.expect_header s2 "x-content-type-options" "nosniff" r2
-  Scenario.expect_header s2 "x-frame-options" "DENY" r2
+  Scenario.expect_status 201 r2
+  Scenario.expect_header "x-content-type-options" "nosniff" r2
+  Scenario.expect_header "x-frame-options" "DENY" r2
   Scenario.expect_cookie s2 "sid"
-  Scenario.expect_no_secret_in_body s2 alice_secret r2
-  let created = Scenario.expect_json resource_view_codec s2 r2
+  Scenario.expect_no_secret_in_body alice_secret r2
+  let created = Scenario.expect_json resource_view_codec r2
   expect created.owner |> to.equal "alice"
   expect created.title |> to.equal "Shared Spec"
   expect created.saw_cookie |> to.equal false
@@ -298,8 +298,8 @@ let run_guest_and_alice_create sc guest alice alice_secret =
   // 3. Alice fetches her resource and the server observes her isolated cookie.
   let s3 = Scenario.step sc (must_step_name "alice reads with cookie") alice
   let r3 = Scenario.step_send s3 (Scenario.get ("/resources/" ++ created.id))
-  Scenario.expect_status s3 200 r3
-  let alice_view = Scenario.expect_json resource_view_codec s3 r3
+  Scenario.expect_status 200 r3
+  let alice_view = Scenario.expect_json resource_view_codec r3
   expect alice_view.saw_cookie |> to.equal true
   created.id
 
@@ -314,31 +314,31 @@ let run_bob_isolation_and_delete sc alice bob resource_id =
   // 4. Bob fetches Alice's resource: Alice's cookie must NEVER leak to Bob.
   let s4 = Scenario.step sc (must_step_name "bob reads without alice cookie") bob
   let r4 = Scenario.step_send s4 (Scenario.get ("/resources/" ++ resource_id))
-  Scenario.expect_status s4 200 r4
+  Scenario.expect_status 200 r4
   Scenario.expect_no_cookie s4 "sid"
-  let bob_view = Scenario.expect_json resource_view_codec s4 r4
+  let bob_view = Scenario.expect_json resource_view_codec r4
   expect bob_view.saw_cookie |> to.equal false
 
   // 5. Bob tries to delete Alice's resource -> 403 Forbidden.
   let s5 = Scenario.step sc (must_step_name "bob delete forbidden") bob
   let r5 = Scenario.step_send s5 (Scenario.delete ("/resources/" ++ resource_id))
-  Scenario.expect_status s5 403 r5
-  Scenario.expect_no_secret_in_body s5 bob_secret r5
+  Scenario.expect_status 403 r5
+  Scenario.expect_no_secret_in_body bob_secret r5
 
   // 6. Alice deletes her own resource -> 204 No Content.
   let s6 = Scenario.step sc (must_step_name "alice deletes resource") alice
   let r6 = Scenario.step_send s6 (Scenario.delete ("/resources/" ++ resource_id))
-  Scenario.expect_status s6 204 r6
+  Scenario.expect_status 204 r6
 
   // 7. Repeated delete by Alice -> 404 Not Found.
   let s7 = Scenario.step sc (must_step_name "alice repeated delete 404") alice
   let r7 = Scenario.step_send s7 (Scenario.delete ("/resources/" ++ resource_id))
-  Scenario.expect_status s7 404 r7
+  Scenario.expect_status 404 r7
 
   // 8. Alice logs out -> Max-Age=0 clears her cookie jar.
   let s8 = Scenario.step sc (must_step_name "alice logout clears cookie") alice
   let r8 = Scenario.step_send s8 (Scenario.post "/logout")
-  Scenario.expect_status s8 204 r8
+  Scenario.expect_status 204 r8
   Scenario.expect_no_cookie s8 "sid"
 
 /// Canonical multi-actor e2e scenario executed identically across `InProcess`,
@@ -362,7 +362,7 @@ let rec assert_no_canaries expected_kind canaries rendered =
   | [canary, ...rest] ->
     Test.check
       (Test.is_true
-        "transcript leaked canary '\{canary}' on \{show expected_kind}"
+        "transcript exposed private data on \{show expected_kind}"
         (not (String.contains canary rendered)))
     assert_no_canaries expected_kind rest rendered
 
@@ -371,11 +371,11 @@ let rec assert_no_canaries expected_kind canaries rendered =
 assert_parity_report : TransportKind -> ScenarioReport String ->{; Test.AssertionFailed} Unit
 let assert_parity_report expected_kind report =
   expect report.transport |> to.equal expected_kind
-  expect report.value |> to.equal "res-1"
+  expect (Types.report_value report) |> to.equal "res-1"
   expect (List.length report.transcript.entries) |> to.equal 8
   let rendered = Types.format_transcript report.transcript
   Test.check
     (Test.is_true
-      "expected <redacted> in transcript"
-      (String.contains Types.redacted_placeholder rendered))
+      "expected safe request details in transcript"
+      (String.contains "#2 [alice] alice creates resource: POST -> 201" rendered))
   assert_no_canaries expected_kind all_canaries rendered

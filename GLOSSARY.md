@@ -422,8 +422,12 @@ _Avoid_: Global token, shared headers, raw user string
 The interchangeable execution boundary delivering scenario requests and capturing full status, headers, and body responses across pure in-memory routers, in-process HTTP handlers, or live ephemeral/external HTTP servers.
 _Avoid_: Mock client, HTTP-only harness, raw fetch helper
 
+**Scenario Exchange**:
+One completed request and response, identified by its position in the scenario transcript. An assertion about this response always refers to that exchange, even when the actor has since made another request.
+_Avoid_: Last response, current step, transcript entry
+
 **Scenario Transcript**:
-The ordered, secret-redacted record of every step, actor, request, response status, and assertion outcome produced by a scenario run to diagnose failures without leaking credentials or cookies.
+The ordered diagnostic record of a scenario's exchanges and failures. It identifies the exchange, method, status and failure reason without exposing credentials, paths, headers or message bodies.
 _Avoid_: Raw HTTP dump, unredacted log, stack trace
 
 ## Extension Points
