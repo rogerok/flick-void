@@ -3,7 +3,7 @@
 /// `flick:http-api/HttpApi` foreign operations (`httpApiEndpoint`, `httpApiUrl`, `httpApiRoute`,
 /// `httpApiInject`).
 @when "go || js"
-module Conduit.ApiEndpointsTest
+module Conduit.ApiEndpointsTest exposing (expect_comment_rejection)
 
 import Codec
 import Conduit.Api as Api
@@ -266,6 +266,20 @@ let send_raw_post json_body =
   let Some body = Http.Body.to_text (Http.ServerResponse.body resp) else
     Fail.fail (Test.AssertionFailed "expected a JSON response body")
   (Http.ServerResponse.status resp, body, Ref.get calls)
+
+/// Checks a raw comment POST refused by the request codec before dispatch.
+expect_comment_rejection :
+  String -> String -> String ->{Alloc, State, Async; Test.AssertionFailed} Unit
+let expect_comment_rejection payload path message =
+  let (status, body, calls) = send_raw_post payload
+  expect status |> to.equal 400
+  let failure = Json.parse body |> Result.bind (Codec.decode_result decode_failure)
+  let Ok { error_name; issues = [issue] } = failure else
+    Fail.fail (Test.AssertionFailed "expected one decode issue, got \{show failure}")
+  expect error_name |> to.equal "BadRequest"
+  expect issue.path |> to.equal path
+  expect issue.message |> to.equal message
+  expect calls |> to.equal 0
 
 suite "Conduit.Api derived endpoint URLs (Go/JS)" {
   test "Api.Public.endpoints build exact URLs for register, login, and tags" {
@@ -714,20 +728,7 @@ suite "Conduit.Api add_comment new_comment_body wiring and OpenAPI (#303)" {
     expect calls |> to.equal 1
   }
 
-  test.each [
-    // JS rt reports the enclosing transform; Go and JS effect retain the field path.
-    ("{\"comment\":{\"body\":123}}", ["comment", "comment.body"], "expected Union, got number"),
-    ("{\"comment\":{\"body\":true}}", ["comment", "comment.body"], "expected Union, got boolean"),
-    ("{}", ["comment"], "a missing key"),
-  ] "HttpApi.route add_comment rejects {0} before the handler" (payload, paths, message) {
-    let (status, body, calls) = send_raw_post payload
-    expect status |> to.equal 400
-    let failure = Json.parse body |> Result.bind (Codec.decode_result decode_failure)
-    let Ok { error_name; issues = [issue] } = failure else
-      Fail.fail (Test.AssertionFailed "expected one decode issue, got \{show failure}")
-    expect error_name |> to.equal "BadRequest"
-    expect paths |> to.contain issue.path
-    expect issue.message |> to.equal message
-    expect calls |> to.equal 0
+  test "HttpApi.route add_comment rejects a missing envelope before the handler" {
+    expect_comment_rejection "{}" "comment" "a missing key"
   }
 }
