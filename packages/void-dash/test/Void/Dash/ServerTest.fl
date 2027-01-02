@@ -21,7 +21,8 @@ import Void.Obs.Http.Route as Route
 import Void.OpenApi.Publish as Publish
 import Void.Policy as Policy exposing (Permit)
 import Void.Rest.Operation as Op exposing (
-  AccessMode(..),
+  Request(..),
+  Requirement(..),
   BodyStatus(..),
   HttpMethod(..),
   SuccessKind(..),
@@ -57,17 +58,17 @@ let capture key input =
 
 suite "the assembled router and its local snapshot" {
   test.each [true, false] "route identity across mounted slots, static first: {0}" (static_first) {
-    let success = JsonSuccess Ok200 String.json
+    let wire = { request = NoBody; success = JsonSuccess Ok200 String.json }
     let group name method path respond =
-      let spec = Op.operation_spec method (must (Path.parse_path path)) Public
-      let action = must (Dash.public_handler (local name name spec) respond)
+      let declaration = Op.declare method (must (Path.parse_path path)) Open wire
+      let action = must (Dash.bind (local name name) (Op.bind_public declaration respond))
       let target : Core.Slot Unit (Server.Registration {} {}) =
         must (Core.slot (must (Core.parse_slot_id name)) approved.stages)
       let item = Core.contribute target {
         stage = must (Core.parse_stage_id "start")
         id = must (Core.parse_contribution_id name)
         constraints = []
-        value = Server.no_body success action
+        value = Server.no_body action
       }
       must (Server.resolve_routes target [item])
     let get = group "read" Get "/notes/:id" (capture "id")
@@ -112,13 +113,15 @@ suite "the assembled router and its local snapshot" {
         write permit input
     }
     let template = must (Path.parse_path "/notes/:id")
-    let named = local "edit.note" "editNote" (Op.operation_spec Patch template RequirePolicy)
-    let edit = must (Dash.policy_handler named (must (Dash.parse_policy_id "notes.owner")) viewer op)
-    let health = must (Dash.public_handler published (fun _ -> Op.ok "ready"))
-    let success = JsonSuccess Ok200 String.json
+    let edit_note = local "edit.note" "editNote"
+    let named = { ...edit_note; policy = Some (must (Dash.parse_policy_id "notes.owner")) }
+    let patch_note = Op.declare Patch template WithPolicy { request = JsonBody String.json; success = JsonSuccess Ok200 String.json }
+    let edit = must (Dash.bind named (Op.bind_policy patch_note viewer op))
+    let status = Op.declare Get (must (Path.parse_path "/health")) Open { request = NoBody; success = JsonSuccess Ok200 String.json }
+    let health = must (Dash.bind published (Op.bind_public status (fun _ -> Op.ok "ready")))
     let group = must (Server.resolve_routes slot [
-      entry "end" "edit" (Server.json_body String.json success edit),
-      entry "start" "status" (Server.no_body success health),
+      entry "end" "edit" (Server.json_body edit),
+      entry "start" "status" (Server.no_body health),
     ])
     let assembly = must (Server.assemble approved [group] Rest.default_problem_encoder)
     let app = Http.Router.router Http.Router.config (Server.routes assembly)

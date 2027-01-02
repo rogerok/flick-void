@@ -51,12 +51,10 @@ type UrlError =
 
 compare_routes : Route -> Route -> Ordering
 let compare_routes left right =
-  match
-    compare
-      (Operation.method_to_string left.spec.method)
-      (Operation.method_to_string right.spec.method)
-  with
-  | EQ -> Path.compare_specificity left.spec.path right.spec.path
+  let a = Operation.view left.spec
+  let b = Operation.view right.spec
+  match compare (Operation.method_to_string a.method) (Operation.method_to_string b.method) with
+  | EQ -> Path.compare_specificity a.path b.path
   | other -> other
 
 is_dot : String -> Bool
@@ -69,12 +67,15 @@ let unsafe_segment segment =
   | ParamSegment _ -> false
 
 has_duplicates : List String -> Bool
-let has_duplicates items = List.length items != List.length (items |> List.sort |> List.dedupe)
+let has_duplicates items =
+  List.length items != List.length (items |> List.sort |> List.dedupe_adjacent)
 
 type alias RouteKey = (String, PathTemplate)
 
 route_key : OperationSpec -> RouteKey
-let route_key spec = (Operation.method_to_string spec.method, spec.path)
+let route_key operation =
+  let spec = Operation.view operation
+  (Operation.method_to_string spec.method, spec.path)
 
 // Equal method + shape keys are adjacent. Reverse routing needs only one
 // guard per shape: it checks static siblings, not the guard's capture names.
@@ -91,7 +92,9 @@ let rec guard_paths sorted paths =
 
 assemble : List Route -> List RouteKey -> Result CatalogError Catalog
 let assemble visible guards =
-  if List.any (fun route -> List.any unsafe_segment (Path.segments route.spec.path)) visible then
+  if List.any
+    (fun route -> List.any unsafe_segment (Path.segments (Operation.view route.spec).path))
+    visible then
     Err UnsafeTemplate
   else if has_duplicates (List.map (Publish.operation_id_to_string _.id) visible) then
     Err DuplicateOperation
@@ -126,9 +129,10 @@ let published selected mounted publications =
 routes : Catalog -> String
 let routes (Catalog visible _) =
   let render = fun route ->
-    Operation.method_to_string route.spec.method
+    let spec = Operation.view route.spec
+    Operation.method_to_string spec.method
       ++ " "
-      ++ Path.to_router_pattern route.spec.path
+      ++ Path.to_router_pattern spec.path
       ++ " "
       ++ Publish.operation_id_to_string route.id
   String.join "\n" (List.map render visible)
@@ -229,7 +233,7 @@ let encode_query parsed order =
       | _ -> emit rest queues parts
   emit order (HashMap.from_list EqHash.canonical (Query.entries parsed)) []
 
-render_query : OperationSpec -> Pairs -> Result UrlError String
+render_query : Operation.OperationView -> Pairs -> Result UrlError String
 let render_query spec pairs =
   match Query.parse_query_pairs spec.unknown_query_policy spec.query_params pairs with
   | Err err -> Err (query_failure err)
@@ -241,14 +245,14 @@ let render_query spec pairs =
 /// ```flick
 /// import Void.Cli as Routes
 /// import Void.OpenApi.Publish as Publish
-/// import Void.Rest.Operation as Operation exposing (AccessMode(..), HttpMethod(..))
+/// import Void.Rest.Operation as Operation exposing (HttpMethod(..))
 /// import Void.Rest.Path as Path
 ///
 /// link : Result String String
 /// let link =
 ///   match (Path.parse_path "/items/:id", Publish.parse_operation_id "item") with
 ///   | (Ok path, Ok id) ->
-///     let spec = Operation.operation_spec Get path Public
+///     let spec = Operation.declare Get path Operation.Open { request = Operation.NoBody; success = Operation.NoContentSuccess } |> Operation.spec
 ///     match Routes.operations [{ id; spec }] with
 ///     | Err err -> Err (show err)
 ///     | Ok catalog ->
@@ -267,10 +271,10 @@ let url (Catalog visible templates) id args query =
   match List.find (_.id == id) visible with
   | None -> Err UnknownOperation
   | Some route ->
-    match render_path templates route.spec.path args with
+    let spec = Operation.view route.spec
+    match render_path templates spec.path args with
     | Err err -> Err err
-    | Ok path ->
-      Result.map (fun suffix -> RelativeUrl (path ++ suffix)) (render_query route.spec query)
+    | Ok path -> Result.map (fun suffix -> RelativeUrl (path ++ suffix)) (render_query spec query)
 
 /// Renders the checked origin-relative reference, including its optional query.
 url_to_string : RelativeUrl -> String

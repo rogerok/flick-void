@@ -2,6 +2,10 @@
 /// `internal_reindex` (admin_set only), and unpublished `internal_health`.
 /// Contributes into both `OpenApi.publication_slot` and `Domain.app_route_slot`.
 module Void.OpenApi.CrossPackageArticlesModule exposing (
+  feed,
+  get_article,
+  internal_reindex,
+  internal_health,
   feed_spec,
   get_article_spec,
   internal_reindex_spec,
@@ -14,7 +18,7 @@ module Void.OpenApi.CrossPackageArticlesModule exposing (
   route_contributions,
 )
 
-import Void.Auth exposing (Viewer)
+import Void.Auth exposing (Identity, Viewer)
 import Void.Core as Core exposing (Contribution)
 import Void.Http.Problem as Problem
 import Void.OpenApi.CrossPackageDomain as Domain exposing (
@@ -30,7 +34,8 @@ import Void.OpenApi.CrossPackageDomain as Domain exposing (
 import Void.OpenApi.Publish as Publish exposing (Publication, PublicationAccess(..))
 import Void.OpenApi.Slot as Slot exposing (PublicationSlotTag)
 import Void.Rest.Operation as Operation exposing (
-  AccessMode(..),
+  Request(..),
+  Requirement(..),
   BodyStatus(..),
   HttpMethod(..),
   OperationOutcome,
@@ -39,9 +44,12 @@ import Void.Rest.Operation as Operation exposing (
 )
 import Void.Rest.Query exposing (QueryCardinality(..), QueryPresence(..), UnknownFieldPolicy(..))
 
-feed_spec : OperationSpec
-let feed_spec =
-  Operation.operation_spec Get (Domain.static_path "/articles/feed") OptionalAuth
+feed : Operation.Declaration Unit FeedDto Operation.ViewerMode
+let feed =
+  Operation.declare Get (Domain.static_path "/articles/feed") WithViewer {
+    request = NoBody
+    success = JsonSuccess Ok200 Domain.feed_dto_codec
+  }
   |> Operation.with_query_params StrictUnknown [
     {
       name = "tag"
@@ -56,22 +64,25 @@ let feed_spec =
       description = Some "Max items"
     },
   ]
-  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.feed_dto_codec)
 
-get_article_spec : OperationSpec
-let get_article_spec =
-  Operation.operation_spec Get (Domain.static_path "/articles/:slug") Public
-  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.article_dto_codec)
+get_article : Operation.Declaration Unit ArticleDto Operation.PublicMode
+let get_article =
+  Operation.declare Get (Domain.static_path "/articles/:slug") Open {
+    request = NoBody
+    success = JsonSuccess Ok200 Domain.article_dto_codec
+  }
   |> Operation.with_error_spec {
     status = Domain.static_status 404
     code = Domain.static_code "article.not_found"
     description = "Article not found"
   }
 
-internal_reindex_spec : OperationSpec
-let internal_reindex_spec =
-  Operation.operation_spec Post (Domain.static_path "/internal/reindex") RequireAuth
-  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.reindex_dto_codec)
+internal_reindex : Operation.Declaration Unit ReindexDto Operation.IdentityMode
+let internal_reindex =
+  Operation.declare Post (Domain.static_path "/internal/reindex") WithIdentity {
+    request = NoBody
+    success = JsonSuccess Ok200 Domain.reindex_dto_codec
+  }
   |> Operation.with_error_spec {
     status = Domain.static_status 401
     code = Domain.static_code "http.unauthorized"
@@ -84,10 +95,24 @@ let internal_reindex_spec =
   }
 
 /// Intentionally NEVER published to any `PublicationSet` (proves opt-in default).
+internal_health : Operation.Declaration Unit HealthDto Operation.PublicMode
+let internal_health =
+  Operation.declare Get (Domain.static_path "/internal/health") Open {
+    request = NoBody
+    success = JsonSuccess Ok200 Domain.health_dto_codec
+  }
+
+feed_spec : OperationSpec
+let feed_spec = Operation.spec feed
+
+get_article_spec : OperationSpec
+let get_article_spec = Operation.spec get_article
+
+internal_reindex_spec : OperationSpec
+let internal_reindex_spec = Operation.spec internal_reindex
+
 internal_health_spec : OperationSpec
-let internal_health_spec =
-  Operation.operation_spec Get (Domain.static_path "/internal/health") Public
-  |> Operation.with_success_kind (JsonSuccess Ok200 Domain.health_dto_codec)
+let internal_health_spec = Operation.spec internal_health
 
 run_feed : Viewer AuthKind Actor -> List String -> OperationOutcome FeedDto
 let run_feed viewer tags =
@@ -116,19 +141,14 @@ let run_get_article slug =
     )
     slug
 
-run_internal_reindex : Viewer AuthKind Actor -> OperationOutcome ReindexDto
-let run_internal_reindex viewer =
-  Operation.run_require_auth
-    (fun id _ ->
-      if (Void.Auth.subject id).is_admin then
-        Operation.ok { reindexed = 42 }
-      else
-        Err
-          (Problem.forbidden "Administrator privilege required"
-            |> Problem.with_code (Domain.static_code "admin.required"))
-    )
-    viewer
-    ()
+run_internal_reindex : Identity AuthKind Actor -> OperationOutcome ReindexDto
+let run_internal_reindex id =
+  if (Void.Auth.subject id).is_admin then
+    Operation.ok { reindexed = 42 }
+  else
+    Err
+      (Problem.forbidden "Administrator privilege required"
+        |> Problem.with_code (Domain.static_code "admin.required"))
 
 run_internal_health : Unit -> OperationOutcome HealthDto
 let run_internal_health () = Operation.run_public (fun _ -> Operation.ok { status = "healthy" }) ()

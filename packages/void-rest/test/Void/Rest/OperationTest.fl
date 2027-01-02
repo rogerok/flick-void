@@ -167,17 +167,20 @@ suite "Void.Rest.Operation SuccessKind and OperationSpec metadata (№117–118,
       description = "An article with this slug already exists"
     }
     let spec =
-      Rest.operation_spec Post path RequireAuth
+      Rest.declare Post path Rest.WithIdentity {
+        request = Rest.JsonBody create_body_codec
+        success = JsonSuccess Created201 article_response_codec
+      }
       |> Rest.with_query_params
         StrictUnknown
         [{ name = "dry_run"; cardinality = Scalar; presence = OptionalParam; description = None }]
-      |> Rest.with_payload_codec create_body_codec
-      |> Rest.with_success_kind (JsonSuccess Created201 article_response_codec)
       |> Rest.with_response_headers ["Location", "ETag", "location"]
       |> Rest.with_error_spec err_spec
       |> Rest.with_domain_rule
         (RequiredAfterWireOptional { field = "title"; description = "Required non-blank title" })
       |> Rest.with_domain_rule (UndocumentedCustomRule { field = "slug" })
+      |> Rest.spec
+      |> Rest.view
 
     expect spec.method |> to.equal Post
     expect spec.access |> to.equal RequireAuth
@@ -204,6 +207,27 @@ suite "Void.Rest.Operation SuccessKind and OperationSpec metadata (№117–118,
 }
 
 suite "Void.Rest.Operation transport-independent access runners (№8, №10, Permit)" {
+  test "an optional binding preserves a resolver refusal instead of running as a guest" {
+    let guests = Ref.make 0
+    let rejected = Problem.unauthorized "Credentials rejected by resolver"
+    let declaration = Operation.declare Get (must_path "/profile") Operation.WithViewer {
+      request = Operation.NoBody
+      success = JsonSuccess Ok200 String.json
+    }
+    let resolve invalid = if invalid then Err rejected else Ok Guest
+    let action = Operation.bind_optional declaration resolve (fun viewer _ ->
+      match viewer with
+      | Guest ->
+        let _ = Ref.modify guests (_1, _1 + 1)
+        Operation.ok "guest"
+      | _ -> Operation.ok "member"
+    )
+    expect (Operation.run action true) |> to.equal (Err rejected)
+    expect (Ref.get guests) |> to.equal 0
+    expect (Operation.run action false) |> to.equal (Operation.ok "guest")
+    expect (Ref.get guests) |> to.equal 1
+  }
+
   test "run_public, run_optional_auth, and run_require_auth enforce auth boundary without calling handler on Guest" {
     let calls = Ref.make 0
     let pub_out = Operation.run_public (fun n -> Operation.ok (n + 1)) 41

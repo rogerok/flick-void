@@ -4,6 +4,10 @@
 /// 403/404 Problems). Contributes into both `OpenApi.publication_slot` and
 /// `Domain.app_route_slot`.
 module Void.OpenApi.CrossPackageCommentsModule exposing (
+  add_comment,
+  delete_comment,
+  create,
+  deletion,
   add_comment_spec,
   delete_comment_spec,
   run_add_comment,
@@ -12,7 +16,7 @@ module Void.OpenApi.CrossPackageCommentsModule exposing (
   route_contributions,
 )
 
-import Void.Auth exposing (Viewer)
+import Void.Auth exposing (Identity, Viewer)
 import Void.Core as Core exposing (Contribution)
 import Void.Http.Problem as Problem
 import Void.OpenApi.CrossPackageDomain as Domain exposing (
@@ -29,7 +33,8 @@ import Void.OpenApi.Publish as Publish exposing (Publication, PublicationAccess(
 import Void.OpenApi.Slot as Slot exposing (PublicationSlotTag)
 import Void.Policy as Policy exposing (ScopedLookup(..))
 import Void.Rest.Operation as Operation exposing (
-  AccessMode(..),
+  Request(..),
+  Requirement(..),
   BodyStatus(..),
   DomainRule(..),
   HttpMethod(..),
@@ -38,11 +43,13 @@ import Void.Rest.Operation as Operation exposing (
   SuccessKind(..),
 )
 
-add_comment_spec : OperationSpec
-let add_comment_spec =
-  Operation.operation_spec Post (Domain.static_path "/articles/:slug/comments") RequireAuth
-  |> Operation.with_payload_codec Domain.comment_input_codec
-  |> Operation.with_success_kind (JsonSuccess Created201 Domain.comment_dto_codec)
+add_comment :
+  Operation.Declaration (PureCodec Json CommentInputWire) CommentDto Operation.IdentityMode
+let add_comment =
+  Operation.declare Post (Domain.static_path "/articles/:slug/comments") WithIdentity {
+    request = JsonBody Domain.comment_input_codec
+    success = JsonSuccess Created201 Domain.comment_dto_codec
+  }
   |> Operation.with_response_headers ["location"]
   |> Operation.with_error_spec {
     status = Domain.static_status 401
@@ -70,13 +77,16 @@ let add_comment_spec =
       description = "Must contain at least one non-whitespace character"
     })
 
-delete_comment_spec : OperationSpec
-let delete_comment_spec =
-  Operation.operation_spec
+delete_comment : Operation.Declaration Unit Unit Operation.ScopedPolicyMode
+let delete_comment =
+  Operation.declare
     Delete
     (Domain.static_path "/articles/:slug/comments/:comment_id")
-    RequirePolicy
-  |> Operation.with_success_kind NoContentSuccess
+    WithScopedPolicy
+    {
+      request = NoBody
+      success = NoContentSuccess
+    }
   |> Operation.with_error_spec {
     status = Domain.static_status 401
     code = Domain.static_code "http.unauthorized"
@@ -98,44 +108,48 @@ let delete_comment_spec =
     description = "Comment not found under article"
   }
 
+add_comment_spec : OperationSpec
+let add_comment_spec = Operation.spec add_comment
+
+delete_comment_spec : OperationSpec
+let delete_comment_spec = Operation.spec delete_comment
+
+create : Identity AuthKind Actor -> String -> CommentInputWire -> OperationOutcome CommentDto
+let create _identity slug input =
+  match input.body with
+  | None ->
+    Err
+      (Problem.unprocessable "Comment body is required"
+        |> Problem.with_code (Domain.static_code "comment.body_required")
+        |> Problem.with_issues [
+          {
+            field = "body"
+            message = "body is required"
+            code = Some (Domain.static_code "comment.body_required")
+          },
+        ])
+  | Some raw ->
+    let trimmed = String.trim raw
+    if trimmed == "" then
+      Err
+        (Problem.unprocessable "Comment body cannot be blank"
+          |> Problem.with_code (Domain.static_code "comment.body_blank")
+          |> Problem.with_issues [
+            {
+              field = "body"
+              message = "body must not be blank"
+              code = Some (Domain.static_code "comment.body_blank")
+            },
+          ])
+    else
+      let headers =
+        match Operation.location_header ("/articles/" ++ slug ++ "/comments/101") with
+        | Ok h -> [h]
+        | Err _ -> []
+      Operation.ok_with_headers { id = 101; slug; body = trimmed } headers
+
 run_add_comment : Viewer AuthKind Actor -> String -> CommentInputWire -> OperationOutcome CommentDto
-let run_add_comment viewer slug wire =
-  Operation.run_require_auth
-    (fun _identity input ->
-      match input.body with
-      | None ->
-        Err
-          (Problem.unprocessable "Comment body is required"
-            |> Problem.with_code (Domain.static_code "comment.body_required")
-            |> Problem.with_issues [
-              {
-                field = "body"
-                message = "body is required"
-                code = Some (Domain.static_code "comment.body_required")
-              },
-            ])
-      | Some raw ->
-        let trimmed = String.trim raw
-        if trimmed == "" then
-          Err
-            (Problem.unprocessable "Comment body cannot be blank"
-              |> Problem.with_code (Domain.static_code "comment.body_blank")
-              |> Problem.with_issues [
-                {
-                  field = "body"
-                  message = "body must not be blank"
-                  code = Some (Domain.static_code "comment.body_blank")
-                },
-              ])
-        else
-          let headers =
-            match Operation.location_header ("/articles/" ++ slug ++ "/comments/101") with
-            | Ok h -> [h]
-            | Err _ -> []
-          Operation.ok_with_headers { id = 101; slug; body = trimmed } headers
-    )
-    viewer
-    wire
+let run_add_comment viewer slug wire = Operation.run_require_auth (create _ slug) viewer wire
 
 lookup_comment : String -> String -> ScopedLookup CommentRecord
 let lookup_comment slug comment_id =
@@ -146,27 +160,33 @@ let lookup_comment slug comment_id =
   else
     ResourceMissing
 
+deletion :
+  (input -> (String, String)) ->
+  Operation.ScopedPolicyOperation r e AuthKind Actor CommentRecord CommentDenyReason input Unit
+let deletion keys = {
+  policy = Domain.comment_author_policy
+  problems = {
+    on_missing_parent =
+      Problem.not_found "Article not found"
+      |> Problem.with_code (Domain.static_code "article.not_found")
+    on_missing_resource =
+      Problem.not_found "Comment not found"
+      |> Problem.with_code (Domain.static_code "comment.not_found")
+    on_denied = fun NotCommentAuthor ->
+      Problem.forbidden "Only the comment author may delete it"
+      |> Problem.with_code (Domain.static_code "comment.not_author")
+  }
+  load = fun _id input ->
+    let (slug, cid) = keys input
+    lookup_comment slug cid
+  execute = fun _id permit _input ->
+    let _verified : CommentRecord = Policy.permitted permit
+    Operation.no_content []
+}
+
 run_delete_comment : Viewer AuthKind Actor -> String -> String -> OperationOutcome Unit
 let run_delete_comment viewer slug comment_id =
-  let op = {
-    policy = Domain.comment_author_policy
-    problems = {
-      on_missing_parent =
-        Problem.not_found "Article not found"
-        |> Problem.with_code (Domain.static_code "article.not_found")
-      on_missing_resource =
-        Problem.not_found "Comment not found"
-        |> Problem.with_code (Domain.static_code "comment.not_found")
-      on_denied = fun NotCommentAuthor ->
-        Problem.forbidden "Only the comment author may delete it"
-        |> Problem.with_code (Domain.static_code "comment.not_author")
-    }
-    load = fun _id (s, cid) -> lookup_comment s cid
-    execute = fun _id permit _input ->
-      let _verified : CommentRecord = Policy.permitted permit
-      Operation.no_content []
-  }
-  Operation.run_require_scoped_policy op viewer (slug, comment_id)
+  Operation.run_require_scoped_policy (deletion identity) viewer (slug, comment_id)
 
 openapi_contributions : List (Contribution PublicationSlotTag Publication)
 let openapi_contributions =

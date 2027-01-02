@@ -18,6 +18,17 @@ module Void.Rest.Operation exposing (
   ErrorSpec,
   SchemaExporter,
   OperationSpec,
+  OperationView,
+  Declaration,
+  Request(..),
+  Requirement(..),
+  PublicMode,
+  ViewerMode,
+  IdentityMode,
+  PolicyMode,
+  ScopedPolicyMode,
+  Bound,
+  Resolver,
   OperationReply,
   OperationOutcome,
   PolicyProblemMap,
@@ -37,10 +48,19 @@ module Void.Rest.Operation exposing (
   header_name,
   header_value,
   schema_exporter,
-  operation_spec,
+  declare,
+  spec,
+  view,
+  bind_public,
+  bind_optional,
+  bind_authenticated,
+  bind_policy,
+  bind_scoped_policy,
+  bound_spec,
+  request,
+  success,
+  run,
   with_query_params,
-  with_payload_codec,
-  with_success_kind,
   with_response_headers,
   with_error_spec,
   with_domain_rule,
@@ -129,8 +149,16 @@ type alias ErrorSpec = {
 /// Pure JSON Schema 2020-12 exporter closure captured from a `PureCodec Json a`.
 type alias SchemaExporter = String -> Result Codec.ExportError String
 
-/// Pure, monomorphic operation metadata consumed by `void-openapi` and routers.
-type alias OperationSpec = {
+/// Monomorphic metadata for explicit publication and tooling. Only a typed
+/// declaration can produce a spec; an edited view is not a spec.
+type alias OperationSpec = SealedSpec OperationView
+
+// Keep schema exporters inside the type argument: a catalog cannot retain
+// scoped captures from a declaration or from an installed handler.
+opaque unboxed type SealedSpec metadata = OperationSpec metadata
+
+/// Read-only projection. No operation, mount or publication accepts this record.
+type alias OperationView = {
   method : HttpMethod
   path : PathTemplate
   access : AccessMode
@@ -144,6 +172,52 @@ type alias OperationSpec = {
   declared_errors : List ErrorSpec
   domain_rules : List DomainRule
 }
+
+/// A body-free request needs no decoder; JSON retains its exact wire codec.
+type Request request =
+  | NoBody : Request Unit
+  | JsonBody (PureCodec Json payload) : Request (PureCodec Json payload)
+
+/// Public handler index.
+type PublicMode = PublicMode
+
+/// Optional viewer handler index.
+type ViewerMode = ViewerMode
+
+/// Authenticated identity handler index.
+type IdentityMode = IdentityMode
+
+/// Permit-gated handler index.
+type PolicyMode = PolicyMode
+
+/// Parent-scoped Permit-gated handler index.
+type ScopedPolicyMode = ScopedPolicyMode
+
+/// Mandatory handler requirement. Both policy forms project to RequirePolicy,
+/// but their lookup results and execution paths are not interchangeable.
+type Requirement access =
+  | Open : Requirement PublicMode
+  | WithViewer : Requirement ViewerMode
+  | WithIdentity : Requirement IdentityMode
+  | WithPolicy : Requirement PolicyMode
+  | WithScopedPolicy : Requirement ScopedPolicyMode
+
+/// A single source for the request decoder, response encoder, access and routing.
+opaque type Declaration request body access =
+  | Declaration { request : Request request; success : SuccessKind body; metadata : OperationView }
+
+/// Authentication can fail before a viewer is available, even for optional access.
+type alias Resolver (r : ServiceRow) (e : ErrorRow) method subject input =
+  input ->{r; e} Result Problem (Viewer method subject)
+
+/// A declaration with its required authorization and application handler installed.
+opaque type Bound (r : ServiceRow) (e : ErrorRow) request input body =
+  | Bound {
+    metadata : OperationView
+    request : Request request
+    success : SuccessKind body
+    run : input ->{r; e} OperationOutcome body
+  }
 
 /// Successful operation output carrying the typed body and validated headers.
 type alias OperationReply body = {
@@ -313,84 +387,189 @@ let header_name (ResponseHeader inner) = inner.name
 header_value : ResponseHeader -> String
 let header_value (ResponseHeader inner) = inner.value
 
-/// Creates a base `OperationSpec` with mandatory explicit `AccessMode` (№8).
-operation_spec : HttpMethod -> PathTemplate -> AccessMode -> OperationSpec
-let operation_spec method path access = {
-  method
-  path
-  access
-  query_params = []
-  unknown_query_policy = StrictUnknown
-  success_status = 200
-  has_response_body = true
-  payload_schema = None
-  response_schema = None
-  response_header_names = []
-  declared_errors = []
-  domain_rules = []
-}
+access_mode : Requirement access -> AccessMode
+let access_mode requirement =
+  match requirement with
+  | Open -> Public
+  | WithViewer -> OptionalAuth
+  | WithIdentity -> RequireAuth
+  | WithPolicy -> RequirePolicy
+  | WithScopedPolicy -> RequirePolicy
 
-/// Attaches query parameter specifications and `UnknownFieldPolicy` to an `OperationSpec`.
-with_query_params : UnknownFieldPolicy -> List QueryParamSpec -> OperationSpec -> OperationSpec
-let with_query_params policy params spec = {
-  ...spec
-  query_params = params
-  unknown_query_policy = policy
-}
+request_schema : Request request -> Option SchemaExporter
+let request_schema body =
+  match body with
+  | NoBody -> None
+  | JsonBody wire -> Some (schema_exporter wire)
 
-/// Attaches a JSON request payload codec schema exporter to an `OperationSpec`.
-with_payload_codec : PureCodec Json a -> OperationSpec -> OperationSpec
-let with_payload_codec wire_codec spec = {
-  ...spec
-  payload_schema = Some (schema_exporter wire_codec)
-}
+implicit_headers : SuccessKind body -> List String
+let implicit_headers outcome =
+  match outcome with
+  | SeeOtherSuccess -> ["location"]
+  | _ -> []
 
-dedupe_lower_headers : List String -> List String
-let dedupe_lower_headers names = names |> List.map String.to_lower |> List.dedupe
-
-/// Updates an `OperationSpec`'s status, body presence, and response schema from
-/// a constructively valid `SuccessKind`.
-with_success_kind : SuccessKind body -> OperationSpec -> OperationSpec
-let with_success_kind success spec =
-  match success with
-  | JsonSuccess status wire_codec -> {
-    ...spec
-    success_status = body_status_int status
-    has_response_body = true
-    response_schema = Some (schema_exporter wire_codec)
+/// Declare the wire contract and the only kind of handler it accepts.
+/// Query parameters default to none with StrictUnknown.
+///
+/// ```flick
+/// import Void.Rest as Rest
+///
+/// create : Rest.PathTemplate -> Rest.Declaration (PureCodec Json String) String Rest.IdentityMode
+/// let create path =
+///   Rest.declare Rest.Post path Rest.WithIdentity {
+///     request = Rest.JsonBody String.json
+///     success = Rest.JsonSuccess Rest.Created201 String.json
+///   }
+///
+/// describe : Rest.PathTemplate -> Rest.OperationSpec
+/// let describe path = Rest.spec (create path)
+/// ```
+declare :
+  HttpMethod ->
+  PathTemplate ->
+  Requirement access ->
+  { request : Request request; success : SuccessKind body } ->
+  Declaration request body access
+let declare method path access wire =
+  Declaration {
+    request = wire.request
+    success = wire.success
+    metadata = {
+      method
+      path
+      access = access_mode access
+      query_params = []
+      unknown_query_policy = StrictUnknown
+      success_status = success_kind_status wire.success
+      has_response_body = success_kind_has_body wire.success
+      payload_schema = request_schema wire.request
+      response_schema = success_kind_schema wire.success
+      response_header_names = implicit_headers wire.success
+      declared_errors = []
+      domain_rules = []
+    }
   }
-  | NoContentSuccess -> {
-    ...spec
-    success_status = 204
-    has_response_body = false
-    response_schema = None
+
+/// Erase handler and wire types for heterogeneous catalogs without publishing.
+spec : Declaration request body access -> OperationSpec
+let spec (Declaration declaration) = OperationSpec declaration.metadata
+
+/// Inspect a spec without obtaining any way to rebuild it from edited fields.
+view : OperationSpec -> OperationView
+let view (OperationSpec metadata) = metadata
+
+/// Declare the query accepted before payload decoding and authentication.
+with_query_params :
+  UnknownFieldPolicy ->
+  List QueryParamSpec ->
+  Declaration request body access ->
+  Declaration request body access
+let with_query_params policy params (Declaration declaration) =
+  let metadata = { ...declaration.metadata; query_params = params; unknown_query_policy = policy }
+  Declaration { ...declaration; metadata }
+
+/// Declare normalized, deduplicated response header names.
+with_response_headers :
+  List String -> Declaration request body access -> Declaration request body access
+let with_response_headers names (Declaration declaration) =
+  let headers =
+    (declaration.metadata.response_header_names ++ names) |> List.map String.to_lower |> List.dedupe
+  Declaration {
+    ...declaration
+    metadata = { ...declaration.metadata; response_header_names = headers }
   }
-  | SeeOtherSuccess -> {
-    ...spec
-    success_status = 303
-    has_response_body = false
-    response_schema = None
-    response_header_names = dedupe_lower_headers (spec.response_header_names ++ ["location"])
+
+/// Append a documented error without changing the execution contract.
+with_error_spec : ErrorSpec -> Declaration request body access -> Declaration request body access
+let with_error_spec err (Declaration declaration) =
+  let errors = declaration.metadata.declared_errors ++ [err]
+  Declaration { ...declaration; metadata = { ...declaration.metadata; declared_errors = errors } }
+
+/// Append a domain validation rule for publication (№117–118).
+with_domain_rule : DomainRule -> Declaration request body access -> Declaration request body access
+let with_domain_rule rule (Declaration declaration) =
+  let rules = declaration.metadata.domain_rules ++ [rule]
+  Declaration { ...declaration; metadata = { ...declaration.metadata; domain_rules = rules } }
+
+bind :
+  Declaration request body access ->
+  (input ->{r; e} OperationOutcome body) ->
+  Bound r e request input body
+let bind (Declaration declaration) execute =
+  Bound {
+    metadata = declaration.metadata
+    request = declaration.request
+    success = declaration.success
+    run = execute
   }
 
-/// Declares typed response header names on an `OperationSpec` (lowercased and
-/// deduplicated).
-with_response_headers : List String -> OperationSpec -> OperationSpec
-let with_response_headers names spec = {
-  ...spec
-  response_header_names = dedupe_lower_headers (spec.response_header_names ++ names)
-}
+/// Bind an open operation. No viewer is requested.
+bind_public :
+  Declaration request body PublicMode ->
+  (input ->{r; e} OperationOutcome body) ->
+  Bound r e request input body
+let bind_public declaration execute = bind declaration execute
 
-/// Appends a declared `ErrorSpec` to an `OperationSpec`.
-with_error_spec : ErrorSpec -> OperationSpec -> OperationSpec
-let with_error_spec err_spec spec = {
-  ...spec
-  declared_errors = spec.declared_errors ++ [err_spec]
-}
+with_viewer :
+  Resolver r e method subject input ->
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  input ->{r; e}
+  OperationOutcome body
+let with_viewer resolve execute input =
+  match resolve input with
+  | Err problem -> Err problem
+  | Ok viewer -> execute viewer input
 
-/// Appends a `DomainRule` annotation to an `OperationSpec` (№117–118).
-with_domain_rule : DomainRule -> OperationSpec -> OperationSpec
-let with_domain_rule rule spec = { ...spec; domain_rules = spec.domain_rules ++ [rule] }
+/// Bind an optional viewer without treating rejected credentials as guest access.
+bind_optional :
+  Declaration request body ViewerMode ->
+  Resolver r e method subject input ->
+  (Viewer method subject -> input ->{r; e} OperationOutcome body) ->
+  Bound r e request input body
+let bind_optional declaration resolve execute = bind declaration (with_viewer resolve execute)
+
+/// Bind a handler that receives only verified identities.
+bind_authenticated :
+  Declaration request body IdentityMode ->
+  Resolver r e method subject input ->
+  (Identity method subject -> input ->{r; e} OperationOutcome body) ->
+  Bound r e request input body
+let bind_authenticated declaration resolve execute =
+  bind declaration (with_viewer resolve (run_require_auth execute))
+
+/// Bind the actual lookup, policy and Permit-gated executor.
+bind_policy :
+  Declaration request body PolicyMode ->
+  Resolver r e method subject input ->
+  PolicyOperation r e method subject resource reason input body ->
+  Bound r e request input body
+let bind_policy declaration resolve operation =
+  bind declaration (with_viewer resolve (run_require_policy operation))
+
+/// Bind the scoped lookup, retaining both kinds of missing target.
+bind_scoped_policy :
+  Declaration request body ScopedPolicyMode ->
+  Resolver r e method subject input ->
+  ScopedPolicyOperation r e method subject resource reason input body ->
+  Bound r e request input body
+let bind_scoped_policy declaration resolve operation =
+  bind declaration (with_viewer resolve (run_require_scoped_policy operation))
+
+/// Read the spec of the declaration that supplied the executable.
+bound_spec : Bound r e request input body -> OperationSpec
+let bound_spec (Bound operation) = OperationSpec operation.metadata
+
+/// Read the installed request body kind and decoder.
+request : Bound r e request input body -> Request request
+let request (Bound operation) = operation.request
+
+/// Read the installed status and response encoder.
+success : Bound r e request input body -> SuccessKind body
+let success (Bound operation) = operation.success
+
+/// Execute the bound checks and handler on parsed input.
+run : (Bound r e request input body)^{} -> input ->{r; e} OperationOutcome body
+let run (Bound operation) input = operation.run input
 
 /// Constructs an `OperationReply` pairing a body with validated response headers.
 reply : body -> List ResponseHeader -> OperationReply body

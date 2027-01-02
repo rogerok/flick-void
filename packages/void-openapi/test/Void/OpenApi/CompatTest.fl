@@ -4,6 +4,7 @@
 module Void.OpenApi.CompatTest
 
 import Codec
+import Schema
 import Int
 import Std.Base exposing (field)
 import Test exposing (expect, to)
@@ -27,7 +28,8 @@ import Void.OpenApi.Publish as Publish exposing (
   SecurityScheme(..),
 )
 import Void.Rest.Operation as Operation exposing (
-  AccessMode(..),
+  Request(..),
+  Requirement(..),
   BodyStatus(..),
   DomainRule(..),
   HttpMethod(..),
@@ -90,16 +92,19 @@ let rec must_publish spec opts =
   | Ok pub -> pub
   | Err err ->
     Test.check (Test.is_true "expected valid publication, got \{show err}" false)
-    must_publish (Operation.operation_spec Get (must_path "/") Public) {
-      id = must_op_id "fallback"
-      sets = [Publish.public_set]
-      access = PublicAccess
-      summary = None
-      description = None
-      tags = []
-      deprecated = false
-      extra_rules = []
-    }
+    must_publish
+      (Operation.declare Get (must_path "/") Open { request = NoBody; success = NoContentSuccess }
+        |> Operation.spec)
+      {
+        id = must_op_id "fallback"
+        sets = [Publish.public_set]
+        access = PublicAccess
+        summary = None
+        description = None
+        tags = []
+        deprecated = false
+        extra_rules = []
+      }
 
 bearer_req : SecurityRequirement
 let bearer_req = { scheme_name = "bearerAuth"; scopes = [] }
@@ -138,25 +143,37 @@ let make_pub id_raw spec access =
     extra_rules = []
   }
 
-nested_exp_v1 : Operation.SchemaExporter
-let nested_exp_v1 _ =
-  Ok
-    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"Inner\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}},\"$ref\":\"#/$defs/Inner\"}"
+type alias Inner a = { a : a }
+  deriving Schema
 
-nested_exp_v2 : Operation.SchemaExporter
-let nested_exp_v2 _ =
-  Ok
-    "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"Inner\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}},\"$ref\":\"#/$defs/Inner\"}"
+nested_v1 : PureCodec Json (Inner String)
+let nested_v1 = Codec.json (Schema.suspend "Inner" (fun () -> Inner.schema Schema.string))
+
+nested_v2 : PureCodec Json (Inner Int)
+let nested_v2 = Codec.json (Schema.suspend "Inner" (fun () -> Inner.schema Schema.int))
+
+read_inner : (PureCodec Json value)^{} ->{; Test.AssertionFailed} OperationSpec
+let read_inner wire =
+  Operation.declare Get (must_path "/read") Open {
+    request = NoBody
+    success = JsonSuccess Ok200 wire
+  }
+  |> Operation.spec
+
+write_inner : (PureCodec Json value)^{} ->{; Test.AssertionFailed} OperationSpec
+let write_inner wire =
+  Operation.declare Post (must_path "/nested") WithIdentity {
+    request = JsonBody wire
+    success = JsonSuccess Ok200 nested_v1
+  }
+  |> Operation.spec
 
 suite "Void.OpenApi.Compat Compatible and Additive changes (№129)" {
   test "identical contracts (independent of publication list order) classify as Compatible" {
     let spec_a =
-      Operation.operation_spec Get (must_path "/a") Public
-      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
+      Operation.declare Get (must_path "/a") Open { request = NoBody; success = (JsonSuccess Ok200 payload_v1_codec) } |> Operation.spec
     let spec_b =
-      Operation.operation_spec Post (must_path "/b") RequireAuth
-      |> Operation.with_payload_codec payload_v1_codec
-      |> Operation.with_success_kind NoContentSuccess
+      Operation.declare Post (must_path "/b") WithIdentity { request = JsonBody payload_v1_codec; success = NoContentSuccess } |> Operation.spec
 
     let pub_a = make_pub "op.a" spec_a PublicAccess
     let pub_b = make_pub "op.b" spec_b (RequiredSecurity [bearer_req])
@@ -168,13 +185,10 @@ suite "Void.OpenApi.Compat Compatible and Additive changes (№129)" {
   }
 
   test "compares local Inner definitions independently of hoisting order" {
-    let write =
-      Operation.operation_spec Post (must_path "/write") Public
-      |> Operation.with_success_kind NoContentSuccess
-    let read = Operation.operation_spec Get (must_path "/read") Public
-    let writer = make_pub "write" { ...write; payload_schema = Some nested_exp_v1 } PublicAccess
-    let reader = make_pub "read" { ...read; response_schema = Some nested_exp_v2 } PublicAccess
-    let changed = make_pub "read" { ...read; response_schema = Some nested_exp_v1 } PublicAccess
+    let write = Operation.declare Post (must_path "/write") Open { request = JsonBody nested_v1; success = NoContentSuccess } |> Operation.spec
+    let writer = make_pub "write" write PublicAccess
+    let reader = make_pub "read" (read_inner nested_v2) PublicAccess
+    let changed = make_pub "read" (read_inner nested_v1) PublicAccess
 
     let original = must_snapshot [writer, reader]
     expect (Compat.diff original (must_snapshot [reader, writer]))
@@ -187,35 +201,33 @@ suite "Void.OpenApi.Compat Compatible and Additive changes (№129)" {
     let op_id = must_op_id "articles.create"
     let rule_v1 = CustomRule { field = "title"; description = "No emojis" }
     let spec_v1 =
-      Operation.operation_spec Post (must_path "/articles") Public
+      Operation.declare Post (must_path "/articles") Open { request = JsonBody payload_v1_codec; success = JsonSuccess Created201 payload_v1_codec }
       |> Operation.with_query_params
         StrictUnknown
         [{ name = "req_q"; cardinality = Scalar; presence = RequiredParam; description = None }]
-      |> Operation.with_payload_codec payload_v1_codec
-      |> Operation.with_success_kind (JsonSuccess Created201 payload_v1_codec)
       |> Operation.with_domain_rule rule_v1
+      |> Operation.spec
 
     let spec_v2 =
-      Operation.operation_spec Post (must_path "/articles") Public
+      Operation.declare Post (must_path "/articles") Open { request = JsonBody payload_v1_codec; success = JsonSuccess Created201 payload_v1_codec }
       |> Operation.with_query_params
         IgnoreUnknown
         [
           { name = "req_q"; cardinality = Scalar; presence = OptionalParam; description = None },
           { name = "opt_q"; cardinality = RepeatedList; presence = OptionalParam; description = None },
         ]
-      |> Operation.with_payload_codec payload_v1_codec
-      |> Operation.with_success_kind (JsonSuccess Created201 payload_v1_codec)
       |> Operation.with_response_headers ["etag"]
       |> Operation.with_error_spec {
         status = must_status 409
         code = must_code "article.conflict"
         description = "Conflict"
       }
+      |> Operation.spec
 
     let extra_op =
       make_pub
         "articles.extra"
-        (Operation.operation_spec Get (must_path "/articles/extra") Public |> Operation.with_success_kind NoContentSuccess)
+        (Operation.declare Get (must_path "/articles/extra") Open { request = NoBody; success = NoContentSuccess } |> Operation.spec)
         PublicAccess
 
     let s1 = must_snapshot [make_pub "articles.create" spec_v1 (RequiredSecurity [bearer_req])]
@@ -254,7 +266,7 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
     let gone_id = must_op_id "articles.legacy"
 
     let spec_v1 =
-      Operation.operation_spec Put (must_path "/articles/:slug") Public
+      Operation.declare Put (must_path "/articles/:slug") Open { request = JsonBody payload_v1_codec; success = JsonSuccess Ok200 payload_v1_codec }
       |> Operation.with_query_params
         IgnoreUnknown
         [
@@ -262,17 +274,16 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
           { name = "opt_q"; cardinality = Scalar; presence = OptionalParam; description = None },
           { name = "tag"; cardinality = Scalar; presence = OptionalParam; description = None },
         ]
-      |> Operation.with_payload_codec payload_v1_codec
-      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
       |> Operation.with_response_headers ["etag"]
       |> Operation.with_error_spec {
         status = must_status 409
         code = must_code "article.stale"
         description = "Stale version"
       }
+      |> Operation.spec
 
     let spec_v2 =
-      Operation.operation_spec Patch (must_path "/v2/articles/:slug") RequireAuth
+      Operation.declare Patch (must_path "/v2/articles/:slug") WithIdentity { request = JsonBody payload_v2_codec; success = JsonSuccess Accepted202 payload_v2_codec }
       |> Operation.with_query_params
         StrictUnknown
         [
@@ -280,14 +291,13 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
           { name = "tag"; cardinality = RepeatedList; presence = OptionalParam; description = None },
           { name = "must_q"; cardinality = Scalar; presence = RequiredParam; description = None },
         ]
-      |> Operation.with_payload_codec payload_v2_codec
-      |> Operation.with_success_kind (JsonSuccess Accepted202 payload_v2_codec)
       |> Operation.with_domain_rule (CustomRule { field = "title"; description = "Trimmed" })
+      |> Operation.spec
 
     let gone_pub =
       make_pub
         "articles.legacy"
-        (Operation.operation_spec Get (must_path "/legacy") Public |> Operation.with_success_kind NoContentSuccess)
+        (Operation.declare Get (must_path "/legacy") Open { request = NoBody; success = NoContentSuccess } |> Operation.spec)
         PublicAccess
 
     let s1 = must_snapshot [make_pub "articles.update" spec_v1 PublicAccess, gone_pub]
@@ -330,9 +340,8 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
 
   test "detects nested $defs schema changes and access scheme swaps as Breaking" {
     let op_id = must_op_id "items.nested"
-    let base_spec = Operation.operation_spec Post (must_path "/nested") RequireAuth
-    let spec1 = { ...base_spec; payload_schema = Some nested_exp_v1; response_schema = Some nested_exp_v1 }
-    let spec2 = { ...base_spec; payload_schema = Some nested_exp_v2; response_schema = Some nested_exp_v1 }
+    let spec1 = write_inner nested_v1
+    let spec2 = write_inner nested_v2
 
     let s1 = must_snapshot [make_pub "items.nested" spec1 (RequiredSecurity [bearer_req])]
     let s2 = must_snapshot [make_pub "items.nested" spec2 (RequiredSecurity [api_key_req])]
@@ -353,12 +362,12 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
   test "snapshot checks later schemas before rejecting earlier undocumented rules" {
     let strict = { ...compat_config; rule_policy = RejectUndocumented }
     let spec =
-      Operation.operation_spec Post (must_path "/write") Public
-      |> Operation.with_success_kind NoContentSuccess
+      Operation.declare Post (must_path "/write") Open { request = NoBody; success = NoContentSuccess }
       |> Operation.with_domain_rule (UndocumentedCustomRule { field = "slug" })
+      |> Operation.spec
     let writer = make_pub "write" spec PublicAccess
-    let read = Operation.operation_spec Get (must_path "/read") Public
-    let broken = make_pub "read" { ...read; response_schema = Some (fun _ -> Ok "{") } PublicAccess
+    let read = Operation.declare Get (must_path "/read") Open { request = NoBody; success = JsonSuccess Ok200 (Codec.json Schema.unknown) } |> Operation.spec
+    let broken = make_pub "read" read PublicAccess
     let warning = UndocumentedDomainRule { operation_id = must_op_id "write"; field = "slug" }
 
     expect (Compat.snapshot strict Publish.public_set [writer])
@@ -369,7 +378,7 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
           (SchemaExportFailed {
             operation_id = must_op_id "read"
             part = "response"
-            reason = "expected JSON object key string"
+            reason = "readResponse -> JSON Schema: an Unknown value accepts anything, which strict export does not write"
           }))
   }
 
@@ -377,7 +386,7 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
     let broken =
       make_pub
         "broken.op"
-        (Operation.operation_spec Get (must_path "/broken") Public)
+        (Operation.declare Get (must_path "/broken") Open { request = NoBody; success = JsonSuccess Ok200 (Codec.json Schema.unknown) } |> Operation.spec)
         PublicAccess
     expect (Compat.snapshot compat_config Publish.public_set [broken])
       |> to.equal
@@ -385,15 +394,14 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
           (SchemaExportFailed {
             operation_id = must_op_id "broken.op"
             part = "response"
-            reason = "missing response schema exporter"
+            reason = "broken.opResponse -> JSON Schema: an Unknown value accepts anything, which strict export does not write"
           }))
   }
 
   test "detects PublicationSetChanged, SecuritySchemeChanged, deprecation lifecycle, and response body presence" {
     let op_id = must_op_id "items.read"
     let base_spec =
-      Operation.operation_spec Get (must_path "/items") RequireAuth
-      |> Operation.with_success_kind NoContentSuccess
+      Operation.declare Get (must_path "/items") WithIdentity { request = NoBody; success = NoContentSuccess } |> Operation.spec
 
     let pub_public = make_pub "items.read" base_spec (RequiredSecurity [api_key_req])
     let pub_admin =
@@ -486,8 +494,7 @@ suite "Void.OpenApi.Compat Breaking changes (№129)" {
 
     // 4. Response body added (NoResponseBody -> JsonResponseBody) triggers ResponseSchemaChanged
     let spec_with_body =
-      Operation.operation_spec Get (must_path "/items") RequireAuth
-      |> Operation.with_success_kind (JsonSuccess Ok200 payload_v1_codec)
+      Operation.declare Get (must_path "/items") WithIdentity { request = NoBody; success = (JsonSuccess Ok200 payload_v1_codec) } |> Operation.spec
     let s_body = must_snapshot [make_pub "items.read" spec_with_body (RequiredSecurity [api_key_req])]
     let body_report = Compat.diff s_pub s_body
     expect body_report.level |> to.equal Breaking

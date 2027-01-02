@@ -10,23 +10,33 @@ import Void.Http.Problem as Problem
 import Void.Obs.Http.Route as Route
 import Void.OpenApi.Publish as Publish
 import Void.Policy as Policy
-import Void.Rest.Operation as Op exposing (AccessMode(..), HttpMethod(..))
+import Void.Rest.Operation as Op exposing (HttpMethod(..), Requirement(..))
 import Void.Rest.Path as Path
 
-spec : HttpMethod -> String -> AccessMode -> Op.OperationSpec
-let spec method path access = Op.operation_spec method (must (Path.parse_path path)) access
+spec : HttpMethod -> String -> Op.Requirement mode -> Op.Declaration Unit Int mode
+let spec method path access =
+  Op.declare method (must (Path.parse_path path)) access {
+    request = Op.NoBody
+    success = Op.JsonSuccess Op.Ok200 Int.json
+  }
 
-type alias Action = Dash.Handler {} {} Int Int
+type alias Action = Dash.Handler {} {} Unit Int Int
 
 health : Action
-let health = must (Dash.public_handler published (fun _ -> Op.ok 200))
+let health =
+  let status =
+    spec Get "/health" Open
+    |> Op.with_domain_rule (Op.CustomRule { field = "private-field"; description = "private-rule" })
+    |> Op.with_response_headers ["x-personal-header"]
+  must (Dash.bind published (Op.bind_public status (fun _ -> Op.ok 200)))
 
 viewer : Int -> Result Problem.Problem (Viewer Unit Int)
 let viewer subject = Auth.resolve_optional [(fun _ -> Accepted () subject)] ()
 
 edit : Action
 let edit =
-  let named = local "edit.note" "editNote" (spec Patch "/notes/:id" RequirePolicy)
+  let edit_note = local "edit.note" "editNote"
+  let named = { ...edit_note; policy = Some (must (Dash.parse_policy_id "notes.owner")) }
   let operation = {
     policy = Policy.owner identity identity "error-secret"
     problems = {
@@ -37,7 +47,7 @@ let edit =
     load = fun _ _ -> Some 7
     execute = fun _ permit _ -> Op.ok (Policy.permitted permit)
   }
-  must (Dash.policy_handler named (must (Dash.parse_policy_id "notes.owner")) viewer operation)
+  must (Dash.bind named (Op.bind_policy (spec Patch "/notes/:id" WithPolicy) viewer operation))
 
 route_slot : Action^{} -> Action^{} -> Dash.Slot
 let route_slot first last =
@@ -48,9 +58,16 @@ let route_slot first last =
 plan : Dash.AllowList -> Result Dash.Error Dash.Snapshot
 let plan = Dash.snapshot _ [route_slot health edit]
 
-public_action : String -> String -> Op.OperationSpec -> Action
+bind : Dash.NamedOperation -> String -> Result Dash.Error String
+let bind registration path =
+  let op = Op.bind_public (spec Get path Open) (fun _ -> Op.ok 1)
+  match Dash.bind registration op with
+  | Err err -> Err err
+  | Ok handler -> Ok (show (Dash.info handler))
+
+public_action : String -> String -> (Op.Declaration Unit Int Op.PublicMode)^{} -> Action
 let public_action handler operation declaration =
-  must (Dash.public_handler (local handler operation declaration) (fun _ -> Op.ok 100))
+  must (Dash.bind (local handler operation) (Op.bind_public declaration (fun _ -> Op.ok 100)))
 
 suite "resolved local diagnostics" {
   test "only selected static facts survive projection, including unpublished policy operations" {
@@ -61,6 +78,20 @@ suite "resolved local diagnostics" {
     expect (show (route_slot health edit)) |> to.equal "<redacted>"
     expect (Dash.run edit 7) |> to.equal (Op.ok 7)
     expect (Dash.run edit 8) |> to.equal (Err (Problem.forbidden "error-secret"))
+  }
+
+  test "publishes only the bound declaration and preserves a rejected access profile" {
+    let Some pub = Dash.publication health else Test.check (Test.is_true "missing publication" false)
+    let metadata = Op.view (Publish.publication_spec pub)
+    expect (Path.to_router_pattern metadata.path) |> to.equal "/health"
+    expect metadata.response_header_names |> to.equal ["x-personal-header"]
+    expect (Option.is_none (Dash.publication edit)) |> to.be_true
+    let locked = Op.bind_authenticated (spec Get "/health" WithIdentity) viewer (fun _ _ -> Op.ok 1)
+    let result = Dash.bind published locked |> Result.map (fun _ -> ())
+    expect result |> to.equal (Err (PublicationFailed (Publish.AccessWideningNotAllowed {
+      operation_access = Op.RequireAuth
+      publication_access = Publish.PublicAccess
+    })))
   }
 
   test "a resolved extension projects order, never its arbitrary value or secret" {
@@ -90,7 +121,7 @@ suite "resolved local diagnostics" {
       { ...approved; sets = [Publish.public_set] },
     ]
     List.each (fun allow -> expect (plan allow) |> to.equal (Err NotAllowed)) lists
-    let unapproved = public_action "customer123" "getHealth" (spec Get "/health" Public)
+    let unapproved = public_action "customer123" "getHealth" (spec Get "/health" Open)
     let result = Dash.snapshot approved [route_slot unapproved edit]
     expect result |> to.equal (Err NotAllowed)
     expect (String.contains "customer123" (show result)) |> to.equal false
@@ -99,11 +130,11 @@ suite "resolved local diagnostics" {
   }
 
   test "a declaration cannot upgrade an unguarded handler; bad template and name errors are closed" {
-    let locked = local "health" "getHealth" (spec Get "/health" RequirePolicy)
-    let unsafe = local "health" "getHealth" (spec Get "/a@example.org" Public)
-    let bind named = Dash.public_handler named (fun _ -> Op.ok 1) |> Result.map Dash.info
-    expect (bind locked |> Result.map show) |> to.equal (Err AccessMismatch)
-    expect (bind unsafe |> Result.map show) |> to.equal (Err InvalidTemplate)
+    let named = local "health" "getHealth"
+    let locked = { ...named; policy = Some (must (Dash.parse_policy_id "notes.owner")) }
+    expect (bind locked "/health") |> to.equal (Err AccessMismatch)
+    expect (bind named "/a@example.org") |> to.equal (Err InvalidTemplate)
+    expect (Result.map Dash.info (Dash.bind named (Dash.bound edit)) |> Result.map show) |> to.equal (Err AccessMismatch)
     expect (Dash.parse_handler_id "https://example.org/?token=key" |> Result.map (fun _ -> ()))
       |> to.equal (Err InvalidName)
     expect (Dash.parse_policy_id "Bearer key" |> Result.map (fun _ -> ()))
@@ -111,14 +142,14 @@ suite "resolved local diagnostics" {
   }
 
   test "an authentication requirement uses a real identity, not a policy label" {
-    let named = local "health" "getHealth" (spec Get "/health" RequireAuth)
+    let named = local "health" "getHealth"
     let guest _ = Ok Guest
-    let handler : Action =
-      must (Dash.authenticated_handler named guest (fun _ _ -> Op.ok 200))
+    let locked = Op.bind_authenticated (spec Get "/health" WithIdentity) guest (fun _ _ -> Op.ok 200)
+    let handler : Action = must (Dash.bind named locked)
     expect (Dash.run handler 7) |> to.equal (Err (Problem.unauthorized "Authentication required"))
-    let optional = local "health" "getHealth" (spec Get "/health" OptionalAuth)
     let who v _ = Op.ok (Option.with_default 0 (Auth.viewer_subject v))
-    let action : Action = must (Dash.optional_handler optional viewer who)
+    let optional = Op.bind_optional (spec Get "/health" WithViewer) viewer who
+    let action : Action = must (Dash.bind named optional)
     expect (Dash.run action 13) |> to.equal (Op.ok 13)
   }
 }
@@ -145,7 +176,7 @@ let templates view =
 
 suite "ambiguity at assembly" {
   test "duplicate handler or operation IDs are rejected independently of paths" {
-    let other = spec Patch "/notes/:id" Public
+    let other = spec Patch "/notes/:id" Open
     let duplicate_handler = public_action "health" "editNote" other
     let duplicate_op = public_action "edit.note" "getHealth" other
     expect (Dash.snapshot approved [route_slot health duplicate_handler])
@@ -160,7 +191,7 @@ suite "ambiguity at assembly" {
       templates = [must (Route.parse_route_template "/notes/:slug")] ++ approved.templates
     }
     let snapshot method =
-      let action = public_action "health" "getHealth" (spec method "/notes/:slug" Public)
+      let action = public_action "health" "getHealth" (spec method "/notes/:slug" Open)
       Dash.snapshot allow [route_slot action edit]
     expect (snapshot Patch) |> to.equal (Err AmbiguousRoute)
     expect (Result.map templates (snapshot Get)) |> to.equal (Ok ["/notes/:slug", "/notes/:id"])
@@ -172,12 +203,12 @@ suite "ambiguity at assembly" {
       slots = List.map (fun name -> must (Core.parse_slot_id name)) ["status", "edit"]
       templates = [must (Route.parse_route_template "/notes/:slug")] ++ approved.templates
     }
-    let get = public_action "health" "getHealth" (spec Get "/notes/:id" Public)
+    let get = public_action "health" "getHealth" (spec Get "/notes/:id" Open)
     let read = note_slot "status" get
     let snapshot allow action =
       let other = note_slot "edit" action
       Dash.snapshot allow (if get_first then [read, other] else [other, read])
-    let other method path = public_action "edit.note" "editNote" (spec method path Public)
+    let other method path = public_action "edit.note" "editNote" (spec method path Open)
     let paths = if get_first then ["/notes/:id", "/notes/:slug"] else ["/notes/:slug", "/notes/:id"]
     expect (Result.map templates (snapshot allowed (other Patch "/notes/:slug"))) |> to.equal (Ok paths)
     expect (Result.map templates (snapshot allowed edit)) |> to.equal (Ok ["/notes/:id", "/notes/:id"])
@@ -186,7 +217,7 @@ suite "ambiguity at assembly" {
     expect (snapshot { ...allowed; templates = approved.templates } (other Get "/notes/:slug"))
       |> to.equal (Err NotAllowed)
     expect (snapshot allowed get) |> to.equal (Err DuplicateHandler)
-    let repeated = public_action "edit.note" "getHealth" (spec Get "/notes/:slug" Public)
+    let repeated = public_action "edit.note" "getHealth" (spec Get "/notes/:slug" Open)
     expect (snapshot allowed repeated) |> to.equal (Err DuplicateOperation)
   }
 }

@@ -20,11 +20,14 @@ import Json
 import Ref
 import Std.Base exposing (field)
 import Test exposing (expect, to)
+import Void.Auth as Auth exposing (Attempt(..), Viewer(..))
+import Void.Policy as Policy exposing (ScopedLookup(..))
 import Void.Http.Problem as Problem
 import Void.Http.ProblemResponse as ProblemResponse
 import Void.Http.RequestId as RequestId exposing (RequestId)
 import Void.Rest.Operation as Operation exposing (
-  AccessMode(..),
+  Request(..),
+  Requirement(..),
   BodyStatus(..),
   HttpMethod(..),
   SuccessKind(..),
@@ -125,26 +128,32 @@ let custom_problem_encoder problem =
     contentType = Some "application/json; charset=utf-8"
   }
 
+get_empty : String ->{; Test.AssertionFailed} Server.MountedRoute {} {}
+let get_empty path =
+  let declaration =
+    Operation.declare Get (must_path path) Open { request = NoBody; success = NoContentSuccess }
+  Server.mount_no_body (Operation.bind_public declaration (fun _ -> Operation.no_content []))
+
 suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
   test.each [true, false] "equivalent paths bind the selected method's names, GET first: {0}" (get_first) {
     let rid = must_rid "req-rest-items"
     let calls = Ref.make []
     let get =
-      Server.route_no_body
-        (Server.simple_route_spec Get (must_path "/items/:id"))
-        (JsonSuccess Ok200 String.json)
+      Operation.bind_public
+        (Operation.declare Get (must_path "/items/:id") Open { request = NoBody; success = JsonSuccess Ok200 String.json })
         (fun input ->
           let _ = Ref.modify calls ((), _ ++ [(Get, input.path_params)])
           Operation.ok "found"
         )
+      |> Server.mount_no_body
     let delete =
-      Server.route_no_body
-        (Server.simple_route_spec Delete (must_path "/items/:slug"))
-        NoContentSuccess
+      Operation.bind_public
+        (Operation.declare Delete (must_path "/items/:slug") Open { request = NoBody; success = NoContentSuccess })
         (fun input ->
           let _ = Ref.modify calls ((), _ ++ [(Delete, input.path_params)])
           Operation.no_content []
         )
+      |> Server.mount_no_body
     let routes = if get_first then [get, delete] else [delete, get]
     let rest = must_mount (Server.mount_routes "/api" Server.default_problem_encoder routes)
     let app = Http.Router.router Http.Router.config rest
@@ -166,9 +175,7 @@ suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
   }
 
   test.each [("/items/:id", "/items/:slug"), ("/items/:slug", "/items/:id"), ("/items/:id", "/items/:id")] "rejects duplicate GET shapes {0} and {1} at mount" (a, b) {
-    let get path =
-      Server.route_no_body (Server.simple_route_spec Get (must_path path)) NoContentSuccess (fun _ -> Operation.no_content [])
-    let mounted = Server.mount_routes "/api" Server.default_problem_encoder [get a, get "/items/feed", get b]
+    let mounted = Server.mount_routes "/api" Server.default_problem_encoder [get_empty a, get_empty "/items/feed", get_empty b]
     expect (Result.map (fun _ -> ()) mounted) |> to.equal (Err Server.DuplicateRoute)
   }
 
@@ -179,44 +186,42 @@ suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
     let handler_calls = Ref.make 0
 
     let feed_spec =
-      Operation.operation_spec Get feed_path Public
+      Operation.declare Get feed_path Open { request = NoBody; success = JsonSuccess Ok200 String.json }
       |> Operation.with_query_params
         StrictUnknown
         [
           { name = "limit"; cardinality = Scalar; presence = OptionalParam; description = None },
           { name = "tag"; cardinality = RepeatedList; presence = OptionalParam; description = None },
         ]
-      |> Server.route_spec
 
     let slug_route =
-      Server.route_no_body
-        (Server.simple_route_spec Get slug_path)
-        (JsonSuccess Ok200 String.json)
+      Operation.bind_public
+        (Operation.declare Get slug_path Open { request = NoBody; success = JsonSuccess Ok200 String.json })
         (fun input ->
           let _ = Ref.modify handler_calls (_1, _1 + 1)
           let slug = Option.with_default "missing" (Server.path_param_by_name "slug" input)
           Operation.ok ("slug:" ++ slug)
         )
+      |> Server.mount_no_body
 
     let slug_post_route =
-      Server.route_no_body
-        (Server.simple_route_spec Post slug_path)
-        (JsonSuccess Ok200 String.json)
+      Operation.bind_public
+        (Operation.declare Post slug_path Open { request = NoBody; success = JsonSuccess Ok200 String.json })
         (fun input ->
           let slug = Option.with_default "missing" (Server.path_param_by_name "slug" input)
           Operation.ok ("posted:" ++ slug)
         )
+      |> Server.mount_no_body
 
     let feed_route =
-      Server.route_no_body
-        feed_spec
-        (JsonSuccess Ok200 String.json)
+      Operation.bind_public feed_spec
         (fun input ->
           let _ = Ref.modify handler_calls (_1, _1 + 1)
           let limit = Option.with_default "default" (Query.scalar "limit" input.query)
           let tags = String.join "," (Query.values "tag" input.query)
           Operation.ok ("feed:" ++ limit ++ ":" ++ tags)
         )
+      |> Server.mount_no_body
 
     let routes =
       if static_first then [feed_route, slug_route, slug_post_route] else [slug_route, slug_post_route, feed_route]
@@ -301,6 +306,68 @@ suite "Void.Rest.Server specificity, strict query, methods, and splicing" {
   }
 }
 
+suite "typed access after query and body decoding" {
+  test.each [
+    ("/missing", "{", 404, []),
+    ("/items?unknown=1", "{", 400, []),
+    ("/items", "{", 400, []),
+    ("/items", "false", 400, []),
+    ("/items", "\"guest\"", 401, ["viewer"]),
+    ("/items", "\"invalid\"", 401, ["viewer"]),
+    ("/items", "\"parent\"", 404, ["viewer", "load"]),
+    ("/items", "\"missing\"", 404, ["viewer", "load"]),
+    ("/items", "\"denied\"", 403, ["viewer", "load"]),
+    ("/items", "\"owner\"", 201, ["viewer", "load", "execute"]),
+  ] "scoped POST {0} {1}" (path, body, status, expected) {
+    let calls = Ref.make []
+    let record step = Ref.modify calls ((), _ ++ [step])
+    resolve : Server.RouteInput String ->{State} Result Problem.Problem (Viewer Unit Int)
+    let resolve input =
+      record "viewer"
+      match input.payload with
+      | "guest" -> Ok Guest
+      | "invalid" -> Err (Problem.unauthorized "Invalid credentials")
+      | _ -> Auth.resolve_optional [(fun _ -> Accepted () 7)] ()
+    let operation = {
+      policy = Policy.owner identity identity "denied"
+      problems = {
+        on_missing_parent = Problem.not_found "No parent"
+        on_missing_resource = Problem.not_found "No resource"
+        on_denied = Problem.forbidden
+      }
+      load = fun _ input ->
+        record "load"
+        match input.payload with
+        | "parent" -> ParentMissing
+        | "missing" -> ResourceMissing
+        | "denied" -> ScopedFound 8
+        | _ -> ScopedFound 7
+      execute = fun _ permit _ ->
+        record "execute"
+        Operation.ok (Policy.permitted permit)
+    }
+    let declaration = Operation.declare Post (must_path "/items") WithScopedPolicy {
+      request = JsonBody String.json
+      success = JsonSuccess Created201 Int.json
+    }
+    let route = Server.mount_json (Operation.bind_scoped_policy declaration resolve operation)
+    let routes = must_mount (Server.mount_routes "" Server.default_problem_encoder [route])
+    let app = Http.Router.router Http.Router.config routes
+    let rid = must_rid "req-scoped"
+    let send method = RequestId.with_service rid (task { app (make_json_req method path body) })
+    let response = send Http.Method.POST
+    expect (Http.ServerResponse.status response) |> to.equal status
+    let text = Http.Body.to_text (Http.ServerResponse.body response) |> Option.with_default ""
+    if path == "/items?unknown=1" then
+      expect (String.contains "rest.unknown_query_param" text) |> to.be_true
+    else if body == "\"parent\"" then
+      expect (String.contains "No parent" text) |> to.be_true
+    else if body == "\"missing\"" then
+      expect (String.contains "No resource" text) |> to.be_true
+    expect (Ref.get calls) |> to.equal expected
+  }
+}
+
 suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom ProblemEncoder" {
   test "decodes JSON payloads, enforces 201+headers, 204 empty body, and 303 Location" {
     let rid = must_rid "req-rest-02"
@@ -310,34 +377,33 @@ suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom Prob
     let create_calls = Ref.make 0
 
     let create_route =
-      Server.route_json_body
-        (Server.simple_route_spec Post items_path)
-        create_item_codec
-        (JsonSuccess Created201 item_reply_codec)
+      Operation.bind_public
+        (Operation.declare Post items_path Open { request = JsonBody create_item_codec; success = JsonSuccess Created201 item_reply_codec })
         (fun input ->
           let _ = Ref.modify create_calls (_1, _1 + 1)
           let loc = must_header (Operation.location_header "/api/items/new-1")
           let etag = must_header (Operation.etag_header "\"v1\"")
           Operation.ok_with_headers { slug = "new-1"; title = input.payload.title } [loc, etag]
         )
+      |> Server.mount_json
 
     let delete_route =
-      Server.route_no_body
-        (Server.simple_route_spec Delete item_path)
-        NoContentSuccess
+      Operation.bind_public
+        (Operation.declare Delete item_path Open { request = NoBody; success = NoContentSuccess })
         (fun _input ->
           let h = must_header (Operation.parse_header "X-Deleted" "true")
           Operation.no_content [h]
         )
+      |> Server.mount_no_body
 
     let redirect_route =
-      Server.route_no_body
-        (Server.simple_route_spec Post redirect_path)
-        SeeOtherSuccess
+      Operation.bind_public
+        (Operation.declare Post redirect_path Open { request = NoBody; success = SeeOtherSuccess })
         (fun _input ->
           let h = must_header (Operation.parse_header "X-Redirect-Source" "rest")
           Operation.see_other "/articles/new-1" [h]
         )
+      |> Server.mount_no_body
 
     let rest =
       Server.mount_routes
@@ -391,10 +457,10 @@ suite "Void.Rest.Server JSON payload, 201/204/303 success kinds, and custom Prob
     let path = must_path "/fail"
 
     let fail_route =
-      Server.route_no_body
-        (Server.simple_route_spec Get path)
-        (JsonSuccess Ok200 String.json)
+      Operation.bind_public
+        (Operation.declare Get path Open { request = NoBody; success = JsonSuccess Ok200 String.json })
         (fun _input -> Err (Problem.unprocessable "Invalid title"))
+      |> Server.mount_no_body
 
     let rest = must_mount (Server.mount_routes "/api" custom_problem_encoder [fail_route])
     let app = Http.Router.router Http.Router.config rest

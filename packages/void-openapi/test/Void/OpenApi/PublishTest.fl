@@ -18,6 +18,7 @@ import Void.Rest.Operation as Operation exposing (
   DomainRule(..),
   HttpMethod(..),
   OperationSpec,
+  Requirement(..),
 )
 import Void.Rest.Path as Path exposing (PathTemplate)
 
@@ -118,15 +119,23 @@ suite "Void.OpenApi.Publish identifier parsing and presets" {
   }
 }
 
+operation : Operation.HttpMethod -> PathTemplate -> Requirement mode -> OperationSpec
+let operation method path requirement =
+  Operation.declare method path requirement {
+    request = Operation.NoBody
+    success = Operation.NoContentSuccess
+  }
+  |> Operation.spec
+
 publish_err : OperationSpec -> Publish.PublishOptions -> Result PublishError OperationId
 let publish_err spec opts = Result.map Publish.publication_id (Publish.publish spec opts)
 
 suite "Void.OpenApi.Publish monotonicity, validation, and accessors (№111, №116)" {
   test "rejects empty sets and empty security requirement lists" {
     let op_id = must_op_id "items.list"
-    let pub_spec = Operation.operation_spec Get (must_path "/items") Public
-    let opt_spec = Operation.operation_spec Get (must_path "/items") OptionalAuth
-    let req_spec = Operation.operation_spec Get (must_path "/items") RequireAuth
+    let pub_spec = operation Get (must_path "/items") Open
+    let opt_spec = operation Get (must_path "/items") WithViewer
+    let req_spec = operation Get (must_path "/items") WithIdentity
 
     expect (publish_err pub_spec (base_opts op_id [] PublicAccess))
       |> to.equal (Err EmptyPublicationSets)
@@ -142,56 +151,56 @@ suite "Void.OpenApi.Publish monotonicity, validation, and accessors (№111, №
     let opt_sec = OptionalSecurity [bearer_req]
     let req_sec = RequiredSecurity [bearer_req]
 
-    check_allowed : AccessMode -> PublicationAccess -> Bool
+    check_allowed : Requirement mode -> PublicationAccess -> Bool
     let check_allowed mode access =
-      let spec : OperationSpec = Operation.operation_spec Post p mode
+      let spec = operation Post p mode
       Result.is_ok (Publish.publish spec (base_opts op_id [Publish.public_set] access))
 
     // Public allows PublicAccess, OptionalSecurity, RequiredSecurity
-    expect (check_allowed Public PublicAccess) |> to.be_true
-    expect (check_allowed Public opt_sec) |> to.be_true
-    expect (check_allowed Public req_sec) |> to.be_true
+    expect (check_allowed Open PublicAccess) |> to.be_true
+    expect (check_allowed Open opt_sec) |> to.be_true
+    expect (check_allowed Open req_sec) |> to.be_true
 
     // OptionalAuth rejects PublicAccess, allows OptionalSecurity & RequiredSecurity
     let opt_widened =
       publish_err
-        (Operation.operation_spec Post p OptionalAuth)
+        (operation Post p WithViewer)
         (base_opts op_id [Publish.public_set] PublicAccess)
     expect opt_widened
       |> to.equal
         (Err (AccessWideningNotAllowed { operation_access = OptionalAuth; publication_access = PublicAccess }))
-    expect (check_allowed OptionalAuth opt_sec) |> to.be_true
-    expect (check_allowed OptionalAuth req_sec) |> to.be_true
+    expect (check_allowed WithViewer opt_sec) |> to.be_true
+    expect (check_allowed WithViewer req_sec) |> to.be_true
 
     // RequireAuth rejects PublicAccess & OptionalSecurity, allows RequiredSecurity
     expect
       (publish_err
-        (Operation.operation_spec Post p RequireAuth)
+        (operation Post p WithIdentity)
         (base_opts op_id [Publish.public_set] PublicAccess))
       |> to.equal
         (Err (AccessWideningNotAllowed { operation_access = RequireAuth; publication_access = PublicAccess }))
     expect
       (publish_err
-        (Operation.operation_spec Post p RequireAuth)
+        (operation Post p WithIdentity)
         (base_opts op_id [Publish.public_set] opt_sec))
       |> to.equal
         (Err (AccessWideningNotAllowed { operation_access = RequireAuth; publication_access = opt_sec }))
-    expect (check_allowed RequireAuth req_sec) |> to.be_true
+    expect (check_allowed WithIdentity req_sec) |> to.be_true
 
     // RequirePolicy rejects PublicAccess & OptionalSecurity, allows RequiredSecurity
     expect
       (publish_err
-        (Operation.operation_spec Delete p RequirePolicy)
+        (operation Delete p WithPolicy)
         (base_opts op_id [Publish.public_set] PublicAccess))
       |> to.equal
         (Err (AccessWideningNotAllowed { operation_access = RequirePolicy; publication_access = PublicAccess }))
     expect
       (publish_err
-        (Operation.operation_spec Delete p RequirePolicy)
+        (operation Delete p WithPolicy)
         (base_opts op_id [Publish.public_set] opt_sec))
       |> to.equal
         (Err (AccessWideningNotAllowed { operation_access = RequirePolicy; publication_access = opt_sec }))
-    expect (check_allowed RequirePolicy req_sec) |> to.be_true
+    expect (check_allowed WithPolicy req_sec) |> to.be_true
   }
 
   test "deduplicates sets and tags and merges spec.domain_rules ++ extra_rules" {
@@ -200,8 +209,9 @@ suite "Void.OpenApi.Publish monotonicity, validation, and accessors (№111, №
     let spec_rule = RequiredAfterWireOptional { field = "body"; description = "Required on create" }
     let extra_rule = CustomRule { field = "body"; description = "Must not be whitespace only" }
     let spec =
-      Operation.operation_spec Post (must_path "/articles/:slug/comments") RequireAuth
+      Operation.declare Post (must_path "/articles/:slug/comments") WithIdentity { request = Operation.NoBody; success = Operation.NoContentSuccess }
       |> Operation.with_domain_rule spec_rule
+      |> Operation.spec
     let opts = {
       id = op_id
       sets = [Publish.public_set, partner, Publish.public_set]
@@ -221,7 +231,7 @@ suite "Void.OpenApi.Publish monotonicity, validation, and accessors (№111, №
       expect (Publish.publication_in_set Publish.public_set pub) |> to.be_true
       expect (Publish.publication_in_set partner pub) |> to.be_true
       expect (Publish.publication_in_set Publish.admin_set pub) |> to.equal false
-      expect (Publish.publication_spec pub).method |> to.equal Post
+      expect (Operation.view (Publish.publication_spec pub)).method |> to.equal Post
       expect (Publish.publication_access pub) |> to.equal (RequiredSecurity [bearer_req])
       expect (Publish.publication_summary pub) |> to.equal (Some "Create comment")
       expect (Publish.publication_description pub) |> to.equal (Some "Adds a comment")
