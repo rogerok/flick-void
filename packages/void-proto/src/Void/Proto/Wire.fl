@@ -75,6 +75,7 @@ module Void.Proto.Wire exposing (
 )
 
 import Bytes exposing (Bytes)
+import Chunk exposing (Chunk)
 import Int32
 import Int64
 import UInt32
@@ -519,26 +520,20 @@ let decode_wire_value_at data wt offset =
     | Err err -> Err err
     | Ok (b, next_off) -> Ok (WireBytes b, next_off)
 
-type alias DecodeLoopInput = {
-  max_fields : Int
-  data : Bytes
-}
-
-decode_fields_loop :
-  DecodeLoopInput -> Int -> Int -> RevAcc WireField -> Result WireError (List WireField)
-let rec decode_fields_loop input offset count acc =
-  if offset >= Bytes.length input.data then
-    Ok (rev_acc_to_list acc)
-  else if count >= input.max_fields then
+decode_fields_loop : Int -> Bytes -> Int -> Chunk WireField -> Result WireError (List WireField)
+let rec decode_fields_loop max_fields data offset acc =
+  if offset >= Bytes.length data then
+    Ok (Chunk.to_list acc)
+  else if Chunk.size acc >= max_fields then
     Err MaxFieldsExceeded
   else
-    match decode_tag_at input.data offset with
+    match decode_tag_at data offset with
     | Err err -> Err err
     | Ok (number, wt, val_off) ->
-      match decode_wire_value_at input.data wt val_off with
+      match decode_wire_value_at data wt val_off with
       | Err err -> Err err
       | Ok (value, next_off) ->
-        decode_fields_loop input next_off (count + 1) (RevCons { number; value } acc)
+        decode_fields_loop max_fields data next_off (Chunk.append { number; value } acc)
 
 /// Decodes raw wire fields from `data` at nesting `depth`, enforcing
 /// `max_depth`, `max_message_bytes`, and `max_fields` from `limits`.
@@ -552,7 +547,7 @@ let decode_nested_fields limits depth data =
   else if Bytes.length data > limits_max_message_bytes limits then
     Err MessageTooLarge
   else
-    decode_fields_loop { max_fields = limits_max_fields limits; data } 0 0 RevNil
+    decode_fields_loop (limits_max_fields limits) data 0 Chunk.empty
 
 /// Decodes top-level raw wire fields (`depth = 0`) from `data` under `limits`.
 decode_fields : DecodeLimits -> Bytes -> Result WireError (List WireField)
@@ -563,32 +558,28 @@ encode_packed_varints : List UInt64 -> Bytes
 let encode_packed_varints values =
   bytes_from_masked (List.fold_left (fun acc v -> encode_varint_rev v acc) RevNil values)
 
-decode_packed_varints_loop : Bytes -> Int -> RevAcc UInt64 -> Result WireError (List UInt64)
-let rec decode_packed_varints_loop data offset acc =
+decode_packed_loop :
+  (Bytes -> Int -> Result WireError (a, Int)) ->
+  Bytes ->
+  Int ->
+  Chunk a ->
+  Result WireError (List a)
+let rec decode_packed_loop decode_at data offset acc =
   if offset >= Bytes.length data then
-    Ok (rev_acc_to_list acc)
+    Ok (Chunk.to_list acc)
   else
-    match decode_varint_at data offset with
+    match decode_at data offset with
     | Err err -> Err err
-    | Ok (v, next_off) -> decode_packed_varints_loop data next_off (RevCons v acc)
+    | Ok (v, next_off) -> decode_packed_loop decode_at data next_off (Chunk.append v acc)
 
 /// Decodes a packed repeated varint payload into a list of `UInt64`s.
 decode_packed_varints : Bytes -> Result WireError (List UInt64)
-let decode_packed_varints data = decode_packed_varints_loop data 0 RevNil
+let decode_packed_varints data = decode_packed_loop decode_varint_at data 0 Chunk.empty
 
 /// Encodes a list of `UInt32` values into a packed repeated fixed32 payload.
 encode_packed_fixed32 : List UInt32 -> Bytes
 let encode_packed_fixed32 values =
   bytes_from_masked (List.fold_left (fun acc v -> fixed32_bytes_rev v acc) RevNil values)
-
-decode_packed_fixed32_loop : Bytes -> Int -> RevAcc UInt32 -> Result WireError (List UInt32)
-let rec decode_packed_fixed32_loop data offset acc =
-  if offset >= Bytes.length data then
-    Ok (rev_acc_to_list acc)
-  else
-    match decode_fixed32_le_at data offset with
-    | Err err -> Err err
-    | Ok (v, next_off) -> decode_packed_fixed32_loop data next_off (RevCons v acc)
 
 /// Decodes a packed repeated fixed32 payload, rejecting payloads whose byte
 /// length is not a multiple of 4 with `TrailingBytesInPackedField`.
@@ -597,21 +588,12 @@ let decode_packed_fixed32 data =
   if Bytes.length data % 4 != 0 then
     Err TrailingBytesInPackedField
   else
-    decode_packed_fixed32_loop data 0 RevNil
+    decode_packed_loop decode_fixed32_le_at data 0 Chunk.empty
 
 /// Encodes a list of `UInt64` values into a packed repeated fixed64 payload.
 encode_packed_fixed64 : List UInt64 -> Bytes
 let encode_packed_fixed64 values =
   bytes_from_masked (List.fold_left (fun acc v -> fixed64_bytes_rev v acc) RevNil values)
-
-decode_packed_fixed64_loop : Bytes -> Int -> RevAcc UInt64 -> Result WireError (List UInt64)
-let rec decode_packed_fixed64_loop data offset acc =
-  if offset >= Bytes.length data then
-    Ok (rev_acc_to_list acc)
-  else
-    match decode_fixed64_le_at data offset with
-    | Err err -> Err err
-    | Ok (v, next_off) -> decode_packed_fixed64_loop data next_off (RevCons v acc)
 
 /// Decodes a packed repeated fixed64 payload, rejecting payloads whose byte
 /// length is not a multiple of 8 with `TrailingBytesInPackedField`.
@@ -620,16 +602,16 @@ let decode_packed_fixed64 data =
   if Bytes.length data % 8 != 0 then
     Err TrailingBytesInPackedField
   else
-    decode_packed_fixed64_loop data 0 RevNil
+    decode_packed_loop decode_fixed64_le_at data 0 Chunk.empty
 
-traverse_result : (a -> Result WireError b) -> List a -> RevAcc b -> Result WireError (List b)
+traverse_result : (a -> Result WireError b) -> List a -> Chunk b -> Result WireError (List b)
 let rec traverse_result f items acc =
   match items with
-  | [] -> Ok (rev_acc_to_list acc)
+  | [] -> Ok (Chunk.to_list acc)
   | [x, ...rest] ->
     match f x with
     | Err err -> Err err
-    | Ok y -> traverse_result f rest (RevCons y acc)
+    | Ok y -> traverse_result f rest (Chunk.append y acc)
 
 /// Encodes a packed repeated `int32` payload (sign-extending negatives to 64-bit).
 encode_packed_int32 : List Int -> Bytes
@@ -641,7 +623,7 @@ decode_packed_int32 : Bytes -> Result WireError (List Int)
 let decode_packed_int32 data =
   match decode_packed_varints data with
   | Err err -> Err err
-  | Ok vs -> traverse_result decode_int32_varint vs RevNil
+  | Ok vs -> traverse_result decode_int32_varint vs Chunk.empty
 
 /// Encodes a packed repeated `int64` payload.
 encode_packed_int64 : List Int64 -> Bytes
@@ -661,7 +643,7 @@ decode_packed_uint32 : Bytes -> Result WireError (List UInt32)
 let decode_packed_uint32 data =
   match decode_packed_varints data with
   | Err err -> Err err
-  | Ok vs -> traverse_result decode_uint32_varint vs RevNil
+  | Ok vs -> traverse_result decode_uint32_varint vs Chunk.empty
 
 /// Encodes a packed repeated ZigZag `sint32` payload.
 encode_packed_sint32 : List Int -> Bytes
@@ -674,7 +656,7 @@ let decode_packed_sint32 data =
   match decode_packed_varints data with
   | Err err -> Err err
   | Ok vs ->
-    traverse_result (fun v -> Result.map decode_zigzag32 (decode_uint32_varint v)) vs RevNil
+    traverse_result (fun v -> Result.map decode_zigzag32 (decode_uint32_varint v)) vs Chunk.empty
 
 /// Encodes a packed repeated ZigZag `sint64` payload.
 encode_packed_sint64 : List Int64 -> Bytes

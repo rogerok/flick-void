@@ -4,9 +4,13 @@
 ///
 /// Strictly `std`-only and portable across Flick VM, Go, JS `rt`, and JS `effect`.
 module Void.Proto.Codec exposing (
+  MessagePathStep(..),
+  LocatedUnknownField,
   DecodedMessage,
   decoded_value,
   decoded_unknown_fields,
+  decoded_located_unknown_fields,
+  encode_decoded,
   ScalarCodec,
   FieldCodec,
   MessageCodec,
@@ -53,7 +57,10 @@ module Void.Proto.Codec exposing (
 )
 
 import Bytes exposing (Bytes)
+import Chunk exposing (Chunk)
+import EqHash
 import Float32
+import HashMap exposing (HashMap)
 import Int32
 import Int64
 import UInt32
@@ -70,63 +77,96 @@ import Void.Proto.Wire as Wire exposing (
   WireValue(..),
 )
 
-/// Opaque result of decoding a typed protobuf message via `decode_message`,
-/// pairing the decoded value with any preserved unknown wire fields in wire
-/// order so unparsed records cannot bypass wire decoding (`VOID-03`, `VOID-06`).
+/// A parent field on the way to an unknown field. Repeated indices are
+/// zero-based positions in the decoded list, including any seeded elements.
+type MessagePathStep = SingularMessage FieldNumber | RepeatedMessage FieldNumber Int
+  deriving Eq, Show
+
+/// Read-only observation of one unknown field. The path runs from the root
+/// to the containing message; `[]` means the root itself.
+type alias LocatedUnknownField = {
+  path : List MessagePathStep
+  field : UnknownField
+}
+
+/// Original payload and preserved fields, bound to the codec that decoded
+/// them. Equality compares the payload and ordered observations, not codecs.
 opaque type DecodedMessage a =
   | DecodedMessage {
     value : a
-    unknown_fields : List UnknownField
+    unknowns : List LocatedUnknownField
+    codec : MessageCodec a
   }
-  deriving Eq, Show
+
+instance Eq a => Eq (DecodedMessage a) =
+  let eq (DecodedMessage left) (DecodedMessage right) =
+    left.value == right.value && left.unknowns == right.unknowns
+
+instance Show a => Show (DecodedMessage a) =
+  let show (DecodedMessage msg) =
+    "DecodedMessage " ++ show { value = msg.value; unknown_fields = msg.unknowns }
 
 /// Returns the decoded message payload from a `DecodedMessage`.
 decoded_value : DecodedMessage a -> a
 let decoded_value (DecodedMessage inner) = inner.value
 
-/// Returns any preserved unknown wire fields from a `DecodedMessage` in wire order.
+/// Only the root message's preserved fields, in encounter order.
 decoded_unknown_fields : DecodedMessage a -> List UnknownField
-let decoded_unknown_fields (DecodedMessage inner) = inner.unknown_fields
+let decoded_unknown_fields (DecodedMessage inner) =
+  List.filter_map
+    (fun item -> if List.is_empty item.path then Some item.field else None)
+    inner.unknowns
+
+/// All preserved fields in wire encounter order, including duplicates.
+/// Multiple occurrences of a singular message share one path.
+decoded_located_unknown_fields : DecodedMessage a -> List LocatedUnknownField
+let decoded_located_unknown_fields (DecodedMessage inner) = inner.unknowns
+
+type Tracking = PreserveAt (List MessagePathStep) | Ignore | Reject
 
 type alias DecodeContext = {
   limits : DecodeLimits
   depth : Int
-  unknown_policy : UnknownFieldPolicy
+  tracking : Tracking
 }
 
-type UnknownAcc = NoUnknown | ConsUnknown UnknownField UnknownAcc
+// Only the preserving encoder needs a location index. It is built from the
+// ordered observations, never from a second decode of the input.
+type UnknownTree =
+  | Node (Chunk UnknownField) (HashMap EqHash.Canonical (FieldNumber, Option Int) UnknownTree)
 
-unknown_acc_to_list : UnknownAcc -> List UnknownField
-let unknown_acc_to_list acc =
-  List.reverse
-    (Seq.to_list
-      (Seq.unfold
-        (fun current ->
-          match current with
-          | NoUnknown -> None
-          | ConsUnknown head tail -> Some (head, tail)
-        )
-        acc))
+// Concatenate each occurrence's observations on return: a merged child can
+// be visited again after intervening siblings or root unknowns.
+type alias ApplyState a = {
+  value : a
+  unknowns : Chunk LocatedUnknownField
+}
+
+type FieldReader a =
+  | Scalar (WireValue -> a -> Result WireError a)
+  | Embedded (DecodeContext -> Bytes -> a -> Result WireError (ApplyState a))
+
+type alias PackedCodec b = {
+  encode : List b -> Bytes
+  decode : Bytes -> Result WireError (List b)
+}
 
 /// Reusable scalar encoder/decoder specification used by singular, optional,
 /// repeated, and packed repeated field codecs.
 opaque type ScalarCodec b =
   | ScalarCodec {
-    wire_type : WireType
-    packable : Bool
     is_default : b -> Bool
     encode_value : b -> WireValue
     decode_value : FieldNumber -> WireValue -> Result WireError b
-    encode_packed : List b -> Bytes
-    decode_packed : Bytes -> Result WireError (List b)
+    packed : Option (PackedCodec b)
   }
 
 /// Typed field codec bound to an opaque `FieldNumber` on message type `a`.
 opaque type FieldCodec a =
   | FieldCodec {
     number : FieldNumber
-    encode : a -> List WireField
-    decode_step : DecodeContext -> WireValue -> a -> Result WireError a
+    encode : UnknownTree -> a -> List WireField
+    reader : FieldReader a
   }
 
 /// Typed message codec encoding and decoding values of caller-defined type `a`.
@@ -134,6 +174,7 @@ opaque type MessageCodec a =
   | MessageCodec {
     default_value : a
     fields : List (FieldCodec a)
+    readers : HashMap EqHash.Canonical FieldNumber (FieldReader a)
   }
 
 unexpected_wire : FieldNumber -> WireType -> WireValue -> Result WireError b
@@ -164,162 +205,123 @@ let expect_bytes num wv =
   | WireBytes b -> Ok b
   | _ -> unexpected_wire num LengthDelimited wv
 
-no_pack_encode : List b -> Bytes
-let no_pack_encode _ = Bytes.empty
-
-no_pack_decode : Bytes -> Result WireError (List b)
-let no_pack_decode _ = Err TrailingBytesInPackedField
-
 /// Scalar codec for protobuf `int32` (sign-extended varint, default `0`).
 int32_scalar : ScalarCodec Int
 let int32_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = (== 0)
     encode_value = fun n -> WireVarint (UInt64.wrapping_from_int64 (Int64.from_int n))
     decode_value = fun num wv ->
       match expect_varint num wv with
       | Err err -> Err err
       | Ok v -> Wire.decode_int32_varint v
-    encode_packed = Wire.encode_packed_int32
-    decode_packed = Wire.decode_packed_int32
+    packed = Some { encode = Wire.encode_packed_int32; decode = Wire.decode_packed_int32 }
   }
 
 /// Scalar codec for protobuf `int64` (two's-complement varint, default `0`).
 int64_scalar : ScalarCodec Int64
 let int64_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = (== Int64.from_int 0)
     encode_value = fun n -> WireVarint (UInt64.wrapping_from_int64 n)
     decode_value = fun num wv -> Result.map Int64.wrapping_from_uint64 (expect_varint num wv)
-    encode_packed = Wire.encode_packed_int64
-    decode_packed = Wire.decode_packed_int64
+    packed = Some { encode = Wire.encode_packed_int64; decode = Wire.decode_packed_int64 }
   }
 
 /// Scalar codec for protobuf `uint32` (unsigned varint, default `0`).
 uint32_scalar : ScalarCodec UInt32
 let uint32_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = (== UInt32.min_value)
     encode_value = fun u -> WireVarint (UInt64.from_uint32 u)
     decode_value = fun num wv ->
       match expect_varint num wv with
       | Err err -> Err err
       | Ok v -> Wire.decode_uint32_varint v
-    encode_packed = Wire.encode_packed_uint32
-    decode_packed = Wire.decode_packed_uint32
+    packed = Some { encode = Wire.encode_packed_uint32; decode = Wire.decode_packed_uint32 }
   }
 
 /// Scalar codec for protobuf `uint64` (unsigned varint, default `0`).
 uint64_scalar : ScalarCodec UInt64
 let uint64_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = (== UInt64.min_value)
     encode_value = WireVarint
     decode_value = expect_varint
-    encode_packed = Wire.encode_packed_varints
-    decode_packed = Wire.decode_packed_varints
+    packed = Some { encode = Wire.encode_packed_varints; decode = Wire.decode_packed_varints }
   }
 
 /// Scalar codec for protobuf `sint32` (ZigZag varint, default `0`).
 sint32_scalar : ScalarCodec Int
 let sint32_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = (== 0)
     encode_value = fun n -> WireVarint (UInt64.from_uint32 (Wire.encode_zigzag32 n))
     decode_value = fun num wv ->
       match expect_varint num wv with
       | Err err -> Err err
       | Ok v -> Result.map Wire.decode_zigzag32 (Wire.decode_uint32_varint v)
-    encode_packed = Wire.encode_packed_sint32
-    decode_packed = Wire.decode_packed_sint32
+    packed = Some { encode = Wire.encode_packed_sint32; decode = Wire.decode_packed_sint32 }
   }
 
 /// Scalar codec for protobuf `sint64` (ZigZag varint, default `0`).
 sint64_scalar : ScalarCodec Int64
 let sint64_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = (== Int64.from_int 0)
     encode_value = fun n -> WireVarint (Wire.encode_zigzag64 n)
     decode_value = fun num wv -> Result.map Wire.decode_zigzag64 (expect_varint num wv)
-    encode_packed = Wire.encode_packed_sint64
-    decode_packed = Wire.decode_packed_sint64
+    packed = Some { encode = Wire.encode_packed_sint64; decode = Wire.decode_packed_sint64 }
   }
 
 /// Scalar codec for protobuf `bool` (varint `0`/`1`, default `false`).
 bool_scalar : ScalarCodec Bool
 let bool_scalar =
   ScalarCodec {
-    wire_type = Varint
-    packable = true
     is_default = not
     encode_value = fun b -> WireVarint (if b then UInt64.wrapping_from_int 1 else UInt64.min_value)
     decode_value = fun num wv -> Result.map Wire.decode_bool_varint (expect_varint num wv)
-    encode_packed = Wire.encode_packed_bool
-    decode_packed = Wire.decode_packed_bool
+    packed = Some { encode = Wire.encode_packed_bool; decode = Wire.decode_packed_bool }
   }
 
 /// Scalar codec for protobuf `fixed32` (little-endian 32-bit, default `0`).
 fixed32_scalar : ScalarCodec UInt32
 let fixed32_scalar =
   ScalarCodec {
-    wire_type = Fixed32
-    packable = true
     is_default = (== UInt32.min_value)
     encode_value = WireFixed32
     decode_value = expect_fixed32
-    encode_packed = Wire.encode_packed_fixed32
-    decode_packed = Wire.decode_packed_fixed32
+    packed = Some { encode = Wire.encode_packed_fixed32; decode = Wire.decode_packed_fixed32 }
   }
 
 /// Scalar codec for protobuf `sfixed32` (little-endian signed 32-bit, default `0`).
 sfixed32_scalar : ScalarCodec Int
 let sfixed32_scalar =
   ScalarCodec {
-    wire_type = Fixed32
-    packable = true
     is_default = (== 0)
     encode_value = fun n -> WireFixed32 (UInt32.wrapping_from_int n)
     decode_value = fun num wv -> Result.map Int32.wrapping_from_uint32 (expect_fixed32 num wv)
-    encode_packed = Wire.encode_packed_sfixed32
-    decode_packed = Wire.decode_packed_sfixed32
+    packed = Some { encode = Wire.encode_packed_sfixed32; decode = Wire.decode_packed_sfixed32 }
   }
 
 /// Scalar codec for protobuf `fixed64` (little-endian 64-bit, default `0`).
 fixed64_scalar : ScalarCodec UInt64
 let fixed64_scalar =
   ScalarCodec {
-    wire_type = Fixed64
-    packable = true
     is_default = (== UInt64.min_value)
     encode_value = WireFixed64
     decode_value = expect_fixed64
-    encode_packed = Wire.encode_packed_fixed64
-    decode_packed = Wire.decode_packed_fixed64
+    packed = Some { encode = Wire.encode_packed_fixed64; decode = Wire.decode_packed_fixed64 }
   }
 
 /// Scalar codec for protobuf `sfixed64` (little-endian signed 64-bit, default `0`).
 sfixed64_scalar : ScalarCodec Int64
 let sfixed64_scalar =
   ScalarCodec {
-    wire_type = Fixed64
-    packable = true
     is_default = (== Int64.from_int 0)
     encode_value = fun n -> WireFixed64 (UInt64.wrapping_from_int64 n)
     decode_value = fun num wv -> Result.map Int64.wrapping_from_uint64 (expect_fixed64 num wv)
-    encode_packed = Wire.encode_packed_sfixed64
-    decode_packed = Wire.decode_packed_sfixed64
+    packed = Some { encode = Wire.encode_packed_sfixed64; decode = Wire.decode_packed_sfixed64 }
   }
 
 /// Scalar codec for protobuf `float` (IEEE 754 binary32, omits `+0.0f32` only so
@@ -327,13 +329,10 @@ let sfixed64_scalar =
 float32_scalar : ScalarCodec Float32
 let float32_scalar =
   ScalarCodec {
-    wire_type = Fixed32
-    packable = true
     is_default = Float32.same_value _ 0.0f32
     encode_value = fun f -> WireFixed32 (FloatBits.float32_to_bits f)
     decode_value = fun num wv -> Result.map FloatBits.bits_to_float32 (expect_fixed32 num wv)
-    encode_packed = Wire.encode_packed_float32
-    decode_packed = Wire.decode_packed_float32
+    packed = Some { encode = Wire.encode_packed_float32; decode = Wire.decode_packed_float32 }
   }
 
 /// Scalar codec for protobuf `double` (IEEE 754 binary64, omits `+0.0` only so
@@ -341,13 +340,10 @@ let float32_scalar =
 float64_scalar : ScalarCodec Float
 let float64_scalar =
   ScalarCodec {
-    wire_type = Fixed64
-    packable = true
     is_default = Float.same_value _ 0.0
     encode_value = fun f -> WireFixed64 (FloatBits.float64_to_bits f)
     decode_value = fun num wv -> Result.map FloatBits.bits_to_float64 (expect_fixed64 num wv)
-    encode_packed = Wire.encode_packed_float64
-    decode_packed = Wire.decode_packed_float64
+    packed = Some { encode = Wire.encode_packed_float64; decode = Wire.decode_packed_float64 }
   }
 
 /// Scalar codec for protobuf `string` (UTF-8 length-delimited, default `""`,
@@ -355,8 +351,6 @@ let float64_scalar =
 string_scalar : ScalarCodec String
 let string_scalar =
   ScalarCodec {
-    wire_type = LengthDelimited
-    packable = false
     is_default = (== "")
     encode_value = fun s -> WireBytes (Bytes.encode_utf8 s)
     decode_value = fun num wv ->
@@ -366,21 +360,17 @@ let string_scalar =
         match Bytes.decode_utf8 raw with
         | Some text -> Ok text
         | None -> Err InvalidUtf8
-    encode_packed = no_pack_encode
-    decode_packed = no_pack_decode
+    packed = None
   }
 
 /// Scalar codec for protobuf `bytes` (length-delimited, default empty `Bytes`).
 bytes_scalar : ScalarCodec Bytes
 let bytes_scalar =
   ScalarCodec {
-    wire_type = LengthDelimited
-    packable = false
     is_default = fun b -> Bytes.length b == 0
     encode_value = WireBytes
     decode_value = expect_bytes
-    encode_packed = no_pack_encode
-    decode_packed = no_pack_decode
+    packed = None
   }
 
 /// Helper for proto3 default omission: returns `[]` when `is_default value` is
@@ -395,11 +385,8 @@ singular_field : FieldNumber -> ScalarCodec b -> (a -> b) -> (b -> a -> a) -> Fi
 let singular_field num (ScalarCodec sc) get set =
   FieldCodec {
     number = num
-    encode = fun msg -> encode_non_default sc.is_default sc.encode_value num (get msg)
-    decode_step = fun _ wv msg ->
-      match sc.decode_value num wv with
-      | Err err -> Err err
-      | Ok v -> Ok (set v msg)
+    encode = fun _ msg -> encode_non_default sc.is_default sc.encode_value num (get msg)
+    reader = Scalar (fun wv msg -> Result.map (set _ msg) (sc.decode_value num wv))
   }
 
 /// Builds a proto3 explicit-presence (`optional`) scalar field codec: `None`
@@ -410,14 +397,11 @@ optional_field :
 let optional_field num (ScalarCodec sc) get set =
   FieldCodec {
     number = num
-    encode = fun msg ->
+    encode = fun _ msg ->
       match get msg with
       | None -> []
       | Some v -> [{ number = num; value = sc.encode_value v }]
-    decode_step = fun _ wv msg ->
-      match sc.decode_value num wv with
-      | Err err -> Err err
-      | Ok v -> Ok (set (Some v) msg)
+    reader = Scalar (fun wv msg -> Result.map (fun v -> set (Some v) msg) (sc.decode_value num wv))
   }
 
 /// Proto3 singular `int32` field codec.
@@ -480,37 +464,27 @@ let string_field num get set = singular_field num string_scalar get set
 bytes_field : FieldNumber -> (a -> Bytes) -> (Bytes -> a -> a) -> FieldCodec a
 let bytes_field num get set = singular_field num bytes_scalar get set
 
-decode_repeated_step :
-  FieldNumber -> ScalarCodec b -> WireValue -> List b -> Result WireError (List b)
-let decode_repeated_step num (ScalarCodec sc) wv existing =
-  let actual_wt = Wire.wire_value_type wv
-  if actual_wt == sc.wire_type then
-    match sc.decode_value num wv with
-    | Err err -> Err err
-    | Ok item -> Ok (List.append existing [item])
-  else if sc.packable then
-    match wv with
-    | WireBytes packed ->
-      match sc.decode_packed packed with
-      | Err err -> Err err
-      | Ok items -> Ok (List.append existing items)
-    | _ -> unexpected_wire num sc.wire_type wv
-  else
-    unexpected_wire num sc.wire_type wv
-
 /// Builds an unpacked repeated scalar field codec. Per proto3 wire rules,
 /// decoding accepts BOTH unpacked and packed wire forms for packable scalars.
 repeated_field : FieldNumber -> ScalarCodec b -> (a -> List b) -> (List b -> a -> a) -> FieldCodec a
-let repeated_field num scalar get set =
-  let (ScalarCodec sc) = scalar
+let repeated_field num (ScalarCodec sc) get set =
   FieldCodec {
     number = num
-    encode = fun msg ->
+    encode = fun _ msg ->
       List.map (fun item -> { number = num; value = sc.encode_value item }) (get msg)
-    decode_step = fun _ wv msg ->
-      match decode_repeated_step num scalar wv (get msg) with
-      | Err err -> Err err
-      | Ok items -> Ok (set items msg)
+    reader =
+      Scalar (fun wv msg ->
+        let decoded =
+          match (sc.packed, wv) with
+          | (Some packed, WireBytes payload) -> packed.decode payload
+          | _ ->
+            match sc.decode_value num wv with
+            | Err err -> Err err
+            | Ok item -> Ok [item]
+        match decoded with
+        | Err err -> Err err
+        | Ok items -> Ok (set (List.append (get msg) items) msg)
+      )
   }
 
 /// Builds a packed repeated scalar field codec. Encodes non-empty packable
@@ -521,139 +495,210 @@ packed_repeated_field :
   FieldNumber -> ScalarCodec b -> (a -> List b) -> (List b -> a -> a) -> FieldCodec a
 let packed_repeated_field num scalar get set =
   let (ScalarCodec sc) = scalar
-  FieldCodec {
-    number = num
-    encode = fun msg ->
-      let items = get msg
-      if List.is_empty items then
-        []
-      else if sc.packable then
-        [{ number = num; value = WireBytes (sc.encode_packed items) }]
-      else
-        List.map (fun item -> { number = num; value = sc.encode_value item }) items
-    decode_step = fun _ wv msg ->
-      match decode_repeated_step num scalar wv (get msg) with
-      | Err err -> Err err
-      | Ok items -> Ok (set items msg)
-  }
+  let base = repeated_field num scalar get set
+  match sc.packed with
+  | None -> base
+  | Some packed ->
+    let (FieldCodec field) = base
+    FieldCodec {
+      ...field
+      encode = fun _ msg ->
+        match get msg with
+        | [] -> []
+        | items -> [{ number = num; value = WireBytes (packed.encode items) }]
+    }
 
-find_field_codec : FieldNumber -> List (FieldCodec a) -> Option (FieldCodec a)
-let find_field_codec num codecs = List.find (fun (FieldCodec fc) -> fc.number == num) codecs
-
-type alias ApplyState a = {
-  value : a
-  unknowns : UnknownAcc
-}
-
-apply_wire_fields :
+apply_field :
   DecodeContext ->
-  List (FieldCodec a) ->
-  List WireField ->
+  Option (FieldReader a) ->
+  WireField ->
   ApplyState a ->
-  Result WireError (DecodedMessage a)
-let rec apply_wire_fields ctx codecs remaining state =
-  match remaining with
-  | [] ->
-    Ok (DecodedMessage { value = state.value; unknown_fields = unknown_acc_to_list state.unknowns })
-  | [wf, ...rest] ->
-    match find_field_codec wf.number codecs with
-    | Some (FieldCodec fc) ->
-      match fc.decode_step ctx wf.value state.value with
-      | Err err -> Err err
-      | Ok next_val ->
-        apply_wire_fields ctx codecs rest { value = next_val; unknowns = state.unknowns }
-    | None ->
-      match ctx.unknown_policy with
-      | PreserveUnknown ->
-        apply_wire_fields ctx codecs rest {
-          value = state.value
-          unknowns = ConsUnknown wf state.unknowns
-        }
-      | IgnoreUnknown -> apply_wire_fields ctx codecs rest state
-      | RejectUnknown -> Err (UnknownFieldRejected wf.number)
+  Result WireError (ApplyState a)
+let apply_field ctx reader field state =
+  match reader with
+  | Some (Scalar decode) ->
+    match decode field.value state.value with
+    | Err err -> Err err
+    | Ok value -> Ok { ...state; value }
+  | Some (Embedded decode) ->
+    let WireBytes raw = field.value else unexpected_wire field.number LengthDelimited field.value
+    match decode { ...ctx; depth = ctx.depth + 1 } raw state.value with
+    | Err err -> Err err
+    | Ok child -> Ok { value = child.value; unknowns = Chunk.concat state.unknowns child.unknowns }
+  | None ->
+    match ctx.tracking with
+    | PreserveAt path -> Ok { ...state; unknowns = Chunk.append { path; field } state.unknowns }
+    | Ignore -> Ok state
+    | Reject -> Err (UnknownFieldRejected field.number)
 
-decode_into_at :
-  DecodeContext -> MessageCodec a -> Bytes -> a -> Result WireError (DecodedMessage a)
-let decode_into_at ctx (MessageCodec mc) data initial =
+decode_into_at : DecodeContext -> MessageCodec a -> Bytes -> a -> Result WireError (ApplyState a)
+let decode_into_at ctx (MessageCodec mc) data value =
+  let rec apply remaining state =
+    match remaining with
+    | [] -> Ok state
+    | [field, ...rest] ->
+      match apply_field ctx (HashMap.get field.number mc.readers) field state with
+      | Err err -> Err err
+      | Ok next -> apply rest next
+  // Check the whole wire envelope first, separately for every occurrence.
   match Wire.decode_nested_fields ctx.limits ctx.depth data with
   | Err err -> Err err
-  | Ok wire_fields ->
-    apply_wire_fields ctx mc.fields wire_fields { value = initial; unknowns = NoUnknown }
+  | Ok fields -> apply fields { value; unknowns = Chunk.empty }
 
 /// Constructs a `MessageCodec a` from a default value and a list of typed
-/// `FieldCodec a` descriptors.
+/// field descriptors. Bind each field number once. A setter must update only
+/// its field, and the getter must return the value set, including list order.
 message_codec : a -> List (FieldCodec a) -> MessageCodec a
-let message_codec default_value fields = MessageCodec { default_value; fields }
+let message_codec default_value fields =
+  let readers =
+    List.fold_left
+      (fun index (FieldCodec field) ->
+        if HashMap.has field.number index then
+          index
+        else
+          HashMap.insert field.number field.reader index
+      )
+      HashMap.empty
+      fields
+  MessageCodec { default_value; fields; readers }
 
-/// Encodes a typed message `a` into protobuf binary wire `Bytes`.
+empty_tree : UnknownTree
+let empty_tree = Node Chunk.empty HashMap.empty
+
+insert_unknown : UnknownTree -> List MessagePathStep -> UnknownField -> UnknownTree
+let rec insert_unknown (Node fields children) path field =
+  match path with
+  | [] -> Node (Chunk.append field fields) children
+  | [step, ...rest] ->
+    let key =
+      match step with
+      | SingularMessage n -> (n, None)
+      | RepeatedMessage n i -> (n, Some i)
+    let child = Option.with_default empty_tree (HashMap.get key children)
+    Node fields (HashMap.insert key (insert_unknown child rest field) children)
+
+encode_at : UnknownTree -> MessageCodec a -> a -> Bytes
+let encode_at tree (MessageCodec mc) msg =
+  let (Node fields _) = tree
+  let known = List.flat_map (fun (FieldCodec fc) -> fc.encode tree msg) mc.fields
+  if Chunk.is_empty fields then
+    Wire.encode_fields known
+  else
+    Wire.encode_fields (List.append known (Chunk.to_list fields))
+
+/// Encodes only the supplied typed value. Use this after editing or reordering
+/// children: unknown fields from the original message are deliberately dropped.
 encode_message : MessageCodec a -> a -> Bytes
-let encode_message (MessageCodec mc) msg =
-  let wire_fields = List.flat_map (fun (FieldCodec fc) -> fc.encode msg) mc.fields
-  Wire.encode_fields wire_fields
+let encode_message codec msg = encode_at empty_tree codec msg
 
-/// Builds an embedded submessage field codec (`Option b`) that enforces
-/// `DecodeLimits.max_depth` (`depth + 1`) and merges multiple occurrences per
-/// the Protocol Buffers specification.
+/// Semantically re-encodes the original opaque result with its decoding codec.
+/// Known fields follow the typed encoder, including singular merges. Unknown
+/// values follow known fields in their own message, in local encounter order.
+/// Original interleaving and non-canonical byte encodings are not reproduced.
+encode_decoded : DecodedMessage a -> Bytes
+let encode_decoded (DecodedMessage msg) =
+  let index =
+    List.fold_left
+      (fun tree item -> insert_unknown tree item.path item.field)
+      empty_tree
+      msg.unknowns
+  encode_at index msg.codec msg.value
+
+encode_child : UnknownTree -> (FieldNumber, Option Int) -> MessageCodec b -> b -> WireField
+let encode_child (Node _ children) key codec child =
+  let (num, _) = key
+  let tree =
+    if HashMap.is_empty children then
+      empty_tree
+    else
+      Option.with_default empty_tree (HashMap.get key children)
+  { number = num; value = WireBytes (encode_at tree codec child) }
+
+/// Builds an embedded submessage field codec (`Option b`). Occurrences merge
+/// into a single child, resuming both its known fields and repeated indices.
 message_field :
   FieldNumber -> MessageCodec b -> (a -> Option b) -> (Option b -> a -> a) -> FieldCodec a
 let message_field num child_codec get set =
   let (MessageCodec child_mc) = child_codec
+  let decode ctx raw msg =
+    let tracking =
+      match ctx.tracking with
+      | PreserveAt path -> PreserveAt (List.append path [SingularMessage num])
+      | other -> other
+    let base = Option.with_default child_mc.default_value (get msg)
+    match decode_into_at { ...ctx; tracking } child_codec raw base with
+    | Err err -> Err err
+    | Ok child -> Ok { value = set (Some child.value) msg; unknowns = child.unknowns }
   FieldCodec {
     number = num
-    encode = fun msg ->
+    encode = fun tree msg ->
       match get msg with
       | None -> []
-      | Some child -> [{ number = num; value = WireBytes (encode_message child_codec child) }]
-    decode_step = fun ctx wv msg ->
-      match expect_bytes num wv with
-      | Err err -> Err err
-      | Ok raw_child ->
-        let base = Option.with_default child_mc.default_value (get msg)
-        let child_ctx = {
-          limits = ctx.limits
-          depth = ctx.depth + 1
-          unknown_policy = ctx.unknown_policy
-        }
-        match decode_into_at child_ctx child_codec raw_child base with
-        | Err err -> Err err
-        | Ok decoded -> Ok (set (Some (decoded_value decoded)) msg)
+      | Some child -> [encode_child tree (num, None) child_codec child]
+    reader = Embedded decode
   }
 
-/// Builds a repeated embedded submessage field codec (`List b`) enforcing
-/// `DecodeLimits.max_depth` (`depth + 1`) for every element.
+/// Builds a repeated embedded submessage field codec (`List b`). Each child
+/// has its own field and depth checks, even when it contains only unknowns.
 repeated_message_field :
   FieldNumber -> MessageCodec b -> (a -> List b) -> (List b -> a -> a) -> FieldCodec a
 let repeated_message_field num child_codec get set =
   let (MessageCodec child_mc) = child_codec
+  let decode ctx raw msg =
+    let items = get msg
+    let tracking =
+      match ctx.tracking with
+      | PreserveAt path -> PreserveAt (List.append path [RepeatedMessage num (List.length items)])
+      | other -> other
+    match decode_into_at { ...ctx; tracking } child_codec raw child_mc.default_value with
+    | Err err -> Err err
+    | Ok child ->
+      Ok { value = set (List.append items [child.value]) msg; unknowns = child.unknowns }
   FieldCodec {
     number = num
-    encode = fun msg ->
-      List.map
-        (fun child -> { number = num; value = WireBytes (encode_message child_codec child) })
-        (get msg)
-    decode_step = fun ctx wv msg ->
-      match expect_bytes num wv with
-      | Err err -> Err err
-      | Ok raw_child ->
-        let child_ctx = {
-          limits = ctx.limits
-          depth = ctx.depth + 1
-          unknown_policy = ctx.unknown_policy
-        }
-        match decode_into_at child_ctx child_codec raw_child child_mc.default_value with
-        | Err err -> Err err
-        | Ok decoded -> Ok (set (List.append (get msg) [decoded_value decoded]) msg)
+    encode = fun tree msg ->
+      List.map_indexed (fun i child -> encode_child tree (num, Some i) child_codec child) (get msg)
+    reader = Embedded decode
   }
 
-/// Decodes protobuf binary wire `Bytes` into a `DecodedMessage a`, enforcing
-/// `limits` (`max_message_bytes`, `max_depth`, `max_fields`) and applying
-/// `unknown_policy` (`PreserveUnknown`, `IgnoreUnknown`, `RejectUnknown`).
+/// Decodes protobuf binary wire `Bytes`, applying the same unknown field
+/// policy and limits to every embedded message. Each occurrence has its own
+/// byte and field budgets; depth starts at zero and increases per child.
+///
+/// The result retains its codec. Wrappers returning a `DecodedMessage` must
+/// carry the codec's capture row `^c` on the **inner** result, not on `Result`
+/// itself. A capture-free codec still gives a capture-free decoded message.
+/// To return only the typed payload from a scoped codec, match the result
+/// and extract `decoded_value` before leaving the scope.
+///
+/// ```flick
+/// import Bytes exposing (Bytes)
+/// import Void.Proto as Proto exposing (UnknownFieldPolicy(..))
+///
+/// decode_for_forwarding :
+///   (Proto.MessageCodec a)^c -> Bytes -> Result Proto.WireError ((Proto.DecodedMessage a)^c)
+/// let decode_for_forwarding input bytes =
+///   Proto.decode_message Proto.default_limits PreserveUnknown input bytes
+/// ```
 decode_message :
   DecodeLimits ->
   UnknownFieldPolicy ->
-  MessageCodec a ->
+  (MessageCodec a)^c ->
   Bytes ->
-  Result WireError (DecodedMessage a)
+  Result WireError ((DecodedMessage a)^c)
 let decode_message limits unknown_policy codec data =
   let (MessageCodec mc) = codec
-  decode_into_at { limits; depth = 0; unknown_policy } codec data mc.default_value
+  let tracking =
+    match unknown_policy with
+    | PreserveUnknown -> PreserveAt []
+    | IgnoreUnknown -> Ignore
+    | RejectUnknown -> Reject
+  match decode_into_at { limits; depth = 0; tracking } codec data mc.default_value with
+  | Err err -> Err err
+  | Ok state ->
+    Ok
+      (DecodedMessage {
+        value = state.value
+        unknowns = Chunk.to_list state.unknowns
+        codec
+      })
