@@ -838,7 +838,8 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
         ws_hdr.close()
 
     # 3. DisconnectSlowClient isolates stalled peer while healthy peer receives every event + abrupt TCP drop.
-    _control(server, "reset_slow")
+    if _control(server, "reset_slow").get("ok") is not True:
+        raise harness.LifecycleError("failed to reset slow WS gate")
     hs_slow = Rfc6455Client.connect(
         server.host,
         server.port,
@@ -867,14 +868,16 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
             description="both slow and healthy WS subscribers registered",
         )
 
-        # ev1 is pulled by slow client and parked on slow_gate; ev2 & ev3 fill capacity-2 queue;
-        # ev4 overflows ONLY slow client (disconnected_slow == 1) without blocking healthy client.
+        # Only the slow reader can confirm ev1 has left its queue. Then ev2 and ev3
+        # fill both slots while it is paused, so ev4 must disconnect it.
         for label in ("ev1", "ev2", "ev3"):
             rep = _control(server, f"publish:{label}")
             if rep.get("delivered") != 2 or rep.get("disconnected_slow") != 0:
                 raise harness.LifecycleError(f"unexpected publish report for {label}: {rep!r}")
             if ws_healthy.recv_text() != label:
                 raise harness.LifecycleError(f"healthy WS missed {label}")
+            if label == "ev1" and _control(server, "await_slow_pull").get("ok") is not True:
+                raise harness.LifecycleError("slow WS did not confirm pulling ev1")
 
         rep4 = _control(server, "publish:ev4")
         if rep4.get("delivered") != 1 or rep4.get("disconnected_slow") != 1:
