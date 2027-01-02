@@ -194,18 +194,7 @@ type alias FindRow = {
 
 to_full_row : FindRow -> Row
 let to_full_row row = {
-  id = row.id
-  slug = row.slug
-  title = row.title
-  description = row.description
-  body = row.body
-  created_at = row.created_at
-  updated_at = row.updated_at
-  author_id = row.author_id
-  username = row.username
-  bio = row.bio
-  image = row.image
-  favorites = row.favorites
+  ...row
   favorited = if row.favorited then 1n else 0n
   following = if row.following then 1n else 0n
 }
@@ -511,26 +500,23 @@ type alias CreateSpec = {
   now : String
 }
 
+insert_with_tags : TxAdapter r -> CreateSpec ->{Async, Database | r; DbFailure} BigInt
+let insert_with_tags tx spec =
+  let fields = Validate.draft_fields spec.draft
+  let id = insert spec.author spec.slug fields spec.now
+  insert_tags tx id fields.tags
+  id
+
 /// Atomically creates an article and its ordered tag links in one transaction using `tx`,
 /// preserving `DbFailure` (including `commit_unknown`) without retrying.
 create_with : TxAdapter r -> CreateSpec ->{Async, Database | r; DbFailure} Unit
-let create_with tx spec =
-  let fields = Validate.draft_fields spec.draft
-  tx.run_tx (fun () ->
-    let id = insert spec.author spec.slug fields spec.now
-    insert_tags tx id fields.tags
-  )
+let create_with tx spec = tx.run_tx (fun () -> ignore (insert_with_tags tx spec))
 
 /// Atomically creates an article and its ordered tag links in one PostgreSQL transaction.
 create : BigInt -> String -> Draft -> String ->{Async, Database} BigInt
-let create author slug parsed_draft now =
-  let draft = Validate.draft_fields parsed_draft
+let create author slug draft now =
   Db.or_die "article create failed" (fun () ->
-    Db.transaction (fun () ->
-      let id = insert author slug draft now
-      insert_tags Db.pg_tx id draft.tags
-      id
-    )
+    Db.transaction (fun () -> insert_with_tags Db.pg_tx { author; slug; draft; now })
   )
 
 /// Explicit outcome of applying a validated article `Edit` (`VOID-06`).
