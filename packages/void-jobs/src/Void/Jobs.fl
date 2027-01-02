@@ -4,9 +4,9 @@
 /// Flick VM, Go, JS `rt`, and JS `effect` (№38, №147, `VOID-01`, `VOID-03`,
 /// `VOID-04`, `VOID-06`, `VOID-08`, `VOID-10`).
 ///
-/// All timestamps are passed explicitly as finite Unix-seconds `Float` values
-/// (`now`); this pure core never calls `sleep`, declares zero `foreign`
-/// bindings, and never imports UI, HTTP, JWT, or database modules.
+/// Callers supply finite Unix-seconds `Float` timestamps, including the
+/// runner's completion clock. This core never calls `sleep`, declares zero
+/// `foreign` bindings, and never imports UI, HTTP, JWT, or database modules.
 module Void.Jobs exposing (
   IdentifierError(..),
   LeaseTokenError(..),
@@ -272,13 +272,15 @@ type alias InMemoryJobStore payload = {
   current_lease_token : Unit ->{State} Option LeaseToken
 }
 
-/// Input to `run_next`.
+/// Input to `run_next`. Pass `now` for the claim and a clock that reads
+/// fresh Unix seconds at handler completion for settlement.
 type alias RunNextRequest payload r = {
   queue : QueueName
   worker : WorkerId
   lease_ttl : LeaseTtl
   now : Float
   handle : ClaimedJob payload ->{r} JobResult
+  completion_time : Unit ->{r} Float
 }
 
 // ---------------------------------------------------------------------------
@@ -828,8 +830,10 @@ let in_memory_job_store capacity = (new_in_memory_job_store capacity).store
 // Runner helper
 // ---------------------------------------------------------------------------
 
-/// Claims the next eligible job from `req.queue`, invokes `req.handle`, and
-/// settles the job with its monotonic `LeaseToken`.
+/// Claims at `req.now`. An empty or failed claim skips both the handler and
+/// the clock. After `req.handle` returns, reads `req.completion_time` once
+/// and settles with the claimed `LeaseToken` at that time. Retry delays start
+/// at completion, not at claim or heartbeat.
 ///
 /// If another worker reclaimed the job while `req.handle` was executing,
 /// settlement fails closed with `StaleLease` and `run_next` returns
@@ -845,8 +849,9 @@ let in_memory_job_store capacity = (new_in_memory_job_store capacity).store
 ///
 /// type alias EmailJob = { recipient : String; template : String }
 ///
-/// run_email_once : Float ->{Alloc, State} Result Jobs.JobError RunNextOutcome
-/// let run_email_once now =
+/// run_email_once : (Unit ->{State} Float) ->{Alloc, State} Result Jobs.JobError RunNextOutcome
+/// let run_email_once clock =
+///   let now = clock ()
 ///   match
 ///     (
 ///       Jobs.max_jobs 100,
@@ -880,6 +885,7 @@ let in_memory_job_store capacity = (new_in_memory_job_store capacity).store
 ///           lease_ttl
 ///           now
 ///           handle = fun _claimed -> Completed
+///           completion_time = clock
 ///         }
 ///     | Ok (Deduplicated _) -> Ok NoJobAvailable
 ///   | _ -> Err Jobs.InvalidTimestamp
@@ -891,7 +897,8 @@ let run_next store req =
   | Ok None -> Ok NoJobAvailable
   | Ok (Some claimed) ->
     let result = req.handle claimed
-    match store.settle claimed.job.id claimed.lease_token result req.now with
+    let completed_at = req.completion_time ()
+    match store.settle claimed.job.id claimed.lease_token result completed_at with
     | Ok updated -> Ok (Executed { job_id = updated.id; state = updated.state })
     | Err StaleLease -> Ok (SettledStaleLease { job_id = claimed.job.id })
     | Err err -> Err err

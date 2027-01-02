@@ -89,15 +89,24 @@ sql table Claim "void_jobs_claim" {
   overflow : boolean not null generated always as Bool
 }
 
+// User input may normalize. Persisted keys must round-trip exactly or a
+// claim and its settlement could address different rows.
+stored_key :
+  (String -> Result Jobs.IdentifierError a) -> (a -> String) -> String -> Result Rejection a
+let stored_key parse text raw =
+  let Ok key = parse raw else Err InvalidRecord
+  if text key == raw then Ok key else Err InvalidRecord
+
+stored_job_id : String -> Result Rejection JobId
+let stored_job_id = stored_key Jobs.parse_job_id Jobs.job_id_text
+
 lease_state : Records -> Result Rejection Jobs.JobState
 let lease_state row =
-  match (row.worker_id, row.lease_token, row.leased_at) with
-  | (Some name, Some n, Some leased_at) ->
-    match (Jobs.parse_worker_id name, Jobs.parse_lease_token n) with
-    | (Ok worker, Ok lease_token) ->
-      Ok (Leased { worker; lease_token; leased_at; lease_expires_at = row.state_at })
-    | _ -> Err InvalidRecord
-  | _ -> Err InvalidRecord
+  let (Some name, Some n, Some leased_at) = (row.worker_id, row.lease_token, row.leased_at) else
+    Err InvalidRecord
+  let Ok worker = stored_key Jobs.parse_worker_id Jobs.worker_id_text name else Err InvalidRecord
+  let Ok lease_token = Jobs.parse_lease_token n else Err InvalidRecord
+  Ok (Leased { worker; lease_token; leased_at; lease_expires_at = row.state_at })
 
 decode_state : Records -> Result Rejection Jobs.JobState
 let decode_state row =
@@ -111,53 +120,37 @@ let decode_state row =
   | ("uncertain", Some reason) -> Ok (NeedsReconciliation { recorded_at = row.state_at; reason })
   | _ -> Err InvalidRecord
 
-decode_key : Option String -> Result Jobs.IdentifierError (Option Jobs.IdempotencyKey)
-let decode_key value =
-  match value with
-  | None -> Ok None
-  | Some text -> Result.map Some (Jobs.parse_idempotency_key text)
-
 decode_payload : PureCodec Json payload -> String -> Result Rejection payload
 let decode_payload codec text =
-  match Json.parse text with
-  | Err _ -> Err InvalidPayload
-  | Ok raw ->
-    match Codec.decode_result codec raw with
-    | Ok value -> Ok value
-    | Err _ -> Err InvalidPayload
+  let Ok raw = Json.parse text else Err InvalidPayload
+  Codec.decode_result codec raw |> Result.map_err (fun _ -> InvalidPayload)
 
 decode : PureCodec Json payload -> Records -> Result Rejection (JobRecord payload)
 let decode codec row =
-  let policy =
-    Jobs.retry_policy {
-      max_attempts = row.max_attempts
-      base_backoff_seconds = row.base_delay
-      max_backoff_seconds = row.max_delay
-    }
-  match
-    (
-      Jobs.parse_job_id row.job_id,
-      Jobs.parse_queue_name row.queue_name,
-      decode_key row.idem_key,
-      policy,
-      decode_state row,
-    )
-  with
-  | (Ok id, Ok queue, Ok idempotency_key, Ok retry_policy, Ok state) ->
-    Result.map
-      (fun payload -> {
-        id
-        queue
-        idempotency_key
-        payload
-        attempts = row.attempts
-        retry_policy
-        created_at = row.created_at
-        updated_at = row.updated_at
-        state
-      })
-      (decode_payload codec row.payload)
-  | _ -> Err InvalidRecord
+  let Ok id = stored_job_id row.job_id else Err InvalidRecord
+  let Ok queue = stored_key Jobs.parse_queue_name Jobs.queue_name_text row.queue_name else
+    Err InvalidRecord
+  let parse_key = stored_key Jobs.parse_idempotency_key Jobs.idempotency_key_text
+  let Ok idempotency_key = Result.transpose_map_option parse_key row.idem_key else Err InvalidRecord
+  let config = {
+    max_attempts = row.max_attempts
+    base_backoff_seconds = row.base_delay
+    max_backoff_seconds = row.max_delay
+  }
+  let Ok retry_policy = Jobs.retry_policy config else Err InvalidRecord
+  let Ok state = decode_state row else Err InvalidRecord
+  decode_payload codec row.payload
+  |> Result.map (fun payload -> {
+    id
+    queue
+    idempotency_key
+    payload
+    attempts = row.attempts
+    retry_policy
+    created_at = row.created_at
+    updated_at = row.updated_at
+    state
+  })
 
 rows : Sql.Template Pg {} a ->{Async, Database; DbError, EncodeError, DecodeError} List a
 let rows query = Database.query (Sql.bind query {})
@@ -219,9 +212,8 @@ let insert outcomes =
   match outcomes with
   | [] -> Ok (Err DuplicateJobId)
   | [{ job_id = Some raw; deduplicated }] ->
-    match Jobs.parse_job_id raw with
-    | Ok id -> Ok (Ok (if deduplicated then Jobs.Deduplicated id else Jobs.Enqueued id))
-    | Err _ -> Err InvalidRecord
+    let Ok id = stored_job_id raw else Err InvalidRecord
+    Ok (Ok (if deduplicated then Jobs.Deduplicated id else Jobs.Enqueued id))
   | _ -> Err InvalidRecord
 
 enqueue :
