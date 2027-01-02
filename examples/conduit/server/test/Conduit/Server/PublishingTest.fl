@@ -537,6 +537,18 @@ suite "Conduit.Server preview projection and short first-page count skip (#191, 
   }
 }
 
+type CreateStep =
+  | BeginCreate
+  | InsertArticle
+  | LookupTag (Option BigInt)
+  | TagSavepoint
+  | InsertTag
+  | RollbackTag
+  | InsertLink
+  | CommitCreate
+  | RollbackCreate
+  deriving Eq, Show
+
 suite "Conduit.Server article creation transaction (#542)" {
   test.each ["tags_name_key", "other_key"] "only recover the tag name conflict ({0})" (constraint) {
     let input = { title = Some "Title"; description = Some "Desc"; body = Some "Body"; tagList = Some ["zeta", "alpha"] }
@@ -546,42 +558,44 @@ suite "Conduit.Server article creation transaction (#542)" {
     let record = fun event -> Ref.update trace (++ [event])
     let tx : Db.TxAdapter {State} = {
       run_tx = fun body ->
-        record "begin"
+        record BeginCreate
         try body () with
         | DbFailure failure ->
-          record "rollback"
+          record RollbackCreate
           Fail.fail (DbFailure failure)
-        record "commit"
+        record CommitCreate
       run_savepoint = fun body ->
-        record "savepoint"
+        record TagSavepoint
         try body () with
         | DbFailure failure ->
-          record "rollback tag"
+          record RollbackTag
           Fail.fail (DbFailure failure)
     }
-    let missing = Ref.make true
+    // Miss zeta, recover its ID after the conflict, then find alpha.
+    // Sql.Query exposes no bound values; these are lookup results, not link parameters.
+    let lookups = Ref.make [None, Some 77n, Some 91n]
     let db =
       Layer.succeed Database {
         run_query = fun q ->
           let sql_text = Sql.text q
           if String.starts_with "INSERT INTO \"articles\"" sql_text then
-            record "article"
+            record InsertArticle
             [test_db_row { id = 100n }]
           else if String.starts_with "INSERT INTO \"tags\"" sql_text then
-            record "tag"
+            record InsertTag
             Fail.fail conflict
           else if String.contains "FROM \"tags\"" sql_text then
-            record "lookup"
-            if Ref.get missing then
-              Ref.set missing false
-              []
-            else
-              [test_db_row { id = 77n }]
+            let [result, ...rest] = Ref.get lookups else Effect.die "unexpected tag lookup"
+            Ref.set lookups rest
+            record (LookupTag result)
+            match result with
+            | None -> []
+            | Some id -> [test_db_row { id }]
           else
             Effect.die "unexpected query"
         run_execute = fun q ->
           if String.starts_with "INSERT INTO \"article_tags\"" (Sql.text q) then
-            record "link"
+            record InsertLink
             1
           else
             Effect.die "unexpected execute"
@@ -591,13 +605,14 @@ suite "Conduit.Server article creation transaction (#542)" {
         try Ok (Articles.create_with tx { author = 10n; slug = "title"; draft; now = "now" }) with
         | DbFailure failure -> Err failure
       }
-    let prefix = ["begin", "article", "lookup", "savepoint", "tag", "rollback tag"]
+    let prefix = [BeginCreate, InsertArticle, LookupTag None, TagSavepoint, InsertTag, RollbackTag]
     if constraint == "tags_name_key" then
       expect result |> to.equal (Ok ())
-      expect (Ref.get trace) |> to.equal (prefix ++ ["lookup", "link", "lookup", "link", "commit"])
+      expect (Ref.get trace)
+        |> to.equal (prefix ++ [LookupTag (Some 77n), InsertLink, LookupTag (Some 91n), InsertLink, CommitCreate])
     else
       expect result |> to.equal (Err (DbCommandError conflict))
-      expect (Ref.get trace) |> to.equal (prefix ++ ["rollback"])
+      expect (Ref.get trace) |> to.equal (prefix ++ [RollbackCreate])
   }
 }
 
