@@ -94,15 +94,14 @@ let other_account = {
   password_hash = ""
 }
 
-sample_article : Articles.Row
-let sample_article = {
+sample_preview : Articles.PreviewRow
+let sample_preview = {
   id = 100n
   slug = "hello-world"
   title = "Hello"
   description = "Desc"
-  body = "Very long article body"
   created_at = "2026-01-01T00:00:00Z"
-  updated_at = "2026-01-01T00:00:00Z"
+  updated_at = "2026-01-01T00:05:00Z"
   author_id = 10n
   username = "alice"
   bio = Some "Author bio"
@@ -112,22 +111,8 @@ let sample_article = {
   following = 1n
 }
 
-sample_preview : Articles.PreviewRow
-let sample_preview = {
-  id = 100n
-  slug = "hello-world"
-  title = "Hello"
-  description = "Desc"
-  created_at = "2026-01-01T00:00:00Z"
-  updated_at = "2026-01-01T00:00:00Z"
-  author_id = 10n
-  username = "alice"
-  bio = Some "Author bio"
-  image = Some "https://example.com/alice.png"
-  favorites = 3n
-  favorited = 1n
-  following = 1n
-}
+sample_article : Articles.Row
+let sample_article = { ...sample_preview; body = "Very long article body" }
 
 type AccessOutcome a = Allowed a | Got404 Problems | Got403 Problems
   deriving Eq, Show
@@ -466,21 +451,44 @@ suite "Conduit.Server preview projection and short first-page count skip (#191, 
     | None -> Test.check (Test.is_true "expected detail query for reader" false)
   }
 
-  test "Present.checked_article_preview matches ApiModel.preview (Present.checked_article ...) without placeholder body" {
+  test.each
+    [(true, true, 1n, 1n), (true, false, 1n, 0n), (false, true, 0n, 1n), (false, false, 0n, 0n)]
+    "preview and detail wire fields with favorited={0} and following={1}"
+    (favorited, following, mine, follows) {
     let tags = ["zeta", "alpha", "beta"]
-    match
-      (
-        Present.checked_article_preview sample_preview tags,
-        Present.checked_article sample_article tags,
-      )
-    with
-    | (Ok from_preview, Ok full_article) ->
-      expect from_preview |> to.equal (ApiModel.preview full_article)
-      expect from_preview.tagList |> to.equal tags
-      expect from_preview.favorited |> to.be_true
-      expect from_preview.favoritesCount |> to.equal 3
-      expect from_preview.author.following |> to.be_true
-    | _ -> Test.check (Test.is_true "expected Ok checked_article and checked_article_preview" false)
+    let expected : ApiModel.ArticlePreview = {
+      slug = "hello-world"
+      title = "Hello"
+      description = "Desc"
+      tagList = tags
+      createdAt = "2026-01-01T00:00:00Z"
+      updatedAt = "2026-01-01T00:05:00Z"
+      favorited
+      favoritesCount = 3
+      author = {
+        username = "alice"
+        bio = Some "Author bio"
+        image = Some "https://example.com/alice.png"
+        following
+      }
+    }
+    let queue = Ref.make [ResFind (sample_find_row 3n favorited following)]
+    let found =
+      provide (scripted_db (make_recorder ()) queue) {
+        Db.or_die "unexpected lookup failure" (fun () -> Articles.find (Some 20n) "hello-world")
+      }
+    expect found |> to.equal (Some { ...sample_article; favorited = mine; following = follows })
+    let Some row = found else Effect.die "missing article"
+    let preview = { ...sample_preview; favorited = mine; following = follows }
+    let detail = Present.checked_article row tags
+    expect detail |> to.equal (Ok { ...expected; body = "Very long article body" })
+    let projected = Present.checked_article_preview preview tags
+    expect projected |> to.equal (Ok expected)
+    expect projected |> to.equal (Result.map ApiModel.preview detail)
+    let Ok item = projected else Effect.die "missing preview"
+    let Ok wire = Codec.encode_result (Codec.json ApiModel.ArticlePreview.schema) item else
+      Effect.die "invalid preview"
+    expect (String.contains "\"body\":" (Json.stringify wire)) |> to.equal false
   }
 
   test "is_complete_first_page holds only for normalized offset 0 pages strictly shorter than limit" {
@@ -526,6 +534,85 @@ suite "Conduit.Server preview projection and short first-page count skip (#191, 
       }
     expect res2 |> to.equal (Ok ([], 0))
     expect (List.length (Ref.get rec_later.queries)) |> to.equal 2
+  }
+}
+
+type CreateStep =
+  | BeginCreate
+  | InsertArticle
+  | LookupTag (Option BigInt)
+  | TagSavepoint
+  | InsertTag
+  | RollbackTag
+  | InsertLink
+  | CommitCreate
+  | RollbackCreate
+  deriving Eq, Show
+
+suite "Conduit.Server article creation transaction (#542)" {
+  test.each ["tags_name_key", "other_key"] "only recover the tag name conflict ({0})" (constraint) {
+    let input = { title = Some "Title"; description = Some "Desc"; body = Some "Body"; tagList = Some ["zeta", "alpha"] }
+    let Ok draft = Validate.draft input else Effect.die "invalid draft"
+    let conflict = DbError { code = "23505"; message = "duplicate"; constraint = Some constraint }
+    let trace = Ref.make []
+    let record = fun event -> Ref.update trace (++ [event])
+    let tx : Db.TxAdapter {State} = {
+      run_tx = fun body ->
+        record BeginCreate
+        try body () with
+        | DbFailure failure ->
+          record RollbackCreate
+          Fail.fail (DbFailure failure)
+        record CommitCreate
+      run_savepoint = fun body ->
+        record TagSavepoint
+        try body () with
+        | DbFailure failure ->
+          record RollbackTag
+          Fail.fail (DbFailure failure)
+    }
+    // Miss zeta, recover its ID after the conflict, then find alpha.
+    // Sql.Query exposes no bound values; these are lookup results, not link parameters.
+    let lookups = Ref.make [None, Some 77n, Some 91n]
+    let db =
+      Layer.succeed Database {
+        run_query = fun q ->
+          let sql_text = Sql.text q
+          if String.starts_with "INSERT INTO \"articles\"" sql_text then
+            record InsertArticle
+            [test_db_row { id = 100n }]
+          else if String.starts_with "INSERT INTO \"tags\"" sql_text then
+            record InsertTag
+            Fail.fail conflict
+          else if String.contains "FROM \"tags\"" sql_text then
+            let [result, ...rest] = Ref.get lookups else Effect.die "unexpected tag lookup"
+            Ref.set lookups rest
+            record (LookupTag result)
+            match result with
+            | None -> []
+            | Some id -> [test_db_row { id }]
+          else
+            Effect.die "unexpected query"
+        run_execute = fun q ->
+          if String.starts_with "INSERT INTO \"article_tags\"" (Sql.text q) then
+            record InsertLink
+            1
+          else
+            Effect.die "unexpected execute"
+      }
+    let result =
+      provide db {
+        try Ok (Articles.create_with tx { author = 10n; slug = "title"; draft; now = "now" }) with
+        | DbFailure failure -> Err failure
+      }
+    let prefix = [BeginCreate, InsertArticle, LookupTag None, TagSavepoint, InsertTag, RollbackTag]
+    if constraint == "tags_name_key" then
+      expect result |> to.equal (Ok ())
+      expect (Ref.get trace)
+        |> to.equal (prefix ++ [LookupTag (Some 77n), InsertLink, LookupTag (Some 91n), InsertLink, CommitCreate])
+    else
+      expect result |> to.equal (Err (DbCommandError conflict))
+      expect (Ref.get trace) |> to.equal (prefix ++ [RollbackCreate])
   }
 }
 
@@ -824,17 +911,7 @@ let has_article_query = List.any (String.contains "FROM \"articles\"") _
 
 sample_find_row : BigInt -> Bool -> Bool -> SyntheticFindRow
 let sample_find_row favorites favorited following = {
-  id = 100n
-  slug = "hello-world"
-  title = "Hello"
-  description = "Desc"
-  body = "Body"
-  created_at = "2026-01-01T00:00:00Z"
-  updated_at = "2026-01-01T00:00:00Z"
-  author_id = 10n
-  username = "alice"
-  bio = Some "Author bio"
-  image = Some "https://example.com/alice.png"
+  ...sample_article
   favorites
   favorited
   following
