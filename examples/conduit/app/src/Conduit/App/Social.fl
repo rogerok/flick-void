@@ -32,21 +32,21 @@ import Conduit.App.SocialFeedback as SocialFeedback exposing (
   WriteStart(..),
 )
 import Conduit.AuthToken exposing (AuthToken)
-import Conduit.Input exposing (ArticlePath, Credentials, ProfilePath)
+import Conduit.Input exposing (ArticlePath, ProfilePath)
 import Conduit.Model exposing (Profile)
 import Conduit.Problem exposing (NotFound(..), Unauthorized(..))
 import Conduit.Route as Paths
 import HttpApi
 import Ui exposing (Ui, plugin component, plugin ui)
 
-type WriteHttpOutcome a =
-  | WriteHttpOk a
+type WriteHttpOutcome =
+  | WriteHttpOk ReconciledSnapshot
   | WriteHttpUnauthorized
   | WriteHttpNotFound
   | WriteHttpUnknown
 
-type RefreshHttpOutcome a =
-  | RefreshHttpOk a
+type RefreshHttpOutcome =
+  | RefreshHttpOk ReconciledSnapshot
   | RefreshHttpUnauthorized
   | RefreshHttpNotFound
   | RefreshHttpFailed
@@ -103,8 +103,19 @@ let redirect_to_register () =
   Atom.update store SocialFeedback.reset_for_navigation
   Atom.set Route.current Register
 
-toggle_follow_http :
-  Bool -> HttpApi.Request ProfilePath Unit Credentials Unit ->{Async} WriteHttpOutcome ProfileBody
+follow_snapshot : Paths.Username -> ProfileBody -> ReconciledSnapshot
+let follow_snapshot username body =
+  ReconciledFollow { username; following = body.profile.following }
+
+favorite_snapshot : Paths.Slug -> ArticleBody -> ReconciledSnapshot
+let favorite_snapshot slug body =
+  ReconciledFavorite {
+    slug
+    favorited = body.article.favorited
+    favorites_count = body.article.favoritesCount
+  }
+
+toggle_follow_http : Bool -> Api.Request ProfilePath Unit Unit ->{Async} WriteHttpOutcome
 let toggle_follow_http following request =
   try
     let body =
@@ -112,14 +123,13 @@ let toggle_follow_http following request =
         Session.call request Api.Users.endpoints.unfollow
       else
         Session.call request Api.Users.endpoints.follow
-    WriteHttpOk body
+    WriteHttpOk (follow_snapshot request.path.username body)
   with
   | Unauthorized _ -> WriteHttpUnauthorized
   | NotFound _ -> WriteHttpNotFound
   | HttpApi.ClientError e -> if e.status == 401 then WriteHttpUnauthorized else WriteHttpUnknown
 
-toggle_favorite_http :
-  Bool -> HttpApi.Request ArticlePath Unit Credentials Unit ->{Async} WriteHttpOutcome ArticleBody
+toggle_favorite_http : Bool -> Api.Request ArticlePath Unit Unit ->{Async} WriteHttpOutcome
 let toggle_favorite_http favorited request =
   try
     let body =
@@ -127,7 +137,7 @@ let toggle_favorite_http favorited request =
         Session.call request Api.Articles.endpoints.unfavorite
       else
         Session.call request Api.Articles.endpoints.favorite
-    WriteHttpOk body
+    WriteHttpOk (favorite_snapshot request.path.slug body)
   with
   | Unauthorized _ -> WriteHttpUnauthorized
   | NotFound _ -> WriteHttpNotFound
@@ -137,7 +147,7 @@ settle_write :
   Int ->
   SocialFeedback.WriteCompletion ->
   List String ->
-  WriteHttpOutcome ReconciledSnapshot ->{Async, Atom.Write}
+  WriteHttpOutcome ->{Async, Atom.Write}
   Unit
 let settle_write started_epoch comp invalidation_keys outcome =
   let live = current_scope ()
@@ -174,19 +184,8 @@ let execute_follow_write tok req =
       target = started.target
       generation = started.generation
     }
-    let outcome =
-      match
-        toggle_follow_http following_now (Session.at (Some tok) { username = req.username } ())
-      with
-      | WriteHttpOk body ->
-        WriteHttpOk
-          (ReconciledFollow {
-            username = req.username
-            following = body.profile.following
-          })
-      | WriteHttpUnauthorized -> WriteHttpUnauthorized
-      | WriteHttpNotFound -> WriteHttpNotFound
-      | WriteHttpUnknown -> WriteHttpUnknown
+    let request = Session.at (Some tok) { username = req.username } ()
+    let outcome = toggle_follow_http following_now request
     settle_write live.session_epoch comp ["articles", "profiles"] outcome
 
 run_follow_write : ValidatedFollow ->{Async, Atom.Write} Unit
@@ -215,20 +214,8 @@ let execute_favorite_write tok req =
       target = started.target
       generation = started.generation
     }
-    let outcome =
-      match
-        toggle_favorite_http current_fav.favorited (Session.at (Some tok) { slug = req.slug } ())
-      with
-      | WriteHttpOk body ->
-        WriteHttpOk
-          (ReconciledFavorite {
-            slug = req.slug
-            favorited = body.article.favorited
-            favorites_count = body.article.favoritesCount
-          })
-      | WriteHttpUnauthorized -> WriteHttpUnauthorized
-      | WriteHttpNotFound -> WriteHttpNotFound
-      | WriteHttpUnknown -> WriteHttpUnknown
+    let request = Session.at (Some tok) { slug = req.slug } ()
+    let outcome = toggle_favorite_http current_fav.favorited request
     settle_write live.session_epoch comp ["articles"] outcome
 
 run_favorite_write : ValidatedFavorite ->{Async, Atom.Write} Unit
@@ -238,38 +225,29 @@ let run_favorite_write req =
   | GuestSession -> redirect_to_register ()
   | SessionLoading | SessionUnavailable -> ()
 
-fetch_profile_snapshot : Paths.Username ->{Async, Atom.Write} RefreshHttpOutcome ReconciledSnapshot
+fetch_profile_snapshot : Paths.Username ->{Async, Atom.Write} RefreshHttpOutcome
 let fetch_profile_snapshot username =
   let jwt = Session.verified_auth_token ()
   try
     let body = Session.call (Session.at jwt { username } ()) Api.Users.endpoints.get_profile
-    RefreshHttpOk (ReconciledFollow { username; following = body.profile.following })
+    RefreshHttpOk (follow_snapshot username body)
   with
   | Unauthorized _ -> RefreshHttpUnauthorized
   | NotFound _ -> RefreshHttpNotFound
   | HttpApi.ClientError e -> if e.status == 401 then RefreshHttpUnauthorized else RefreshHttpFailed
 
-fetch_article_snapshot : Paths.Slug ->{Async, Atom.Write} RefreshHttpOutcome ReconciledSnapshot
+fetch_article_snapshot : Paths.Slug ->{Async, Atom.Write} RefreshHttpOutcome
 let fetch_article_snapshot slug =
   let jwt = Session.verified_auth_token ()
   try
     let body = Session.call (Session.at jwt { slug } ()) Api.Articles.endpoints.get_article
-    RefreshHttpOk
-      (ReconciledFavorite {
-        slug
-        favorited = body.article.favorited
-        favorites_count = body.article.favoritesCount
-      })
+    RefreshHttpOk (favorite_snapshot slug body)
   with
   | Unauthorized _ -> RefreshHttpUnauthorized
   | NotFound _ -> RefreshHttpNotFound
   | HttpApi.ClientError e -> if e.status == 401 then RefreshHttpUnauthorized else RefreshHttpFailed
 
-settle_refresh :
-  Int ->
-  SocialFeedback.RefreshCompletion ->
-  RefreshHttpOutcome ReconciledSnapshot ->{Atom.Write}
-  Unit
+settle_refresh : Int -> SocialFeedback.RefreshCompletion -> RefreshHttpOutcome ->{Atom.Write} Unit
 let settle_refresh started_epoch comp outcome =
   let live = current_scope ()
   match outcome with
@@ -292,14 +270,9 @@ let run_scoped_refresh target =
   let live = current_scope ()
   match Atom.modify store (SocialFeedback.begin_refresh live target) with
   | RefreshIgnored -> ()
-  | RefreshAccepted started ->
-    let comp = {
-      started_scope = started.started_scope
-      target = started.target
-      refresh_generation = started.refresh_generation
-    }
+  | RefreshAccepted comp ->
     let outcome =
-      match target with
+      match comp.target with
       | FollowTarget username -> fetch_profile_snapshot username
       | FavoriteTarget slug -> fetch_article_snapshot slug
     settle_refresh live.session_epoch comp outcome
