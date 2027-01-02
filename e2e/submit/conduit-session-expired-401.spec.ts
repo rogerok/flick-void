@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
 
 const BASE_URL = process.env.BASE_URL ?? "http://127.0.0.1:8039";
@@ -439,10 +440,10 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
 
     // 2. Editor create POST 401 preserves title, description, body, and tags, blocks dead retries, and recovers via Sign in.
     await signInBrowser(page, author);
-    let postCount = 0;
+    const posts: unknown[] = [];
     const post401Handler = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
       if (route.request().method() === "POST") {
-        postCount += 1;
+        posts.push(route.request().postDataJSON());
         await route.fulfill({
           status: 401,
           contentType: "application/json",
@@ -465,10 +466,22 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
     const publishBtn = page.locator('button:has-text("Publish Article")');
     await publishBtn.click();
 
-    await expect.poll(() => postCount).toBe(1);
+    await expect.poll(() => posts.length).toBe(1);
+    expect(isDeepStrictEqual(posts[0], {
+      article: {
+        title: "Unsent Article Title",
+        description: "Unsent Article Description",
+        body: "Unsent Article Markdown Body",
+        tagList: ["kept-tag"],
+      },
+    }), "POST sends the complete draft and its tags").toBe(true);
     await expect(page).toHaveURL(/\/editor$/);
-    const editorAlert = page.locator('[role="alert"][data-void-role="session-expired-alert"]');
+    const editorAlert = page.locator('.editor-session-expired [role="alert"][data-void-role="session-expired-alert"]');
     await expect(editorAlert).toBeVisible();
+    await expect(editorAlert).toHaveAttribute("aria-live", "assertive");
+    await expect(editorAlert).toContainText("Your article draft is preserved here");
+    const editorSignIn = editorAlert.getByRole("button", { name: "Sign in again", exact: true });
+    await expect(editorSignIn).toHaveAttribute("data-void-role", "session-expired-signin");
     await expect(page.locator('input[name="title"]')).toHaveValue("Unsent Article Title");
     await expect(page.locator('input[name="description"]')).toHaveValue("Unsent Article Description");
     await expect(page.locator('textarea[name="body"]')).toHaveValue("Unsent Article Markdown Body");
@@ -480,9 +493,10 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
       document.querySelector<HTMLFormElement>(".editor-page form")?.requestSubmit();
     });
     await flushFrames(page);
-    expect(postCount).toBe(1);
+    expect(posts.length).toBe(1);
+    await expect(page).toHaveURL(/\/editor$/);
 
-    await page.locator('[data-void-role="session-expired-signin"]').click();
+    await editorSignIn.click();
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.locator('nav a[href="/login"]')).toBeVisible();
     expect(await readStoredJwtToken(page)).toBeNull();
@@ -490,10 +504,10 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
 
     // 3. Editor update PUT 401 preserves edited draft fields, blocks retries, and recovers via Sign in.
     await signInBrowser(page, author);
-    let putCount = 0;
+    const puts: unknown[] = [];
     const put401Handler = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
       if (route.request().method() === "PUT") {
-        putCount += 1;
+        puts.push(route.request().postDataJSON());
         await route.fulfill({
           status: 401,
           contentType: "application/json",
@@ -509,16 +523,27 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
     await expect(page.locator('input[name="title"]')).toHaveValue(article.title);
     await page.fill('input[name="title"]', "Edited Unsent Title");
     await page.fill('textarea[name="body"]', "Edited Unsent Body");
+    await page.getByRole("button", { name: `Remove tag ${article.tag}`, exact: true }).click();
+    await expect(page.locator(".editor-page .tag-pill")).toHaveCount(0);
     await publishBtn.click();
 
-    await expect.poll(() => putCount).toBe(1);
+    await expect.poll(() => puts.length).toBe(1);
+    expect(isDeepStrictEqual(puts[0], {
+      article: {
+        title: "Edited Unsent Title",
+        description: article.description,
+        body: "Edited Unsent Body",
+        tagList: [],
+      },
+    }), "PUT sends an empty tag list, not null or omission, after removing the last tag").toBe(true);
     await expect(page).toHaveURL(new RegExp(`/editor/${article.slug}$`));
     await expect(editorAlert).toBeVisible();
     await expect(page.locator('input[name="title"]')).toHaveValue("Edited Unsent Title");
     await expect(page.locator('textarea[name="body"]')).toHaveValue("Edited Unsent Body");
+    await expect(page.locator(".editor-page .tag-pill")).toHaveCount(0);
     await expect(publishBtn).toBeDisabled();
 
-    await page.locator('[data-void-role="session-expired-signin"]').click();
+    await editorSignIn.click();
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.locator('nav a[href="/login"]')).toBeVisible();
     expect(await readStoredJwtToken(page)).toBeNull();
@@ -561,8 +586,12 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
 
     await expect.poll(() => putCount).toBe(1);
     await expect(page).toHaveURL(/\/settings$/);
-    const settingsAlert = page.locator('[role="alert"][data-void-role="session-expired-alert"]');
+    const settingsAlert = page.locator('.settings-session-expired [role="alert"][data-void-role="session-expired-alert"]');
     await expect(settingsAlert).toBeVisible();
+    await expect(settingsAlert).toHaveAttribute("aria-live", "assertive");
+    await expect(settingsAlert).toContainText("Your edits are preserved here");
+    const settingsSignIn = settingsAlert.getByRole("button", { name: "Sign in again", exact: true });
+    await expect(settingsSignIn).toHaveAttribute("data-void-role", "session-expired-signin");
     await expect(page.locator('input[name="image"]')).toHaveValue(
       "https://example.test/unsent-avatar.png",
     );
@@ -580,8 +609,9 @@ test.describe("Issue #287: Clear expired/revoked jwtToken on fail-closed 401 acr
     });
     await flushFrames(page);
     expect(putCount).toBe(1);
+    await expect(page).toHaveURL(/\/settings$/);
 
-    await page.locator('[data-void-role="session-expired-signin"]').click();
+    await settingsSignIn.click();
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.locator('nav a[href="/login"]')).toBeVisible();
     expect(await readStoredJwtToken(page)).toBeNull();
