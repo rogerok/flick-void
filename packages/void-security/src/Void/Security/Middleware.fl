@@ -382,7 +382,7 @@ let protect_csrf protection_scope verification handler req =
 /// `cors` outside it ensures browsers still receive `Access-Control-Allow-Origin`
 /// on `403` denials (avoiding opaque CORS network failures), and keeping
 /// `security_headers` outermost ensures baseline defensive headers attach to
-/// every response, including rejections.
+/// every non-upgrade response, including rejections.
 ///
 /// ```flick
 /// import Http.Middleware exposing (Handler)
@@ -418,12 +418,16 @@ let protect_writes (WriteProtection cfg) handler req =
   else
     handler req
 
-/// Applies missing baseline security headers from `SecurityHeadersPolicy` to a `ServerResponse`.
+/// Prepares a transform that adds only missing security headers. Returns every
+/// `101 Switching Protocols` response unchanged: rebuilding headers in Flick 0.5.0
+/// on Go drops the upgrade callback (`bondiano/flick-lang#2859`).
 apply_security_headers : SecurityHeadersPolicy -> ServerResponse -> ServerResponse
-let apply_security_headers policy response =
-  let existing = Http.ServerResponse.headers response
-  let missing =
-    List.filter
-      (fun (name, _) -> not (Http.Headers.has name existing))
-      (Headers.to_header_pairs policy)
-  if List.is_empty missing then response else Http.ServerResponse.set_headers missing response
+let apply_security_headers policy =
+  let pairs = Headers.to_header_pairs policy
+  fun response ->
+    if List.is_empty pairs || Http.ServerResponse.status response == 101 then
+      response
+    else
+      let existing = Http.ServerResponse.headers response
+      let missing = List.filter (fun (name, _) -> not (Http.Headers.has name existing)) pairs
+      if List.is_empty missing then response else Http.ServerResponse.set_headers missing response

@@ -41,13 +41,15 @@ import Void.Security.Origin as Origin
 type error FailingHandlerError = FailingHandlerError
   deriving Eq, Show
 
-upgrade_handler : Handler {} {}
-let upgrade_handler _req =
-  Http.ServerResponse.empty {
-    ...Http.ServerResponse.defaults
-    status = Some 101
-    headers = Some [("upgrade", "websocket"), ("connection", "Upgrade")]
-  }
+expect_upgrade : String -> Http.ServerResponse.ServerResponse ->{Async; Test.AssertionFailed} Unit
+let expect_upgrade protocol response =
+  let headers = Http.ServerResponse.headers response
+  expect (Http.ServerResponse.status response) |> to.equal 101
+  expect (Http.Headers.get "upgrade" headers) |> to.equal (Some protocol)
+  expect (Http.Headers.get "connection" headers) |> to.equal (Some "Upgrade")
+  expect (Http.Headers.has "x-content-type-options" headers) |> to.equal false
+  expect (Http.Headers.has "x-frame-options" headers) |> to.equal false
+  expect (Http.Headers.has "referrer-policy" headers) |> to.equal false
 
 suite "Void.Security.HeadersMiddleware SEC05 security response headers and CORS compatibility" {
   test "SEC05: attaches baseline security headers alongside CORS on GET 200 and OPTIONS 204" {
@@ -294,30 +296,21 @@ suite "Void.Security.HeadersMiddleware SEC05 security response headers and CORS 
     expect (Ref.get calls_b) |> to.equal 2
   }
 
-  test "SEC05: passes 101 Switching Protocols responses through unmodified (bondiano/flick-lang#2859)" {
+  test.each ["websocket", "example/1"] "SEC05: passes 101 Switching Protocols for {0} through unmodified" (protocol) {
+    let headers = [("upgrade", protocol), ("connection", "Upgrade")]
+    upgrade_handler : Handler {} {}
+    let upgrade_handler _req =
+      Http.ServerResponse.empty {
+        ...Http.ServerResponse.defaults
+        status = Some 101
+        headers = Some headers
+      }
     let app = upgrade_handler |> HeadersMiddleware.security_headers Headers.default_policy
-    let req =
-      make_request
-        Http.Method.GET
-        [("host", "app.example"), ("upgrade", "websocket"), ("connection", "Upgrade")]
+    let req = make_request Http.Method.GET ([("host", "app.example")] ++ headers)
 
-    let direct_resp = app req
-    let dh = Http.ServerResponse.headers direct_resp
-    expect (Http.ServerResponse.status direct_resp) |> to.equal 101
-    expect (Http.Headers.get "upgrade" dh) |> to.equal (Some "websocket")
-    expect (Http.Headers.get "connection" dh) |> to.equal (Some "Upgrade")
-    expect (Http.Headers.has "x-content-type-options" dh) |> to.equal false
-    expect (Http.Headers.has "x-frame-options" dh) |> to.equal false
-    expect (Http.Headers.has "referrer-policy" dh) |> to.equal false
-
+    expect_upgrade protocol (app req)
     match run_handled app req with
-    | HandledOk handled_resp ->
-      let hh = Http.ServerResponse.headers handled_resp
-      expect (Http.ServerResponse.status handled_resp) |> to.equal 101
-      expect (Http.Headers.get "upgrade" hh) |> to.equal (Some "websocket")
-      expect (Http.Headers.has "x-content-type-options" hh) |> to.equal false
-      expect (Http.Headers.has "x-frame-options" hh) |> to.equal false
-      expect (Http.Headers.has "referrer-policy" hh) |> to.equal false
+    | HandledOk handled_resp -> expect_upgrade protocol handled_resp
     | other ->
       Test.check
         (Test.is_true
