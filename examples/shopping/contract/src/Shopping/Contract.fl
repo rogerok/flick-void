@@ -155,17 +155,10 @@ let parse_item_id raw =
   if not (is_ascii_digits 0 raw) then
     parse_signed_digits raw
   else
-    match BigInt.from_string raw with
-    | None -> Err InvalidItemId
-    | Some value ->
-      if value <= 0n then
-        Err NonPositiveItemId
-      else if value > pg_bigint_max then
-        Err ItemIdOutOfRange
-      else if BigInt.to_string value != raw then
-        Err InvalidItemId
-      else
-        Ok (ItemId value)
+    let Some value = BigInt.from_string raw else Err InvalidItemId
+    match item_id_from_bigint value with
+    | Ok _ when String.starts_with "0" raw -> Err InvalidItemId
+    | result -> result
 
 /// Extracts the underlying `BigInt` from a validated `ItemId`.
 item_id_bigint : ItemId -> BigInt
@@ -243,16 +236,10 @@ let create_item_input_wire_codec = ignore_extra_fields (codec CreateItemInputWir
   })
 
 decode_create_item_input : CreateItemInputWire -> CreateItemInput
-let decode_create_item_input wire =
-  match wire.name with
-  | Some (Some text) -> { name = Some text }
-  | _ -> { name = None }
+let decode_create_item_input wire = { name = Option.flatten wire.name }
 
 encode_create_item_input : CreateItemInput -> CreateItemInputWire
-let encode_create_item_input input =
-  match input.name with
-  | Some text -> { name = Some (Some text) }
-  | None -> { name = None }
+let encode_create_item_input input = { name = Option.map Some input.name }
 
 /// JSON codec for `CreateItemInput`.
 /// Decodes omitted `"name"` (`{}`) and explicit `null` (`{"name": null}`) to `{ name = None }`,
@@ -275,9 +262,7 @@ let create_item_wire_name (CreateItemWire inner) = inner.name
 /// Encodes an opaque `CreateItemWire` payload to a JSON string.
 encode_create_item_wire_json : CreateItemWire -> Result SchemaError String
 let encode_create_item_wire_json (CreateItemWire inner) =
-  match Codec.encode_result create_item_wire_record_codec inner with
-  | Ok json -> Ok (Json.stringify json)
-  | Err err -> Err err
+  Codec.encode_result create_item_wire_record_codec inner |> Result.map Json.stringify
 
 /// JSON codec for `ErrorPayload` encoding `message` as `"error"` and `fields` as a JSON object map.
 error_payload_codec : PureCodec Json ErrorPayload
@@ -309,23 +294,17 @@ let encode_create_item_json valid = encode_create_item_wire_json (encode_item_na
 /// Decodes an `ItemResponse` from raw JSON text.
 decode_item_response_json : String -> Result SchemaError ItemResponse
 let decode_item_response_json text =
-  match Json.parse text with
-  | Ok raw -> Codec.decode_result item_response_codec raw
-  | Err err -> Err err
+  Json.parse text |> Result.bind (Codec.decode_result item_response_codec)
 
 /// Decodes an `ItemListResponse` from raw JSON text.
 decode_item_list_response_json : String -> Result SchemaError ItemListResponse
 let decode_item_list_response_json text =
-  match Json.parse text with
-  | Ok raw -> Codec.decode_result item_list_response_codec raw
-  | Err err -> Err err
+  Json.parse text |> Result.bind (Codec.decode_result item_list_response_codec)
 
 /// Decodes an `ErrorPayload` from raw JSON text.
 decode_error_payload_json : String -> Result SchemaError ErrorPayload
 let decode_error_payload_json text =
-  match Json.parse text with
-  | Ok raw -> Codec.decode_result error_payload_codec raw
-  | Err err -> Err err
+  Json.parse text |> Result.bind (Codec.decode_result error_payload_codec)
 
 /// Field key ADT for `Void.Submit.Contract` form bindings (`#52`).
 type ItemField = ItemNameField
@@ -337,9 +316,8 @@ type alias ItemDraft = { name : String }
 /// Parses an unvalidated `ItemDraft` into `ItemName` or typed `FieldError ItemField`.
 parse_item_draft : ItemDraft -> Result (List (FieldError ItemField)) ItemName
 let parse_item_draft draft =
-  match parse_item_name draft.name with
-  | Ok valid -> Ok valid
-  | Err err -> Err [field_error ItemNameField (item_name_error_message err)]
+  parse_item_name draft.name
+  |> Result.map_err (fun err -> [field_error ItemNameField (item_name_error_message err)])
 
 /// Encodes a validated `ItemName` into an opaque `CreateItemWire` payload (`VOID-03`).
 encode_item_name : ItemName -> CreateItemWire
