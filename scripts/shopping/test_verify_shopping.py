@@ -141,6 +141,21 @@ class VerifyShoppingUnitTests(unittest.TestCase):
             verify_shopping.parse_setup_output(payload, f"debug {secret}", secrets_to_forbid=(secret,))
         self.assertNotIn(secret, str(ctx.exception))
 
+    def test_setup_rejects_wrong_ids_and_partial_output_without_printing_tokens(self) -> None:
+        alice = {"id": "1", "handle": "alice", "token": "a.b.c"}
+        bob = {"id": "2", "handle": "bob", "token": "d.e.f"}
+        valid = {"alice": alice, "bob": bob, "expiredToken": "x.y.z"}
+        for payload in (
+            json.dumps({**valid, "alice": {**alice, "id": "2"}}),
+            json.dumps({**valid, "bob": {**bob, "id": "1"}}),
+            json.dumps({**valid, "bob": {**bob, "handle": "a.b.c"}}),
+            json.dumps({"alice": alice}),
+            "partial\n" + json.dumps(valid),
+        ):
+            with self.assertRaises(verify_shopping.ShoppingAcceptanceError) as ctx:
+                verify_shopping.parse_setup_output(payload, "", secrets_to_forbid=())
+            self.assertNotIn("a.b.c", str(ctx.exception))
+
     def test_tamper_jwt_changes_decoded_hs256_signature_only(self) -> None:
         for signature in (bytes(32), b"\xff" * 32):
             encoded = base64.urlsafe_b64encode(signature).decode().rstrip("=")
