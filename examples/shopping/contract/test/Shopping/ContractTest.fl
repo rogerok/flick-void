@@ -62,20 +62,27 @@ suite "ItemId boundary parsing (VOID-08)" {
     | Err err -> fail_msg "expected item_id_from_bigint max to succeed, got \{show err}"
   }
 
+  test.each ["1", "2", "9007199254740993", "9223372036854775806"] "preserves exact id {0}" (raw) {
+    expect (Contract.parse_item_id raw |> Result.map Contract.item_id_text) |> to.equal (Ok raw)
+  }
+
   test "rejects 64-bit signed overflow" {
     expect (Contract.parse_item_id "9223372036854775808") |> to.equal (Err ItemIdOutOfRange)
+    expect (Contract.parse_item_id "09223372036854775808") |> to.equal (Err ItemIdOutOfRange)
     expect (Contract.item_id_from_bigint (Contract.pg_bigint_max + 1n))
     |> to.equal (Err ItemIdOutOfRange)
   }
 
   test "rejects zero and negative ids" {
     expect (Contract.parse_item_id "0") |> to.equal (Err NonPositiveItemId)
+    expect (Contract.parse_item_id "00") |> to.equal (Err NonPositiveItemId)
+    expect (Contract.parse_item_id "-00") |> to.equal (Err NonPositiveItemId)
     expect (Contract.parse_item_id "-1") |> to.equal (Err NonPositiveItemId)
     expect (Contract.item_id_from_bigint 0n) |> to.equal (Err NonPositiveItemId)
     expect (Contract.item_id_from_bigint (-5n)) |> to.equal (Err NonPositiveItemId)
   }
 
-  test.each ["", " 1", "1 ", "+1", "01", "abc", "1.5", "-abc"] "rejects malformed id {0}" (raw) {
+  test.each ["", " 1", "1 ", "+1", "01", "0x10", "１", "abc", "1.5", "-abc"] "rejects malformed id {0}" (raw) {
     expect (Contract.parse_item_id raw) |> to.equal (Err InvalidItemId)
   }
 }
@@ -97,6 +104,21 @@ suite "wire codecs and submit binding" {
         match Codec.decode_result Contract.create_item_input_codec raw with
         | Ok decoded -> expect decoded.name |> to.equal None
         | Err err -> fail_msg "decode failed for \{raw_text}: \{show err}"
+  }
+
+  test "CreateItemInput omits an absent name and writes a present name as a string" {
+    let encode name =
+      Codec.encode_result Contract.create_item_input_codec { name } |> Result.map Json.stringify
+    expect (encode None) |> to.equal (Ok "{}")
+    expect (encode (Some "Tea")) |> to.equal (Ok "{\"name\":\"Tea\"}")
+  }
+
+  test "response decoders preserve the JSON syntax error before schema decoding" {
+    let malformed = "{"
+    let Err syntax = Json.parse malformed else fail_msg "expected malformed JSON"
+    expect (Contract.decode_item_response_json malformed) |> to.equal (Err syntax)
+    expect (Contract.decode_item_list_response_json malformed) |> to.equal (Err syntax)
+    expect (Contract.decode_error_payload_json malformed) |> to.equal (Err syntax)
   }
 
   test "encodes validated ItemName to independent reference JSON" {
