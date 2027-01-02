@@ -486,14 +486,17 @@ def verify_two_principals_and_write_protection(server: harness.ManagedServer) ->
     if secret in r_bob_get.text():
         raise harness.LifecycleError("cross-tenant GET leaked Alice's data to Bob")
 
-    r_bob_post = harness.http_request(
-        server.host,
-        server.port,
-        "POST",
-        "/api/orders/1/mutate",
-        headers={"Authorization": "Bearer hdr-bob"},
-    )
-    _expect_status(r_bob_post, 403, context="Bob POST /api/orders/1/mutate")
+    def reject_bob_write() -> None:
+        resp = harness.http_request(
+            server.host,
+            server.port,
+            "POST",
+            "/api/orders/1/mutate",
+            headers={"Authorization": "Bearer hdr-bob"},
+        )
+        _expect_status(resp, 403, context="Bob POST /api/orders/1/mutate")
+
+    reject_bob_write()
 
     csrf_tok = "tok-1234567890abcdef1234567890abcdef"
     # Alice cookie write with cross-origin Origin rejected by Void.Security.
@@ -570,6 +573,7 @@ def verify_two_principals_and_write_protection(server: harness.ManagedServer) ->
             },
         )
         _expect_status(r_revoked, 403, context="revoked Permit POST")
+        reject_bob_write()
         if _metrics(server)["order_1_revision"] != 1:
             raise harness.LifecycleError("revoked Permit POST still mutated order_1")
     finally:
@@ -681,7 +685,7 @@ def verify_ssr_ui_and_spa_isolation(server: harness.ManagedServer) -> None:
 def verify_ws_pre_upgrade_guard(server: harness.ManagedServer) -> None:
     """Verify rejected WS upgrades return 403/401 and never call attach."""
     origin = f"http://{server.host}:{server.port}"
-    attach_before = _metrics(server)["attach_count"]
+    before = _metrics(server)
 
     bad_origin = Rfc6455Client.connect(
         server.host,
@@ -710,33 +714,60 @@ def verify_ws_pre_upgrade_guard(server: harness.ManagedServer) -> None:
     if anon.status != 401 or anon.client is not None:
         raise harness.LifecycleError(f"anonymous WS expected 401, got {anon.status}")
 
-    bob = Rfc6455Client.connect(
-        server.host,
-        server.port,
-        "/orders/live",
-        headers={"Origin": origin, "Cookie": "void_sid=sess-bob"},
-    )
-    if bob.status != 403 or bob.client is not None:
-        raise harness.LifecycleError(f"cross-tenant Bob WS expected 403, got {bob.status}")
-
-    _control(server, "revoke_ws")
-    try:
-        revoked = Rfc6455Client.connect(
+    def reject_upgrade(cookie: str) -> None:
+        hs = Rfc6455Client.connect(
             server.host,
             server.port,
             "/orders/live",
-            headers={"Origin": origin, "Cookie": "void_sid=sess-alice"},
+            headers={"Origin": origin, "Cookie": cookie},
         )
-        if revoked.status != 403 or revoked.client is not None:
-            raise harness.LifecycleError(f"revoked Permit WS expected 403, got {revoked.status}")
+        if hs.status != 403 or hs.client is not None:
+            raise harness.LifecycleError(f"policy-denied WS expected 403, got {hs.status}")
+
+    reject_upgrade("void_sid=sess-bob")
+    _control(server, "revoke_ws")
+    try:
+        reject_upgrade("void_sid=sess-alice")
+        reject_upgrade("void_sid=sess-bob")
+        after = _metrics(server)
+        for key in (
+            "attach_count", "topic_count", "total_subscribers", "last_ws_rid", "order_1_revision"
+        ):
+            if after[key] != before[key]:
+                raise harness.LifecycleError(f"rejected WS upgrades changed {key}")
+
+        # The owner's HTTP write is still permitted while upgrades are revoked.
+        write = harness.http_request(
+            server.host,
+            server.port,
+            "POST",
+            "/api/orders/1/mutate",
+            headers={"Authorization": "Bearer hdr-alice"},
+        )
+        _expect_status(write, 200, context="Alice POST with WS revoked")
+        expected = before["order_1_revision"] + 1
+        if (
+            write.json_object().get("revision") != expected
+            or _metrics(server)["order_1_revision"] != expected
+        ):
+            raise harness.LifecycleError("expected exactly one write with WS revoked")
     finally:
         _control(server, "restore_ws")
 
-    attach_after = _metrics(server)["attach_count"]
-    if attach_after != attach_before:
-        raise harness.LifecycleError(
-            f"rejected WS upgrades invoked attach: before={attach_before} after={attach_after}"
-        )
+
+def verify_policy_denials(stdout_text: str) -> None:
+    """Distinguish typed policy decisions behind identical public 403 responses."""
+    actual = [line for line in stdout_text.splitlines() if line.startswith("POLICY_DENIED:")]
+    expected = [
+        "POLICY_DENIED:write:NotOwner",
+        "POLICY_DENIED:write:WriteRevoked",
+        "POLICY_DENIED:write:NotOwner",
+        "POLICY_DENIED:ws:NotOwner",
+        "POLICY_DENIED:ws:WsRevoked",
+        "POLICY_DENIED:ws:NotOwner",
+    ]
+    if actual != expected:
+        raise harness.LifecycleError("unexpected HTTP write or WS upgrade denial sequence")
 
 
 def _metrics_equal(server: harness.ManagedServer, **expected: Any) -> bool:
@@ -744,21 +775,25 @@ def _metrics_equal(server: harness.ManagedServer, **expected: Any) -> bool:
     return all(snapshot.get(k) == v for k, v in expected.items())
 
 
-def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
-    """Verify cookie & header WS, revocation, expiry, DisconnectSlowClient, and abrupt TCP drop."""
+def _verify_ws_write_recheck(server: harness.ManagedServer, denied_message: str) -> None:
+    """Exercise the same message before and after write revocation on one connection."""
     origin = f"http://{server.host}:{server.port}"
-
-    # 1. Cookie-authenticated WS: RequestId visibility, duplex messages, mid-session Permit revoke.
-    hs_cookie = Rfc6455Client.connect(
-        server.host,
-        server.port,
-        "/orders/live",
-        headers={
-            "Origin": origin,
-            "Cookie": "void_sid=sess-alice",
-            "X-Request-Id": "req-perimeter-ws",
-        },
-    )
+    before = _metrics(server)
+    # A revoked write does not revoke the upgrade. Restore before the first message.
+    _control(server, "revoke_write")
+    try:
+        hs_cookie = Rfc6455Client.connect(
+            server.host,
+            server.port,
+            "/orders/live",
+            headers={
+                "Origin": origin,
+                "Cookie": "void_sid=sess-alice",
+                "X-Request-Id": "req-perimeter-ws",
+            },
+        )
+    finally:
+        _control(server, "restore_write")
     if hs_cookie.status != 101 or hs_cookie.client is None:
         raise harness.LifecycleError(f"cookie WS upgrade failed: status={hs_cookie.status}")
     ws_cookie = hs_cookie.client
@@ -766,6 +801,8 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
         harness.poll_until(
             lambda: _metrics_equal(
                 server,
+                attach_count=before["attach_count"] + 1,
+                topic_count=1,
                 total_subscribers=1,
                 last_ws_rid="req-perimeter-ws",
             ),
@@ -779,14 +816,15 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
 
         ws_cookie.send_text("mutate")
         msgs = {ws_cookie.recv_text(), ws_cookie.recv_text()}
-        rev_now = _metrics(server)["order_1_revision"]
+        rev_now = before["order_1_revision"] + 1
+        if _metrics(server)["order_1_revision"] != rev_now:
+            raise harness.LifecycleError("expected exactly one cookie WS mutation")
         if f"ack:mutate:{rev_now}" not in msgs or f"rev:{rev_now}" not in msgs:
             raise harness.LifecycleError(f"cookie WS mutate frames mismatch: {msgs!r}")
 
-        # Revoke write Permit mid-session: next mutate must NOT mutate and must close the socket.
         _control(server, "revoke_write")
         try:
-            ws_cookie.send_text("mutate")
+            ws_cookie.send_text(denied_message)
             ws_cookie.expect_closed(timeout_s=5.0)
             if _metrics(server)["order_1_revision"] != rev_now:
                 raise harness.LifecycleError("revoked WS write Permit still mutated order_1")
@@ -800,6 +838,15 @@ def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
             _control(server, "restore_write")
     finally:
         ws_cookie.close()
+
+
+def verify_ws_live_duplex(server: harness.ManagedServer) -> None:
+    """Verify cookie & header WS, revocation, expiry, DisconnectSlowClient, and abrupt TCP drop."""
+    origin = f"http://{server.host}:{server.port}"
+
+    # 1. Even an echo must pass the per-message recheck, not just the mutation handler.
+    _verify_ws_write_recheck(server, "mutate")
+    _verify_ws_write_recheck(server, "ping-hello")
 
     # 2. Header-authenticated WS + expired feed subscription closes without delivering post-expiry event.
     hs_hdr = Rfc6455Client.connect(
@@ -1082,6 +1129,7 @@ def run_perimeter_suite(
         verify_ws_pre_upgrade_guard(server)
         verify_ws_live_duplex(server)
         verify_sigterm_graceful_drain(server, graceful_shutdown_ms=graceful_shutdown_ms)
+        verify_policy_denials(server.stdout_text())
     finally:
         if proc.poll() is None:
             proc.terminate()

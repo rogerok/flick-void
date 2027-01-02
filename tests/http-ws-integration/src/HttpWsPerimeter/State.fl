@@ -113,26 +113,10 @@ let order_owner (OrderRecord fields) = fields.owner
 read_policy : Policy Principal OrderRecord PolicyReason
 let read_policy = Policy.owner identity order_owner NotOwner
 
-write_policy : Bool -> Policy Principal OrderRecord PolicyReason
-let write_policy write_allowed =
+owner_with_permission : Bool -> PolicyReason -> Policy Principal OrderRecord PolicyReason
+let owner_with_permission allowed revoked =
   Policy.policy (fun actor order ->
-    if actor != order_owner order then
-      Deny NotOwner
-    else if write_allowed then
-      Allow
-    else
-      Deny WriteRevoked
-  )
-
-ws_policy : Bool -> Policy Principal OrderRecord PolicyReason
-let ws_policy ws_allowed =
-  Policy.policy (fun actor order ->
-    if actor != order_owner order then
-      Deny NotOwner
-    else if ws_allowed then
-      Allow
-    else
-      Deny WsRevoked
+    if actor != order_owner order then Deny NotOwner else if allowed then Allow else Deny revoked
   )
 
 /// Evaluates read access to order 1 for `actor`, issuing a `Permit OrderRecord`
@@ -144,15 +128,15 @@ let authorize_order_1_read actor = Policy.authorize read_policy actor (Some orde
 /// state, issuing a `Permit OrderRecord` only when allowed.
 authorize_order_1_write : AppState -> Principal ->{Async} Access OrderRecord PolicyReason
 let authorize_order_1_write st actor =
-  let ok = is_write_allowed st
-  Policy.authorize (write_policy ok) actor (Some order_1)
+  let allowed = (SynchronizedRef.get st.counters).alice_write_allowed
+  Policy.authorize (owner_with_permission allowed WriteRevoked) actor (Some order_1)
 
 /// Evaluates WebSocket access to order 1 for `actor` against live WS-permission
 /// state, issuing a `Permit OrderRecord` only when allowed.
 authorize_order_1_ws : AppState -> Principal ->{Async} Access OrderRecord PolicyReason
 let authorize_order_1_ws st actor =
-  let ok = is_ws_allowed st
-  Policy.authorize (ws_policy ok) actor (Some order_1)
+  let allowed = (SynchronizedRef.get st.counters).alice_ws_allowed
+  Policy.authorize (owner_with_permission allowed WsRevoked) actor (Some order_1)
 
 /// Reads the order ID from an authorized `Permit OrderRecord`.
 order_id : Permit OrderRecord -> Int
@@ -240,14 +224,8 @@ let mutate_order_1 st permit =
   let _ = Hub.publish st.hub topic (Text ("rev:" ++ Int.to_string next_rev))
   next_rev
 
-is_write_allowed : AppState ->{Async} Bool
-let is_write_allowed st = (SynchronizedRef.get st.counters).alice_write_allowed
-
 is_feed_active : AppState ->{Async} Bool
 let is_feed_active st = (SynchronizedRef.get st.counters).alice_feed_active
-
-is_ws_allowed : AppState ->{Async} Bool
-let is_ws_allowed st = (SynchronizedRef.get st.counters).alice_ws_allowed
 
 publish_order_event : AppState -> String ->{State, Async} Hub.PublishReport
 let publish_order_event st payload = Hub.publish st.hub "order:1" (Text payload)
