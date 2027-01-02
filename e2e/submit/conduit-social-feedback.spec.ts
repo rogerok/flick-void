@@ -92,6 +92,77 @@ async function signInViaSpa(page: Page, user: CreatedUser): Promise<void> {
 }
 
 test.describe("Conduit social action feedback and scoped refresh (#239)", () => {
+  test("Successful writes reconcile requested targets and invalidate only dependent reads", async ({
+    page,
+    request,
+  }) => {
+    const author = await registerUserApi(request, "sf_author");
+    const reader = await registerUserApi(request, "sf_reader");
+    const article = await createArticleApi(request, author.token, `Social ${uniqueSuffix()}`);
+    const response = await request.get(`${BASE_URL}/api/articles/${article.slug}`);
+    expect(response.status()).toBe(200);
+    const { article: original } = await response.json();
+
+    await signInBrowser(page, reader);
+    await page.goto(`/profile/${author.username}`);
+    const follow = page.locator(".user-info button", { hasText: author.username });
+    const favorite = page.locator(".article-preview button.pull-xs-right");
+    await expect(follow).toHaveText(`Follow ${author.username}`);
+    await expect(favorite).toHaveText("0");
+
+    // Leave backing GETs unchanged so a reload cannot mask a snapshot keyed by the response.
+    const profilePath = `/api/profiles/${author.username}`;
+    const favoritePath = `/api/articles/${article.slug}/favorite`;
+    const followReplies = [true, true, false];
+    await page.route(`**${profilePath}/follow`, async (route) => {
+      const following = followReplies.shift();
+      await route.fulfill({
+        json: { profile: { ...original.author, username: reader.username, following } },
+      });
+    });
+    await page.route(`**${favoritePath}`, async (route) => {
+      const favoritesCount = route.request().method() === "POST" ? 37 : 52;
+      await route.fulfill({
+        json: {
+          article: { ...original, slug: "another-article", favorited: true, favoritesCount },
+        },
+      });
+    });
+
+    const calls: string[] = [];
+    page.on("request", (req) => {
+      const { pathname } = new URL(req.url());
+      if (pathname.startsWith("/api/")) calls.push(`${req.method()} ${pathname}`);
+    });
+
+    // The first DELETE contradicts the intent; the second must replace the POST snapshot.
+    for (const [method, label] of [
+      ["POST", "Unfollow"],
+      ["DELETE", "Unfollow"],
+      ["DELETE", "Follow"],
+    ]) {
+      await follow.click();
+      await expect.poll(() => calls.length).toBe(3);
+      await expect(follow).toHaveText(`${label} ${author.username}`);
+      expect(calls[0]).toBe(`${method} ${profilePath}/follow`);
+      expect(calls.slice(1).sort()).toEqual(["GET /api/articles", `GET ${profilePath}`]);
+      calls.length = 0;
+    }
+
+    // DELETE still reports favorited, but its new count distinguishes it from a stale POST.
+    for (const [method, count] of [
+      ["POST", "37"],
+      ["DELETE", "52"],
+    ]) {
+      await favorite.click();
+      await expect.poll(() => calls.length).toBe(2);
+      await expect(favorite).toHaveAttribute("aria-label", `Unfavorite ${article.title} (${count})`);
+      await expect(favorite).toHaveText(count);
+      expect(calls).toEqual([`${method} ${favoritePath}`, "GET /api/articles"]);
+      calls.length = 0;
+    }
+  });
+
   test("Profile follow/unfollow: 404, 500 before & after commit, lost response, refresh failure & keyboard recovery without unrelated reloads", async ({
     page,
     request,
