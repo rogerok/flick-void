@@ -19,7 +19,7 @@ import Conduit.Comment exposing (
   comment_id,
   parse_article_slug,
 )
-import Conduit.Model exposing (Comment, CommentBody, NewCommentBody)
+import Conduit.Model exposing (Comment, CommentBody, ErrorProblems, NewCommentBody)
 import Conduit.ThreadContract exposing (
   ThreadEvent(..),
   ThreadScope,
@@ -283,6 +283,25 @@ let record_auth_header cell next req =
   let _ = Ref.set cell (Http.Headers.has "authorization" (Http.ClientRequest.headers req))
   next req
 
+mixed_422_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
+let mixed_422_send _req = {
+  status = 422
+  body =
+    "{\"errors\":{\"body\":[\"first\",\"echoed\",\"\"],\"echo_key\":[\"keep\",\"\"],\"other\":[\"an echo\",\"last\"]}}"
+}
+
+mixed_rejection : String -> ErrorProblems -> TestMsg
+let mixed_rejection middle problems =
+  WriteCompleted {
+    attempt = sample_attempt
+    outcome =
+      ConfirmedFailure
+        (ValidationRejected {
+          field_errors = [field_error Body "first", field_error Body middle, field_error Body ""]
+          operation_error = Some (UnmappedValidation problems)
+        })
+  }
+
 anon_not_found_send : Http.ClientRequest.ClientRequest ->{Async; HttpClientError} RawHttpResponse
 let anon_not_found_send _req = { status = 404; body = "" }
 
@@ -426,6 +445,53 @@ suite "Conduit.Transport HTTP headers, executors, and redaction (Go/JS)" {
             outcome = UncertainOutcome (TransportFailure "transport failure")
           })
         expect (String.contains secret (show msg)) |> to.equal false
+      )
+    )
+  }
+
+  test.each [
+    (201, CommittedWithoutPayload),
+    (408, UncertainOutcome (UnexpectedStatus { status = 408; detail = "unexpected status; write outcome unconfirmed" })),
+    (503, UncertainOutcome (ServerError { status = 503; detail = "server error; write outcome unconfirmed" })),
+  ] "#525: POST {0} without a body never resends the write" (status, outcome) {
+    with_slug "hello-world" (fun slug ->
+      let calls = Ref.make 0
+      let send _req =
+        let _ = Ref.modify calls (_1, _1 + 1)
+        { status; body = "" }
+      let cmd : WriteCommand = {
+        attempt = later_attempt
+        scope_key = { session = Anonymous; article = slug }
+        payload = sample_payload
+      }
+      let msg : TestMsg = execute_write_with base_config send None cmd
+      expect (Ref.get calls) |> to.equal 1
+      expect msg |> to.equal (WriteCompleted { attempt = later_attempt; outcome })
+    )
+  }
+
+  test "#526: only a credential sent with the POST redacts mixed 422 errors" {
+    with_auth_scope "alice" "hello-world" (fun scope_key ->
+      with_token "echo" (fun tok ->
+        let write session token expect_auth =
+          let seen = Ref.make (not expect_auth)
+          let cmd : WriteCommand = {
+            attempt = sample_attempt
+            scope_key = { ...scope_key; session }
+            payload = sample_payload
+          }
+          let msg : TestMsg =
+            execute_write_with mixed_validation_config (record_auth_header seen mixed_422_send) token cmd
+          expect (Ref.get seen) |> to.equal expect_auth
+          msg
+        let unchanged =
+          mixed_rejection "echoed" [("echo_key", ["keep", ""]), ("other", ["an echo", "last"])]
+        expect (write Anonymous (Some tok) false == unchanged) |> to.be_true
+        expect (write scope_key.session None false == unchanged) |> to.be_true
+        let redacted = write scope_key.session (Some tok) true
+        expect (String.contains "echo" (show redacted)) |> to.equal false
+        expect redacted |> to.equal
+          (mixed_rejection "validation error" [("field", ["keep", ""]), ("other", ["validation error", "last"])])
       )
     )
   }
