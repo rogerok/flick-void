@@ -329,15 +329,19 @@ A monotonically increasing exact sequence assigned to each persisted outbox entr
 _Avoid_: Draft revision, read version, floating-point counter
 
 **Outbox Entry**:
-A persisted domain event together with its explicit delivery lifecycle state, completed attempt count, and optimistic concurrency version.
+A persisted domain event together with its delivery state, consumed attempt count, and optimistic concurrency version.
 _Avoid_: Pending row, boolean sent flag, job bag
+
+**Outbox Reservation**:
+A durable claim on one delivery attempt for a subscriber. It consumes the attempt before the handler runs and never expires automatically. Until resolved, it also holds back duplicate deliveries of the same event to that subscriber, even in another partition or topic.
+_Avoid_: Timed lease, completed delivery, acknowledgement
 
 **Delivery Outcome**:
 The explicit four-way result reported by an event handler — confirmed acknowledgement, confirmed retryable failure, permanent dead-letter rejection, or uncertain outcome requiring reconciliation without automatic retry.
 _Avoid_: Boolean success, thrown exception, auto-retryable error
 
 **Outbox Reconciliation**:
-A halted outbox state entered after an uncertain delivery outcome that blocks subsequent entries in the same partition and never auto-retries until an operator explicitly settles or requeues it.
+A halted outbox state entered after an uncertain delivery outcome. It blocks subsequent entries in the same partition and retains any reservation on the subscriber and event. An operator can acknowledge the delivery as applied or explicitly requeue it after checking the external outcome.
 _Avoid_: Retrying state, failed job, silent skip
 
 **Processed Event Store**:

@@ -365,6 +365,44 @@ suite "pure outbox state-machine transitions" {
       |> to.equal (Ok (NeedsReconciliation { reason = "timeout" }))
   }
 
+  test "reserved settlement checks the exact generation, subscriber, attempts and phase" {
+    let entry = must_pending_entry 10.0
+    let Ok subscriber = Bus.parse_subscriber_name "billing" else
+      Test.check (Test.is_true "subscriber" false)
+    let Ok other = Bus.parse_subscriber_name "other" else Test.check (Test.is_true "other" false)
+    let Ok reserve = Bus.plan_reservation entry subscriber 11.0 else
+      Test.check (Test.is_true "expected reservation" false)
+    let Ok owner = Bus.apply_planned_transition entry reserve else
+      Test.check (Test.is_true "expected owner" false)
+    let snap = Bus.outbox_entry_snapshot owner
+    expect snap.status |> to.equal (Reserved subscriber)
+    expect snap.attempts |> to.equal 1
+    expect (Bus.outbox_version_value snap.version) |> to.equal 2n
+    expect (Bus.parse_outbox_entry { ...snap; attempts = 0 }) |> to.equal (Err InvalidOutboxEntry)
+    expect (Bus.plan_reservation owner subscriber 12.0) |> to.equal (Err NonDeliverableStatus)
+    expect (Bus.plan_reserved_outcome Bus.default_retry_policy entry Ack 12.0)
+      |> to.equal (Err NonDeliverableStatus)
+    let Ok plan = Bus.plan_reserved_outcome Bus.default_retry_policy owner Ack 12.0 else
+      Test.check (Test.is_true "expected settlement" false)
+    let check_stale changed =
+      let Ok current = Bus.parse_outbox_entry changed else
+        Test.check (Test.is_true "expected valid snapshot" false)
+      expect (Bus.apply_planned_transition current plan) |> to.equal (Err StaleTransition)
+    check_stale { ...snap; seq = Bus.next_outbox_seq snap.seq }
+    check_stale { ...snap; version = Bus.next_outbox_version snap.version }
+    check_stale { ...snap; attempts = 2 }
+    check_stale { ...snap; status = Reserved other }
+    check_stale { ...snap; status = NeedsReconciliation { reason = "lost" } }
+    let Ok saved = Bus.apply_planned_transition owner plan else
+      Test.check (Test.is_true "settlement refused" false)
+    expect (Bus.entry_status saved) |> to.equal Acknowledged
+    expect (Bus.entry_attempts saved) |> to.equal 1
+    expect (Bus.outbox_version_value (Bus.entry_version saved)) |> to.equal 3n
+    let Ok saturated = Bus.parse_outbox_entry { ...snap; status = Pending; attempts = Bus.max_attempt_count } else
+      Test.check (Test.is_true "saturated" false)
+    expect (Bus.plan_reservation saturated subscriber 12.0) |> to.equal (Err AttemptOverflow)
+  }
+
   test "delivery rejects each stale snapshot field independently" {
     let entry = must_pending_entry 10.0
     let snap = Bus.outbox_entry_snapshot entry

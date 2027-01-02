@@ -96,6 +96,9 @@ module Void.Bus exposing (
   reconcile_updated_at,
   compute_backoff_delay,
   plan_delivery_transition,
+  plan_reservation,
+  plan_reserved_outcome,
+  plan_reservation_recovery,
   plan_deduplicated_ack,
   plan_processed_store_fence,
   plan_reconcile_ack,
@@ -154,10 +157,16 @@ type BusTransitionError = NonDeliverableStatus | AttemptOverflow | TransitionTim
   deriving Eq, Show
 
 /// Failure returned by `OutboxStore` and `ProcessedEventStore` persistence ports.
+/// During batch admission `EventInFlight` blocks this partition without
+/// consuming an attempt. `EventAlreadyProcessed` refuses a reservation but
+/// permits a guarded deduplicated acknowledgement. Neither is a stale row.
 type BusStoreError =
   | StoreFull
   | EntryNotFound
   | StaleTransition
+  | EventInFlight
+  | EventAlreadyProcessed
+  | ReservationRejected BusTransitionError
   | InvalidStatusTransition
   | InvalidStoreTimestamp
   | StoreBackendError String
@@ -273,6 +282,9 @@ type DeliveryOutcome =
 /// - `Pending`: ready for delivery once earlier entries in the same partition settle.
 /// - `RetryScheduled`: waiting until `next_attempt_at` before redelivery; blocks
 ///   subsequent entries on the same `PartitionKey`.
+/// - `Reserved`: durable batch dispatch for a subscriber. Its exact `(seq, version)`
+///   identifies this attempt, even if the worker stops before calling the handler.
+///   It blocks its partition indefinitely, until settlement or operator recovery.
 /// - `Acknowledged`: terminal success; partition advances.
 /// - `DeadLettered`: terminal permanent failure; partition advances.
 /// - `NeedsReconciliation`: halted after `UncertainOutcome`; never auto-retried
@@ -281,6 +293,7 @@ type DeliveryOutcome =
 type OutboxStatus =
   | Pending
   | RetryScheduled { next_attempt_at : Float; last_reason : String }
+  | Reserved SubscriberName
   | Acknowledged
   | DeadLettered { reason : String }
   | NeedsReconciliation { reason : String }
@@ -314,13 +327,12 @@ opaque type OutboxEntry payload =
 /// `OutboxEntry` `(seq, expected_version, expected_attempts)`
 /// (`VOID-03`, `VOID-06`, `VOID-10`).
 ///
-/// Constructible only through `Void.Bus` delivery planners
-/// (`plan_delivery_transition`, `plan_deduplicated_ack`, and
-/// `plan_processed_store_fence`) so external callers cannot forge illegal
-/// delivery state transitions or mix delivery plans with operator reconciliation.
+/// Only the delivery planners can construct one. A settlement must match the
+/// exact reserved generation and subscriber, not just a deliverable snapshot.
 opaque type PlannedTransition =
   | PlannedTransition {
     seq : OutboxSeq
+    expected_status : OutboxStatus
     expected_version : OutboxVersion
     expected_attempts : Int
     next_status : OutboxStatus
@@ -614,14 +626,12 @@ let envelope_with_attempt attempt (EventEnvelope inner) =
   else
     Ok (EventEnvelope { ...inner; attempt })
 
-is_valid_outbox_status : OutboxStatus -> Bool
-let is_valid_outbox_status status =
-  match status with
+is_valid_outbox_status : OutboxEntrySnapshot payload -> Bool
+let is_valid_outbox_status snap =
+  match snap.status with
   | RetryScheduled info -> Float.is_finite info.next_attempt_at
-  | Pending -> true
-  | Acknowledged -> true
-  | DeadLettered _ -> true
-  | NeedsReconciliation _ -> true
+  | Reserved _ -> snap.attempts > 0 && snap.version > initial_outbox_version
+  | _ -> true
 
 /// Validates and reconstructs an opaque `OutboxEntry` from persisted snapshot fields.
 parse_outbox_entry : OutboxEntrySnapshot payload -> Result BusConfigError (OutboxEntry payload)
@@ -629,7 +639,7 @@ let parse_outbox_entry snap =
   if snap.attempts < 0
     || snap.attempts > max_attempt_count
     || not (Float.is_finite snap.updated_at)
-    || not (is_valid_outbox_status snap.status) then
+    || not (is_valid_outbox_status snap) then
     Err InvalidOutboxEntry
   else
     Ok (OutboxEntry snap)
@@ -656,15 +666,6 @@ let new_pending_entry seq envelope now =
         updated_at = now
       })
 
-is_legal_delivery_transition : OutboxStatus -> OutboxStatus -> Bool
-let is_legal_delivery_transition current next =
-  match (current, next) with
-  | (Pending, Pending) -> false
-  | (RetryScheduled _, Pending) -> false
-  | (Pending, _) -> true
-  | (RetryScheduled _, _) -> true
-  | _ -> false
-
 is_legal_reconcile_transition : OutboxStatus -> OutboxStatus -> Bool
 let is_legal_reconcile_transition current next =
   match (current, next) with
@@ -673,23 +674,16 @@ let is_legal_reconcile_transition current next =
   | _ -> false
 
 /// Applies a validated opaque delivery `PlannedTransition` to an `OutboxEntry`,
-/// enforcing exact `(seq, expected_version, expected_attempts)` fencing (`VOID-10`)
-/// and legal delivery status transitions (`Pending | RetryScheduled -> Acknowledged
-/// | RetryScheduled | DeadLettered | NeedsReconciliation`, `VOID-06`) before
-/// advancing `OutboxVersion`.
+/// checking the source phase and exact generation before advancing the version.
+/// The opaque plan already validated the destination, timestamp and attempt count.
 apply_planned_transition :
   OutboxEntry payload -> PlannedTransition -> Result BusStoreError (OutboxEntry payload)
 let apply_planned_transition (OutboxEntry current) (PlannedTransition plan) =
   if current.seq != plan.seq
     || current.version != plan.expected_version
-    || current.attempts != plan.expected_attempts then
+    || current.attempts != plan.expected_attempts
+    || current.status != plan.expected_status then
     Err StaleTransition
-  else if not (Float.is_finite plan.updated_at) || not (is_valid_outbox_status plan.next_status) then
-    Err InvalidStoreTimestamp
-  else if not (is_legal_delivery_transition current.status plan.next_status)
-    || plan.next_attempts < current.attempts
-    || plan.next_attempts > max_attempt_count then
-    Err InvalidStatusTransition
   else
     Ok
       (OutboxEntry {
@@ -781,7 +775,7 @@ let entry_envelope (OutboxEntry inner) = inner.envelope
 entry_status : OutboxEntry payload -> OutboxStatus
 let entry_status (OutboxEntry inner) = inner.status
 
-/// Extracts the completed delivery attempt count of an `OutboxEntry`.
+/// Extracts attempts consumed, including a reservation not yet settled.
 entry_attempts : OutboxEntry payload -> Int
 let entry_attempts (OutboxEntry inner) = inner.attempts
 
@@ -802,6 +796,7 @@ let is_deliverable_status status =
   match status with
   | Pending -> true
   | RetryScheduled _ -> true
+  | Reserved _ -> false
   | Acknowledged -> false
   | DeadLettered _ -> false
   | NeedsReconciliation _ -> false
@@ -817,6 +812,7 @@ make_planned_transition :
 let make_planned_transition (OutboxEntry entry) spec =
   PlannedTransition {
     seq = entry.seq
+    expected_status = entry.status
     expected_version = entry.version
     expected_attempts = entry.attempts
     next_status = spec.next_status
@@ -844,6 +840,62 @@ let schedule_next_retry policy next_attempts info now =
       else
         Ok (RetryScheduled { next_attempt_at; last_reason = info.reason })
 
+next_attempt : OutboxEntry payload -> Float -> Result BusTransitionError Int
+let next_attempt entry now =
+  if not (Float.is_finite now) then
+    Err (TransitionTimeError InvalidTimestamp)
+  else if not (is_deliverable_status (entry_status entry)) then
+    Err NonDeliverableStatus
+  else if entry_attempts entry >= max_attempt_count then
+    Err AttemptOverflow
+  else
+    Ok (entry_attempts entry + 1)
+
+/// Reserve one due attempt. The resulting entry's sequence and newly advanced
+/// version identify the reservation; neither a clock nor a subscriber alone does.
+plan_reservation :
+  OutboxEntry payload -> SubscriberName -> Float -> Result BusTransitionError PlannedTransition
+let plan_reservation entry subscriber now =
+  match entry_status entry with
+  | RetryScheduled info when info.next_attempt_at > now -> Err NonDeliverableStatus
+  | _ ->
+    next_attempt entry now
+    |> Result.map (fun next_attempts ->
+      make_planned_transition entry {
+        next_status = Reserved subscriber
+        next_attempts
+        updated_at = now
+      }
+    )
+
+outcome_status :
+  RetryPolicy -> Int -> DeliveryOutcome -> Float -> Result BusTransitionError OutboxStatus
+let outcome_status policy attempts outcome now =
+  match outcome with
+  | Ack -> Ok Acknowledged
+  | DeadLetter info -> Ok (DeadLettered info)
+  | UncertainOutcome info -> Ok (NeedsReconciliation info)
+  | NackRetry info -> schedule_next_retry policy attempts info now
+
+/// Settle only this reserved generation. Reservation already consumed the
+/// attempt, including the last allowed attempt under the retry policy.
+plan_reserved_outcome :
+  RetryPolicy ->
+  OutboxEntry payload ->
+  DeliveryOutcome ->
+  Float ->
+  Result BusTransitionError PlannedTransition
+let plan_reserved_outcome policy entry outcome now =
+  let Reserved _ = entry_status entry else Err NonDeliverableStatus
+  if not (Float.is_finite now) then
+    Err (TransitionTimeError InvalidTimestamp)
+  else
+    let next_attempts = entry_attempts entry
+    outcome_status policy next_attempts outcome now
+    |> Result.map (fun next_status ->
+      make_planned_transition entry { next_status; next_attempts; updated_at = now }
+    )
+
 /// Pure outbox transition function computing an opaque `PlannedTransition` for
 /// a delivery outcome as of finite Unix-seconds `now`.
 ///
@@ -861,25 +913,13 @@ plan_delivery_transition :
   Float ->
   Result BusTransitionError PlannedTransition
 let plan_delivery_transition policy entry outcome now =
-  if not (Float.is_finite now) then
-    Err (TransitionTimeError InvalidTimestamp)
-  else if not (is_deliverable_status (entry_status entry)) then
-    Err NonDeliverableStatus
-  else if entry_attempts entry >= max_attempt_count then
-    Err AttemptOverflow
-  else
-    let next_attempts = entry_attempts entry + 1
-    let status =
-      match outcome with
-      | Ack -> Ok Acknowledged
-      | DeadLetter info -> Ok (DeadLettered info)
-      | UncertainOutcome info -> Ok (NeedsReconciliation info)
-      | NackRetry info -> schedule_next_retry policy next_attempts info now
-    Result.map
-      (fun next_status ->
-        make_planned_transition entry { next_status; next_attempts; updated_at = now }
-      )
-      status
+  next_attempt entry now
+  |> Result.bind (fun next_attempts ->
+    outcome_status policy next_attempts outcome now
+    |> Result.map (fun next_status ->
+      make_planned_transition entry { next_status; next_attempts; updated_at = now }
+    )
+  )
 
 /// Plans an idempotent deduplicated acknowledgement for a deliverable entry
 /// whose `(SubscriberName, EventId)` was already recorded as processed.
@@ -897,6 +937,13 @@ let plan_deduplicated_ack entry now =
         updated_at = now
       })
 
+/// After excluding the previous worker, move its exact reservation to
+/// `NeedsReconciliation`. This does not authorize another delivery.
+plan_reservation_recovery : OutboxEntry payload -> Float -> Result BusStoreError PlannedTransition
+let plan_reservation_recovery entry now =
+  let Reserved _ = entry_status entry else Err InvalidStatusTransition
+  plan_processed_store_fence entry "reservation recovered after worker stopped" now
+
 /// Plans a fail-closed `NeedsReconciliation` fence when a handler returned `Ack`
 /// but recording deduplication in `ProcessedEventStore` failed (`VOID-04`).
 plan_processed_store_fence :
@@ -904,16 +951,20 @@ plan_processed_store_fence :
 let plan_processed_store_fence entry reason now =
   if not (Float.is_finite now) then
     Err InvalidStoreTimestamp
-  else if not (is_deliverable_status (entry_status entry))
-    || entry_attempts entry >= max_attempt_count then
-    Err InvalidStatusTransition
   else
-    Ok
-      (make_planned_transition entry {
-        next_status = NeedsReconciliation { reason }
-        next_attempts = entry_attempts entry + 1
-        updated_at = now
-      })
+    let fence next_attempts =
+      Ok
+        (make_planned_transition entry {
+          next_status = NeedsReconciliation { reason }
+          next_attempts
+          updated_at = now
+        })
+    match entry_status entry with
+    | Reserved _ -> fence (entry_attempts entry)
+    | _ ->
+      next_attempt entry now
+      |> Result.map_err (fun _ -> InvalidStatusTransition)
+      |> Result.bind fence
 
 make_reconcile_plan :
   OutboxEntry payload -> OutboxStatus -> Float -> Result BusStoreError ReconcilePlan

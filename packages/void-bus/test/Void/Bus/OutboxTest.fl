@@ -335,10 +335,29 @@ suite "per-partition FIFO and cross-partition independence" {
     ]
     let cap = must_max_entries 4
     let store = Outbox.in_memory_outbox_store cap
-    let transition plan =
-      let Some row = List.find (fun e -> Bus.entry_seq e == Bus.planned_seq plan) rows else Err EntryNotFound
-      Bus.apply_planned_transition row plan
-    let external = { ...store; list_entries = fun _ -> Ok rows; transition }
+    let table = Ref.make rows
+    let find seq = List.find (fun e -> Bus.entry_seq e == seq) (Ref.get table)
+    let change seq apply =
+      let Some row = find seq else Err EntryNotFound
+      match apply row with
+      | Err err -> Err err
+      | Ok updated ->
+        Ref.update table (List.map (fun old -> if Bus.entry_seq old == seq then updated else old))
+        Ok updated
+    let admit request expected =
+      change (Bus.entry_seq expected) (fun row ->
+        Outbox.prepare_admission request expected row |> Result.bind (_ None)
+      )
+    let transition plan = change (Bus.planned_seq plan) (Outbox.apply_reserved_transition _ plan)
+    let confirm_reservation entry =
+      if find (Bus.entry_seq entry) == Some entry then Ok () else Err StaleTransition
+    let external = {
+      ...store
+      list_entries = fun _ -> Ok (Ref.get table)
+      admit
+      transition
+      confirm_reservation
+    }
     let req = {
       subscriber = must_subscriber "sorter"
       topic = must_topic "orders"
@@ -535,6 +554,295 @@ suite "UncertainOutcome and explicit operator reconciliation (VOID-04)" {
 }
 
 suite "idempotent deduplication, capacity bounds, and stale concurrency fencing" {
+  test.each [true, false] "unresolved delivery fences the same event across partitions (fence saved: {0})" (saved) {
+    let cap = must_max_entries 5
+    let mem = Outbox.new_in_memory_outbox_store cap
+    let healthy = Outbox.in_memory_processed_store cap
+    let enqueue partition id =
+      let env = must_envelope { id; topic = "orders"; partition; payload = id }
+      must_append mem.store env 1.0
+    let first = enqueue "a" "shared"
+    let duplicate = enqueue "b" "shared"
+    let behind = enqueue "b" "behind"
+    let other = enqueue "c" "unrelated"
+    let req = {
+      subscriber = must_subscriber "billing"
+      topic = must_topic "orders"
+      policy = Bus.default_retry_policy
+      now = 2.0
+      limit = must_batch_limit 1
+    }
+    let trace = Ref.make []
+    let ack env =
+      Ref.update trace (++ [Bus.event_id_text (Bus.envelope_id env)])
+      Ack
+    let transition plan =
+      match Bus.planned_next_status plan with
+      | NeedsReconciliation _ when not saved -> Err (StoreBackendError "fence failed")
+      | _ -> mem.store.transition plan
+    let refused = { ...healthy; mark_processed = fun _ _ _ -> Err StoreFull }
+    expect (Outbox.relay_batch { ...mem.store; transition } refused req ack)
+      |> to.equal (Err (RelayStoreError StoreFull))
+    let state entry = mem.get_entry (Bus.entry_seq entry) |> Option.map Bus.entry_status
+    let expected =
+      if saved then NeedsReconciliation { reason = "processed store failed after handler Ack" }
+      else Reserved req.subscriber
+    expect (state first) |> to.equal (Some expected)
+    let restart = Outbox.relay_batch mem.store healthy { ...req; now = 1.0e20 } ack
+    expect (Ref.get trace) |> to.equal ["shared", "unrelated"]
+    expect (state duplicate) |> to.equal (Some Pending)
+    expect (state behind) |> to.equal (Some Pending)
+    expect (state other) |> to.equal (Some Acknowledged)
+    expect (Result.map .acknowledged restart) |> to.equal (Ok 1)
+    expect restart
+      |> to.equal (Ok { ...Outbox.empty_relay_report; acknowledged = 1; blocked_by_partition_fifo = 1 })
+    expect (mem.get_entry (Bus.entry_seq duplicate)) |> to.equal (Some duplicate)
+    expect (mem.get_entry (Bus.entry_seq behind)) |> to.equal (Some behind)
+  }
+
+  test "a saved mark cannot move a duplicate while settlement is unresolved" {
+    let cap = must_max_entries 4
+    let mem = Outbox.new_in_memory_outbox_store cap
+    let processed = Outbox.in_memory_processed_store cap
+    let append partition id =
+      must_append mem.store (must_envelope { id; topic = "orders"; partition; payload = id }) 1.0
+    ignore (append "a" "shared")
+    let duplicate = append "b" "shared"
+    let behind = append "b" "behind"
+    ignore (append "c" "unrelated")
+    let req = {
+      subscriber = must_subscriber "billing"
+      topic = must_topic "orders"
+      policy = Bus.default_retry_policy
+      now = 2.0
+      limit = must_batch_limit 1
+    }
+    let trace = Ref.make []
+    let ack env =
+      Ref.update trace (++ [Bus.envelope_payload env])
+      Ack
+    let failure = StoreBackendError "commit_unknown"
+    let transition plan =
+      match Bus.planned_next_status plan with
+      | Acknowledged -> Err failure
+      | _ -> mem.store.transition plan
+    expect (Outbox.relay_batch { ...mem.store; transition } processed req ack)
+      |> to.equal (Err (RelayStoreError failure))
+    expect (processed.has_processed req.subscriber (must_event_id "shared")) |> to.equal (Ok true)
+    let Ok dedup = Bus.plan_deduplicated_ack duplicate 3.0 else Fail.fail (Test.AssertionFailed "dedup")
+    expect (mem.store.transition dedup) |> to.equal (Err InvalidStatusTransition)
+    let Ok unreserved = Bus.plan_delivery_transition req.policy duplicate Ack 3.0 else
+      Fail.fail (Test.AssertionFailed "unreserved ACK")
+    expect (mem.store.transition unreserved) |> to.equal (Err InvalidStatusTransition)
+    expect (Outbox.relay_batch mem.store processed req ack)
+      |> to.equal (Ok { ...Outbox.empty_relay_report; acknowledged = 1; blocked_by_partition_fifo = 1 })
+    expect (Ref.get trace) |> to.equal ["shared", "unrelated"]
+    expect (mem.get_entry (Bus.entry_seq duplicate)) |> to.equal (Some duplicate)
+    expect (mem.get_entry (Bus.entry_seq behind)) |> to.equal (Some behind)
+  }
+
+  test "an exhausted attempt only rejects a new reservation after the event guard" {
+    let source = must_pending_entry 3n "final" "orders"
+    let snapshot = Bus.outbox_entry_snapshot source
+    let Ok entry = Bus.parse_outbox_entry { ...snapshot; attempts = 1000000000 } else
+      Fail.fail (Test.AssertionFailed "maximum attempt")
+    let reserve = { subscriber = must_subscriber "billing"; action = Outbox.Reserve; now = 3.0 }
+    let dedup = { ...reserve; action = Outbox.Deduplicate }
+    let admit req guard =
+      Outbox.prepare_admission req entry entry |> Result.bind (_ guard)
+    expect (admit reserve None) |> to.equal (Err (ReservationRejected Bus.AttemptOverflow))
+    expect (admit reserve (Some Outbox.Held)) |> to.equal (Err EventInFlight)
+    expect (admit dedup (Some Outbox.Held)) |> to.equal (Err EventInFlight)
+    expect (admit reserve (Some Outbox.Applied)) |> to.equal (Err EventAlreadyProcessed)
+    expect (Outbox.prepare_admission reserve source entry |> Result.bind (_ (Some Outbox.Held)))
+    |> to.equal (Err StaleTransition)
+    let Ok done = admit dedup (Some Outbox.Applied) else Fail.fail (Test.AssertionFailed "dedup")
+    expect (Bus.entry_status done) |> to.equal Acknowledged
+    expect (Bus.entry_attempts done) |> to.equal 1000000000
+  }
+
+  test.each [true, false] "the store fences competing topics until operator ACK or requeue (ack: {0})" (applied) {
+    let cap = must_max_entries 3
+    let mem = Outbox.new_in_memory_outbox_store cap
+    let processed = Outbox.in_memory_processed_store cap
+    let append topic =
+      must_append mem.store (must_envelope { id = "shared"; topic; partition = "p"; payload = topic }) 1.0
+    let first = append "orders"
+    let second = append "refunds"
+    let third = append "audit"
+    let subscriber = must_subscriber "billing"
+    let reserve entry owner =
+      mem.store.admit { subscriber = owner; action = Outbox.Reserve; now = 2.0 } entry
+    let Ok held = reserve first subscriber else Test.check (Test.is_true "reservation" false)
+    expect (reserve first subscriber) |> to.equal (Err StaleTransition)
+    expect (reserve second subscriber) |> to.equal (Err EventInFlight)
+    let dedup = { subscriber; action = Outbox.Deduplicate; now = 3.0 }
+    expect (mem.store.admit dedup second) |> to.equal (Err EventInFlight)
+    let snapshot = Bus.outbox_entry_snapshot second
+    let altered = { ...snapshot; envelope = Bus.entry_envelope (must_pending_entry 2n "fake" "refunds") }
+    let Ok wrong = Bus.parse_outbox_entry altered else Fail.fail (Test.AssertionFailed "altered event")
+    expect (mem.store.admit dedup wrong) |> to.equal (Err StaleTransition)
+    let Ok stopped = Outbox.recover_reservation mem.store held 3.0 else Test.check (Test.is_true "recovery" false)
+    expect (reserve second subscriber) |> to.equal (Err EventInFlight)
+    let other = must_subscriber "shipping"
+    expect (reserve third other |> Result.map Bus.entry_status) |> to.equal (Ok (Reserved other))
+    let settle = if applied then Outbox.mark_reconciled_ack else Outbox.requeue_reconciled
+    expect (settle mem.store stopped 4.0 |> Result.map Bus.entry_status)
+      |> to.equal (Ok (if applied then Acknowledged else Pending))
+    expect (processed.has_processed subscriber (must_event_id "shared")) |> to.equal (Ok false)
+    if applied then expect (reserve second subscriber) |> to.equal (Err EventAlreadyProcessed)
+    let req = {
+      subscriber
+      topic = must_topic "refunds"
+      policy = Bus.default_retry_policy
+      now = 5.0
+      limit = must_batch_limit 1
+    }
+    let trace = Ref.make []
+    let ack env =
+      Ref.update trace (++ [Bus.envelope_payload env])
+      Ack
+    let report =
+      if applied then { ...Outbox.empty_relay_report; deduplicated = 1 }
+      else { ...Outbox.empty_relay_report; acknowledged = 1 }
+    expect (Outbox.relay_batch mem.store processed req ack) |> to.equal (Ok report)
+    expect (Ref.get trace) |> to.equal (if applied then [] else ["refunds"])
+    let Some done = mem.get_entry (Bus.entry_seq second) else Test.check (Test.is_true "missing" false)
+    expect (Bus.entry_status done) |> to.equal Acknowledged
+    expect (Bus.entry_attempts done) |> to.equal (if applied then 0 else 1)
+    expect (mem.store.admit dedup second) |> to.equal (Err StaleTransition)
+  }
+
+  test.each [StoreFull, StaleTransition] "failed mark {0} and failed reconciliation never redeliver after restart" (mark_error) {
+    let cap = must_max_entries 4
+    let mem = Outbox.new_in_memory_outbox_store cap
+    let healthy = Outbox.in_memory_processed_store cap
+    let entry = must_append mem.store (Bus.entry_envelope (must_pending_entry 1n "once" "orders")) 1.0
+    let req = {
+      subscriber = must_subscriber "billing"
+      topic = must_topic "orders"
+      policy = Bus.default_retry_policy
+      now = 2.0
+      limit = must_batch_limit 4
+    }
+    let trace : Ref (List String) = Ref.make []
+    let record step = Ref.update trace (++ [step])
+    let transition plan =
+      match Bus.planned_next_status plan with
+      | NeedsReconciliation _ ->
+        record "fence"
+        Err (StoreBackendError "fence failed")
+      | _ -> mem.store.transition plan
+    let mark_processed _ _ _ =
+      record "mark"
+      Err mark_error
+    let ack env =
+      record (Bus.event_id_text (Bus.envelope_id env))
+      Ack
+    expect (Outbox.relay_batch { ...mem.store; transition } { ...healthy; mark_processed } req ack)
+      |> to.equal (Err (RelayStoreError mark_error))
+    expect (Ref.get trace) |> to.equal ["once", "mark", "fence"]
+    expect (healthy.has_processed req.subscriber (Bus.envelope_id (Bus.entry_envelope entry)))
+      |> to.equal (Ok false)
+    let stranded = mem.get_entry (Bus.entry_seq entry)
+    let restart = Outbox.relay_batch mem.store healthy { ...req; now = 1.0e20 } ack
+    expect (Ref.get trace) |> to.equal ["once", "mark", "fence"]
+    expect restart |> to.equal (Ok Outbox.empty_relay_report)
+    expect (mem.get_entry (Bus.entry_seq entry)) |> to.equal stranded
+    let Some held = stranded else Test.check (Test.is_true "missing stranded row" false)
+    expect (Bus.entry_status held) |> to.equal (Reserved req.subscriber)
+    expect (Bus.entry_attempts held) |> to.equal 1
+    expect (Bus.outbox_version_value (Bus.entry_version held)) |> to.equal 2n
+    expect (Outbox.requeue_reconciled mem.store held 3.0) |> to.equal (Err InvalidStatusTransition)
+    expect (Outbox.mark_reconciled_ack mem.store held 3.0) |> to.equal (Err InvalidStatusTransition)
+    let Ok stopped = Outbox.recover_reservation mem.store held 4.0 else
+      Test.check (Test.is_true "recovery failed" false)
+    expect (Outbox.mark_reconciled_ack mem.store stopped 5.0 |> Result.map Bus.entry_status)
+      |> to.equal (Ok Acknowledged)
+    expect (Outbox.relay_batch mem.store healthy req ack) |> to.equal (Ok Outbox.empty_relay_report)
+    expect (Ref.get trace) |> to.equal ["once", "mark", "fence"]
+  }
+
+  test "failed and unknown reservations forbid dispatch; only an explicit requeue releases a committed one" {
+    let cap = must_max_entries 4
+    let mem = Outbox.new_in_memory_outbox_store cap
+    let proc = Outbox.in_memory_processed_store cap
+    let append id key =
+      must_append mem.store (must_envelope { id; topic = "orders"; partition = key; payload = id }) 1.0
+    let head = append "first" "a"
+    ignore (append "second" "a")
+    ignore (append "other" "b")
+    let req = {
+      subscriber = must_subscriber "billing"
+      topic = must_topic "orders"
+      policy = Bus.default_retry_policy
+      now = 2.0
+      limit = must_batch_limit 4
+    }
+    let trace : Ref (List (String, Int)) = Ref.make []
+    let ack env =
+      Ref.update trace (++ [(Bus.envelope_payload env, Bus.envelope_attempt env)])
+      Ack
+    let failed = { ...mem.store; admit = fun _ _ -> Err StoreFull }
+    expect (Outbox.relay_batch failed proc req ack) |> to.equal (Err (RelayStoreError StoreFull))
+    expect (mem.get_entry (Bus.entry_seq head)) |> to.equal (Some head)
+    let unknown = StoreBackendError "commit_unknown"
+    let lost = { ...mem.store; admit = fun _ _ -> Err unknown }
+    expect (Outbox.relay_batch lost proc req ack) |> to.equal (Err (RelayStoreError unknown))
+    expect (mem.get_entry (Bus.entry_seq head)) |> to.equal (Some head)
+    let ambiguous = { ...mem.store; confirm_reservation = fun _ -> Err unknown }
+    expect (Outbox.relay_batch ambiguous proc req ack) |> to.equal (Err (RelayStoreError unknown))
+    expect (Ref.get trace) |> to.equal []
+    let Some held = mem.get_entry (Bus.entry_seq head) else Test.check (Test.is_true "missing row" false)
+    expect (Bus.entry_status held) |> to.equal (Reserved req.subscriber)
+    expect (Outbox.relay_batch mem.store proc { ...req; now = 99999999.0 } ack)
+      |> to.equal (Ok { ...Outbox.empty_relay_report; acknowledged = 1; blocked_by_partition_fifo = 1 })
+    expect (Ref.get trace) |> to.equal [("other", 1)]
+    let Ok stopped = Outbox.recover_reservation mem.store held 3.0 else
+      Test.check (Test.is_true "recovery failed" false)
+    expect (Outbox.requeue_reconciled mem.store stopped 4.0 |> Result.map Bus.entry_status)
+      |> to.equal (Ok Pending)
+    expect (Outbox.relay_batch mem.store proc req ack)
+      |> to.equal (Ok { ...Outbox.empty_relay_report; acknowledged = 2 })
+    expect (Ref.get trace) |> to.equal [("other", 1), ("first", 2), ("second", 1)]
+    expect (Outbox.recover_reservation mem.store held 5.0) |> to.equal (Err StaleTransition)
+  }
+
+  test "a competing reservation wins before dispatch and only the owner may settle" {
+    let cap = must_max_entries 2
+    let mem = Outbox.new_in_memory_outbox_store cap
+    let proc = Outbox.in_memory_processed_store cap
+    let head = must_append mem.store (Bus.entry_envelope (must_pending_entry 1n "head" "orders")) 1.0
+    let req = {
+      subscriber = must_subscriber "billing"
+      topic = must_topic "orders"
+      policy = Bus.default_retry_policy
+      now = 2.0
+      limit = must_batch_limit 2
+    }
+    let reserve = { subscriber = req.subscriber; action = Outbox.Reserve; now = req.now }
+    let Ok owner = mem.store.admit reserve head else Fail.fail (Test.AssertionFailed "CAS failed")
+    let snapshot = { ...mem.store; list_entries = fun _ -> Ok [head] }
+    let called = Ref.make 0
+    let handler _ =
+      Ref.update called (+ 1)
+      Ack
+    expect (Outbox.relay_batch snapshot proc req handler)
+      |> to.equal (Ok { ...Outbox.empty_relay_report; stale_conflicts = 1 })
+    expect (Ref.get called) |> to.equal 0
+    expect (mem.store.confirm_reservation owner) |> to.equal (Ok ())
+    let Ok late = Bus.plan_reserved_outcome req.policy owner Ack req.now else
+      Test.check (Test.is_true "missing settlement" false)
+    let Ok stopped = Outbox.recover_reservation mem.store owner 3.0 else
+      Test.check (Test.is_true "recovery failed" false)
+    let Ok pending = Outbox.requeue_reconciled mem.store stopped 4.0 else
+      Test.check (Test.is_true "requeue failed" false)
+    let Ok replacement = mem.store.admit reserve pending else Fail.fail (Test.AssertionFailed "new CAS failed")
+    expect (mem.store.confirm_reservation owner) |> to.equal (Err StaleTransition)
+    expect (mem.store.transition late) |> to.equal (Err StaleTransition)
+    expect (Outbox.recover_reservation mem.store owner 5.0) |> to.equal (Err StaleTransition)
+    expect (mem.get_entry (Bus.entry_seq head)) |> to.equal (Some replacement)
+  }
   test "ProcessedEventStore deduplicates redelivery without calling handler and avoids key collisions" {
     let cap = must_max_entries 10
     let mem = Outbox.new_in_memory_outbox_store cap
@@ -666,21 +974,15 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
         (must_envelope { id = "race-3"; topic = "orders"; partition = "part-B"; payload = "b1" })
         10.0)
 
-    // Simulate another worker racing and transitioning race-1 while worker-1's handler runs.
+    // Deliberately violate worker quiescence. A late Ack cannot mark or settle the replacement.
     let delivered : Ref (List String) = Ref.make []
     let racing_handler env =
       let eid = Bus.event_id_text (Bus.envelope_id env)
       Ref.update delivered (++ [eid])
       if eid == "race-1" then
-        match
-          Bus.plan_delivery_transition
-            Bus.default_retry_policy
-            e1
-            (NackRetry { reason = "winner"; delay_seconds = Some 60.0 })
-            11.0
-        with
-        | Ok winner_plan -> ignore (mem.store.transition winner_plan)
-        | Err _ -> ()
+        let Some owner = mem.get_entry (Bus.entry_seq e1) else DeadLetter { reason = "missing" }
+        let Ok stopped = Outbox.recover_reservation mem.store owner 13.0 else DeadLetter { reason = "active" }
+        ignore (Outbox.requeue_reconciled mem.store stopped 14.0)
         Ack
       else
         Ack
@@ -705,6 +1007,9 @@ suite "idempotent deduplication, capacity bounds, and stale concurrency fencing"
         })
     // race-2 on part-A MUST NOT be delivered after race-1 hit StaleTransition; race-3 on part-B succeeds!
     expect (Ref.get delivered) |> to.equal ["race-1", "race-3"]
+    expect (processed.has_processed subscriber (Bus.envelope_id (Bus.entry_envelope e1)))
+      |> to.equal (Ok false)
+    expect (mem.get_entry (Bus.entry_seq e1) |> Option.map Bus.entry_status) |> to.equal (Some Pending)
   }
 
   test "relay_batch enforces topic filter, BatchLimit, and finite now" {
