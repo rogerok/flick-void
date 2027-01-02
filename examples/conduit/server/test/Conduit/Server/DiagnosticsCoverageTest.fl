@@ -10,7 +10,7 @@ import Conduit.Problem exposing (Problems, Unauthorized(..), Unprocessable(..))
 import Conduit.Server.App as ServerApp
 import Conduit.Server.Articles as Articles
 import Conduit.Server.Comments as Comments
-import Conduit.Server.Db exposing (DbFailure(..), DbFailureKind(..), TxAdapter)
+import Conduit.Server.Db exposing (TxAdapter)
 import Conduit.Server.Diagnostics as Diagnostics exposing (
   AccountWriteOutcome(..),
   Diagnostics,
@@ -23,6 +23,15 @@ import Conduit.Server.Diagnostics as Diagnostics exposing (
   ReadOp(..),
   SessionFailureStage(..),
 )
+import Conduit.Server.DiagnosticsTest exposing (
+  RouteResult(..),
+  capture_route,
+  expect_generic_500,
+  expect_status,
+  make_tx_adapter,
+  make_tx_state,
+  response_text,
+)
 import Conduit.Server.People as People exposing (Account)
 import Conduit.Server.Publishing as Publishing
 import Conduit.Server.Session as AuthSession
@@ -31,12 +40,9 @@ import Database exposing (Database)
 import Effect
 import Exit
 import Host
-import Http.Body
 import Http.ClientRequest
 import Http.Method
-import Http.Middleware
 import Http.ServerRequest exposing (ServerRequest)
-import Http.ServerResponse exposing (ServerResponse)
 import PlatformError
 import Redacted
 import Ref
@@ -288,8 +294,6 @@ let crypto_with_digest_outage =
     random_ulid = fun () -> provide Crypto.system { Crypto.random_ulid () }
   }
 
-type RouteResult = RouteOk ServerResponse | RouteFailed ServerResponse | RouteMissing
-
 type alias HttpEnv = {
   db : Layer {IO, State} none {Database}
   clock : Layer none none {Host.Clock}
@@ -308,9 +312,6 @@ let make_request method url headers maybe_json =
     | Some json -> Http.ClientRequest.body_text json (Some "application/json") base
     | None -> base
   Http.ServerRequest.from_client_request with_body
-
-response_text : ServerResponse -> String
-let response_text resp = Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body resp))
 
 with_test_key :
   (SigningKey ->{IO, State, Async; Test.AssertionFailed} Unit) ->{IO, State, Async; Test.AssertionFailed}
@@ -331,21 +332,7 @@ run_http_with :
 let run_http_with env diag_layer req =
   let base = Layer.merge env.db (Layer.merge env.clock diag_layer)
   let layers = Layer.merge base (Layer.merge (ServerApp.keys env.key) env.crypto)
-  provide layers {
-    let maybe_handler =
-      try Some (ServerApp.router None) with
-      | PlatformError.PlatformError _ -> None
-    match maybe_handler with
-    | None -> RouteMissing
-    | Some handler ->
-      let captured = Ref.make None
-      let handled = Http.Middleware.to_handled (fun _r resp -> Ref.set captured (Some resp)) handler
-      let exit = Effect.exit (task { handled req })
-      match (Exit.is_success exit, Ref.get captured) with
-      | (true, Some resp) -> RouteOk resp
-      | (false, Some resp) -> RouteFailed resp
-      | _ -> RouteMissing
-  }
+  provide layers { capture_route req }
 
 run_http_env : HttpEnv -> ServerRequest ->{IO, State, Async} (RouteResult, List FailureEvent)
 let run_http_env env req =
@@ -388,82 +375,11 @@ let run_http_stderr env req =
   let res = run_http_with env (Diagnostics.from_console fake_console) req
   (res, Ref.get out_lines, Ref.get err_lines)
 
-expect_generic_500 : List String -> RouteResult ->{Async; Test.AssertionFailed} Unit
-let expect_generic_500 forbidden_markers result =
-  let maybe_resp =
-    match result with
-    | RouteFailed resp -> Some resp
-    | RouteOk resp -> Some resp
-    | RouteMissing -> None
-  match maybe_resp with
-  | None -> Test.check (Test.is_true "expected HTTP 500 response" false)
-  | Some resp ->
-    let body = response_text resp
-    expect (Http.ServerResponse.status resp) |> to.equal 500
-    List.each
-      (fun marker -> expect (String.contains marker body) |> to.equal false)
-      forbidden_markers
-
-expect_status : Int -> RouteResult ->{Async; Test.AssertionFailed} ServerResponse
-let expect_status expected result =
-  let maybe_resp =
-    match result with
-    | RouteOk resp -> Some resp
-    | RouteFailed resp -> Some resp
-    | RouteMissing -> None
-  match maybe_resp with
-  | Some resp ->
-    expect (Http.ServerResponse.status resp) |> to.equal expected
-    resp
-  | None ->
-    Test.check (Test.is_true "expected HTTP \{show expected} response" false)
-    Effect.die "unreachable"
-
 host_headers : List (String, String)
 let host_headers = [("host", "127.0.0.1:8037")]
 
 auth_headers : String -> List (String, String)
 let auth_headers token = [("host", "127.0.0.1:8037"), ("authorization", "Token \{token}")]
-
-type alias TxState = {
-  begun : Ref Int
-  committed : Ref Int
-  rolled_back : Ref Int
-  savepoints : Ref Int
-  savepoints_rolled_back : Ref Int
-}
-
-make_tx_state : Unit ->{Alloc} TxState
-let make_tx_state () = {
-  begun = Ref.make 0
-  committed = Ref.make 0
-  rolled_back = Ref.make 0
-  savepoints = Ref.make 0
-  savepoints_rolled_back = Ref.make 0
-}
-
-make_tx_adapter : TxState -> Option DbError -> TxAdapter {State}
-let make_tx_adapter st commit_failure = {
-  run_tx = fun body ->
-    Ref.update st.begun (+ 1)
-    let res =
-      try Ok (body ()) with
-      | DbFailure err ->
-        Ref.update st.rolled_back (+ 1)
-        Err err
-    match res with
-    | Err err -> Fail.fail (DbFailure err)
-    | Ok () ->
-      match commit_failure with
-      | Some err -> Fail.fail (DbFailure (DbCommandError err))
-      | None -> Ref.update st.committed (+ 1)
-  run_savepoint = fun body ->
-    Ref.update st.savepoints (+ 1)
-    try body () with
-    | DbFailure err ->
-      Ref.update st.savepoints_rolled_back (+ 1)
-      Fail.fail (DbFailure err)
-}
 
 type CreateOutcome =
   | CreateOk ArticleBody
@@ -654,6 +570,15 @@ suite "Conduit.Server read-only GET route diagnostics (#276)" {
       let resp_ok = expect_status 200 res_ok
       expect (response_text resp_ok) |> to.equal "{\"tags\":[\"flick\",\"void\"]}"
       expect ev_ok |> to.equal []
+
+      let log = make_db_log ()
+      let db = scripted_db log (Ref.make [QInterrupt]) (Ref.make [])
+      let (cancelled, events) = run_http_env (default_env db key) req
+      let RouteInterrupted = cancelled else
+        Test.check (Test.is_true "expected interrupted tags request" false)
+      expect events |> to.equal []
+      expect (List.length (Ref.get log.queries), List.length (Ref.get log.executes))
+        |> to.equal (1, 0)
 
       let cancel_events = Ref.make []
       let int_db = scripted_db (make_db_log ()) (Ref.make [QInterrupt]) (Ref.make [])
@@ -959,7 +884,10 @@ suite "Conduit.Server ArticleCreate diagnostics (#276)" {
           let db_r =
             scripted_db
               log_r
-              (Ref.make [QAccount alice, QFailDb (db_err code "raw-art-create-276" (Some "articles_slug_key"))])
+              (Ref.make [
+                QAccount alice,
+                QFailDb (db_err code "raw-art-create-276 timeout" (Some "articles_slug_key")),
+              ])
               (Ref.make [])
           let (out_r, ev_r) =
             run_create_with_tx (default_env db_r key) (make_tx_adapter tx_r None) token None
@@ -969,6 +897,8 @@ suite "Conduit.Server ArticleCreate diagnostics (#276)" {
           expect ev_r |> to.equal [PublishingFailure { op = ArticleCreate; outcome = WriteRejected }]
           expect (Ref.get tx_r.begun, Ref.get tx_r.committed, Ref.get tx_r.rolled_back)
             |> to.equal (1, 0, 1)
+          expect (List.length (Ref.get log_r.queries), List.length (Ref.get log_r.executes))
+            |> to.equal (2, 0)
         )
         ["23505", "23503", "23514"]
 
@@ -979,20 +909,24 @@ suite "Conduit.Server ArticleCreate diagnostics (#276)" {
       let (out_cu, ev_cu) =
         run_create_with_tx
           (default_env db_cu key)
-          (make_tx_adapter tx_cu (Some (db_err "commit_unknown" "lost commit ack" None)))
+          (make_tx_adapter tx_cu (Some (db_err "commit_unknown" "23505 duplicate key" None)))
           token
           None
       match out_cu with
       | CreateDefect _ -> expect true |> to.be_true
       | other -> Test.check (Test.is_true "expected CreateDefect on commit_unknown, got \{show other}" false)
       expect ev_cu |> to.equal [PublishingFailure { op = ArticleCreate; outcome = WriteOutcomeUncertain }]
-      expect (Ref.get tx_cu.begun, Ref.get tx_cu.committed) |> to.equal (1, 0)
+      expect (Ref.get tx_cu.begun, Ref.get tx_cu.committed, Ref.get tx_cu.rolled_back)
+        |> to.equal (1, 0, 0)
+      expect (List.length (Ref.get log_cu.queries), List.length (Ref.get log_cu.executes))
+        |> to.equal (2, 0)
 
       // 3b. WriteOutcomeUncertain on unestablished DbError (08006, 57014, ""), DecodeError, and empty RETURNING.
       List.each
         (fun step ->
           let tx_u = make_tx_state ()
-          let db_u = scripted_db (make_db_log ()) (Ref.make [QAccount alice, step]) (Ref.make [])
+          let log_u = make_db_log ()
+          let db_u = scripted_db log_u (Ref.make [QAccount alice, step]) (Ref.make [])
           let (out_u, ev_u) =
             run_create_with_tx (default_env db_u key) (make_tx_adapter tx_u None) token None
           match out_u with
@@ -1000,7 +934,10 @@ suite "Conduit.Server ArticleCreate diagnostics (#276)" {
           | other -> Test.check (Test.is_true "expected CreateDefect on uncertain write, got \{show other}" false)
           expect ev_u
             |> to.equal [PublishingFailure { op = ArticleCreate; outcome = WriteOutcomeUncertain }]
-          expect (Ref.get tx_u.begun) |> to.equal 1
+          expect (Ref.get tx_u.begun, Ref.get tx_u.committed, Ref.get tx_u.rolled_back)
+            |> to.equal (1, 0, 1)
+          expect (List.length (Ref.get log_u.queries), List.length (Ref.get log_u.executes))
+            |> to.equal (2, 0)
         )
         [
           QFailDb (db_err "" "eof" None),
@@ -1188,11 +1125,12 @@ suite "Conduit.Server follow/unfollow and favorite/unfavorite diagnostics (#276)
             scripted_db
               log_r
               (Ref.make [QAccount alice, QAccount bob])
-              (Ref.make [EFailDb (db_err "23503" "raw-follow-276" (Some "follows_fkey"))])
+              (Ref.make [EFailDb (db_err "23503" "raw-follow-276 timeout" (Some "follows_fkey"))])
           let (res_r, ev_r) = run_http_env (default_env db_r key) req
           expect_generic_500 markers res_r
           expect ev_r |> to.equal [FollowFailure { op; outcome = FollowWriteRejected }]
-          expect (List.length (Ref.get log_r.executes)) |> to.equal 1
+          expect (List.length (Ref.get log_r.queries), List.length (Ref.get log_r.executes))
+            |> to.equal (2, 1)
 
           // Uncertain write failure ("", commit_unknown, 08006, 57014, EncodeError) -> FollowWriteOutcomeUncertain, 1 execute.
           List.each
@@ -1203,13 +1141,14 @@ suite "Conduit.Server follow/unfollow and favorite/unfavorite diagnostics (#276)
               let (res_u, ev_u) = run_http_env (default_env db_u key) req
               expect_generic_500 markers res_u
               expect ev_u |> to.equal [FollowFailure { op; outcome = FollowWriteOutcomeUncertain }]
-              expect (List.length (Ref.get log_u.executes)) |> to.equal 1
+              expect (List.length (Ref.get log_u.queries), List.length (Ref.get log_u.executes))
+                |> to.equal (2, 1)
             )
             [
               EFailDb (db_err "" "raw-follow-276" None),
               EFailDb (db_err "commit_unknown" "raw-follow-276" None),
               EFailDb (db_err "08006" "raw-follow-276" None),
-              EFailDb (db_err "57014" "raw-follow-276" None),
+              EFailDb (db_err "57014" "raw-follow-276 duplicate key 23505" None),
               EFailEncode (encode_err "$1" "raw-follow-276"),
             ]
 
@@ -1516,7 +1455,7 @@ suite "Conduit.Server register and update_user pre-/post-write diagnostics (#276
         run_http_stderr
           (default_env db_t key)
           (make_request Http.Method.GET "http://127.0.0.1:8037/api/tags" host_headers None)
-      ignore (expect_status 500 res_t)
+      expect_generic_500 ["secret-tags-sql-276"] res_t
       expect out_t |> to.equal []
       expect err_t |> to.equal ["[conduit.failure] read.tags.primary_read"]
 
@@ -1534,7 +1473,7 @@ suite "Conduit.Server register and update_user pre-/post-write diagnostics (#276
             "http://127.0.0.1:8037/api/profiles/bob/follow"
             (auth_headers token)
             None)
-      ignore (expect_status 500 res_f)
+      expect_generic_500 ["secret-follow-sql-276"] res_f
       expect out_f |> to.equal []
       expect err_f |> to.equal ["[conduit.failure] profile.follow.outcome_uncertain"]
     )
