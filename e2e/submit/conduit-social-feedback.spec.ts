@@ -113,15 +113,18 @@ test.describe("Conduit social action feedback and scoped refresh (#239)", () => 
     // Leave backing GETs unchanged so a reload cannot mask a snapshot keyed by the response.
     const profilePath = `/api/profiles/${author.username}`;
     const favoritePath = `/api/articles/${article.slug}/favorite`;
+    const followReplies = [true, true, false];
     await page.route(`**${profilePath}/follow`, async (route) => {
+      const following = followReplies.shift();
       await route.fulfill({
-        json: { profile: { ...original.author, username: reader.username, following: true } },
+        json: { profile: { ...original.author, username: reader.username, following } },
       });
     });
     await page.route(`**${favoritePath}`, async (route) => {
+      const favoritesCount = route.request().method() === "POST" ? 37 : 52;
       await route.fulfill({
         json: {
-          article: { ...original, slug: "another-article", favorited: true, favoritesCount: 37 },
+          article: { ...original, slug: "another-article", favorited: true, favoritesCount },
         },
       });
     });
@@ -132,19 +135,29 @@ test.describe("Conduit social action feedback and scoped refresh (#239)", () => 
       if (pathname.startsWith("/api/")) calls.push(`${req.method()} ${pathname}`);
     });
 
-    // Both POST and DELETE return true: use the server flags, not the intended toggle.
-    for (const method of ["POST", "DELETE"]) {
+    // The first DELETE contradicts the intent; the second must replace the POST snapshot.
+    for (const [method, label] of [
+      ["POST", "Unfollow"],
+      ["DELETE", "Unfollow"],
+      ["DELETE", "Follow"],
+    ]) {
       await follow.click();
       await expect.poll(() => calls.length).toBe(3);
-      await expect(follow).toHaveText(`Unfollow ${author.username}`);
+      await expect(follow).toHaveText(`${label} ${author.username}`);
       expect(calls[0]).toBe(`${method} ${profilePath}/follow`);
       expect(calls.slice(1).sort()).toEqual(["GET /api/articles", `GET ${profilePath}`]);
       calls.length = 0;
+    }
 
+    // DELETE still reports favorited, but its new count distinguishes it from a stale POST.
+    for (const [method, count] of [
+      ["POST", "37"],
+      ["DELETE", "52"],
+    ]) {
       await favorite.click();
       await expect.poll(() => calls.length).toBe(2);
-      await expect(favorite).toHaveAttribute("aria-label", `Unfavorite ${article.title} (37)`);
-      await expect(favorite).toHaveText("37");
+      await expect(favorite).toHaveAttribute("aria-label", `Unfavorite ${article.title} (${count})`);
+      await expect(favorite).toHaveText(count);
       expect(calls).toEqual([`${method} ${favoritePath}`, "GET /api/articles"]);
       calls.length = 0;
     }
