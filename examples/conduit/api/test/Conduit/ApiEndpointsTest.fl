@@ -5,6 +5,7 @@
 @when "go || js"
 module Conduit.ApiEndpointsTest
 
+import Codec
 import Conduit.Api as Api
 import Conduit.ApiModel exposing (
   Article,
@@ -38,6 +39,7 @@ import Http.ServerResponse
 import HttpApi
 import HttpApi.Inject
 import HttpApi.Mount
+import Json
 import Ref
 import Test exposing (expect, to)
 
@@ -48,6 +50,18 @@ type alias CallRecord = {
   method : Method.Method
   url : String
   status : Int
+}
+
+type alias DecodeIssue = { path : String; message : String }
+  deriving Schema
+
+type alias DecodeFailure = { error_name : String; issues : List DecodeIssue }
+  deriving Schema
+
+decode_failure : PureCodec Json DecodeFailure
+let decode_failure = codec DecodeFailure.schema {
+  error_name = field "error" String.json
+  issues = field "issues" (Codec.list (Codec.json DecodeIssue.schema))
 }
 
 type ErrorProbe =
@@ -229,13 +243,13 @@ let make_post_json url headers json_body =
   |> Http.ServerRequest.from_client_request
 
 let send_raw_post json_body =
-  let handler_called = Ref.make false
+  let calls = Ref.make 0
   let handlers = {
     ...make_stub_handlers
     articles = {
       ...make_stub_handlers.articles
       add_comment = fun req ->
-        Ref.set handler_called true
+        Ref.update calls (+ 1)
         make_stub_handlers.articles.add_comment req
     }
   }
@@ -247,15 +261,11 @@ let send_raw_post json_body =
       [("authorization", "Token valid")]
       json_body
   let resp =
-    try Some (app req) with
-    | _ -> None
-  match resp with
-  | Some r -> (
-    Http.ServerResponse.status r,
-    Option.with_default "" (Http.Body.to_text (Http.ServerResponse.body r)),
-    Ref.get handler_called,
-  )
-  | None -> (0, "", Ref.get handler_called)
+    try app req with
+    | err -> Fail.fail (Test.AssertionFailed (show err))
+  let Some body = Http.Body.to_text (Http.ServerResponse.body resp) else
+    Fail.fail (Test.AssertionFailed "expected a JSON response body")
+  (Http.ServerResponse.status resp, body, Ref.get calls)
 
 suite "Conduit.Api derived endpoint URLs (Go/JS)" {
   test "Api.Public.endpoints build exact URLs for register, login, and tags" {
@@ -678,37 +688,46 @@ suite "Conduit.Api add_comment new_comment_body wiring and OpenAPI (#303)" {
     expect (Ref.get last).status |> to.equal 422
   }
 
-  test "HttpApi.route add_comment returns 422 for omitted and null body and 400 for wrong types" {
+  test "HttpApi.route add_comment returns 422 for omitted and null body" {
     let encoded_none =
       match Model.encode_new_comment_json { comment = { body = None } } with
       | Ok text -> text
       | Err err -> Effect.die "expected Ok encoded json, got \{show err}"
     expect encoded_none |> to.equal "{\"comment\":{}}"
 
-    let (st_encoded, body_encoded, called_encoded) = send_raw_post encoded_none
+    let (st_encoded, body_encoded, calls_encoded) = send_raw_post encoded_none
     expect st_encoded |> to.equal 422
     expect body_encoded |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
-    expect called_encoded |> to.be_true
+    expect calls_encoded |> to.equal 1
 
-    let (st_null, body_null, called_null) = send_raw_post "{\"comment\":{\"body\":null}}"
+    let (st_null, body_null, calls_null) = send_raw_post "{\"comment\":{\"body\":null}}"
     expect st_null |> to.equal 422
     expect body_null |> to.equal "{\"errors\":{\"body\":[\"can't be blank\"]}}"
-    expect called_null |> to.be_true
+    expect calls_null |> to.equal 1
+  }
 
-    let (st_ok, _body_ok, called_ok) = send_raw_post "{\"comment\":{\"body\":\"hi\"}}"
-    expect st_ok |> to.equal 201
-    expect called_ok |> to.be_true
+  test "HttpApi.route add_comment returns the created comment" {
+    let (status, body, calls) = send_raw_post "{\"comment\":{\"body\":\"hi\"}}"
+    expect status |> to.equal 201
+    expect body
+      |> to.equal "{\"comment\":{\"author\":{\"bio\":null,\"following\":false,\"image\":null,\"username\":\"jake\"},\"body\":\"Nice\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"id\":42,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}}"
+    expect calls |> to.equal 1
+  }
 
-    let (st_num, _body_num, called_num) = send_raw_post "{\"comment\":{\"body\":123}}"
-    expect st_num |> to.equal 400
-    expect called_num |> to.equal false
-
-    let (st_bool, _body_bool, called_bool) = send_raw_post "{\"comment\":{\"body\":true}}"
-    expect st_bool |> to.equal 400
-    expect called_bool |> to.equal false
-
-    let (st_empty, _body_empty, called_empty) = send_raw_post "{}"
-    expect st_empty |> to.equal 400
-    expect called_empty |> to.equal false
+  test.each [
+    // JS rt reports the enclosing transform; Go and JS effect retain the field path.
+    ("{\"comment\":{\"body\":123}}", ["comment", "comment.body"], "expected Union, got number"),
+    ("{\"comment\":{\"body\":true}}", ["comment", "comment.body"], "expected Union, got boolean"),
+    ("{}", ["comment"], "a missing key"),
+  ] "HttpApi.route add_comment rejects {0} before the handler" (payload, paths, message) {
+    let (status, body, calls) = send_raw_post payload
+    expect status |> to.equal 400
+    let failure = Json.parse body |> Result.bind (Codec.decode_result decode_failure)
+    let Ok { error_name; issues = [issue] } = failure else
+      Fail.fail (Test.AssertionFailed "expected one decode issue, got \{show failure}")
+    expect error_name |> to.equal "BadRequest"
+    expect paths |> to.contain issue.path
+    expect issue.message |> to.equal message
+    expect calls |> to.equal 0
   }
 }
