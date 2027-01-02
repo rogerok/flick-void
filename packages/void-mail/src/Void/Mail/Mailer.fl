@@ -28,6 +28,7 @@ module Void.Mail.Mailer exposing (
 
 import BigInt
 import Bytes
+import Chunk
 import Ref
 import Void.Mail.Ascii as Ascii
 import Void.Mail.Message exposing (EmailMessage)
@@ -169,10 +170,25 @@ let step_failure_mode mode =
     let next_mode = if List.is_empty rest then AlwaysSucceed else FailSequence rest
     (outcome, next_mode)
 
-type alias SentLog = {
-  records : List SentRecord
-  count : Int
+type alias MailerState = {
+  records : Chunk.Chunk SentRecord
+  sequence : BigInt
+  mode : FailureMode
 }
+
+record_send : Int -> EmailMessage -> MailerState -> (Result MailError MailReceipt, MailerState)
+let record_send limit message state =
+  let (injected, mode) = step_failure_mode state.mode
+  match injected with
+  | Some err -> (Err err, { ...state; mode })
+  | None ->
+    if Chunk.size state.records >= limit then
+      (Err (MailerStoreFull { max_messages = limit }), { ...state; mode })
+    else
+      let sequence = state.sequence + 1n
+      let message_id = MessageId ("in-memory-" ++ BigInt.to_string sequence)
+      let records = Chunk.append { message_id; message } state.records
+      (Ok (mail_receipt message_id), { records; sequence; mode })
 
 /// Creates a bounded, deterministic `Ref`-backed in-memory mailer for tests.
 ///
@@ -185,31 +201,14 @@ type alias SentLog = {
 ///   for testing `TemporaryFailure`, `PermanentFailure`, and `UncertainDelivery`.
 in_memory_mailer : MaxSentMessages ->{Alloc} InMemoryMailer
 let in_memory_mailer (MaxSentMessages limit) =
-  let log_ref : Ref SentLog = Ref.make { records = []; count = 0 }
-  let seq_ref : Ref BigInt = Ref.make 0n
-  let mode_ref : Ref FailureMode = Ref.make AlwaysSucceed
-  let send msg =
-    let (injected, next_mode) = step_failure_mode (Ref.get mode_ref)
-    Ref.set mode_ref next_mode
-    match injected with
-    | Some err -> Err err
-    | None ->
-      let log = Ref.get log_ref
-      if log.count >= limit then
-        Err (MailerStoreFull { max_messages = limit })
-      else
-        let next_seq = Ref.get seq_ref + 1n
-        Ref.set seq_ref next_seq
-        let msg_id = MessageId ("in-memory-" ++ BigInt.to_string next_seq)
-        let entry = { message_id = msg_id; message = msg }
-        Ref.set log_ref { records = [entry] ++ log.records; count = log.count + 1 }
-        Ok (MailReceipt { message_id = msg_id })
-  let sent_records () = List.reverse (Ref.get log_ref).records
+  let state = Ref.make { records = Chunk.empty; sequence = 0n; mode = AlwaysSucceed }
+  let send msg = Ref.modify state (record_send limit msg)
+  let sent_records () = Chunk.to_list (Ref.get state).records
   let sent_messages () = List.map .message (sent_records ())
-  let sent_count () = (Ref.get log_ref).count
-  let set_failure_mode = Ref.set mode_ref _
-  let fail_next err = Ref.set mode_ref (FailOnce err)
-  let clear () = Ref.set log_ref { records = []; count = 0 }
+  let sent_count () = Chunk.size (Ref.get state).records
+  let set_failure_mode mode = Ref.update state (fun s -> { ...s; mode })
+  let fail_next err = set_failure_mode (FailOnce err)
+  let clear () = Ref.update state (fun s -> { ...s; records = Chunk.empty })
   {
     mailer = { send }
     sent_messages

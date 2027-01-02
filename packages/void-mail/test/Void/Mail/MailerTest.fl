@@ -87,6 +87,8 @@ suite "Void.Mail.Mailer in_memory_mailer" {
       expect r3 |> to.equal (Err (MailerStoreFull { max_messages = 2 }))
       expect (mem.sent_count ()) |> to.equal 2
       expect (mem.sent_messages ()) |> to.equal [m1, m2]
+      expect (List.map (fun r -> (Mail.message_id_text r.message_id, r.message)) (mem.sent_records ()))
+      |> to.equal [("in-memory-1", m1), ("in-memory-2", m2)]
 
       // Clearing resets stored list and count, while keeping generated IDs monotonic.
       mem.clear ()
@@ -98,6 +100,26 @@ suite "Void.Mail.Mailer in_memory_mailer" {
         expect (Mail.message_id_text (Mail.receipt_message_id rcpt3)) |> to.equal "in-memory-3"
         expect (mem.sent_count ()) |> to.equal 1
         expect (mem.sent_messages ()) |> to.equal [m3]
+      | Err _ -> expect false |> to.be_true
+    | _ -> expect false |> to.be_true
+  }
+
+  test "each attempt consumes one failure step even at capacity, and clear keeps the rest" {
+    match (Mail.max_sent_messages 1, sample_message "Alert") with
+    | (Ok cap, Some msg) ->
+      let mem = Mail.in_memory_mailer cap
+      let first = TemporaryFailure { reason = "busy" }
+      let second = PermanentFailure { reason = "rejected" }
+      expect (Result.is_ok (mem.mailer.send msg)) |> to.be_true
+      mem.set_failure_mode (FailSequence [None, Some first, Some second])
+      expect (mem.mailer.send msg) |> to.equal (Err (MailerStoreFull { max_messages = 1 }))
+      expect (mem.mailer.send msg) |> to.equal (Err first)
+      mem.clear ()
+      expect (mem.mailer.send msg) |> to.equal (Err second)
+      expect (mem.sent_count ()) |> to.equal 0
+      match mem.mailer.send msg with
+      | Ok receipt ->
+        expect (Mail.message_id_text (Mail.receipt_message_id receipt)) |> to.equal "in-memory-2"
       | Err _ -> expect false |> to.be_true
     | _ -> expect false |> to.be_true
   }
