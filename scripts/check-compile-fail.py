@@ -2456,7 +2456,16 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_code="FLICK-T001",
         expected_message_substring="`Codec.DecodedMessage` is a type, not a constructor or a service",
         expected_span_text="Codec.DecodedMessage",
-        expected_line_substring="let forge_decoded_message () = Codec.DecodedMessage { value = 0; unknown_fields = [] }",
+        expected_line_substring="Codec.DecodedMessage { value = 0; unknowns = []; codec = Codec.message_codec 0 [] }",
+    ),
+    CompileFailCase(
+        name="proto-scoped-decoded-escape",
+        project_dir="tests/compile-fail/proto-scoped-decoded-escape",
+        expected_path="tests/compile-fail/proto-scoped-decoded-escape/src/ProtoScopedDecodedEscape.fl",
+        expected_code="FLICK-G001",
+        expected_message_substring="this value holds `s`, but the expected type `DecodedMessage Int` holds no captures",
+        expected_span_text="Proto.decode_message Proto.default_limits Proto.PreserveUnknown codec data",
+        expected_line_substring="Proto.decode_message Proto.default_limits Proto.PreserveUnknown codec data",
     ),
     # Reader-scoped versioned cache (`packages/void-cache`) boundaries (#413)
     CompileFailCase(
