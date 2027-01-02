@@ -67,6 +67,7 @@ import Conduit.ThreadContract exposing (
   ReadState(..),
   SnapshotState(..),
   ThreadEvent(..),
+  ThreadMutation(..),
   ThreadScope,
   initial_read_version,
   next_read_version,
@@ -198,6 +199,28 @@ render_cold_thread_html : Conduit.App.Coordinator.CoordinatorState ->{Async} Str
 let render_cold_thread_html state = provide Atom.layer {
   Ui.Server.render (Ui.fragment (render_cold_thread_nodes state noop_retry))
 }
+
+// Invoke the rendered Action.with handler, not a second copy of the retry callback.
+click_thread_retry : Ui.Ui ->{Async, Atom.Write} Unit
+foreign effect click_thread_retry from inline """
+  (node) => {
+    const buttons = [];
+    function visit(el) {
+      if (el.tag === "button" && el.attrs["data-void-action"] === "retry-thread-load") {
+        buttons.push(el);
+      }
+      el.children?.forEach(visit);
+    }
+    visit(node);
+    if (buttons.length !== 1 || buttons[0].attrs.disabled) {
+      throw new Error("Expected one enabled thread retry button");
+    }
+    const effect = buttons[0].events.onClick.handler.run({
+      button: 0, alt: false, ctrl: false, shift: false, meta: false,
+    });
+    return typeof effect === "function" ? effect() : effect;
+  }
+"""
 
 reach_cold_commit_failed :
   ThreadScope -> Comment -> CommentOperationError -> Conduit.App.Coordinator.CoordinatorState
@@ -774,6 +797,64 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
     )
   }
 
+  test "T08/T10: a later fresh read settles only eligible waiters and keeps the rest in order" {
+    with_scope "alice" "first-post" (fun ts ->
+      with_slug "other-post" (fun slug ->
+        let other = { ...ts; article = slug }
+        let v1 = next_read_version initial_read_version
+        let v2 = next_read_version v1
+        let edited =
+          on_submit_msg
+            (DraftChanged { changed = SpecificFields [Body]; draft = { body = "saved" } })
+            (init_coordinator ts default_edit_policy)
+        let sent = on_submit_msg SubmitRequested edited.state
+        let attempt = active_attempt sent.state
+        let waiting =
+          on_submit_msg (WriteCompleted { attempt; outcome = CommittedWithoutPayload }) sent.state
+        let active = { scope_key = ts; attempt; target_read_version = v1 }
+        expect waiting.state.pending_reloads |> to.equal [active]
+
+        // A genuine settlement at the target version, but for another article.
+        let foreign_read = Thread.request_fresh_snapshot other waiting.state.thread
+        let unrelated =
+          on_thread_event
+            (SnapshotLoaded { thread_scope = other; read_version = v1; comments = [] })
+            { ...waiting.state; thread = foreign_read.store }
+        expect (Thread.snapshot_for other unrelated.state.thread) |> to.equal (Warm [])
+        expect unrelated.state.pending_reloads |> to.equal [active]
+        expect unrelated.state.submit |> to.equal waiting.state.submit
+        expect unrelated.commands |> to.equal []
+
+        // Only one attempt is active in Core. Mix it with distinct queued generations.
+        let waiter = fun generation scope_key target_read_version ->
+          { scope_key; attempt = { ...attempt; generation }; target_read_version }
+        let g2 = next_command_generation attempt.generation
+        let g3 = next_command_generation g2
+        let same_version = waiter initial_command_generation ts v2
+        let article = waiter g2 other v1
+        let future = waiter g3 ts (next_read_version v2)
+        let session = waiter (next_command_generation g3) { ...ts; session = Anonymous } v1
+        let queue = [article, same_version, future, active, session]
+        let bumped =
+          on_thread_event
+            (CommittedMutation { thread_scope = ts; mutation = RemoveComment (comment_id 7) })
+            { ...unrelated.state; pending_reloads = queue }
+        expect bumped.commands |> to.equal []
+        let loaded = fun read_version -> SnapshotLoaded { thread_scope = ts; read_version; comments = [] }
+        let stale = on_thread_event (loaded v1) bumped.state
+        expect stale.commands |> to.equal [RunFetch { thread_scope = ts; read_version = v2 }]
+        expect stale.state.pending_reloads |> to.equal queue
+        expect stale.state.submit |> to.equal waiting.state.submit
+        let fresh = on_thread_event (loaded v2) stale.state
+        expect fresh.commands |> to.equal []
+        expect fresh.state.pending_reloads |> to.equal [article, future, session]
+        expect (submit_view fresh.state).status |> to.equal StatusIdle
+        expect (submit_view fresh.state).draft |> to.equal { body = "" }
+        expect (on_thread_event (loaded v2) fresh.state) |> to.equal fresh
+      )
+    )
+  }
+
   test "T08: CommittedWithoutPayload refreshes through ThreadStore and clears draft on fresh GET" {
     with_scope "alice" "first-post" (fun ts ->
       let v1 = next_read_version initial_read_version
@@ -1038,6 +1119,36 @@ suite "Conduit.App.Coordinator: wired S1+S2+S3+S5 lifecycle (T01–T11)" {
         expect (thread_view tr_late_pre_logout.state).snapshot |> to.equal Cold
         expect tr_late_pre_logout.state.cold_commit_status |> to.equal NoColdCommit
       )
+    )
+  }
+
+  test "cold read failure exposes one GET-only retry unless a reload is pending" {
+    with_scope "alice" "initial-retry" (fun ts ->
+      let v0 = initial_read_version
+      let v1 = next_read_version v0
+      let initial = request_initial_snapshot (init_coordinator ts default_edit_policy)
+      let cause = TransportFailure "offline"
+      let failed =
+        on_thread_event
+          (SnapshotLoadFailed { thread_scope = ts; read_version = v0; cause })
+          initial.state
+      let pending = { scope_key = ts; attempt = active_attempt failed.state; target_read_version = v1 }
+      let queued = { ...failed.state; pending_reloads = [pending] }
+      expect (submit_view queued).recovery_actions |> to.equal []
+      expect (can_retry_cold_thread queued) |> to.equal false
+      expect (String.contains "retry-thread-load" (render_cold_thread_html queued)) |> to.equal false
+      expect (on_thread_retry_requested queued) |> to.equal { state = queued; commands = [] }
+
+      let commands : Atom.Writable (List AppCommand) = Atom.make []
+      provide Atom.layer {
+        let on_retry = fun () ->
+          let tr = on_thread_retry_requested failed.state
+          Atom.update commands (List.append_all tr.commands)
+        let node = Ui.fragment (render_cold_thread_nodes failed.state on_retry)
+        expect (String.contains "Retry loading comments" (Ui.Server.render node)) |> to.be_true
+        click_thread_retry node
+        expect (Atom.current commands) |> to.equal [RunFetch { thread_scope = ts; read_version = v1 }]
+      }
     )
   }
 
