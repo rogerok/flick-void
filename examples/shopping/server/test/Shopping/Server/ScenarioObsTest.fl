@@ -290,59 +290,57 @@ let has_forbidden_shopping_label entry =
       )
       (ObsLabels.label_set_pairs ls)
 
-assert_shopping_gauges_zero : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
-let assert_shopping_gauges_zero snap =
-  let get_g = ObsRoute.in_flight_labels shopping_route_matcher Get items_route
-  let post_g = ObsRoute.in_flight_labels shopping_route_matcher Post items_route
-  let del_g = ObsRoute.in_flight_labels shopping_route_matcher Delete item_by_id_route
-  let unmatched_g = ObsRoute.in_flight_labels shopping_route_matcher Get ObsRoute.unmatched
-  expect (List.length snap.gauges) |> to.equal 4
-  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries get_g) snap)
-  |> to.equal (Some 0n)
-  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries post_g) snap)
-  |> to.equal (Some 0n)
-  expect (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries del_g) snap)
-  |> to.equal (Some 0n)
-  expect
-    (ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries unmatched_g) snap)
-  |> to.equal (Some 0n)
-  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
+assert_sample :
+  String -> ObsLabels.LabelSet -> BigInt -> Option BigInt ->{Async; Test.AssertionFailed} Unit
+let assert_sample metric_kind labels expected actual =
+  let wanted = Some expected
+  if actual == wanted then
+    ()
+  else
+    let pairs = ObsLabels.label_set_pairs labels
+    let message = "\{metric_kind} \{show pairs}: expected \{show wanted}, got \{show actual}"
+    Test.check (Test.is_true message false)
 
 assert_shopping_metrics : ObsMetrics.MetricsSnapshot ->{Async; Test.AssertionFailed} Unit
 let assert_shopping_metrics snap =
-  let get_2xx =
-    ObsRoute.request_labels shopping_route_matcher Get items_route (Completed Success2xx)
-  let post_2xx =
-    ObsRoute.request_labels shopping_route_matcher Post items_route (Completed Success2xx)
-  let post_4xx =
-    ObsRoute.request_labels shopping_route_matcher Post items_route (Completed ClientError4xx)
-  let del_2xx =
-    ObsRoute.request_labels shopping_route_matcher Delete item_by_id_route (Completed Success2xx)
-  let del_4xx =
-    ObsRoute.request_labels
-      shopping_route_matcher
-      Delete
-      item_by_id_route
-      (Completed ClientError4xx)
-  let unmatched_4xx =
-    ObsRoute.request_labels shopping_route_matcher Get ObsRoute.unmatched (Completed ClientError4xx)
+  let counters = [
+    { method = Get; route = items_route; status = Success2xx; expected = 1n },
+    { method = Post; route = items_route; status = Success2xx; expected = 1n },
+    { method = Post; route = items_route; status = ClientError4xx; expected = 2n },
+    { method = Delete; route = item_by_id_route; status = Success2xx; expected = 1n },
+    { method = Delete; route = item_by_id_route; status = ClientError4xx; expected = 1n },
+    { method = Get; route = ObsRoute.unmatched; status = ClientError4xx; expected = 2n },
+  ]
+  List.each
+    (fun row ->
+      let labels =
+        ObsRoute.request_labels shopping_route_matcher row.method row.route (Completed row.status)
+      let actual =
+        ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries labels) snap
+      assert_sample "counter" labels row.expected actual
+    )
+    counters
 
-  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries get_2xx) snap)
-  |> to.equal (Some 1n)
-  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries post_2xx) snap)
-  |> to.equal (Some 1n)
-  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries post_4xx) snap)
-  |> to.equal (Some 2n)
-  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries del_2xx) snap)
-  |> to.equal (Some 1n)
-  expect (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries del_4xx) snap)
-  |> to.equal (Some 1n)
-  expect
-    (ObsMetrics.counter_value ObsRoute.requests_total_metric (BoundedSeries unmatched_4xx) snap)
-  |> to.equal (Some 2n)
+  let gauges = [
+    { method = Get; route = items_route; expected = 0n },
+    { method = Post; route = items_route; expected = 0n },
+    { method = Delete; route = item_by_id_route; expected = 0n },
+    { method = Get; route = ObsRoute.unmatched; expected = 0n },
+  ]
+  List.each
+    (fun row ->
+      let labels = ObsRoute.in_flight_labels shopping_route_matcher row.method row.route
+      let actual =
+        ObsMetrics.gauge_value ObsRoute.requests_in_flight_metric (BoundedSeries labels) snap
+      assert_sample "gauge" labels row.expected actual
+    )
+    gauges
+
+  expect (List.length snap.counters) |> to.equal 6
   expect (ObsMetrics.total_counter_volume ObsRoute.requests_total_metric snap) |> to.equal 8n
   expect snap.overflow_events |> to.equal 0n
-  assert_shopping_gauges_zero snap
+  expect (List.length snap.gauges) |> to.equal 4
+  expect (List.all (_.value == 0n) snap.gauges) |> to.be_true
   expect (List.any has_forbidden_shopping_label snap.counters) |> to.equal false
 
 assert_shopping_transcript :
