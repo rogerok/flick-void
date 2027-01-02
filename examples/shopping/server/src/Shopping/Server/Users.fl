@@ -9,9 +9,9 @@ module Shopping.Server.Users exposing (
 )
 
 import Database exposing (Database)
-import Shopping.Server.Db as Db exposing (DbFailure)
+import Shopping.Server.Db as Db exposing (DbFailure(..), DbFailureKind(..))
 import Shopping.Server.Schema exposing (Users)
-import Sql exposing (Pg)
+import Sql exposing (DbError(..), Pg)
 
 /// Authenticated user record backed by the `users` table.
 type alias User = {
@@ -44,16 +44,38 @@ let insert_user_query user_id handle = sql {
   values { id = $user_id; handle = $handle }
 }
 
-/// Idempotently seeds one fixed user row without modifying existing rows.
+// A concurrent seed can win the insert. Roll back to a savepoint before
+// reading its row: a unique violation alone proves neither ID nor handle.
+insert_missing : User ->{Async, Database; DbFailure} Unit
+let insert_missing user =
+  try
+    ignore (Database.transaction (task { Db.execute (insert_user_query user.id user.handle) }))
+  with
+  | DbFailure (DbCommandError (DbError e)) ->
+    if e.code == Db.unique_violation then () else Fail.fail (DbFailure (DbCommandError (DbError e)))
+  | DbFailure other -> Fail.fail (DbFailure other)
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))
+
+/// Require the exact ID and handle without modifying an existing row.
 seed_user : User ->{Async, Database; DbFailure} Unit
 let seed_user user =
-  match find_by_id user.id with
-  | Some _ -> ()
-  | None -> Db.run_once (insert_user_query user.id user.handle)
+  let found =
+    match find_by_id user.id with
+    | None ->
+      insert_missing user
+      find_by_id user.id
+    | existing -> existing
+  if found == Some user then () else Fail.fail (DbFailure DbUnexpectedRowCount)
 
-/// Idempotently seeds the two fixed test users `alice` and `bob`.
+/// Commit both fixed users together or leave the database unchanged.
 seed_demo_users : Unit ->{Async, Database; DbFailure} (User, User)
 let seed_demo_users () =
-  seed_user alice
-  seed_user bob
-  (alice, bob)
+  try
+    Database.transaction
+      (task {
+        seed_user alice
+        seed_user bob
+        (alice, bob)
+      })
+  with
+  | DbError e -> Fail.fail (DbFailure (DbCommandError (DbError e)))

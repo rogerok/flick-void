@@ -18,12 +18,12 @@ Verifies end-to-end without adding `examples/shopping/*` to the root workspace:
      `flick build --target go --warnings-as-errors`.
    - Deletes temporary Git source, build outputs, and compiler cache, then verifies
      `flick install --locked --offline` + rebuild produces byte-identical `flick.lock`.
-3. Disposable PostgreSQL 17 + Go server negative startups (`flick-main`):
+3. Disposable PostgreSQL 17 + setup (`flick-setup`) and negative startups (`flick-main`):
+   - Migrate an empty database, verify repeated and concurrent seeding of `alice` and
+     `bob` and reject conflicting identities without partial writes or token output.
    - Invalid `PORT` (`0`, `99999`, `notaport`), empty/blank `JWT_SECRET`, and occupied
      TCP socket — zero readiness output, zero secret leaks, zero leaked PG sessions.
-4. Real credentials (`flick-setup`) + full HTTP contract (`flick-lifecycle`):
-   - Idempotent seeding of `alice` and `bob`, real signed HS256 JWTs + expired JWT,
-     zero signing-secret output.
+4. Full HTTP contract (`flick-lifecycle`) with the exact rerun's real HS256 JWTs:
    - Guest `GET` (`200`), guest/invalid/tampered/wrong-scheme/expired `401` (opaque,
      no oracle), blank/whitespace/missing/overlong `422` with structured `name` field
      error, spoofed `author`/`authorId` ignored on `POST` (`201`, session author),
@@ -53,6 +53,7 @@ import tempfile
 import threading
 import tomllib
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -326,13 +327,10 @@ def parse_setup_output(stdout: str, stderr: str, *, secrets_to_forbid: Sequence[
     lh.assert_no_secrets_leaked(
         f"{stdout}\n{stderr}", secrets_to_forbid, context="flick-setup"
     )
-    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-    if not lines:
-        raise ShoppingAcceptanceError("flick-setup produced empty stdout")
     try:
-        parsed = json.loads(lines[-1])
-    except json.JSONDecodeError as exc:
-        raise ShoppingAcceptanceError(f"flick-setup emitted invalid JSON: {exc}") from exc
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError:
+        raise ShoppingAcceptanceError("flick-setup expected one JSON document") from None
     if not isinstance(parsed, dict):
         raise ShoppingAcceptanceError(f"flick-setup expected JSON object, got {type(parsed).__name__}")
 
@@ -340,14 +338,10 @@ def parse_setup_output(stdout: str, stderr: str, *, secrets_to_forbid: Sequence[
     bob = parsed.get("bob")
     expired = parsed.get("expiredToken")
     if not isinstance(alice, dict) or not isinstance(bob, dict):
-        raise ShoppingAcceptanceError(f"flick-setup missing alice/bob objects: {parsed!r}")
-    for label, entry, expected_handle in (("alice", alice, "alice"), ("bob", bob, "bob")):
-        if entry.get("handle") != expected_handle:
-            raise ShoppingAcceptanceError(
-                f"flick-setup {label} handle expected {expected_handle!r}, got {entry.get('handle')!r}"
-            )
-        if not isinstance(entry.get("id"), str) or not entry["id"]:
-            raise ShoppingAcceptanceError(f"flick-setup {label} missing non-empty id")
+        raise ShoppingAcceptanceError("flick-setup missing alice/bob objects")
+    for label, entry, expected_id in (("alice", alice, "1"), ("bob", bob, "2")):
+        if entry.get("handle") != label or entry.get("id") != expected_id:
+            raise ShoppingAcceptanceError(f"flick-setup unexpected {label} identity")
         if not isinstance(entry.get("token"), str) or entry["token"].count(".") != 2:
             raise ShoppingAcceptanceError(f"flick-setup {label} missing valid JWT token")
     if not isinstance(expired, str) or expired.count(".") != 2:
@@ -364,25 +358,92 @@ def parse_setup_output(stdout: str, stderr: str, *, secrets_to_forbid: Sequence[
     )
 
 
-def run_setup_binary(
-    *,
-    setup_bin: Path,
-    database_url: str,
-    jwt_secret: str,
-    forbidden_secrets: Sequence[str],
-    timeout_s: float = 30.0,
+def _verify_demo_users(
+    setup_bin: Path, pg_inst: lh.PostgresInstance, identity: lh.RunIdentity, config: ShoppingConfig
 ) -> SetupTokens:
-    """Execute `flick-setup` and parse real signed tokens without leaking secrets."""
-    env = dict(os.environ)
-    env["DATABASE_URL"] = database_url
-    env["JWT_SECRET"] = jwt_secret
-    proc = _run_cmd(
-        [str(setup_bin)],
-        env=env,
-        timeout_s=timeout_s,
-        secrets_to_redact=forbidden_secrets,
+    pg = pg_inst.pg
+    app = identity.server_app_name("setup")
+    url = lh.build_database_url_with_app_name(
+        user=identity.pg_user, password=identity.pg_password, host=pg_inst.host,
+        port=pg_inst.port, db=identity.pg_db, application_name=app,
     )
-    return parse_setup_output(proc.stdout, proc.stderr, secrets_to_forbid=forbidden_secrets)
+
+    def setup() -> subprocess.CompletedProcess[str]:
+        # Never include subprocess output in diagnostics: even a broken setup may emit tokens.
+        try:
+            return subprocess.run(
+                [str(setup_bin)], env={**os.environ, "DATABASE_URL": url, "JWT_SECRET": identity.jwt_secret},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            raise ShoppingAcceptanceError("flick-setup timed out") from None
+
+    def success() -> SetupTokens:
+        proc = setup()
+        if proc.returncode != 0:
+            raise ShoppingAcceptanceError("flick-setup unexpectedly failed")
+        return parse_setup_output(proc.stdout, proc.stderr, secrets_to_forbid=identity.secrets)
+
+    def check_rows(expected: list[tuple[int, str]]) -> None:
+        # A fresh psql connection observes committed rows, not what the CLI claimed.
+        if pg.query_scalar_int(
+            "SELECT (jsonb_agg(jsonb_build_array(id, handle) ORDER BY id) = :'rows'::jsonb)::int FROM users",
+            variables={"rows": json.dumps(expected)},
+        ) != 1:
+            raise ShoppingAcceptanceError("unexpected committed users after flick-setup")
+
+    demo = [(1, "alice"), (2, "bob")]
+    if pg.query_scalar_int("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'") != 0:
+        raise ShoppingAcceptanceError("flick-setup requires a fresh database for the first run")
+    success()
+    check_rows(demo)
+    rerun_tokens = success()
+    check_rows(demo)
+
+    unrelated = (9, "unrelated")
+    for conflict in [(1, "wrong"), (2, "wrong"), (3, "alice"), (3, "bob")]:
+        pg.query_scalar_int(
+            "\\set QUIET 1\nDELETE FROM users;\n"
+            "INSERT INTO users VALUES (:'id', :'handle'), (9, 'unrelated');\nSELECT 1;",
+            variables={"id": str(conflict[0]), "handle": conflict[1]},
+        )
+        proc = setup()
+        if proc.returncode == 0:
+            raise ShoppingAcceptanceError("flick-setup reported success for conflicting demo users")
+        if proc.stdout or proc.stderr != "error: cannot seed demo users\n":
+            raise ShoppingAcceptanceError("flick-setup did not emit only the bounded seed error")
+        check_rows([conflict, unrelated])
+
+    pg.query_scalar_int("\\set QUIET 1\nDELETE FROM users WHERE id <> 9;\nSELECT 1;")
+    # Hold a SHARE lock on users until both initializers have read the absence
+    # and are waiting to insert. The harness lock gates release of that transaction.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        with pg.hold_table_exclusive_lock(
+            table_name="shopping_items", control_app_name=identity.control_app_name
+        ):
+            barrier = pool.submit(
+                pg.query_scalar_int,
+                "\\set QUIET 1\nBEGIN; LOCK TABLE users IN SHARE MODE; "
+                "SELECT count(*) FROM shopping_items; COMMIT;",
+                timeout_s=3 * config.lock_timeout,
+            )
+            lh.poll_until(
+                lambda: pg.count_blocked_table_reads(identity.probe_app_name, table_name="shopping_items") == 1,
+                timeout_s=config.lock_timeout, interval_s=config.ready_interval,
+                description="setup insert barrier",
+            )
+            first = pool.submit(success)
+            second = pool.submit(success)
+            lh.poll_until(
+                lambda: pg.count_blocked_table_reads(app, table_name="users") == 2,
+                timeout_s=config.lock_timeout, interval_s=config.ready_interval,
+                description="both setup processes blocked on users",
+            )
+        barrier.result()
+        first.result()
+        second.result()
+    check_rows([*demo, unrelated])
+    return rerun_tokens
 
 
 def _validate_items_list_response(resp: lh.HttpResponse) -> list[dict[str, Any]]:
@@ -1019,6 +1080,10 @@ def run_shopping_acceptance(
                 ready_interval=config.ready_interval,
                 phase="shopping:postgres",
             ) as pg_inst:
+                # The occupied-socket startup migrates before it tries to bind.
+                tokens = _verify_demo_users(setup_bin, pg_inst, identity, config)
+                summary.append("OK flick-setup clean, rerun, conflicts, concurrent seeds, committed rows and JWTs")
+
                 lh.verify_negative_startups(
                     main_bin=str(main_bin),
                     identity=identity,
@@ -1031,29 +1096,6 @@ def run_shopping_acceptance(
                     session_drain_timeout=config.session_drain_timeout,
                 )
                 summary.append("OK negative startups rejected (bad PORT, empty/blank JWT_SECRET, occupied socket)")
-
-                setup_db_url = lh.build_database_url_with_app_name(
-                    user=identity.pg_user,
-                    password=identity.pg_password,
-                    host=pg_inst.host,
-                    port=pg_inst.port,
-                    db=identity.pg_db,
-                    application_name=identity.server_app_name("setup"),
-                )
-                # Run setup twice to prove migrations + seeding are strictly idempotent.
-                run_setup_binary(
-                    setup_bin=setup_bin,
-                    database_url=setup_db_url,
-                    jwt_secret=identity.jwt_secret,
-                    forbidden_secrets=identity.secrets,
-                )
-                tokens = run_setup_binary(
-                    setup_bin=setup_bin,
-                    database_url=setup_db_url,
-                    jwt_secret=identity.jwt_secret,
-                    forbidden_secrets=identity.secrets,
-                )
-                summary.append("OK flick-setup idempotently migrated, seeded alice/bob, and minted real HS256 JWTs")
 
                 # Instance 1: full HTTP contract.
                 server1 = lh.spawn_lifecycle_server(
