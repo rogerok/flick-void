@@ -69,7 +69,6 @@ opaque type AppConfig = AppConfig AppConfigFields
 
 type alias WsSession = {
   principal : Principal
-  method : AuthMethod
   slow_mode : Bool
   tag : String
 }
@@ -209,7 +208,9 @@ let mutate_order_1_handler cookie_policy req =
   | Err _ -> problem_with_rid (Problem.unauthorized "Authentication required")
   | Ok identity ->
     match State.authorize_order_1_write st (Auth.subject identity) with
-    | Denied _ -> problem_with_rid (Problem.forbidden "Forbidden")
+    | Denied reason ->
+      Platform.stdout_line ("POLICY_DENIED:write:" ++ show reason)
+      problem_with_rid (Problem.forbidden "Forbidden")
     | Missing _ -> problem_with_rid (Problem.not_found "Not Found")
     | Granted permit ->
       let rev = State.mutate_order_1 st permit
@@ -323,20 +324,17 @@ let authorize_ws cookie_policy req =
     | Err _ -> Err (problem_with_rid (Problem.unauthorized "WebSocket authentication required"))
     | Ok identity ->
       let st = State.current_state ()
-      match State.authorize_order_1_ws st (Auth.subject identity) with
-      | Denied _ -> Err (problem_with_rid (Problem.forbidden "WebSocket access denied"))
+      let principal = Auth.subject identity
+      match State.authorize_order_1_ws st principal with
+      | Denied reason ->
+        Platform.stdout_line ("POLICY_DENIED:ws:" ++ show reason)
+        Err (problem_with_rid (Problem.forbidden "WebSocket access denied"))
       | Missing _ -> Err (problem_with_rid (Problem.not_found "Not Found"))
       | Granted _ ->
         let rid = RequestId.to_string (RequestId.current ())
         State.record_ws_rid st rid
         let slow_mode = String.contains "slow=1" (Http.ServerRequest.original_url req)
-        let method = Auth.method identity
-        Ok {
-          principal = Auth.subject identity
-          method
-          slow_mode
-          tag = ws_session_tag method slow_mode
-        }
+        Ok { principal; slow_mode; tag = ws_session_tag (Auth.method identity) slow_mode }
 
 handle_ws_message :
   State.AppState -> Http.WebSocket.WebSocket -> WsSession -> Message ->{State, Async} Unit
