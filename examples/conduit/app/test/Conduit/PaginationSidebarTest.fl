@@ -12,7 +12,8 @@ import Conduit.App.Home as Home exposing (
   toggle_tag_list_display,
   visible_tags,
 )
-import Conduit.App.Route exposing (Page(..))
+import Conduit.App.Profile as Profile
+import Conduit.App.Route as Route exposing (Page(..))
 import Conduit.App.View as View exposing (
   PaginationItem(..),
   pagination,
@@ -113,6 +114,17 @@ render_sidebar_html : TagListDisplay -> List String ->{Async} String
 let render_sidebar_html display found = provide Atom.layer {
   Ui.Server.render (render_sidebar_tags display found noop_toggle)
 }
+
+/// React omits keys from HTML, so inspect the pagination siblings before SSR.
+pagination_keys : Ui.Ui -> List String
+foreign pure pagination_keys from inline """
+  (root) => {
+    const keys = node => node.attrs?.className === "pagination"
+      ? node.children.map(entry => entry.kind === "keyed" ? entry.key : "")
+      : (node.children ?? []).flatMap(keys);
+    return keys(root);
+  }
+"""
 
 suite "View.pagination windowing (#299)" {
   test "total_pages handles non-positive, boundary, and Int.max_value counts without overflow" {
@@ -253,6 +265,24 @@ suite "View.pagination windowing (#299)" {
     (100000, 999999),
   ] "preserves all window invariants for count={0} current={1}" (count, current) {
     expect (check_window_invariants count current) |> to.be_true
+  }
+
+  test.each [
+    (1, ["page-1", "page-2", "page-3", "ellipsis-3", "page-214748365"]),
+    (5000, [
+      "page-1", "ellipsis-1", "page-4998", "page-4999", "page-5000", "page-5001", "page-5002",
+      "ellipsis-7", "page-214748365",
+    ]),
+    (5001, [
+      "page-1", "ellipsis-1", "page-4999", "page-5000", "page-5001", "page-5002", "page-5003",
+      "ellipsis-7", "page-214748365",
+    ]),
+    (214748365, ["page-1", "ellipsis-1", "page-214748363", "page-214748364", "page-214748365"]),
+  ] "Home and Profile keep page identities and distinct gaps at maximum count, page {0}" (current, expected) {
+    let page = Route.parse_page_number (Some current)
+    let body = { articles = []; articlesCount = Int.max_value }
+    expect (pagination_keys (Home.render_feed_ready Home.Global page body)) |> to.equal expected
+    expect (pagination_keys (Profile.render_articles_ready "alice" true page body)) |> to.equal expected
   }
 
   test "rendered pagination HTML preserves selectors and uses non-interactive ellipsis" {

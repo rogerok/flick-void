@@ -29,6 +29,17 @@ let noop_click = Action.exhaust (fun _ -> task { () })
 render_html : Ui ->{Async} String
 let render_html node = provide Atom.layer { Ui.Server.render node }
 
+has_retry : String -> String -> String -> Bool
+let has_retry label action html =
+  match String.split "<button" html with
+  | [alert, button] ->
+    String.contains "role=\"alert\"" alert
+      && String.contains "aria-live=\"assertive\"" alert
+      && String.contains "aria-label=\"\{label}\"" button
+      && String.contains "data-void-action=\"\{action}\"" button
+      && String.contains ">Retry</button>" button
+  | _ -> false
+
 suite "Session read failure classification and formatting (#293)" {
   test "classifies 404, 401, network (0), 5xx, unexpected 4xx, and negative statuses distinctly" {
     expect (classify_client_read_error (HttpApi.ClientError { status = 404; message = "not found" }))
@@ -126,8 +137,8 @@ suite "Article, Profile, and Home read error and empty-tag SSR markup (#293)" {
     expect (String.contains "article-page" html_500) |> to.be_true
     expect (String.contains "role=\"alert\"" html_500) |> to.be_true
     expect (String.contains "Unable to load article: server error (500)." html_500) |> to.be_true
-    expect (String.contains "data-void-action=\"retry-article-load\"" html_500) |> to.be_true
-    expect (String.contains ">Retry</button>" html_500) |> to.be_true
+    expect (String.contains "data-void-role=\"article-read-error\"" html_500) |> to.be_true
+    expect (has_retry "Retry loading article" "retry-article-load" html_500) |> to.be_true
     expect (String.contains "cannot be found" html_500) |> to.equal false
 
     let html_net = render_html (Article.render_read_failure ReadNetworkError noop_click)
@@ -152,8 +163,8 @@ suite "Article, Profile, and Home read error and empty-tag SSR markup (#293)" {
     expect (String.contains "profile-page" html_500) |> to.be_true
     expect (String.contains "role=\"alert\"" html_500) |> to.be_true
     expect (String.contains "Unable to load profile: server error (500)." html_500) |> to.be_true
-    expect (String.contains "data-void-action=\"retry-profile-load\"" html_500) |> to.be_true
-    expect (String.contains ">Retry</button>" html_500) |> to.be_true
+    expect (String.contains "data-void-role=\"profile-read-error\"" html_500) |> to.be_true
+    expect (has_retry "Retry loading profile" "retry-profile-load" html_500) |> to.be_true
     expect (String.contains "cannot be found" html_500) |> to.equal false
 
     let html_articles_net = render_html (Profile.render_articles_failure ReadNetworkError noop_click)
@@ -164,6 +175,21 @@ suite "Article, Profile, and Home read error and empty-tag SSR markup (#293)" {
     expect (String.contains "data-void-action=\"retry-profile-articles-load\"" html_articles_net)
       |> to.be_true
     expect (String.contains ">Retry</button>" html_articles_net) |> to.be_true
+  }
+
+  test "list 404s retain distinct retries even when the accessible names match" {
+    let tags = render_html (Home.render_tags_failure ReadNotFound noop_click)
+    let feed = render_html (Home.render_feed_failure ReadNotFound noop_click)
+    let profile = render_html (Profile.render_articles_failure ReadNotFound noop_click)
+
+    expect (String.contains "data-void-role=\"tags-read-error\"" tags) |> to.be_true
+    expect (has_retry "Retry loading tags" "retry-tags-load" tags) |> to.be_true
+    expect (String.contains "data-void-role=\"feed-read-error\"" feed) |> to.be_true
+    expect (has_retry "Retry loading articles" "retry-feed-load" feed) |> to.be_true
+    expect (String.contains "data-void-role=\"profile-articles-read-error\"" profile) |> to.be_true
+    expect (has_retry "Retry loading articles" "retry-profile-articles-load" profile) |> to.be_true
+    expect (String.contains "retry-profile-articles-load" feed) |> to.equal false
+    expect (String.contains "retry-feed-load" profile) |> to.equal false
   }
 
   test "Home renders feed/tags failures with role=alert and Retry, and renders explicit empty tags state" {
