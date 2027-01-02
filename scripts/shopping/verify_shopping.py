@@ -18,12 +18,12 @@ Verifies end-to-end without adding `examples/shopping/*` to the root workspace:
      `flick build --target go --warnings-as-errors`.
    - Deletes temporary Git source, build outputs, and compiler cache, then verifies
      `flick install --locked --offline` + rebuild produces byte-identical `flick.lock`.
-3. Disposable PostgreSQL 17 + Go server negative startups (`flick-main`):
+3. Disposable PostgreSQL 17 + setup (`flick-setup`) and negative startups (`flick-main`):
+   - Migrate an empty database, verify repeated and concurrent seeding of `alice` and
+     `bob` and reject conflicting identities without partial writes or token output.
    - Invalid `PORT` (`0`, `99999`, `notaport`), empty/blank `JWT_SECRET`, and occupied
      TCP socket — zero readiness output, zero secret leaks, zero leaked PG sessions.
-4. Real credentials (`flick-setup`) + full HTTP contract (`flick-lifecycle`):
-   - Idempotent seeding of `alice` and `bob`, real signed HS256 JWTs + expired JWT,
-     zero signing-secret output.
+4. Full HTTP contract (`flick-lifecycle`) with the exact rerun's real HS256 JWTs:
    - Guest `GET` (`200`), guest/invalid/tampered/wrong-scheme/expired `401` (opaque,
      no oracle), blank/whitespace/missing/overlong `422` with structured `name` field
      error, spoofed `author`/`authorId` ignored on `POST` (`201`, session author),
@@ -393,9 +393,11 @@ def _verify_demo_users(
             raise ShoppingAcceptanceError("unexpected committed users after flick-setup")
 
     demo = [(1, "alice"), (2, "bob")]
+    if pg.query_scalar_int("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'") != 0:
+        raise ShoppingAcceptanceError("flick-setup requires a fresh database for the first run")
     success()
     check_rows(demo)
-    success()
+    rerun_tokens = success()
     check_rows(demo)
 
     unrelated = (9, "unrelated")
@@ -439,9 +441,9 @@ def _verify_demo_users(
             )
         barrier.result()
         first.result()
-        tokens = second.result()
+        second.result()
     check_rows([*demo, unrelated])
-    return tokens
+    return rerun_tokens
 
 
 def _validate_items_list_response(resp: lh.HttpResponse) -> list[dict[str, Any]]:
@@ -1078,6 +1080,10 @@ def run_shopping_acceptance(
                 ready_interval=config.ready_interval,
                 phase="shopping:postgres",
             ) as pg_inst:
+                # The occupied-socket startup migrates before it tries to bind.
+                tokens = _verify_demo_users(setup_bin, pg_inst, identity, config)
+                summary.append("OK flick-setup clean, rerun, conflicts, concurrent seeds, committed rows and JWTs")
+
                 lh.verify_negative_startups(
                     main_bin=str(main_bin),
                     identity=identity,
@@ -1090,9 +1096,6 @@ def run_shopping_acceptance(
                     session_drain_timeout=config.session_drain_timeout,
                 )
                 summary.append("OK negative startups rejected (bad PORT, empty/blank JWT_SECRET, occupied socket)")
-
-                tokens = _verify_demo_users(setup_bin, pg_inst, identity, config)
-                summary.append("OK flick-setup clean, rerun, conflicts, concurrent seeds, committed rows and JWTs")
 
                 # Instance 1: full HTTP contract.
                 server1 = lh.spawn_lifecycle_server(
