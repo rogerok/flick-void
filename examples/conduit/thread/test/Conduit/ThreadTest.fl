@@ -492,22 +492,41 @@ suite "Conduit.Thread: keyed mutations and server order (T11)" {
         let c3 = make_comment 3 "carol" "Three"
         let missing_99 = make_comment 99 "ghost" "Missing"
 
-        let tr =
+        let missed =
           run_events
             [
               SnapshotRequested ts,
               SnapshotLoaded { thread_scope = ts; read_version = v0; comments = [c1] },
               CommittedMutation { thread_scope = ts; mutation = ReplaceComment missing_99 },
-              CommittedMutation { thread_scope = ts; mutation = UpsertComment c2 },
-              CommittedMutation { thread_scope = ts; mutation = UpsertComment c2_updated },
+            ]
+            empty_store
+        expect missed.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+        expect (snapshot_for ts missed.store) |> to.equal (Warm [c1])
+        expect (scope_view ts missed.store).read_version |> to.equal v1
+
+        let inserted = step (CommittedMutation { thread_scope = ts; mutation = UpsertComment c2 }) missed
+        expect inserted.effects |> to.equal []
+        expect (snapshot_for ts inserted.store) |> to.equal (Warm [c1, c2])
+
+        let edited =
+          run_events
+            [
               CommittedMutation { thread_scope = ts; mutation = AppendComment c3 },
+              CommittedMutation { thread_scope = ts; mutation = UpsertComment c2_updated },
+            ]
+            inserted.store
+        expect edited.effects |> to.equal []
+        expect (snapshot_for ts edited.store) |> to.equal (Warm [c1, c2_updated, c3])
+
+        let removed =
+          run_events
+            [
               CommittedMutation { thread_scope = ts; mutation = RemoveComment (comment_id 99) },
               CommittedMutation { thread_scope = ts; mutation = RemoveComment (comment_id 1) },
             ]
-            empty_store
-
-        expect tr.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
-        expect (snapshot_for ts tr.store) |> to.equal (Warm [c2_updated, c3])
+            edited.store
+        expect removed.effects |> to.equal []
+        expect (snapshot_for ts removed.store) |> to.equal (Warm [c2_updated, c3])
       )
     )
   }
@@ -799,6 +818,47 @@ suite "Conduit.Thread: cold vs warm writes, coalescing, and POST/GET races (T03,
     )
   }
 
+  test "a replayed append during a warm read still invalidates it and only the active reply starts a reload" {
+    with_scope Anonymous "replayed-append" (fun ts ->
+      let edited = make_comment 1 "alice" "Edited"
+      let original = make_comment 1 "alice" "Original"
+      let loading = update (SnapshotRequested ts) (load_scoped_entries [(ts, edited)] empty_store)
+      expect loading.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v0 }]
+      let replay = CommittedMutation { thread_scope = ts; mutation = AppendComment original }
+      let first = step replay loading
+      expect first.effects |> to.equal []
+      expect first.settlement |> to.equal NoReadSettled
+      expect (scope_view ts first.store).read_state |> to.equal (ReadLoadingCoalesced v0)
+
+      let second = step replay first
+      expect second.effects |> to.equal []
+      expect second.settlement |> to.equal NoReadSettled
+      expect (scope_view ts second.store).read_version |> to.equal v2
+      expect (snapshot_for ts second.store) |> to.equal (Warm [edited])
+
+      let loaded version = SnapshotLoaded { thread_scope = ts; read_version = version; comments = [original] }
+      let failed version =
+        SnapshotLoadFailed { thread_scope = ts; read_version = version; cause = TransportFailure "late" }
+      expect (step (loaded v2) second) |> to.equal second
+      expect (step (failed v1) second) |> to.equal second
+
+      let follow_up = step (loaded v0) second
+      expect follow_up.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v2 }]
+      expect follow_up.settlement |> to.equal NoReadSettled
+      expect (scope_view ts follow_up.store).read_state |> to.equal (ReadLoading v2)
+      expect (snapshot_for ts follow_up.store) |> to.equal (Warm [edited])
+
+      let late = step (failed v0) follow_up
+      expect late.store |> to.equal follow_up.store
+      expect late.effects |> to.equal []
+      expect late.settlement |> to.equal NoReadSettled
+      let fresh = step (loaded v2) late
+      expect fresh.effects |> to.equal []
+      expect fresh.settlement |> to.equal (FreshReadSucceeded { thread_scope = ts; read_version = v2 })
+      expect (snapshot_for ts fresh.store) |> to.equal (Warm [original])
+    )
+  }
+
   test "ignores unsolicited or mismatched-version deliveries without mutating store" {
     with_scope Anonymous "unsolicited" (fun ts ->
       let c1 = make_comment 1 "alice" "Ghost"
@@ -856,6 +916,21 @@ suite "Conduit.Thread: load failures and fresh reconciliation bridge (T07, T08)"
         |> to.equal (FreshReadFailed { thread_scope = ts; read_version = v0; cause = err_net })
       expect (snapshot_for ts t_warm_fail.store) |> to.equal (Warm [c1])
       expect (scope_view ts t_warm_fail.store).read_state |> to.equal (ReadFailed err_net)
+
+      let edited = make_comment 1 "alice" "Edited"
+      let committed =
+        step (CommittedMutation { thread_scope = ts; mutation = ReplaceComment edited }) t_warm_fail
+      expect committed.effects |> to.equal []
+      expect committed.settlement |> to.equal NoReadSettled
+      expect (snapshot_for ts committed.store) |> to.equal (Warm [edited])
+      expect (scope_view ts committed.store).read_version |> to.equal v1
+      expect (scope_view ts committed.store).read_state |> to.equal (ReadFailed err_net)
+
+      let refresh = request_fresh_snapshot ts committed.store
+      expect refresh.effects |> to.equal [FetchThread { thread_scope = ts; read_version = v2 }]
+      expect refresh.settlement |> to.equal NoReadSettled
+      expect (snapshot_for ts refresh.store) |> to.equal (Warm [edited])
+      expect (scope_view ts refresh.store).read_state |> to.equal (ReadLoading v2)
     )
   }
 
@@ -1040,10 +1115,10 @@ suite "Conduit.Thread: canonical ordering, eviction tombstones, and scaling (#28
             with_scope anon_named "shared" (fun s_named ->
               with_scope ab "c" (fun s_ab_c ->
                 with_scope a "b-c" (fun s_a_bc ->
-                  let c_anon = make_comment 1 "anon" "Anon"
-                  let c_named = make_comment 2 "named" "Named"
-                  let c_ab = make_comment 3 "ab" "AB"
-                  let c_a = make_comment 4 "a" "A"
+                  let c_anon = make_comment 1 "anon" "Guest comment"
+                  let c_named = make_comment 2 "named" "Named comment"
+                  let c_ab = make_comment 3 "ab" "Long viewer"
+                  let c_a = make_comment 4 "a" "Short viewer"
                   let tr =
                     run_events
                       [
@@ -1077,6 +1152,10 @@ suite "Conduit.Thread: canonical ordering, eviction tombstones, and scaling (#28
                   expect (snapshot_for s_named tr.store) |> to.equal (Warm [c_named])
                   expect (snapshot_for s_ab_c tr.store) |> to.equal (Warm [c_ab])
                   expect (snapshot_for s_a_bc tr.store) |> to.equal (Warm [c_a])
+                  let rendered = show tr.store
+                  expect (appears_before c_anon.body c_a.body rendered) |> to.be_true
+                  expect (appears_before c_a.body c_ab.body rendered) |> to.be_true
+                  expect (appears_before c_ab.body c_named.body rendered) |> to.be_true
                 )
               )
             )
