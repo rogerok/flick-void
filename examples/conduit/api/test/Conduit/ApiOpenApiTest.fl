@@ -9,7 +9,7 @@
 /// `new_comment_body` succeeds across VM, Go, JS `rt`, and JS `effect` in
 /// `Conduit.ContractTest` and `Conduit.InputTest`).
 @when "go || (js && effect)"
-module Conduit.ApiOpenApiTest
+module Conduit.ApiOpenApiTest exposing (expect_comment_request, tests)
 
 import Codec
 import Conduit.Api as Api
@@ -36,9 +36,54 @@ optional_auth_check :
   HttpApi.Request Unit Unit Credentials Unit ->{; Unauthorized} OpenApiSession.Impl
 let optional_auth_check _req = { id = fun () -> "guest" }
 
+json_path : List String -> Unknown -> Option Unknown
+let rec json_path keys value =
+  match keys with
+  | [] -> Some value
+  | [key, ...rest] ->
+    let Ok fields = Codec.decode_result (Codec.entries Json.json) value else None
+    let Some (_, child) = List.find (fun (name, _) -> name == key) fields else None
+    json_path rest (Json.to_unknown child)
+
+type alias Alternative = { json_type : String }
+  deriving Schema
+
+alternative : PureCodec Json Alternative
+let alternative = codec Alternative.schema {
+  json_type = field "type" String.json
+}
+
+expect_comment_request : String ->{Async; Test.AssertionFailed} Unit
+let expect_comment_request spec =
+  let Ok doc = Json.parse spec else Test.check (Test.is_true "invalid OpenAPI JSON" false)
+  let path = [
+    "paths",
+    "/api/articles/{slug}/comments",
+    "post",
+    "requestBody",
+    "content",
+    "application/json",
+    "schema",
+    "properties",
+    "comment",
+  ]
+  let Some comment = json_path path doc else
+    Test.check (Test.is_true "missing add_comment request schema for comment" false)
+  match json_path ["required"] comment with
+  | None -> ()
+  | Some required ->
+    let Ok names = Codec.decode_result (Codec.list String.json) required else
+      Test.check (Test.is_true "expected comment.required to be a string array" false)
+    Test.check (Test.is_true "comment.body must be optional" (not (List.contains "body" names)))
+
+  let Some any_of = json_path ["properties", "body", "anyOf"] comment else
+    Test.check (Test.is_true "missing comment.body alternatives" false)
+  let Ok choices = Codec.decode_result (Codec.list alternative) any_of else
+    Test.check (Test.is_true "expected typed comment.body alternatives" false)
+  expect (List.map .json_type choices |> List.sort) |> to.equal ["null", "string"]
+
 expect_openapi_fragments : String -> List String ->{Async; Test.AssertionFailed} Unit
 let expect_openapi_fragments spec fragments =
-  expect (Result.is_ok (Json.parse spec)) |> to.be_true
   expect (String.contains "\"openapi\": \"3.1.0\"" spec) |> to.be_true
   List.each
     (fun fragment ->
@@ -66,12 +111,7 @@ suite "Conduit.Api new_comment_body OpenAPI 3.1 export (Go and JS effect, #303)"
         (HttpApi.group (Record.label : Record.Label "articles") |> HttpApi.add comment_endpoint)
       |> HttpApi.Mount.under api_prefix
     match HttpApi.openapi comments_only with
-    | Ok spec ->
-      expect (Result.is_ok (Json.parse spec)) |> to.be_true
-      expect (String.contains "/api/articles/{slug}/comments" spec) |> to.be_true
-      expect (String.contains "\"comment\"" spec) |> to.be_true
-      expect (String.contains "\"body\"" spec) |> to.be_true
-      expect (String.contains "\"null\"" spec) |> to.be_true
+    | Ok spec -> expect_comment_request spec
     | Err err ->
       Test.check
         (Test.is_true "expected Ok OpenAPI for new_comment_body endpoint, got \{show err}" false)
@@ -89,6 +129,7 @@ suite "Conduit.Api new_comment_body OpenAPI 3.1 export (Go and JS effect, #303)"
     | Err err ->
       Test.check (Test.is_true "expected Ok OpenAPI for all 19 Conduit endpoints, got \{show err}" false)
     | Ok spec ->
+      expect_comment_request spec
       expect_openapi_fragments
         spec
         [
