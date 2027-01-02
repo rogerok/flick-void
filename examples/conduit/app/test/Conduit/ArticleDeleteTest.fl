@@ -59,6 +59,55 @@ suite "Conduit.App.ArticleDelete scoped state machine (#291)" {
     )
   }
 
+  test "repeated sync and late 204 or 401 cannot reset a manual retry in the same scope" {
+    with_slug "retry-post" (fun slug ->
+      let live = ArticleRoute { session_epoch = 1; slug }
+      let mounted = ArticleDelete.enter_scope live (ArticleDelete.initial_store 1)
+      let (DeleteAccepted first, pending) = ArticleDelete.begin_delete live slug mounted else
+        Test.check (Test.is_true "expected initial delete" false)
+      let (_, failed) = ArticleDelete.complete_delete_failed live first DeleteForbidden pending
+      let (DeleteAccepted retry, active) = ArticleDelete.begin_delete live slug failed else
+        Test.check (Test.is_true "expected manual retry" false)
+
+      let rendered = active |> ArticleDelete.sync_scope live |> ArticleDelete.sync_scope live
+      expect (ArticleDelete.state_in_scope live slug rendered) |> to.equal (Deleting 2)
+      let (late_ok, after_ok) = ArticleDelete.complete_delete_ok live first rendered
+      expect late_ok |> to.equal DeleteSettledStale
+      expect (ArticleDelete.state_in_scope live slug after_ok) |> to.equal (Deleting 2)
+      let (late_401, after_401) = ArticleDelete.complete_delete_unauthorized live first after_ok
+      expect late_401 |> to.equal DeleteSettledStale
+      expect (ArticleDelete.state_in_scope live slug after_401) |> to.equal (Deleting 2)
+
+      let (ok, _) = ArticleDelete.complete_delete_ok live retry after_401
+      let (unauthorized, _) = ArticleDelete.complete_delete_unauthorized live retry after_401
+      expect ok |> to.equal DeleteSettledOk
+      expect unauthorized |> to.equal DeleteSettledUnauthorized
+    )
+  }
+
+  test "leaving and returning rejects an earlier scope even with the same command generation" {
+    with_slug "return-post" (fun slug ->
+      let live = ArticleRoute { session_epoch = 1; slug }
+      let mounted = ArticleDelete.enter_scope live (ArticleDelete.initial_store 1)
+      // Fork before either click so only the scope generation differs.
+      let (DeleteAccepted earlier, _) = ArticleDelete.begin_delete live slug mounted else
+        Test.check (Test.is_true "expected earlier delete" false)
+      let away = ArticleDelete.sync_scope (OtherRoute { session_epoch = 1 }) mounted
+      let (DeleteAccepted current, active) = ArticleDelete.begin_delete live slug away else
+        Test.check (Test.is_true "expected delete after return" false)
+      expect (ArticleDelete.attempt_generation earlier) |> to.equal 1
+      expect (ArticleDelete.attempt_generation current) |> to.equal 1
+
+      let (late_ok, kept) = ArticleDelete.complete_delete_ok live earlier active
+      expect late_ok |> to.equal DeleteSettledStale
+      let (late_401, still_active) = ArticleDelete.complete_delete_unauthorized live earlier kept
+      expect late_401 |> to.equal DeleteSettledStale
+      expect (ArticleDelete.state_in_scope live slug still_active) |> to.equal (Deleting 1)
+      let (fresh, _) = ArticleDelete.complete_delete_ok live current still_active
+      expect fresh |> to.equal DeleteSettledOk
+    )
+  }
+
   test "transitions Deleting -> DeleteFailed for 403, 404, and uncertain 5xx/network with clear messages and manual retry" {
     with_slug "draft-post" (fun slug ->
       let live = ArticleRoute { session_epoch = 2; slug }

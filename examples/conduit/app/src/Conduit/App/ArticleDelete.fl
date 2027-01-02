@@ -123,14 +123,7 @@ sync_scope : ScopeInput -> DeleteStore -> DeleteStore
 let sync_scope live store =
   let data = unwrap_store store
   let DeleteScope current = data.active_scope
-  if current.location == live then
-    store
-  else
-    DeleteStore {
-      active_scope = advance_scope live data.active_scope
-      next_generation = data.next_generation
-      state = DeleteIdle
-    }
+  if current.location == live then store else enter_scope live store
 
 /// Whether both Delete Article buttons should be disabled while a delete is in flight.
 is_deleting : ArticleDeleteState -> Bool
@@ -175,38 +168,23 @@ matches_active : DeleteAttempt -> StoreData -> Bool
 let matches_active (DeleteAttempt attempt) data =
   data.active_scope == attempt.started_scope && data.state == Deleting attempt.generation
 
-/// Settles a `204` success reply if and only if its scope and generation are still current.
-complete_delete_ok : ScopeInput -> DeleteAttempt -> DeleteStore -> (DeleteSettlement, DeleteStore)
-let complete_delete_ok live attempt store =
+finish_delete :
+  DeleteSettlement -> ScopeInput -> DeleteAttempt -> DeleteStore -> (DeleteSettlement, DeleteStore)
+let finish_delete settlement live attempt store =
   let aligned = sync_scope live store
-  let data = unwrap_store aligned
-  if matches_active attempt data then
-    let next_store =
-      DeleteStore {
-        active_scope = advance_scope live data.active_scope
-        next_generation = data.next_generation
-        state = DeleteIdle
-      }
-    (DeleteSettledOk, next_store)
+  if matches_active attempt (unwrap_store aligned) then
+    (settlement, enter_scope live aligned)
   else
     (DeleteSettledStale, aligned)
+
+/// Settles a `204` success reply if and only if its scope and generation are still current.
+complete_delete_ok : ScopeInput -> DeleteAttempt -> DeleteStore -> (DeleteSettlement, DeleteStore)
+let complete_delete_ok = finish_delete DeleteSettledOk
 
 /// Settles a `401 Unauthorized` reply if and only if its scope and generation are still current.
 complete_delete_unauthorized :
   ScopeInput -> DeleteAttempt -> DeleteStore -> (DeleteSettlement, DeleteStore)
-let complete_delete_unauthorized live attempt store =
-  let aligned = sync_scope live store
-  let data = unwrap_store aligned
-  if matches_active attempt data then
-    let next_store =
-      DeleteStore {
-        active_scope = advance_scope live data.active_scope
-        next_generation = data.next_generation
-        state = DeleteIdle
-      }
-    (DeleteSettledUnauthorized, next_store)
-  else
-    (DeleteSettledStale, aligned)
+let complete_delete_unauthorized = finish_delete DeleteSettledUnauthorized
 
 /// Settles a `403`, `404`, or `5xx`/network failure if still current (`VOID-04`, `VOID-10`).
 complete_delete_failed :
