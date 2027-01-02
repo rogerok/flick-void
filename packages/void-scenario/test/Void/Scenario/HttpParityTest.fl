@@ -6,9 +6,10 @@
 @when "go || js"
 module Void.Scenario.HttpParityTest
 
+import Fail
 import Http.FetchClient
+import Http.Headers
 import Http.Middleware
-import Http.Server
 import Http.ServerError
 import Http.ServerRequest
 import Http.ServerResponse
@@ -52,6 +53,12 @@ let layered_banner_app _req =
     status = Some 200
   }
 
+// The wrapper exposes only a transport. Echo the authority of the actual request.
+echo_host : Http.ServerRequest.ServerRequest -> Http.ServerResponse.ServerResponse
+let echo_host req =
+  let host = Http.Headers.get "host" (Http.ServerRequest.headers req) |> Option.with_default ""
+  Http.ServerResponse.text host { ...Http.ServerResponse.defaults; status = Some 200 }
+
 suite "Void.Scenario InProcess and LiveHttp transport parity" {
   test "runs the exact same multi-actor scenario over InProcess handler transport" {
     let app = Parity.make_parity_app false
@@ -71,22 +78,22 @@ suite "Void.Scenario InProcess and LiveHttp transport parity" {
       Scenario.run (InProcess.from_handler_with_layer banner_layer layered_banner_app) (fun sc ->
         let st = Scenario.step sc (must_step_name "layered ping") (Actor.guest (must_actor_id "g"))
         let resp = Scenario.step_send st (Scenario.get "/banner")
-        Scenario.expect_status st 200 resp
-        Scenario.expect_body_contains st "from-layer" resp
-        resp.body
+        Scenario.expect_status 200 resp
+        Scenario.expect_body_contains "from-layer" resp
+        (Scenario.response resp).body
       )
       |> Scenario.assert_ok
-    expect layered_report.value |> to.equal "from-layer"
+    expect (Types.report_value layered_report) |> to.equal "from-layer"
 
     let missing_report =
       Scenario.run (InProcess.from_handler handler) (fun sc ->
         let st = Scenario.step sc (must_step_name "unmatched route") (Actor.guest (must_actor_id "g"))
         let resp = Scenario.step_send st (Scenario.get "/does-not-exist")
-        Scenario.expect_status st 404 resp
-        resp.status
+        Scenario.expect_status 404 resp
+        (Scenario.response resp).status
       )
       |> Scenario.assert_ok
-    expect missing_report.value |> to.equal 404
+    expect (Types.report_value missing_report) |> to.equal 404
   }
 
   test "runs the exact same multi-actor scenario over LiveHttp ephemeral loopback server" {
@@ -98,84 +105,62 @@ suite "Void.Scenario InProcess and LiveHttp transport parity" {
           (Scenario.run _ Parity.run_multi_actor_resource_story)
         |> Scenario.assert_ok
       with
-      | Http.ServerError.ServeError msg ->
-        Test.check (Test.is_true "ephemeral server failed to start: \{msg}" false)
-        {
-          transport = LiveHttp
-          value = ""
-          transcript = { transport = LiveHttp; entries = [] }
-        }
+      | Http.ServerError.ServeError _ ->
+        Fail.fail (Test.AssertionFailed "ephemeral server failed to start")
     Parity.assert_parity_report LiveHttp report
   }
 
   test "ephemeral server shuts down cleanly on scenario failure and rejects subsequent probes" {
-    let captured_base : Ref (Option Types.BaseUrl) = Ref.make None
-    let app _req =
-      Http.ServerResponse.text "alive" { ...Http.ServerResponse.defaults; status = Some 200 }
+    let health = Scenario.get "/health"
+    let probe base_url =
+      provide Http.FetchClient.layer {
+        Scenario.run (ScenarioHttp.from_base_url base_url) (fun sc ->
+          let actor = Actor.guest (must_actor_id "probe")
+          Scenario.send sc (must_step_name "probe listener") actor health
+        )
+      }
 
-    let failed_outcome =
+    let closed_base =
       try
-        scope {
-          let server =
-            Http.Server.serve
-              { host = "127.0.0.1"; port = 0.0; gracefulShutdownTimeout = None }
-              app
-          let formatted = Http.Server.format_address (Http.Server.address server)
-          match Types.parse_base_url formatted with
-          | Err err ->
-            Test.check (Test.is_true "failed to parse server url '\{formatted}': \{show err}" false)
-            ScenarioPassed {
-              transport = LiveHttp
-              value = ()
-              transcript = { transport = LiveHttp; entries = [] }
-            }
-          | Ok base_url ->
-            Ref.set captured_base (Some base_url)
-            provide Http.FetchClient.layer {
-              let transport = ScenarioHttp.from_base_url base_url
-              Scenario.run transport (fun sc ->
-                let st = Scenario.step sc (must_step_name "intentional mismatch") (Actor.guest (must_actor_id "probe"))
-                let resp = Scenario.step_send st (Scenario.get "/health")
-                Scenario.expect_status st 201 resp
-              )
-            }
-        }
+        ScenarioHttp.with_ephemeral_server echo_host (fun live ->
+          let captured_host = Ref.make ""
+          let outcome =
+            Scenario.run live (fun sc ->
+              let actor = Actor.guest (must_actor_id "probe")
+              let st = Scenario.step sc (must_step_name "intentional mismatch") actor
+              let resp = Scenario.step_send st health
+              Ref.set captured_host (Scenario.response resp).body
+              Scenario.expect_status 201 resp
+            )
+          let ScenarioErrored failure = outcome else
+            Fail.fail (Test.AssertionFailed "expected a status mismatch")
+          expect failure.transport |> to.equal LiveHttp
+          expect failure.reason |> to.equal (Types.AssertionFailure Types.StatusMismatch)
+          expect (List.map .status failure.transcript.entries) |> to.equal [Some 200, Some 200]
+
+          // Prove the independent probe reaches this listener before testing its absence.
+          let host = Ref.get captured_host
+          Test.check (Test.is_true "expected loopback authority" (String.starts_with "127.0.0.1:" host))
+          let Ok base_url = Types.parse_base_url ("http://" ++ host) else
+            Fail.fail (Test.AssertionFailed "invalid loopback authority")
+          let control = Scenario.response (Types.report_value (Scenario.assert_ok (probe base_url)))
+          expect control.status |> to.equal 200
+          expect control.body |> to.equal host
+          base_url
+        )
       with
-      | Http.ServerError.ServeError msg ->
-        Test.check (Test.is_true "ephemeral server failed to start: \{msg}" false)
-        ScenarioPassed {
-          transport = LiveHttp
-          value = ()
-          transcript = { transport = LiveHttp; entries = [] }
-        }
+      | Http.ServerError.ServeError _ ->
+        Fail.fail (Test.AssertionFailed "ephemeral server failed to start")
 
-    match failed_outcome with
-    | ScenarioErrored failure ->
-      expect failure.transport |> to.equal LiveHttp
-      Test.check
-        (Test.is_true
-          "expected status mismatch reason"
-          (String.contains "expected HTTP status 201, got 200" failure.reason))
-    | ScenarioPassed _ -> Test.check (Test.is_true "expected ScenarioErrored on status mismatch" false)
-
-    // After scope exit, the closed port must fail cleanly with StepTransportFailed.
-    match Ref.get captured_base with
-    | None -> Test.check (Test.is_true "expected captured ephemeral BaseUrl" false)
-    | Some closed_base ->
-      let probe_outcome =
-        provide Http.FetchClient.layer {
-          Scenario.run (ScenarioHttp.from_base_url closed_base) (fun sc ->
-            let actor = Actor.guest (must_actor_id "after_close")
-            Scenario.send sc (must_step_name "probe after shutdown") actor (Scenario.get "/health")
-          )
-        }
-      match probe_outcome with
-      | ScenarioErrored failure ->
-        Test.check
-          (Test.is_true
-            "expected transport error after server shutdown, got: \{failure.reason}"
-            (String.contains "transport error:" failure.reason))
-      | ScenarioPassed _ ->
-        Test.check (Test.is_true "ephemeral server still responded after scope exit" false)
+    // Rebuild the client outside the server scope; do not reuse the wrapper's transport.
+    let ScenarioErrored failure = probe closed_base else
+      Fail.fail (Test.AssertionFailed "ephemeral server still responded after scope exit")
+    let [entry] = failure.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected one probe after shutdown")
+    expect failure.transport |> to.equal LiveHttp
+    expect failure.reason |> to.equal Types.TransportFailure
+    expect entry.outcome |> to.equal (Types.StepFailed Types.TransportFailure)
+    expect entry.method |> to.equal (Some Types.Get)
+    expect entry.status |> to.equal None
   }
 }

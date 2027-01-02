@@ -13,6 +13,8 @@ module Void.Scenario exposing (
   ScenarioTransport,
   Scenario,
   Step,
+  Exchange,
+  response,
   request,
   get,
   post,
@@ -46,6 +48,7 @@ module Void.Scenario exposing (
   expect_no_secret_in_body,
 )
 
+import Chunk exposing (Chunk)
 import Codec
 import Fail
 import Json
@@ -55,6 +58,8 @@ import SynchronizedRef
 import Test
 import Void.Scenario.Actor as Actor exposing (Actor)
 import Void.Scenario.Types as Types exposing (
+  AssertionReason(..),
+  FailureReason(..),
   ScenarioFailed(..),
   ScenarioMethod(..),
   ScenarioOutcome(..),
@@ -84,38 +89,42 @@ type alias ScenarioTransport = {
   execute : ScenarioRequest ->{IO, Async, State} Result String ScenarioResponse
 }
 
-type alias TranscriptState = {
-  next_index : Int
-  entries : List TranscriptEntry
-}
-
-type alias LastExchange = {
-  step_index : Int
-  method : ScenarioMethod
-  path : String
-  status : Int
-  request_headers : List (String, String)
-  response_headers : List (String, String)
-}
+type alias Recording = (TranscriptEntry, Chunk TranscriptEntry)
 
 /// Active scenario execution context owning the transport tag and a
 /// concurrency-safe redacted `Transcript` (`Send`-safe across actor fibers).
 opaque type Scenario =
   | Scenario {
     transport : TransportKind
-    state : SynchronizedRef.SynchronizedRef TranscriptState
+    entries : SynchronizedRef.SynchronizedRef (Chunk TranscriptEntry)
   }
 
-/// Step handle binding a `Scenario`, validated `StepName`, and `Actor` so
-/// assertions stay within concise parameter lists and attribute failures to the
-/// exact step index even under concurrent fibers (`Send`-safe).
+/// Reusable handle for sending as an actor. Only cookie assertions refer to
+/// this step's latest successful send; response assertions use `Exchange`.
 opaque type Step =
   | Step {
     scenario : Scenario
     step_name : StepName
     actor : Actor
-    last_exchange : SynchronizedRef.SynchronizedRef (Option LastExchange)
+    last_exchange : SynchronizedRef.SynchronizedRef (Option TranscriptEntry)
   }
+
+/// One live response bound to its original, immutable transcript entry.
+/// `Show` renders only that safe entry, even after another send on the same step.
+opaque type Exchange =
+  | Exchange {
+    scenario : Scenario
+    entry : TranscriptEntry
+    live : ScenarioResponse
+  }
+
+instance Show Exchange =
+  let show (Exchange exchange) = Types.format_entry exchange.entry
+
+/// Returns the unmodified transport response, including potentially private
+/// headers and body. Never log this value or use it for diagnostics.
+response : Exchange -> ScenarioResponse
+let response (Exchange exchange) = exchange.live
 
 /// Builds a `ScenarioRequest` with no headers or body.
 request : ScenarioMethod -> String -> ScenarioRequest
@@ -184,7 +193,7 @@ let with_content_type content_type req = { ...req; content_type = Some content_t
 with_json_body : PureCodec Json a -> a -> ScenarioRequest -> Result String ScenarioRequest
 let with_json_body codec value req =
   match Codec.encode_result codec value with
-  | Err err -> Err ("failed to encode JSON request body: " ++ show err)
+  | Err _ -> Err "failed to encode JSON request body"
   | Ok json_val ->
     Ok {
       ...req
@@ -192,18 +201,16 @@ let with_json_body codec value req =
       content_type = Some "application/json"
     }
 
-snapshot_transcript : Scenario ->{Async} Transcript
-let snapshot_transcript (Scenario sc) =
-  let current = SynchronizedRef.get sc.state
-  { transport = sc.transport; entries = current.entries }
-
 /// Returns the `TransportKind` executing this scenario.
 transport_kind : Scenario -> TransportKind
 let transport_kind (Scenario sc) = sc.transport
 
 /// Snapshots the scenario's redacted `Transcript` so far.
 transcript : Scenario ->{Async} Transcript
-let transcript sc = snapshot_transcript sc
+let transcript (Scenario sc) = {
+  transport = sc.transport
+  entries = Chunk.to_list (SynchronizedRef.get sc.entries)
+}
 
 /// Runs `body` against `transport`, returning `ScenarioPassed` with the value
 /// and redacted `Transcript`, or `ScenarioErrored` on transport/assertion failure.
@@ -223,9 +230,9 @@ let transcript sc = snapshot_transcript sc
 ///     | (Ok aid, Ok sname) ->
 ///       let actor = Actor.guest aid
 ///       let s = Scenario.step sc sname actor
-///       let resp = Scenario.step_send s (Scenario.get "/health")
-///       Scenario.expect_status s 200 resp
-///       resp.status
+///       let exchange = Scenario.step_send s (Scenario.get "/health")
+///       Scenario.expect_status 200 exchange
+///       (Scenario.response exchange).status
 ///     | _ -> 0
 ///   )
 /// ```
@@ -234,14 +241,13 @@ run :
   (Scenario ->{IO, Async, State, Transport; ScenarioFailed | e} a) ->{IO, Async, State; e}
   ScenarioOutcome a
 let run transport body =
-  let state = SynchronizedRef.make { next_index = 1; entries = [] }
-  let sc = Scenario { transport = transport.transport; state }
+  let entries = SynchronizedRef.make Chunk.empty
+  let sc = Scenario { transport = transport.transport; entries }
   let layer = Layer.succeed Transport { execute = transport.execute }
   provide layer {
     try
       let value = body sc
-      let current = snapshot_transcript sc
-      ScenarioPassed { transport = transport.transport; value; transcript = current }
+      ScenarioPassed (Types.scenario_report (transcript sc) value)
     with
     | ScenarioFailed failure -> ScenarioErrored failure
   }
@@ -253,6 +259,7 @@ let assert_ok outcome =
   match outcome with
   | ScenarioPassed report -> report
   | ScenarioErrored failure ->
+    // Project the fields to drop the success payload's capture qualifier (FLICK-G001).
     let msg =
       Types.format_failure {
         transport = failure.transport
@@ -271,118 +278,76 @@ let step sc step_name actor =
   let last_exchange = SynchronizedRef.make None
   Step { scenario = sc; step_name; actor; last_exchange }
 
-record_entry : Scenario -> (Int -> TranscriptEntry) ->{Async} (Int, Transcript)
+record_entry : Scenario -> (Int -> TranscriptEntry) ->{Async} Recording
 let record_entry (Scenario sc) build_entry =
   SynchronizedRef.modify
-    (fun current ->
-      let idx = current.next_index
-      let entry = build_entry idx
-      let next_entries = List.append current.entries [entry]
-      let next_state = { next_index = idx + 1; entries = next_entries }
-      ((idx, { transport = sc.transport; entries = next_entries }), next_state)
+    (fun entries ->
+      let entry = build_entry (Chunk.size entries + 1)
+      let next = Chunk.append entry entries
+      ((entry, next), next)
     )
-    sc.state
+    sc.entries
 
-fail_step_assertion : Step -> String ->{Async; ScenarioFailed} a
-let fail_step_assertion (Step st) reason =
-  let (Scenario sc) = st.scenario
-  let actor_id = Actor.actor_id st.actor
-  let last = SynchronizedRef.get st.last_exchange
-  let (idx, snap) =
-    match last with
-    | Some ex ->
-      let (_, recorded_snap) =
-        record_entry st.scenario (fun _ -> {
-          step_index = ex.step_index
-          step_name = st.step_name
-          actor = actor_id
-          method = ex.method
-          path = ex.path
-          status = Some ex.status
-          request_headers = ex.request_headers
-          response_headers = ex.response_headers
-          outcome = StepAssertionFailed reason
-        })
-      (ex.step_index, recorded_snap)
-    | None ->
-      record_entry st.scenario (fun next_idx -> {
-        step_index = next_idx
-        step_name = st.step_name
-        actor = actor_id
-        method = Get
-        path = ""
-        status = None
-        request_headers = []
-        response_headers = []
-        outcome = StepAssertionFailed reason
-      })
+record_failure :
+  Scenario -> FailureReason -> (Int -> StepOutcome -> TranscriptEntry) ->{Async; ScenarioFailed} a
+let record_failure sc reason build_entry =
+  let (entry, entries) = record_entry sc (build_entry _ (StepFailed reason))
+  let transport = transport_kind sc
   Fail.fail
     (ScenarioFailed {
-      transport = sc.transport
-      step_index = idx
-      step_name = st.step_name
-      actor = actor_id
+      transport
+      step_index = entry.step_index
+      step_name = entry.step_name
+      actor = entry.actor
       reason
-      transcript = snap
+      transcript = { transport; entries = Chunk.to_list entries }
     })
 
-execute_step_request :
-  Step -> ScenarioRequest ->{IO, Async, State, Transport; ScenarioFailed} ScenarioResponse
-let execute_step_request (Step st) req =
-  let (Scenario sc) = st.scenario
-  let actor_id = Actor.actor_id st.actor
-  let outbound_headers = Actor.prepare_request_headers st.actor req
-  let redacted_req_headers = Types.redact_headers outbound_headers
-  let wire_req = { ...req; headers = outbound_headers }
-  match Transport.execute wire_req with
-  | Err err_msg ->
-    let (idx, snap) =
-      record_entry st.scenario (fun next_idx -> {
-        step_index = next_idx
-        step_name = st.step_name
-        actor = actor_id
-        method = req.method
-        path = req.path
-        status = None
-        request_headers = redacted_req_headers
-        response_headers = []
-        outcome = StepTransportFailed err_msg
-      })
-    Fail.fail
-      (ScenarioFailed {
-        transport = sc.transport
-        step_index = idx
-        step_name = st.step_name
-        actor = actor_id
-        reason = "transport error: " ++ err_msg
-        transcript = snap
-      })
+fail_without_response : Step -> FailureReason -> Option ScenarioMethod ->{Async; ScenarioFailed} a
+let fail_without_response (Step st) reason method =
+  record_failure st.scenario reason (fun step_index outcome -> {
+    step_index
+    step_name = st.step_name
+    actor = Actor.actor_id st.actor
+    method
+    status = None
+    outcome
+  })
+
+fail_assertion : Scenario -> TranscriptEntry -> AssertionReason ->{Async; ScenarioFailed} a
+let fail_assertion sc entry reason =
+  record_failure sc (AssertionFailure reason) (fun _ outcome -> { ...entry; outcome })
+
+fail_exchange : Exchange -> AssertionReason ->{Async; ScenarioFailed} a
+let fail_exchange (Exchange exchange) reason =
+  fail_assertion exchange.scenario exchange.entry reason
+
+fail_cookie : Step -> AssertionReason ->{Async; ScenarioFailed} Unit
+let fail_cookie (Step st) reason =
+  match SynchronizedRef.get st.last_exchange with
+  | Some entry -> fail_assertion st.scenario entry reason
+  | None -> fail_without_response (Step st) (AssertionFailure reason) None
+
+/// Sends `req` using a reusable step. The returned `Exchange` identifies this
+/// response independently of subsequent requests, including on the same step.
+step_send : Step -> ScenarioRequest ->{IO, Async, State, Transport; ScenarioFailed} Exchange
+let step_send (Step st) req =
+  let headers = Actor.prepare_request_headers st.actor req
+  match Transport.execute { ...req; headers } with
+  | Err _ -> fail_without_response (Step st) TransportFailure (Some req.method)
   | Ok resp ->
     Actor.apply_set_cookies resp.headers st.actor
-    let redacted_resp_headers = Types.redact_headers resp.headers
-    let (idx, _) =
-      record_entry st.scenario (fun next_idx -> {
-        step_index = next_idx
+    let (entry, _) =
+      record_entry st.scenario (fun step_index -> {
+        step_index
         step_name = st.step_name
-        actor = actor_id
-        method = req.method
-        path = req.path
+        actor = Actor.actor_id st.actor
+        method = Some req.method
         status = Some resp.status
-        request_headers = redacted_req_headers
-        response_headers = redacted_resp_headers
-        outcome = StepSucceeded { status = resp.status }
+        outcome = StepSucceeded
       })
-    SynchronizedRef.set
-      (Some {
-        step_index = idx
-        method = req.method
-        path = req.path
-        status = resp.status
-        request_headers = redacted_req_headers
-        response_headers = redacted_resp_headers
-      })
-      st.last_exchange
-    resp
+    SynchronizedRef.set (Some entry) st.last_exchange
+    Exchange { scenario = st.scenario; entry; live = resp }
 
 /// Sends `req` as `actor` under `step_name`, updating only `actor`'s cookie jar
 /// and appending a redacted entry to `sc`'s transcript.
@@ -391,15 +356,8 @@ send :
   StepName ->
   Actor ->
   ScenarioRequest ->{IO, Async, State, Transport; ScenarioFailed}
-  ScenarioResponse
-let send sc step_name actor req =
-  let st = step sc step_name actor
-  execute_step_request st req
-
-/// Sends `req` using an existing `Step` handle, recording the exchange index on
-/// `st` for subsequent assertions.
-step_send : Step -> ScenarioRequest ->{IO, Async, State, Transport; ScenarioFailed} ScenarioResponse
-let step_send st req = execute_step_request st req
+  Exchange
+let send sc step_name actor req = step_send (step sc step_name actor) req
 
 /// Encodes `payload` with `codec`, attaches `Content-Type: application/json`,
 /// and sends the request through `st`.
@@ -408,29 +366,26 @@ send_json :
   a ->
   Step ->
   ScenarioRequest ->{IO, Async, State, Transport; ScenarioFailed}
-  ScenarioResponse
+  Exchange
 let send_json codec payload st req =
   match with_json_body codec payload req with
-  | Err msg -> fail_step_assertion st msg
-  | Ok encoded_req -> execute_step_request st encoded_req
+  | Err _ -> fail_without_response st (AssertionFailure JsonEncodeFailure) None
+  | Ok encoded_req -> step_send st encoded_req
 
-/// Asserts that `resp.status` equals `expected`.
-expect_status : Step -> Int -> ScenarioResponse ->{Async; ScenarioFailed} Unit
-let expect_status st expected resp =
-  if resp.status == expected then
-    ()
-  else
-    fail_step_assertion st ("expected HTTP status \{show expected}, got \{show resp.status}")
+/// Asserts that the original response status equals `expected`.
+expect_status : Int -> Exchange ->{Async; ScenarioFailed} Unit
+let expect_status expected exchange =
+  if (response exchange).status == expected then () else fail_exchange exchange StatusMismatch
 
-/// Parses `resp.body` as JSON and decodes it with `codec`, failing the step on
-/// malformed JSON or schema mismatch.
-expect_json : PureCodec Json a -> Step -> ScenarioResponse ->{Async; ScenarioFailed} a
-let expect_json codec st resp =
-  match Json.parse resp.body with
-  | Err err -> fail_step_assertion st ("invalid JSON response body: " ++ show err)
+/// Parses the response body as JSON and decodes it with `codec`, failing the
+/// exchange on malformed JSON or schema mismatch.
+expect_json : PureCodec Json a -> Exchange ->{Async; ScenarioFailed} a
+let expect_json codec exchange =
+  match Json.parse (response exchange).body with
+  | Err _ -> fail_exchange exchange InvalidJson
   | Ok raw_json ->
     match Codec.decode_result codec raw_json with
-    | Err err -> fail_step_assertion st ("JSON schema decode failed: " ++ show err)
+    | Err _ -> fail_exchange exchange JsonDecodeFailure
     | Ok decoded -> decoded
 
 matching_header_values : String -> List (String, String) -> List String
@@ -440,128 +395,58 @@ let matching_header_values target headers =
     (fun (name, value) -> if String.to_lower name == lower then Some value else None)
     headers
 
-/// Asserts that `resp` contains a header matching `name` (case-insensitive)
-/// with exact value `expected`. Sensitive header values are masked in failure
-/// messages (`VOID-04`).
-expect_header : Step -> String -> String -> ScenarioResponse ->{Async; ScenarioFailed} Unit
-let expect_header st name expected resp =
-  let values = matching_header_values name resp.headers
-  if List.any (== expected) values then
-    ()
-  else if Types.is_sensitive_header name then
-    fail_step_assertion
-      st
-      ("header '\{name}' did not match expected redacted value (\{Types.redacted_placeholder})")
-  else
-    match values with
-    | [] ->
-      fail_step_assertion st ("expected header '\{name}' = '\{expected}', but header was absent")
-    | _ ->
-      fail_step_assertion
-        st
-        ("expected header '\{name}' = '\{expected}', got [" ++ String.join ", " values ++ "]")
+/// Asserts that the response contains a header matching `name` (case-insensitive)
+/// with exact value `expected`. Only the failure category is recorded.
+expect_header : String -> String -> Exchange ->{Async; ScenarioFailed} Unit
+let expect_header name expected exchange =
+  match matching_header_values name (response exchange).headers with
+  | [] -> fail_exchange exchange MissingHeader
+  | values -> if not (List.any (== expected) values) then fail_exchange exchange HeaderMismatch
 
-/// Asserts that `resp` contains a header matching `name` (case-insensitive) and
-/// returns its first value.
-expect_header_present : Step -> String -> ScenarioResponse ->{Async; ScenarioFailed} String
-let expect_header_present st name resp =
-  match matching_header_values name resp.headers with
+/// Asserts that the response contains a header matching `name` (case-insensitive)
+/// and returns its first value.
+expect_header_present : String -> Exchange ->{Async; ScenarioFailed} String
+let expect_header_present name exchange =
+  match matching_header_values name (response exchange).headers with
   | [first, ..._] -> first
-  | [] -> fail_step_assertion st ("expected header '\{name}' to be present, but it was absent")
+  | [] -> fail_exchange exchange MissingHeader
 
-/// Asserts that `resp` does not contain any header matching `name`
+/// Asserts that the response does not contain any header matching `name`
 /// (case-insensitive).
-expect_no_header : Step -> String -> ScenarioResponse ->{Async; ScenarioFailed} Unit
-let expect_no_header st name resp =
-  match matching_header_values name resp.headers with
+expect_no_header : String -> Exchange ->{Async; ScenarioFailed} Unit
+let expect_no_header name exchange =
+  match matching_header_values name (response exchange).headers with
   | [] -> ()
-  | _ -> fail_step_assertion st ("expected header '\{name}' to be absent, but it was present")
+  | _ -> fail_exchange exchange UnexpectedHeader
 
 /// Asserts that `st`'s actor holds a cookie named `name` in its isolated cookie jar.
 expect_cookie : Step -> String ->{Async; ScenarioFailed} Unit
 let expect_cookie (Step inner) name =
-  if Actor.has_cookie name inner.actor then
-    ()
-  else
-    fail_step_assertion
-      (Step inner)
-      ("expected actor cookie '\{name}' to be present, but it was absent")
+  if Actor.has_cookie name inner.actor then () else fail_cookie (Step inner) MissingCookie
 
 /// Asserts that `st`'s actor does not hold a cookie named `name` in its
 /// isolated cookie jar.
 expect_no_cookie : Step -> String ->{Async; ScenarioFailed} Unit
 let expect_no_cookie (Step inner) name =
-  if not (Actor.has_cookie name inner.actor) then
+  if Actor.has_cookie name inner.actor then fail_cookie (Step inner) UnexpectedCookie
+
+/// Asserts that the response body contains `expected_substring`.
+expect_body_contains : String -> Exchange ->{Async; ScenarioFailed} Unit
+let expect_body_contains expected_substring exchange =
+  if String.contains expected_substring (response exchange).body then
     ()
   else
-    fail_step_assertion
-      (Step inner)
-      ("expected actor cookie '\{name}' to be absent, but it was present")
+    fail_exchange exchange BodyMismatch
 
-/// Asserts that `resp.body` contains `expected_substring`.
-expect_body_contains : Step -> String -> ScenarioResponse ->{Async; ScenarioFailed} Unit
-let expect_body_contains st expected_substring resp =
-  if String.contains expected_substring resp.body then
-    ()
-  else
-    fail_step_assertion st ("expected response body to contain '\{expected_substring}'")
-
-find_leaking_header : String -> List (String, String) -> Option String
-let rec find_leaking_header raw_secret headers =
-  match headers with
-  | [] -> None
-  | [(name, value), ...rest] ->
-    if String.contains raw_secret value then Some name else find_leaking_header raw_secret rest
-
-scrub_headers_secret : String -> List (String, String) -> List (String, String)
-let scrub_headers_secret raw_secret headers =
-  List.map
-    (fun (name, value) ->
-      if String.contains raw_secret value then
-        (name, String.replace_all raw_secret Types.redacted_placeholder value)
-      else
-        (name, value)
-    )
-    headers
-
-scrub_entry_secret : String -> TranscriptEntry -> TranscriptEntry
-let scrub_entry_secret raw_secret entry = {
-  ...entry
-  request_headers = scrub_headers_secret raw_secret entry.request_headers
-  response_headers = scrub_headers_secret raw_secret entry.response_headers
-}
-
-scrub_scenario_secret : Step -> String ->{Async} Unit
-let scrub_scenario_secret (Step st) raw_secret =
-  let (Scenario sc) = st.scenario
-  SynchronizedRef.update
-    (fun current -> {
-      ...current
-      entries = List.map (scrub_entry_secret raw_secret) current.entries
-    })
-    sc.state
-  SynchronizedRef.update
-    (Option.map (fun ex -> {
-      ...ex
-      request_headers = scrub_headers_secret raw_secret ex.request_headers
-      response_headers = scrub_headers_secret raw_secret ex.response_headers
-    }))
-    st.last_exchange
-
-/// Asserts that the secret inside `secret` never appears in `resp.body` or any
-/// header value of `resp`, without ever exposing the secret in diagnostics (`VOID-04`).
-expect_no_secret_in_body :
-  Step -> Redacted String -> ScenarioResponse ->{Async; ScenarioFailed} Unit
-let expect_no_secret_in_body st secret resp =
+/// Asserts that the secret never appears in the response body or any header value,
+/// without ever exposing the secret in diagnostics (`VOID-04`).
+expect_no_secret_in_body : Redacted String -> Exchange ->{Async; ScenarioFailed} Unit
+let expect_no_secret_in_body secret exchange =
   let raw = Redacted.reveal secret
+  let resp = response exchange
   if raw == "" then
     ()
   else if String.contains raw resp.body then
-    scrub_scenario_secret st raw
-    fail_step_assertion st "response body leaked a redacted secret"
-  else
-    match find_leaking_header raw resp.headers with
-    | Some header_name ->
-      scrub_scenario_secret st raw
-      fail_step_assertion st ("response header '\{header_name}' leaked a redacted secret")
-    | None -> ()
+    fail_exchange exchange SecretInBody
+  else if List.any (fun (_, value) -> String.contains raw value) resp.headers then
+    fail_exchange exchange SecretInHeader

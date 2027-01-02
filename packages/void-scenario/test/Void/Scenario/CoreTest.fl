@@ -11,7 +11,9 @@ module Void.Scenario.CoreTest
 
 import Codec
 import Deferred
+import Fail
 import FiberSet
+import Float
 import Redacted
 import SynchronizedRef
 import Test exposing (expect, to)
@@ -21,10 +23,13 @@ import Void.Scenario.Memory as Memory
 import Void.Scenario.Types as Types exposing (
   ActorId,
   ActorIdError(..),
+  AssertionReason(..),
   BaseUrlError(..),
+  FailureReason(..),
   ScenarioOutcome(..),
   StepName,
   StepNameError(..),
+  StepOutcome(..),
   TransportKind(..),
 )
 
@@ -32,6 +37,9 @@ type alias EchoPayload = {
   message : String
   count : Int
 } deriving Schema
+
+type alias NumericPayload = { private_amount : Float }
+  deriving Schema
 
 echo_codec : PureCodec Json EchoPayload
 let echo_codec = Codec.json EchoPayload.schema
@@ -60,15 +68,122 @@ let header_ci name headers =
   | None -> None
 
 assert_no_leaks : String -> List String -> String ->{; Test.AssertionFailed} Unit
-let rec assert_no_leaks label secrets text =
-  match secrets with
-  | [] -> ()
-  | [secret, ...rest] ->
-    Test.check
-      (Test.is_true
-        "\{label} leaked secret canary '\{secret}' in: \{text}"
-        (not (String.contains secret text)))
-    assert_no_leaks label rest text
+let assert_no_leaks label secrets text =
+  Test.check
+    (Test.is_true
+      ("\{label} exposed private data")
+      (not (List.any (String.contains _ text) secrets)))
+
+check_history : List String -> Types.Transcript ->{; Test.AssertionFailed} Unit
+let check_history markers history =
+  assert_no_leaks "structured history" markers (show history)
+  assert_no_leaks "formatted history" markers (Types.format_transcript history)
+  List.each
+    (fun entry ->
+      assert_no_leaks "step details" markers (show entry)
+      assert_no_leaks "step outcome" markers (show entry.outcome)
+      assert_no_leaks "formatted step" markers (Types.format_entry entry)
+    )
+    history.entries
+
+check_failure :
+  List String ->
+  FailureReason ->
+  ScenarioOutcome Unit ->{; Test.AssertionFailed}
+  Types.ScenarioFailure
+let check_failure markers reason outcome =
+  let ScenarioErrored failure = outcome else Fail.fail (Test.AssertionFailed "expected failure")
+  check_history markers failure.transcript
+  assert_no_leaks "failure" markers (show failure)
+  assert_no_leaks "typed error" markers (show (Types.ScenarioFailed failure))
+  assert_no_leaks "outcome" markers (show outcome)
+  assert_no_leaks "error result" markers (show (Types.outcome_to_result outcome))
+  assert_no_leaks "formatted failure" markers (Types.format_failure failure)
+  let message =
+    try
+      let _ = Scenario.assert_ok outcome
+      ""
+    with
+    | Test.AssertionFailed msg -> msg
+  assert_no_leaks "assert_ok" markers message
+  Test.check (Test.is_true "wrong failure category" (failure.reason == reason))
+  Test.check
+    (Test.is_true
+      "assert_ok lost failure context"
+      (String.contains (Types.step_name_text failure.step_name) message
+        && String.contains (Types.actor_id_text failure.actor) message
+        && String.contains (show reason) message))
+  failure
+
+private_markers : List String
+let private_markers = [
+  "private-host",
+  "private-path",
+  "private-query",
+  "private-fragment",
+  "private-request-name",
+  "private-request-value",
+  "private-request-body",
+  "private-response-name",
+  "private-response-value",
+  "private-response-body",
+  "private-auth",
+  "private-scheme",
+  "private-cookie-name",
+  "private-cookie-value",
+  "private-expected",
+  "private-error",
+  "private_amount",
+]
+
+private_request : Types.ScenarioRequest
+let private_request =
+  Scenario.patch "https://private-host/private-path?key=private-query#private-fragment"
+  |> Scenario.with_header "private-request-name" "private-request-value"
+  |> Scenario.with_text "private-request-body"
+
+private_response : Types.ScenarioResponse
+let private_response = {
+  status = 202
+  headers = [
+    ("private-response-name", "private-response-value"),
+    ("Set-Cookie", "private-cookie-name=private-cookie-value; Path=/"),
+  ]
+  body = "private-response-body"
+}
+
+check_private_assertion :
+  Types.ScenarioResponse ->
+  AssertionReason ->
+  (Scenario.Step -> Scenario.Exchange ->{Async; Types.ScenarioFailed} Unit) ->{IO, Async, State; Test.AssertionFailed}
+  Unit
+let check_private_assertion wire reason check =
+  let actor = Actor.guest (must_actor_id "reader")
+  let name = must_step_name "check response"
+  let transport = Memory.from_router (fun _ -> wire)
+  let outcome =
+    Scenario.run transport (fun sc ->
+      let st = Scenario.step sc name actor
+      check st (Scenario.step_send st private_request)
+    )
+  let failure = check_failure private_markers (AssertionFailure reason) outcome
+  let [sent, failed] = failure.transcript.entries else
+    Fail.fail (Test.AssertionFailed "expected exchange and assertion")
+  Test.check
+    (Test.is_true
+      "assertion lost its exchange"
+      (failure.step_index == 1
+        && failure.step_name == name
+        && failure.actor == Actor.actor_id actor
+        && sent.step_index == 1
+        && sent.method == Some Types.Patch
+        && sent.status == Some 202
+        && sent.outcome == StepSucceeded
+        && failed == { ...sent; outcome = StepFailed (AssertionFailure reason) }))
+  Test.check
+    (Test.is_true
+      "formatted assertion lost step details"
+      (String.contains "#1 [reader] check response: PATCH -> 202" (Types.format_entry failed)))
 
 suite "Void.Scenario.Types opaque boundaries" {
   test "ActorId enforces 1..=64 ASCII [A-Za-z0-9._-] boundary" {
@@ -197,7 +312,230 @@ suite "Void.Scenario.Types opaque boundaries" {
   }
 }
 
+suite "Void.Scenario.Types standalone header masking" {
+  test "only known names are masked, without changing spelling, duplicates or order" {
+    let names = [" AUTHORIZATION ", "Proxy-Authorization", "cooKIE", "Set-Cookie", "X-Api-Key"]
+    List.each (fun name ->
+      expect (Types.is_sensitive_header name) |> to.be_true
+      Test.check (Test.is_true "sensitive value retained"
+        (Types.redact_header (name, "private-value") == (name, "<redacted>")))
+    ) names
+    expect (Types.is_sensitive_header "X-Cookie") |> to.equal false
+    let headers = [
+      ("Set-Cookie", "first"),
+      ("X-Cookie", "unchanged"),
+      ("Set-Cookie", "second"),
+      (" authorization ", "third"),
+    ]
+    let expected = [
+      ("Set-Cookie", "<redacted>"),
+      ("X-Cookie", "unchanged"),
+      ("Set-Cookie", "<redacted>"),
+      (" authorization ", "<redacted>"),
+    ]
+    Test.check (Test.is_true "wrong masked headers" (Types.redact_headers headers == expected))
+  }
+}
+
 suite "Void.Scenario secret redaction (VOID-04)" {
+  test "only safe metadata survives a successful exchange and the result stays private" {
+    let actor =
+      Actor.with_custom_auth (must_actor_id "writer") "private-scheme" (Redacted.make "private-auth")
+    let name = must_step_name "update"
+    assert_no_leaks "actor" private_markers (show actor)
+    assert_no_leaks "actor auth" private_markers (show (Actor.actor_auth actor))
+    let Ok base = Types.parse_base_url "https://private-host/private-path" else
+      Fail.fail (Test.AssertionFailed "invalid URL fixture")
+    assert_no_leaks "base URL" private_markers (show base)
+    let transport =
+      Memory.from_fallible_router (fun req ->
+        if req.path == private_request.path
+          && req.method == Types.Patch
+          && req.body == Some "private-request-body"
+          && header_ci "private-request-name" req.headers == Some "private-request-value"
+          && header_ci "authorization" req.headers == Some "private-scheme private-auth"
+          && header_ci "content-type" req.headers == Some "text/plain; charset=utf-8" then
+          Ok private_response
+        else
+          Err "unexpected request"
+      )
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let st = Scenario.step sc name actor
+        let exchange = Scenario.step_send st private_request
+        let current = Scenario.transcript sc
+        check_history private_markers current
+        expect (List.length current.entries) |> to.equal 1
+        Scenario.expect_status 202 exchange
+        Scenario.expect_cookie st "private-cookie-name"
+        Scenario.expect_header "private-response-name" "private-response-value" exchange
+        Scenario.expect_body_contains "private-response-body" exchange
+        let value = Scenario.expect_header_present "private-response-name" exchange
+        Test.check (Test.is_true "wrong live header" (value == "private-response-value"))
+        Scenario.response exchange
+      )
+    let ScenarioPassed report = outcome else Fail.fail (Test.AssertionFailed "exchange failed")
+    check_history private_markers report.transcript
+    assert_no_leaks "standalone report" private_markers (show report)
+    assert_no_leaks "success outcome" private_markers (show outcome)
+    assert_no_leaks "success result" private_markers (show (Types.outcome_to_result outcome))
+    Test.check (Test.is_true "lost live response" (Types.report_value report == private_response))
+    let same = Types.scenario_report report.transcript private_response
+    let other = Types.scenario_report report.transcript { ...private_response; body = "" }
+    Test.check
+      (Test.is_true
+        "result equality"
+        (report == same && report != other
+          && outcome == ScenarioPassed same && outcome != ScenarioPassed other))
+    let [entry] = report.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected one successful step")
+    Test.check
+      (Test.is_true
+        "wrong successful step"
+        (entry.step_index == 1
+          && entry.step_name == name
+          && entry.actor == Actor.actor_id actor
+          && entry.method == Some Types.Patch
+          && entry.status == Some 202
+          && entry.outcome == StepSucceeded))
+    Test.check
+      (Test.is_true
+        "formatted success lost step details"
+        (String.contains "#1 [writer] update: PATCH -> 202" (Types.format_transcript report.transcript)))
+  }
+
+  test "a returned exchange shows only its safe entry and still exposes the live response explicitly" {
+    let actor = Actor.guest (must_actor_id "reader")
+    let name = must_step_name "read"
+    let transport = Memory.from_router (fun _ -> private_response)
+    let outcome = Scenario.run transport (Scenario.send _ name actor private_request)
+    let report = Scenario.assert_ok outcome
+    let exchange = Types.report_value report
+    assert_no_leaks "exchange" private_markers (show exchange)
+    assert_no_leaks "exchange report" private_markers (show report)
+    assert_no_leaks "exchange outcome" private_markers (show outcome)
+    assert_no_leaks "exchange result" private_markers (show (Types.outcome_to_result outcome))
+    Test.check (Test.is_true "exchange lost attribution"
+      (String.contains "#1 [reader] read: PATCH -> 202" (show exchange)))
+    Test.check (Test.is_true "lost live response" (Scenario.response exchange == private_response))
+  }
+
+  test "transport failure discards arbitrary error text and retains earlier history" {
+    let actor = Actor.guest (must_actor_id "writer")
+    let name = must_step_name "update"
+    let transport =
+      Memory.from_fallible_router (fun req ->
+        if req.method == Types.Get then Ok private_response else Err ("private-error " ++ req.path)
+      )
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let _ = Scenario.send sc (must_step_name "read") actor (Scenario.get "/private-path")
+        let _ = Scenario.send sc name actor private_request
+        ()
+      )
+    let failure = check_failure private_markers TransportFailure outcome
+    let [first, failed] = failure.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected exchange and transport failure")
+    Test.check
+      (Test.is_true
+        "wrong transport history"
+        (first.step_index == 1
+          && first.status == Some 202
+          && first.outcome == StepSucceeded
+          && failure.step_index == 2
+          && failure.step_name == name
+          && failure.actor == Actor.actor_id actor
+          && failed.step_index == 2
+          && failed.method == Some Types.Patch
+          && failed.status == None
+          && failed.outcome == StepFailed TransportFailure))
+    Test.check
+      (Test.is_true
+        "formatted transport failure lost step details"
+        (String.contains "#2 [writer] update: PATCH" (Types.format_failure failure)))
+  }
+
+  test "assertions classify failures without retaining names, expectations, values or codec errors" {
+    let check = check_private_assertion private_response
+    check HeaderMismatch
+      (fun _ resp -> Scenario.expect_header "private-response-name" "private-expected" resp)
+    check MissingHeader
+      (fun _ resp -> Scenario.expect_header "private-expected" "private-error" resp)
+    check MissingHeader (fun _ resp ->
+      let _ = Scenario.expect_header_present "private-expected" resp
+      ()
+    )
+    check UnexpectedHeader (fun _ resp -> Scenario.expect_no_header "private-response-name" resp)
+    check MissingCookie (fun st _ -> Scenario.expect_cookie st "private-expected")
+    check UnexpectedCookie (fun st _ -> Scenario.expect_no_cookie st "private-cookie-name")
+    check BodyMismatch (fun _ resp -> Scenario.expect_body_contains "private-expected" resp)
+    check SecretInHeader (fun _ resp ->
+      Scenario.expect_no_secret_in_body (Redacted.make "private-response-value") resp
+    )
+    check SecretInBody (fun _ resp ->
+      Scenario.expect_no_secret_in_body (Redacted.make "private-response-body") resp
+    )
+    check InvalidJson (fun _ resp ->
+      let _ = Scenario.expect_json echo_codec resp
+      ()
+    )
+    let rejecting_codec : PureCodec Json EchoPayload =
+      Codec.transform_result
+        (fun _ -> Err (SchemaError [{ path = "private-path"; message = "private-error" }]))
+        (fun value -> value)
+        echo_codec
+    let wire = { ...private_response; body = "{\"message\":\"private-response-body\",\"count\":1}" }
+    check_private_assertion wire JsonDecodeFailure (fun _ resp ->
+      let _ = Scenario.expect_json rejecting_codec resp
+      ()
+    )
+  }
+
+  test "encoding failure on a reused step does not inherit the previous exchange" {
+    let codec = Codec.json NumericPayload.schema
+    let payload = { private_amount = Float.nan }
+    let transport = Memory.from_router (fun _ -> private_response)
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let st = Scenario.step sc (must_step_name "encode") (Actor.guest (must_actor_id "writer"))
+        let _ = Scenario.step_send st (Scenario.get "/first")
+        let _ = Scenario.send_json codec payload st private_request
+        ()
+      )
+    let failure = check_failure private_markers (AssertionFailure JsonEncodeFailure) outcome
+    let [sent, failed] = failure.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected one response and one local encoding failure")
+    expect (sent.step_index, sent.method, sent.status) |> to.equal (1, Some Types.Get, Some 202)
+    expect failure.step_index |> to.equal 2
+    expect (failed.step_index, failed.method, failed.status) |> to.equal (2, None, None)
+  }
+
+  test "encoding failure is classified without dispatch or a made-up request" {
+    let codec = Codec.json NumericPayload.schema
+    let payload = { private_amount = Float.nan }
+    let Err message = Scenario.with_json_body codec payload private_request else
+      Fail.fail (Test.AssertionFailed "non-finite number accepted")
+    Test.check (Test.is_true "builder exposed codec details" (message == "failed to encode JSON request body"))
+    let called = SynchronizedRef.make false
+    let transport =
+      Memory.from_router (fun _ ->
+        SynchronizedRef.set true called
+        private_response
+      )
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let st = Scenario.step sc (must_step_name "encode") (Actor.guest (must_actor_id "writer"))
+        let _ = Scenario.send_json codec payload st private_request
+        ()
+      )
+    let failure = check_failure private_markers (AssertionFailure JsonEncodeFailure) outcome
+    expect (SynchronizedRef.get called) |> to.equal false
+    let [entry] = failure.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected one encoding failure")
+    expect entry.method |> to.equal None
+    expect entry.status |> to.equal None
+  }
+
   test "Show and failure transcripts never reveal credentials or sensitive headers" {
     let bearer_canary = "CANARY_BEARER_SECRET_991"
     let token_canary = "CANARY_TOKEN_SECRET_992"
@@ -244,7 +582,11 @@ suite "Void.Scenario secret redaction (VOID-04)" {
           |> Scenario.with_header "X-Api-Key" apikey_canary
           |> Scenario.with_header "Proxy-Authorization" ("Basic " ++ proxy_canary)
         let resp = Scenario.step_send st req
-        Scenario.expect_status st 201 resp
+        let snapshot = Scenario.transcript sc
+        expect (List.map .step_index snapshot.entries) |> to.equal [1]
+        let shown = show snapshot
+        expect (List.any (String.contains _ shown) all_canaries) |> to.equal false
+        Scenario.expect_status 201 resp
       )
 
     match outcome with
@@ -258,8 +600,8 @@ suite "Void.Scenario secret redaction (VOID-04)" {
       assert_no_leaks "show failure" all_canaries shown_failure
       Test.check
         (Test.is_true
-          "expected <redacted> placeholder in transcript"
-          (String.contains Types.redacted_placeholder rendered_transcript))
+          "expected status mismatch in transcript"
+          (String.contains "StatusMismatch" rendered_transcript))
       let assertion_msg =
         try
           let _ = Scenario.assert_ok outcome
@@ -289,15 +631,12 @@ suite "Void.Scenario secret redaction (VOID-04)" {
       Scenario.run body_leak_transport (fun sc ->
         let st = Scenario.step sc st_name alice
         let resp = Scenario.step_send st (Scenario.get "/profile")
-        Scenario.expect_no_secret_in_body st secret resp
+        Scenario.expect_no_secret_in_body secret resp
       )
     match body_outcome with
     | ScenarioErrored failure ->
       assert_no_leaks "body leak failure" [secret_canary] (Types.format_failure failure)
-      Test.check
-        (Test.is_true
-          "expected body leak reason"
-          (String.contains "body leaked" failure.reason))
+      expect failure.reason |> to.equal (AssertionFailure SecretInBody)
     | ScenarioPassed _ -> Test.check (Test.is_true "expected body leak failure" false)
 
     let hdr_leak_transport =
@@ -309,17 +648,11 @@ suite "Void.Scenario secret redaction (VOID-04)" {
     let hdr_outcome =
       Scenario.run hdr_leak_transport (fun sc ->
         let st = Scenario.step sc st_name alice
-        let resp = Scenario.step_send st (Scenario.get "/profile")
-        Scenario.expect_no_secret_in_body st secret resp
+        let req = Scenario.get "/profile" |> Scenario.with_header "x-trace" secret_canary
+        let resp = Scenario.step_send st req
+        Scenario.expect_no_secret_in_body secret resp
       )
-    match hdr_outcome with
-    | ScenarioErrored failure ->
-      assert_no_leaks "header leak failure" [secret_canary] (Types.format_failure failure)
-      Test.check
-        (Test.is_true
-          "expected header leak reason"
-          (String.contains "x-debug-token" failure.reason))
-    | ScenarioPassed _ -> Test.check (Test.is_true "expected header leak failure" false)
+    ignore (check_failure [secret_canary, "x-debug-token"] (AssertionFailure SecretInHeader) hdr_outcome)
 
     // Failing expect_header on a sensitive header masks expected and actual values.
     let sensitive_canary = "SENSITIVE_HEADER_VALUE_888"
@@ -334,7 +667,7 @@ suite "Void.Scenario secret redaction (VOID-04)" {
       Scenario.run sensitive_transport (fun sc ->
         let st = Scenario.step sc st_name alice
         let resp = Scenario.step_send st (Scenario.get "/cookie")
-        Scenario.expect_header st "set-cookie" expected_canary resp
+        Scenario.expect_header "set-cookie" expected_canary resp
       )
     match sensitive_outcome with
     | ScenarioErrored failure ->
@@ -343,6 +676,115 @@ suite "Void.Scenario secret redaction (VOID-04)" {
         [sensitive_canary, expected_canary]
         (Types.format_failure failure)
     | ScenarioPassed _ -> Test.check (Test.is_true "expected sensitive expect_header failure" false)
+  }
+}
+
+suite "Void.Scenario assertion attribution" {
+  test "a delayed assertion on a reused step keeps the response it checked" {
+    let actor = Actor.guest (must_actor_id "alice")
+    let name = must_step_name "write then read"
+    let transport =
+      Memory.from_router (fun req ->
+        if req.method == Types.Post then
+          { status = 201; headers = []; body = "" }
+        else
+          { status = 204; headers = []; body = "" }
+      )
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let st = Scenario.step sc name actor
+        let first = Scenario.step_send st (Scenario.post "/create")
+        let second = Scenario.step_send st (Scenario.get "/read")
+        Scenario.expect_status 204 second
+        Scenario.expect_status 204 first
+      )
+    let failure = check_failure [] (AssertionFailure StatusMismatch) outcome
+    let [first, second, failed] = failure.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected two exchanges and an assertion")
+    expect (second.step_index, second.method, second.status) |> to.equal (2, Some Types.Get, Some 204)
+    expect failure.step_index |> to.equal 1
+    expect (failed.step_index, failed.method, failed.status) |> to.equal (1, Some Types.Post, Some 201)
+    expect failed |> to.equal { ...first; outcome = Types.StepFailed failure.reason }
+  }
+
+  test "equal statuses and interleaved sends cannot replace a delayed second exchange" {
+    let actor = Actor.guest (must_actor_id "alice")
+    let name = must_step_name "read and write"
+    let transport =
+      Memory.from_router (fun req -> { status = 200; headers = []; body = req.path })
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let st = Scenario.step sc name actor
+        let first = Scenario.step_send st (Scenario.get "/first")
+        let second =
+          Scenario.send_json echo_codec { message = "save"; count = 1 } st (Scenario.post "/second")
+        let other = Scenario.send sc name actor (Scenario.get "/other")
+        let last = Scenario.step_send st (Scenario.get "/last")
+        Scenario.expect_body_contains "/first" first
+        Scenario.expect_body_contains "/second" second
+        Scenario.expect_body_contains "/other" other
+        Scenario.expect_body_contains "/last" last
+        Scenario.expect_body_contains "/last" second
+      )
+    let failure = check_failure ["/first", "/second", "/other", "/last"] (AssertionFailure BodyMismatch) outcome
+    let [first, second, other, last, failed] = failure.transcript.entries else
+      Fail.fail (Test.AssertionFailed "expected four exchanges and an assertion")
+    expect (first.step_index, other.step_index, last.step_index) |> to.equal (1, 3, 4)
+    expect failure.step_index |> to.equal 2
+    expect (failed.step_index, failed.method, failed.status) |> to.equal (2, Some Types.Post, Some 200)
+    expect failed |> to.equal { ...second; outcome = Types.StepFailed failure.reason }
+  }
+
+  test "a later step with the same actor and name cannot replace an exchange" {
+    let actor = Actor.guest (must_actor_id "alice")
+    let name = must_step_name "check session"
+    let transport =
+      Memory.from_router (fun req ->
+        if req.path == "/login" then
+          { status = 201; headers = [("Set-Cookie", "sid=test; Path=/")]; body = "" }
+        else
+          { status = 204; headers = []; body = "" }
+      )
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let login = Scenario.step sc name actor
+        let _ = Scenario.step_send login (Scenario.post "/login")
+        let _ = Scenario.send sc name actor (Scenario.get "/other")
+        Scenario.expect_no_cookie login "sid"
+      )
+    match outcome with
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected cookie assertion failure" false)
+    | ScenarioErrored failure ->
+      expect failure.step_index |> to.equal 1
+      expect failure.reason |> to.equal (AssertionFailure UnexpectedCookie)
+      let [login, other, failed] = failure.transcript.entries else
+        Test.check (Test.is_true "expected two exchanges and an assertion" false)
+      expect (login.step_index, login.method, login.status) |> to.equal (1, Some Types.Post, Some 201)
+      expect (other.step_index, other.method, other.status) |> to.equal (2, Some Types.Get, Some 204)
+      expect failed.outcome |> to.equal (Types.StepFailed failure.reason)
+      expect (failed == { ...login; outcome = failed.outcome }) |> to.be_true
+  }
+
+  test "an unsent step gets its own sequence number without borrowing a response" {
+    let actor = Actor.guest (must_actor_id "alice")
+    let name = must_step_name "check session"
+    let transport = Memory.from_router (fun _ -> { status = 202; headers = []; body = "" })
+    let outcome =
+      Scenario.run transport (fun sc ->
+        let _ = Scenario.send sc name actor (Scenario.post "/other")
+        let unsent = Scenario.step sc name actor
+        Scenario.expect_cookie unsent "sid"
+      )
+    match outcome with
+    | ScenarioPassed _ -> Test.check (Test.is_true "expected missing cookie failure" false)
+    | ScenarioErrored failure ->
+      expect failure.step_index |> to.equal 2
+      expect failure.reason |> to.equal (AssertionFailure MissingCookie)
+      let [other, failed] = failure.transcript.entries else
+        Test.check (Test.is_true "expected one exchange and an assertion" false)
+      expect (other.step_index, other.status) |> to.equal (1, Some 202)
+      expect (failed.step_index, failed.method, failed.status) |> to.equal (2, None, None)
+      expect failed.outcome |> to.equal (Types.StepFailed failure.reason)
   }
 }
 
@@ -385,42 +827,41 @@ suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
 
         let s1 = Scenario.step sc (must_step_name "alice logs in") alice
         let r1 = Scenario.step_send s1 (Scenario.post "/login/alice")
-        Scenario.expect_status s1 200 r1
+        Scenario.expect_status 200 r1
         Scenario.expect_cookie s1 "sid"
         Scenario.expect_cookie s1 "theme"
 
         let s2 = Scenario.step sc (must_step_name "alice calls me") alice
         let r2 = Scenario.step_send s2 (Scenario.get "/me/alice")
-        Scenario.expect_status s2 200 r2
+        Scenario.expect_status 200 r2
 
         let s3 = Scenario.step sc (must_step_name "bob calls me") bob
         let r3 = Scenario.step_send s3 (Scenario.get "/me/bob")
-        Scenario.expect_status s3 200 r3
+        Scenario.expect_status 200 r3
         Scenario.expect_no_cookie s3 "sid"
 
         let s4 = Scenario.step sc (must_step_name "guest calls public") guest
         let r4 = Scenario.step_send s4 (Scenario.get "/public")
-        Scenario.expect_status s4 200 r4
+        Scenario.expect_status 200 r4
         Scenario.expect_no_cookie s4 "sid"
 
         let s5 = Scenario.step sc (must_step_name "alice logs out") alice
         let r5 = Scenario.step_send s5 (Scenario.post "/logout/alice")
-        Scenario.expect_status s5 204 r5
+        Scenario.expect_status 204 r5
         Scenario.expect_no_cookie s5 "sid"
         Scenario.expect_no_cookie s5 "theme"
 
         let s6 = Scenario.step sc (must_step_name "alice after logout") alice
         let r6 = Scenario.step_send s6 (Scenario.get "/after-logout")
-        Scenario.expect_status s6 200 r6
+        Scenario.expect_status 200 r6
         Actor.cookie_names alice
       )
       |> Scenario.assert_ok
 
     expect report.transport |> to.equal InMemory
-    expect report.value |> to.equal []
+    expect (Types.report_value report) |> to.equal []
     expect (List.length report.transcript.entries) |> to.equal 6
-    expect (SynchronizedRef.get seen_requests)
-      |> to.equal [
+    let expected_requests = [
         ("/login/alice", Some "Bearer alice-jwt", None),
         ("/me/alice", Some "Bearer alice-jwt", Some "sid=alice-cookie-val; theme=dark"),
         ("/me/bob", Some "Token bob-tok", None),
@@ -428,6 +869,7 @@ suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
         ("/logout/alice", Some "Bearer alice-jwt", Some "sid=alice-cookie-val; theme=dark"),
         ("/after-logout", Some "Bearer alice-jwt", None),
       ]
+    Test.check (Test.is_true "wrong isolated requests" (SynchronizedRef.get seen_requests == expected_requests))
   }
 
   test "send_json and expect_json round-trip typed payloads and surface transport/decode errors" {
@@ -454,15 +896,15 @@ suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
             { message = "hello"; count = 7 }
             st
             (Scenario.post "/echo")
-        Scenario.expect_status st 201 resp
-        Scenario.expect_header st "x-seen-ct" "application/json" resp
-        Scenario.expect_no_header st "x-missing" resp
-        Scenario.expect_body_contains st "hello" resp
-        Scenario.expect_json echo_codec st resp
+        Scenario.expect_status 201 resp
+        Scenario.expect_header "x-seen-ct" "application/json" resp
+        Scenario.expect_no_header "x-missing" resp
+        Scenario.expect_body_contains "hello" resp
+        Scenario.expect_json echo_codec resp
       )
       |> Scenario.assert_ok
 
-    expect report.value |> to.equal { message = "hello"; count = 7 }
+    expect (Types.report_value report) |> to.equal { message = "hello"; count = 7 }
 
     let fail_transport = Memory.from_fallible_router (fun _req -> Err "connection refused")
     let failed_outcome =
@@ -473,10 +915,8 @@ suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
     match failed_outcome with
     | ScenarioErrored failure ->
       expect failure.step_index |> to.equal 1
-      Test.check
-        (Test.is_true
-          "expected connection refused reason"
-          (String.contains "connection refused" failure.reason))
+      expect failure.reason |> to.equal TransportFailure
+      expect (List.map .status failure.transcript.entries) |> to.equal [None]
     | ScenarioPassed _ -> Test.check (Test.is_true "expected transport error" false)
 
     // Invalid JSON body fails expect_json cleanly with ScenarioErrored.
@@ -489,14 +929,11 @@ suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
         let resp = Scenario.step_send st (Scenario.get "/not-json")
         expect (Scenario.transport_kind sc) |> to.equal InMemory
         expect (List.length (Scenario.transcript sc).entries) |> to.equal 1
-        Scenario.expect_json echo_codec st resp
+        Scenario.expect_json echo_codec resp
       )
     match Types.outcome_to_result bad_json_outcome with
     | Err failure ->
-      Test.check
-        (Test.is_true
-          "expected invalid JSON reason"
-          (String.contains "invalid JSON" failure.reason))
+      expect failure.reason |> to.equal (AssertionFailure InvalidJson)
     | Ok _ -> Test.check (Test.is_true "expected invalid JSON decode error" false)
 
     // clear_cookies clears only the targeted actor and preserves peer cookies.
@@ -514,14 +951,14 @@ suite "Void.Scenario multi-actor isolation, cookies, and JSON helpers" {
         let s2 = Scenario.step sc (must_step_name "a2 set cookie") a2
         let r1 = Scenario.step_send s1 (Scenario.get "/c")
         let _ = Scenario.step_send s2 (Scenario.get "/c")
-        let req_id = Scenario.expect_header_present s1 "x-req-id" r1
+        let req_id = Scenario.expect_header_present "x-req-id" r1
         Actor.clear_cookies a1
         Scenario.expect_no_cookie s1 "sid"
         Scenario.expect_cookie s2 "sid"
         req_id
       )
       |> Scenario.assert_ok
-    expect cookie_report.value |> to.equal "req-42"
+    expect (Types.report_value cookie_report) |> to.equal "req-42"
   }
 }
 
@@ -569,12 +1006,12 @@ suite "Void.Scenario deterministic concurrency without sleep" {
               { propagateInterruption = false; startImmediately = true }
               (task {
                 let r_alice = Scenario.step_send s_alice (Scenario.get "/slow-alice")
-                Scenario.expect_status s_alice 200 r_alice
+                Scenario.expect_status 200 r_alice
               })
               fibers
           Deferred.await_ alice_entered
           let r_bob = Scenario.step_send s_bob (Scenario.get "/fast-bob")
-          Scenario.expect_status s_bob 200 r_bob
+          Scenario.expect_status 200 r_bob
           let _ = Deferred.succeed () bob_done
           let _ = Deferred.succeed () release_alice
           FiberSet.await_empty fibers
@@ -587,11 +1024,13 @@ suite "Void.Scenario deterministic concurrency without sleep" {
       )
       |> Scenario.assert_ok
 
-    expect report.value
-      |> to.equal (Some "alice-concurrent-secret", Some "bob-concurrent-secret")
+    Test.check
+      (Test.is_true
+        "wrong concurrent actor cookies"
+        (Types.report_value report == (Some "alice-concurrent-secret", Some "bob-concurrent-secret")))
     expect (SynchronizedRef.get seen_order) |> to.equal ["alice-enter", "bob-run", "alice-exit"]
-    let indices = List.map .step_index report.transcript.entries
-    expect indices |> to.equal [1, 2]
+    let attribution entry = (entry.step_index, Types.actor_id_text entry.actor)
+    expect (List.map attribution report.transcript.entries) |> to.equal [(1, "bob"), (2, "alice")]
     let rendered = Types.format_transcript report.transcript
     assert_no_leaks
       "concurrent transcript"

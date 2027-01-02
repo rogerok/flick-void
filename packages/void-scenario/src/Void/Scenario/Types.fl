@@ -3,7 +3,7 @@
 /// across Flick VM, Go, JS `rt`, and JS `effect`).
 ///
 /// Follows ADR-0001 (opaque validated boundaries), `VOID-04` (automatic redaction
-/// of credentials and sensitive HTTP headers in `Show` and failure transcripts),
+/// of private data in `Show` and failure transcripts),
 /// and `VOID-06` (explicit ADTs instead of nullable/boolean flag bags).
 module Void.Scenario.Types exposing (
   ActorIdError(..),
@@ -17,13 +17,18 @@ module Void.Scenario.Types exposing (
   ActorAuth(..),
   ScenarioRequest,
   ScenarioResponse,
+  AssertionReason(..),
+  FailureReason(..),
   StepOutcome(..),
   TranscriptEntry,
   Transcript,
   ScenarioFailure,
   ScenarioFailed(..),
+  ScenarioValue,
   ScenarioReport,
   ScenarioOutcome(..),
+  scenario_report,
+  report_value,
   max_actor_id_bytes,
   max_step_name_bytes,
   redacted_placeholder,
@@ -55,7 +60,7 @@ let max_actor_id_bytes = 64
 max_step_name_bytes : Int
 let max_step_name_bytes = 128
 
-/// Canonical placeholder substituted for redacted header values and secrets.
+/// Placeholder used instead of displaying private data.
 redacted_placeholder : String
 let redacted_placeholder = "<redacted>"
 
@@ -83,7 +88,8 @@ opaque unboxed type ActorId = ActorId String
   deriving Eq, Show
 
 /// Opaque validated scenario step label (`1..=128` printable ASCII bytes,
-/// non-blank, no CR/LF or control characters).
+/// non-blank, no CR/LF or control characters). Like `ActorId`, this is a public
+/// label: never include credentials, URL parameters or other private data.
 opaque unboxed type StepName = StepName String
   deriving Eq, Show
 
@@ -91,7 +97,10 @@ opaque unboxed type StepName = StepName String
 /// `https://host[:port][/prefix]`), normalized with lowercase scheme/host,
 /// no trailing `/`, and no query, fragment, whitespace, or userinfo.
 opaque unboxed type BaseUrl = BaseUrl String
-  deriving Eq, Show
+  deriving Eq
+
+instance Show BaseUrl =
+  let show _ = redacted_placeholder
 
 /// Execution transport driving a scenario (`VOID-06`).
 type TransportKind = InMemory | InProcess | InProcessHandled | LiveHttp
@@ -116,7 +125,7 @@ instance Show ActorAuth =
     | Guest -> "Guest"
     | Bearer _ -> "Bearer(\{redacted_placeholder})"
     | Token _ -> "Token(\{redacted_placeholder})"
-    | CustomScheme scheme _ -> "CustomScheme(\{scheme}, \{redacted_placeholder})"
+    | CustomScheme _ _ -> "CustomScheme(\{redacted_placeholder})"
 
 /// Transport-independent HTTP request passed to a `ScenarioTransport`.
 type alias ScenarioRequest = {
@@ -134,26 +143,39 @@ type alias ScenarioResponse = {
   body : String
 }
 
-/// Explicit outcome recorded for one scenario step (`VOID-06`).
-type StepOutcome =
-  | StepSucceeded { status : Int }
-  | StepTransportFailed String
-  | StepAssertionFailed String
+/// Assertion categories never carry operands, header names or codec messages.
+type AssertionReason =
+  | StatusMismatch
+  | JsonEncodeFailure
+  | InvalidJson
+  | JsonDecodeFailure
+  | MissingHeader
+  | HeaderMismatch
+  | UnexpectedHeader
+  | MissingCookie
+  | UnexpectedCookie
+  | BodyMismatch
+  | SecretInBody
+  | SecretInHeader
   deriving Eq, Show
 
-/// One redacted step record in a scenario `Transcript`.
-///
-/// Both `request_headers` and `response_headers` have sensitive header values
-/// replaced with `"<redacted>"` before entering the transcript (`VOID-04`).
+/// The same bounded reason appears in history, typed errors and diagnostics.
+type FailureReason = TransportFailure | AssertionFailure AssertionReason
+  deriving Eq, Show
+
+/// Explicit outcome recorded for one scenario step (`VOID-06`).
+type StepOutcome = StepSucceeded | StepFailed FailureReason
+  deriving Eq, Show
+
+/// The only exchange data retained for history and step assertions (`VOID-04`).
+/// No transport supplies a trusted route template; raw paths are never used.
+/// Before a request, neither method nor response status is available.
 type alias TranscriptEntry = {
   step_index : Int
   step_name : StepName
   actor : ActorId
-  method : ScenarioMethod
-  path : String
+  method : Option ScenarioMethod
   status : Option Int
-  request_headers : List (String, String)
-  response_headers : List (String, String)
   outcome : StepOutcome
 }
 
@@ -169,7 +191,7 @@ type alias ScenarioFailure = {
   step_index : Int
   step_name : StepName
   actor : ActorId
-  reason : String
+  reason : FailureReason
   transcript : Transcript
 }
 
@@ -178,12 +200,34 @@ type alias ScenarioFailure = {
 type error ScenarioFailed = ScenarioFailed ScenarioFailure
   deriving Eq, Show
 
-/// Result payload returned when a scenario completes without failure.
+/// Caller-owned data can include a live response. Compare the original value
+/// for equality, but never render it as part of a diagnostic.
+opaque type ScenarioValue a = ScenarioValue a
+  deriving Eq
+
+instance Show (ScenarioValue a) =
+  let show _ = redacted_placeholder
+
+/// Successful scenario report. Use `report_value` to access the script result.
 type alias ScenarioReport a = {
   transport : TransportKind
-  value : a
+  value : ScenarioValue a
   transcript : Transcript
 }
+
+/// Pairs a transcript with a private result without requiring `Show` on the result.
+scenario_report : Transcript -> a -> ScenarioReport a
+let scenario_report transcript value = {
+  transport = transcript.transport
+  value = ScenarioValue value
+  transcript
+}
+
+/// Explicitly extracts the unmodified script result, which may contain secrets.
+report_value : ScenarioReport a -> a
+let report_value report =
+  let (ScenarioValue value) = report.value
+  value
 
 /// Explicit top-level outcome of running a scenario (`VOID-06`).
 type ScenarioOutcome a = ScenarioPassed (ScenarioReport a) | ScenarioErrored ScenarioFailure
@@ -457,8 +501,8 @@ let method_text method =
   | Head -> "HEAD"
   | Options -> "OPTIONS"
 
-/// Returns `true` when `name` (case-insensitive) is a sensitive HTTP header
-/// whose value must be redacted in scenario transcripts (`VOID-04`).
+/// Recognizes five known sensitive header names after trimming and ignoring case.
+/// Other headers may also contain secrets; this is not a diagnostic allowlist.
 is_sensitive_header : String -> Bool
 let is_sensitive_header name =
   let lower = String.to_lower (String.trim name)
@@ -468,30 +512,22 @@ let is_sensitive_header name =
     || lower == "set-cookie"
     || lower == "x-api-key"
 
-/// Redacts a single `(name, value)` HTTP header pair if `name` is sensitive.
+/// Masks the value of a known sensitive header, preserving its original name.
+/// Unknown headers pass through unchanged and may still contain private data.
 redact_header : (String, String) -> (String, String)
 let redact_header (name, value) =
   if is_sensitive_header name then (name, redacted_placeholder) else (name, value)
 
-/// Redacts every sensitive header pair in a list while preserving order.
+/// Masks known sensitive headers in order, preserving duplicates. Do not use
+/// the result for diagnostics: scenario transcripts retain no headers at all.
 redact_headers : List (String, String) -> List (String, String)
 let redact_headers headers = List.map redact_header headers
-
-format_header_pair : (String, String) -> String
-let format_header_pair (name, value) = name ++ ": " ++ value
-
-format_header_summary : String -> List (String, String) -> String
-let format_header_summary label headers =
-  match headers with
-  | [] -> ""
-  | _ -> " " ++ label ++ "=[" ++ String.join ", " (List.map format_header_pair headers) ++ "]"
 
 format_outcome : StepOutcome -> String
 let format_outcome outcome =
   match outcome with
-  | StepSucceeded { status } -> "ok(\{show status})"
-  | StepTransportFailed reason -> "transport-error(\{reason})"
-  | StepAssertionFailed reason -> "assertion-failed(\{reason})"
+  | StepSucceeded -> "ok"
+  | StepFailed reason -> show reason
 
 /// Formats one redacted `TranscriptEntry` into a single diagnostic line.
 format_entry : TranscriptEntry -> String
@@ -500,11 +536,12 @@ let format_entry entry =
     match entry.status with
     | Some code -> " -> \{show code}"
     | None -> ""
-  let req_hdrs = format_header_summary "req" entry.request_headers
-  let resp_hdrs = format_header_summary "resp" entry.response_headers
-  "  #\{show entry.step_index} [\{actor_id_text entry.actor}] \{step_name_text entry.step_name}: "
-    ++ "\{method_text entry.method} \{entry.path}\{status_part} "
-    ++ "(\{format_outcome entry.outcome})\{req_hdrs}\{resp_hdrs}"
+  let method_part =
+    match entry.method with
+    | Some method -> " " ++ method_text method
+    | None -> ""
+  "  #\{show entry.step_index} [\{actor_id_text entry.actor}] \{step_name_text entry.step_name}:"
+    ++ "\{method_part}\{status_part} (\{format_outcome entry.outcome})"
 
 /// Formats an entire redacted `Transcript` for readable failure diagnostics.
 format_transcript : Transcript -> String
@@ -519,7 +556,7 @@ format_failure : ScenarioFailure -> String
 let format_failure failure =
   "Scenario failed on \{show failure.transport} at step #\{show failure.step_index} "
     ++ "('\{step_name_text failure.step_name}', actor=\{actor_id_text failure.actor}): "
-    ++ failure.reason
+    ++ show failure.reason
     ++ "\n"
     ++ format_transcript failure.transcript
 
