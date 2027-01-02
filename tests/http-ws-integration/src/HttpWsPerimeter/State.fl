@@ -23,7 +23,7 @@ module HttpWsPerimeter.State exposing (
   mutate_order_1,
   is_feed_active,
   apply_control,
-  wait_slow_gate,
+  pause_after_pull,
   publish_order_event,
   metrics_json,
 )
@@ -79,11 +79,19 @@ type alias ControlCounters = {
   last_ws_rid : Option String
 }
 
+type alias SlowGate = {
+  pulled : Deferred.Deferred none Unit
+  release : Deferred.Deferred none Unit
+}
+
+make_slow_gate : Unit ->{Alloc} SlowGate
+let make_slow_gate () = { pulled = Deferred.make (); release = Deferred.make () }
+
 /// Shared concurrent state owned by the outer `PerimeterEnv` layer.
 type alias AppState = {
   counters : SynchronizedRef.SynchronizedRef ControlCounters
   hub : Hub.Hub String HubEvent
-  slow_gate : SynchronizedRef.SynchronizedRef (Deferred.Deferred none Unit)
+  slow_gate : SynchronizedRef.SynchronizedRef SlowGate
 }
 
 /// Outer scoped service proving active WS connections release before outer
@@ -184,8 +192,7 @@ let make_layer =
   Layer.from_build (fun _ ->
     let counters = SynchronizedRef.make initial_counters
     let hub = Hub.make { capacity = hub_capacity_2; overflow = DisconnectSlowClient }
-    let gate = Deferred.make ()
-    let slow_gate = SynchronizedRef.make gate
+    let slow_gate = SynchronizedRef.make (make_slow_gate ())
     let st : AppState = { counters; hub; slow_gate }
     Scope.add_finalizer (task { Platform.stdout_line "OUTER_LAYER_TEARDOWN" })
     Context.make PerimeterEnv { state = fun () -> st }
@@ -245,21 +252,13 @@ let is_ws_allowed st = (SynchronizedRef.get st.counters).alice_ws_allowed
 publish_order_event : AppState -> String ->{State, Async} Hub.PublishReport
 let publish_order_event st payload = Hub.publish st.hub "order:1" (Text payload)
 
-wait_slow_gate : AppState ->{State, Async} Unit
-let wait_slow_gate st =
+/// Capture this run's gate at subscription so an old reader cannot signal a later run.
+pause_after_pull : AppState ->{Async} (HubEvent ->{State, Async} Unit)
+let pause_after_pull st =
   let gate = SynchronizedRef.get st.slow_gate
-  Deferred.await_ gate
-
-release_slow_gate : AppState ->{State, Async} Unit
-let release_slow_gate st =
-  let gate = SynchronizedRef.get st.slow_gate
-  let _ = Deferred.succeed () gate
-  ()
-
-reset_slow_gate : AppState ->{Alloc, State, Async} Unit
-let reset_slow_gate st =
-  let fresh = Deferred.make ()
-  SynchronizedRef.set fresh st.slow_gate
+  fun _ ->
+    let _ = Deferred.succeed () gate.pulled
+    Deferred.await_ gate.release
 
 /// Applies a test-control action for deterministic verification scenarios.
 apply_control : AppState -> String ->{Alloc, State, Async} String
@@ -283,12 +282,23 @@ let apply_control st action =
   | "restore_ws" ->
     SynchronizedRef.update (fun c -> { ...c; alice_ws_allowed = true }) st.counters
     "{\"ok\":true,\"action\":\"restore_ws\"}"
-  | "unpause_slow" ->
-    release_slow_gate st
-    "{\"ok\":true,\"action\":\"unpause_slow\"}"
+  | _ -> apply_feed_control st action
+
+apply_feed_control : AppState -> String ->{Alloc, State, Async} String
+let apply_feed_control st action =
+  match action with
   | "reset_slow" ->
-    reset_slow_gate st
+    SynchronizedRef.set (make_slow_gate ()) st.slow_gate
     "{\"ok\":true,\"action\":\"reset_slow\"}"
+  | "await_slow_pull" ->
+    let gate = SynchronizedRef.get st.slow_gate
+    match timeout_option 5000.0 (task { Deferred.await_ gate.pulled }) with
+    | Some () -> "{\"ok\":true,\"action\":\"await_slow_pull\"}"
+    | None -> "{\"ok\":false,\"action\":\"await_slow_pull\"}"
+  | "unpause_slow" ->
+    let gate = SynchronizedRef.get st.slow_gate
+    let _ = Deferred.succeed () gate.release
+    "{\"ok\":true,\"action\":\"unpause_slow\"}"
   | _ ->
     if String.starts_with "publish:" action then
       let payload = String.slice 8 (String.length action) action
