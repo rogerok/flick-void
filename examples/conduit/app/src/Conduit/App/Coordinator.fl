@@ -198,10 +198,7 @@ let keep_in_flight_deletes =
   )
 
 fetch_commands_of : List ThreadEffect -> List AppCommand
-let fetch_commands_of =
-  List.map (fun (FetchThread info) ->
-    RunFetch { thread_scope = info.thread_scope; read_version = info.read_version }
-  )
+let fetch_commands_of = List.map (fun (FetchThread info) -> RunFetch info)
 
 /// Requests the initial comment list for the current scope if still `Cold`.
 request_initial_snapshot : CoordinatorState -> CoordinatorTransition
@@ -231,14 +228,7 @@ apply_submit_effect :
   CoordinatorTransition -> SubmitEffect ThreadScope NewCommentBody Comment -> CoordinatorTransition
 let apply_submit_effect acc effect =
   match effect with
-  | SendWrite info ->
-    let cmd =
-      RunWrite {
-        attempt = info.attempt
-        scope_key = info.scope_key
-        payload = info.payload
-      }
-    { ...acc; commands = List.concat [acc.commands, [cmd]] }
+  | SendWrite info -> { ...acc; commands = List.append acc.commands [RunWrite info] }
   | ApplyCommitted info ->
     let tr =
       Thread.update
@@ -255,7 +245,7 @@ let apply_submit_effect acc effect =
         cold_commit_status = next_cold_commit
         delete_states = keep_in_flight_deletes acc.state.delete_states
       }
-      commands = List.concat [acc.commands, fetch_commands_of tr.effects]
+      commands = List.append acc.commands (fetch_commands_of tr.effects)
     }
   | ReloadScope info ->
     let tr = Thread.request_fresh_snapshot info.scope_key acc.state.thread
@@ -276,14 +266,7 @@ let apply_submit_effect acc effect =
       pending_reloads = record_pending_reload pending acc.state.pending_reloads
       cold_commit_status = next_cold_commit
     }
-    { state = next_state; commands = List.concat [acc.commands, fetch_commands_of tr.effects] }
-
-apply_submit_effects :
-  CoordinatorState ->
-  List (SubmitEffect ThreadScope NewCommentBody Comment) ->
-  CoordinatorTransition
-let apply_submit_effects state effects =
-  List.fold_left apply_submit_effect { state; commands = [] } effects
+    { state = next_state; commands = List.append acc.commands (fetch_commands_of tr.effects) }
 
 /// Processes one `Void.Submit` message (including `WriteCompleted` with `CommentBody`).
 on_submit_msg :
@@ -292,21 +275,8 @@ on_submit_msg :
   CoordinatorTransition
 let on_submit_msg msg state =
   let tr = Core.update comment_binding msg state.submit
-  apply_submit_effects { ...state; submit = tr.model } tr.effects
-
-settle_pending_attempt :
-  ReloadOutcome CommentOperationError ->
-  CoordinatorTransition ->
-  PendingReload ->
-  CoordinatorTransition
-let settle_pending_attempt outcome acc pending =
-  let tr =
-    Core.update
-      comment_binding
-      (ReloadCompleted { attempt = pending.attempt; outcome })
-      acc.state.submit
-  let next_tr = apply_submit_effects { ...acc.state; submit = tr.model } tr.effects
-  { state = next_tr.state; commands = List.concat [acc.commands, next_tr.commands] }
+  let next = { ...state; submit = tr.model }
+  List.fold_left apply_submit_effect { state = next; commands = [] } tr.effects
 
 resolve_pending_reloads :
   ThreadScope ->
@@ -316,10 +286,15 @@ resolve_pending_reloads :
   CoordinatorTransition
 let resolve_pending_reloads thread_scope completed_ver outcome base =
   let is_satisfied = (_1.scope_key == thread_scope && completed_ver >= _1.target_read_version)
-  let ready = List.filter is_satisfied base.state.pending_reloads
-  let remaining = List.filter (fun item -> not (is_satisfied item)) base.state.pending_reloads
+  let (ready, remaining) = List.partition is_satisfied base.state.pending_reloads
   let seeded = { ...base; state = { ...base.state; pending_reloads = remaining } }
-  List.fold_left (settle_pending_attempt outcome) seeded ready
+  List.fold_left
+    (fun acc pending ->
+      let tr = on_submit_msg (ReloadCompleted { attempt = pending.attempt; outcome }) acc.state
+      { ...tr; commands = List.append acc.commands tr.commands }
+    )
+    seeded
+    ready
 
 /// Processes one `ThreadEvent` (such as `SnapshotLoaded` / `SnapshotLoadFailed`)
 /// and settles any `ReloadScope` reconciliation on an explicit `ReadSettlement`
@@ -342,21 +317,12 @@ let on_thread_event event state =
   | FreshReadFailed info ->
     resolve_pending_reloads info.thread_scope info.read_version (ReloadFailed info.cause) base
 
-has_form_retry_reload : CoordinatorState -> Bool
-let has_form_retry_reload state =
-  List.any (== ActionRetryReload) (submit_view state).recovery_actions
-
-/// Whether the active scope is `Cold` + `ReadFailed` and does not already expose
-/// a form-level `ActionRetryReload` control (`#246`).
+/// Whether the active comment list offers a retry independent of form recovery.
 can_retry_cold_thread : CoordinatorState -> Bool
 let can_retry_cold_thread state =
-  let tv = thread_view state
-  match tv.snapshot with
-  | Warm _ -> false
-  | Cold ->
-    match tv.read_state with
-    | ReadFailed _ -> not (has_form_retry_reload state) && List.is_empty state.pending_reloads
-    | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ -> false
+  match thread_list_view state with
+  | ThreadColdReadFailed info -> info.can_retry
+  | ThreadWarm _ | ThreadColdLoading _ -> false
 
 /// Requests a fresh server snapshot for the active `Cold` + `ReadFailed` comment
 /// thread via `Thread.request_fresh_snapshot`, preserving any form draft and
@@ -515,7 +481,9 @@ let thread_list_view state =
       ThreadColdReadFailed {
         cold_commit_status = state.cold_commit_status
         cause = err
-        can_retry = can_retry_cold_thread state
+        can_retry =
+          List.is_empty state.pending_reloads
+            && not (List.contains ActionRetryReload (submit_view state).recovery_actions)
       }
     | ReadIdle | ReadLoading _ | ReadLoadingCoalesced _ ->
       ThreadColdLoading state.cold_commit_status
