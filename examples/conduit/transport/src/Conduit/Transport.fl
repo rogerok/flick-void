@@ -105,7 +105,6 @@ import Http.ClientResponse
 import Redacted
 import Void.Submit.Contract exposing (
   FailureKind(..),
-  FieldError,
   SubmitMsg(..),
   SubmitOutcome(..),
   contract_version,
@@ -184,13 +183,10 @@ let session_token session auth_token =
   | Anonymous -> None
   | Authenticated _ -> auth_token
 
-authorization_header : Option AuthToken -> Option String
-let authorization_header = Option.map auth_token_header_value _
-
 apply_auth : Option AuthToken -> ClientRequest -> ClientRequest
 let apply_auth auth_token req =
-  match authorization_header auth_token with
-  | Some header -> Http.ClientRequest.set_header "Authorization" header req
+  match auth_token with
+  | Some token -> Http.ClientRequest.set_header "Authorization" (auth_token_header_value token) req
   | None -> req
 
 /// Builds the `POST /api/articles/{slug}/comments` request without custom
@@ -235,68 +231,52 @@ let detail_or fallback description =
   | Some text -> if String.length (String.trim text) == 0 then fallback else text
   | None -> fallback
 
-token_needle : Option AuthToken -> Option String
-let token_needle = Option.map (fun tok -> Redacted.reveal (auth_token_secret tok)) _
+redact_detail : AuthToken -> String -> String -> String
+let redact_detail token fallback detail =
+  if String.contains (Redacted.reveal (auth_token_secret token)) detail then fallback else detail
 
-redact_detail : Option String -> String -> String -> String
-let redact_detail needle fallback detail =
-  match needle with
-  | Some secret -> if String.contains secret detail then fallback else detail
-  | None -> detail
-
-redact_field_error : Option String -> FieldError CommentField -> FieldError CommentField
-let redact_field_error needle issue =
-  map_field_error_message (redact_detail needle "validation error") issue
-
-redact_problems : Option String -> ErrorProblems -> ErrorProblems
-let redact_problems needle problems =
+redact_problems : AuthToken -> ErrorProblems -> ErrorProblems
+let redact_problems token problems =
   List.map
     (fun (key, msgs) -> (
-      redact_detail needle "field" key,
-      List.map (redact_detail needle "validation error") msgs,
+      redact_detail token "field" key,
+      List.map (redact_detail token "validation error") msgs,
     ))
     problems
 
-redact_op_error : Option String -> CommentOperationError -> CommentOperationError
-let redact_op_error needle err =
+redact_op_error : AuthToken -> CommentOperationError -> CommentOperationError
+let redact_op_error token err =
   match err with
-  | Unauthenticated detail ->
-    Unauthenticated (redact_detail needle "authentication required" detail)
-  | ForbiddenAction detail -> ForbiddenAction (redact_detail needle "forbidden" detail)
-  | ArticleNotFound slug -> ArticleNotFound slug
-  | UnmappedValidation problems -> UnmappedValidation (redact_problems needle problems)
+  | Unauthenticated detail -> Unauthenticated (redact_detail token "authentication required" detail)
+  | ForbiddenAction detail -> ForbiddenAction (redact_detail token "forbidden" detail)
+  | ArticleNotFound _ -> err
+  | UnmappedValidation problems -> UnmappedValidation (redact_problems token problems)
   | ServerError info ->
-    ServerError { status = info.status; detail = redact_detail needle "server error" info.detail }
-  | TransportFailure detail -> TransportFailure (redact_detail needle "transport failure" detail)
+    ServerError { ...info; detail = redact_detail token "server error" info.detail }
+  | TransportFailure detail -> TransportFailure (redact_detail token "transport failure" detail)
   | UnexpectedStatus info ->
-    UnexpectedStatus {
-      status = info.status
-      detail = redact_detail needle "unexpected status" info.detail
-    }
+    UnexpectedStatus { ...info; detail = redact_detail token "unexpected status" info.detail }
   | ResponseDecodeFailure detail ->
-    ResponseDecodeFailure (redact_detail needle "response decode failure" detail)
-
-sanitize_op_error : Option AuthToken -> CommentOperationError -> CommentOperationError
-let sanitize_op_error auth_token err = redact_op_error (token_needle auth_token) err
+    ResponseDecodeFailure (redact_detail token "response decode failure" detail)
 
 sanitize_write_outcome :
   Option AuthToken ->
   SubmitOutcome CommentBody CommentField CommentOperationError ->
   SubmitOutcome CommentBody CommentField CommentOperationError
 let sanitize_write_outcome auth_token outcome =
-  let needle = token_needle auth_token
+  let Some token = auth_token else outcome
   match outcome with
   | ConfirmedFailure (OperationRejected err) ->
-    ConfirmedFailure (OperationRejected (redact_op_error needle err))
+    ConfirmedFailure (OperationRejected (redact_op_error token err))
   | ConfirmedFailure (ValidationRejected info) ->
+    let redact_field = map_field_error_message (redact_detail token "validation error")
     ConfirmedFailure
       (ValidationRejected {
-        field_errors = List.map (redact_field_error needle) info.field_errors
-        operation_error = Option.map (redact_op_error needle) info.operation_error
+        field_errors = List.map redact_field info.field_errors
+        operation_error = Option.map (redact_op_error token) info.operation_error
       })
-  | UncertainOutcome err -> UncertainOutcome (redact_op_error needle err)
-  | Accepted payload -> Accepted payload
-  | CommittedWithoutPayload -> CommittedWithoutPayload
+  | UncertainOutcome err -> UncertainOutcome (redact_op_error token err)
+  | Accepted _ | CommittedWithoutPayload -> outcome
 
 classify_created_body : String -> SubmitOutcome CommentBody CommentField CommentOperationError
 let classify_created_body body =
@@ -315,23 +295,25 @@ let classify_validation_body map_validation body =
   | Err _ ->
     ConfirmedFailure (OperationRejected (ResponseDecodeFailure "invalid 422 error payload"))
 
+status_error : ArticleSlug -> Int -> String -> CommentOperationError
+let status_error slug status detail =
+  match status with
+  | 401 -> Unauthenticated "authentication required"
+  | 403 -> ForbiddenAction "forbidden"
+  | 404 -> ArticleNotFound slug
+  | _ ->
+    if is_server_error status then
+      ServerError { status; detail }
+    else
+      UnexpectedStatus { status; detail }
+
 classify_write_status_without_body :
   ArticleSlug -> Int -> String -> SubmitOutcome CommentBody CommentField CommentOperationError
 let classify_write_status_without_body slug status detail =
-  if status == 201 then
-    CommittedWithoutPayload
-  else if status == 401 then
-    ConfirmedFailure (OperationRejected (Unauthenticated "authentication required"))
-  else if status == 403 then
-    ConfirmedFailure (OperationRejected (ForbiddenAction "forbidden"))
-  else if status == 404 then
-    ConfirmedFailure (OperationRejected (ArticleNotFound slug))
-  else if status == 422 then
-    ConfirmedFailure (OperationRejected (UnexpectedStatus { status = 422; detail }))
-  else if is_server_error status then
-    UncertainOutcome (ServerError { status; detail })
-  else
-    UncertainOutcome (UnexpectedStatus { status; detail })
+  match status with
+  | 201 -> CommittedWithoutPayload
+  | 401 | 403 | 404 | 422 -> ConfirmedFailure (OperationRejected (status_error slug status detail))
+  | _ -> UncertainOutcome (status_error slug status detail)
 
 classify_write_body_error :
   ArticleSlug -> Int -> String -> SubmitOutcome CommentBody CommentField CommentOperationError
@@ -390,18 +372,11 @@ let classify_write_error slug (HttpClientError reason) =
   | EmptyBodyError d ->
     classify_write_body_error slug d.status (detail_or "empty response body" d.description)
 
-classify_read_status_without_body : ArticleSlug -> Int -> String -> CommentOperationError
-let classify_read_status_without_body slug status detail =
-  if status == 401 then
-    Unauthenticated "authentication required"
-  else if status == 403 then
-    ForbiddenAction "forbidden"
-  else if status == 404 then
-    ArticleNotFound slug
-  else if is_server_error status then
-    ServerError { status; detail }
-  else
-    UnexpectedStatus { status; detail }
+unmapped_validation_error : String -> CommentOperationError
+let unmapped_validation_error body =
+  match decode_error_body_json body with
+  | Ok decoded -> UnmappedValidation decoded.errors
+  | Err _ -> ResponseDecodeFailure "invalid 422 error payload"
 
 /// Classifies a raw HTTP response to `GET /api/articles/{slug}/comments`.
 /// Note: calling this function directly bypasses auth-token redaction; use
@@ -414,23 +389,21 @@ let classify_read_response slug response =
     | Ok decoded -> Ok decoded.comments
     | Err _ -> Err (ResponseDecodeFailure "invalid comments response payload")
   else if response.status == 422 then
-    match decode_error_body_json response.body with
-    | Ok decoded -> Err (UnmappedValidation decoded.errors)
-    | Err _ -> Err (ResponseDecodeFailure "invalid 422 error payload")
+    Err (unmapped_validation_error response.body)
   else
     let detail =
       if is_server_error response.status then
         "server error while loading comments"
       else
         "unexpected status while loading comments"
-    Err (classify_read_status_without_body slug response.status detail)
+    Err (status_error slug response.status detail)
 
 classify_read_body_error : ArticleSlug -> Int -> String -> CommentOperationError
 let classify_read_body_error slug status detail =
   if status == 200 || status == 422 then
     ResponseDecodeFailure detail
   else
-    classify_read_status_without_body slug status detail
+    status_error slug status detail
 
 /// Classifies an `HttpClientError` from `GET /api/articles/{slug}/comments`.
 /// Note: calling this function directly bypasses auth-token redaction; use
@@ -441,8 +414,7 @@ let classify_read_error slug (HttpClientError reason) =
   | InvalidUrlError d -> TransportFailure (detail_or "invalid request url" d.description)
   | EncodeError d -> TransportFailure (detail_or "request encode failed" d.description)
   | TransportError d -> TransportFailure (detail_or "transport failure" d.description)
-  | StatusCodeError d ->
-    classify_read_status_without_body slug d.status (detail_or "unexpected status" d.description)
+  | StatusCodeError d -> status_error slug d.status (detail_or "unexpected status" d.description)
   | DecodeError d ->
     classify_read_body_error slug d.status (detail_or "response body decode failed" d.description)
   | EmptyBodyError d ->
@@ -476,21 +448,24 @@ let classify_delete_response slug response =
   else if response.status == 404 then
     classify_delete_not_found slug response.body
   else if response.status == 422 then
-    match decode_error_body_json response.body with
-    | Ok decoded -> Err (UnmappedValidation decoded.errors)
-    | Err _ -> Err (ResponseDecodeFailure "invalid 422 error payload")
+    Err (unmapped_validation_error response.body)
   else
     let detail =
       if is_server_error response.status then
         "server error while deleting comment"
       else
         "unexpected status while deleting comment"
-    Err (classify_read_status_without_body slug response.status detail)
+    Err (status_error slug response.status detail)
 
 classify_delete_body_error :
   ArticleSlug -> Int -> String -> Result CommentOperationError DeleteOutcome
 let classify_delete_body_error slug status detail =
-  if is_success_status status then Ok Deleted else Err (classify_read_body_error slug status detail)
+  if is_success_status status then
+    Ok Deleted
+  else if status == 422 then
+    Err (ResponseDecodeFailure detail)
+  else
+    Err (status_error slug status detail)
 
 /// Classifies an `HttpClientError` from `DELETE /api/articles/{slug}/comments/{id}`.
 /// `DecodeError` and `EmptyBodyError` on any `2xx` status resolve to `Ok Deleted`,
@@ -504,11 +479,7 @@ let classify_delete_error slug (HttpClientError reason) =
   | EncodeError d -> Err (TransportFailure (detail_or "request encode failed" d.description))
   | TransportError d -> Err (TransportFailure (detail_or "transport failure" d.description))
   | StatusCodeError d ->
-    Err
-      (classify_read_status_without_body
-        slug
-        d.status
-        (detail_or "unexpected status" d.description))
+    Err (status_error slug d.status (detail_or "unexpected status" d.description))
   | DecodeError d ->
     classify_delete_body_error slug d.status (detail_or "response body decode failed" d.description)
   | EmptyBodyError d ->
@@ -585,7 +556,10 @@ let execute_fetch_with config send auth_token cmd =
     SnapshotLoadFailed {
       thread_scope = cmd.thread_scope
       read_version = cmd.read_version
-      cause = sanitize_op_error effective_token err
+      cause =
+        match effective_token with
+        | None -> err
+        | Some token -> redact_op_error token err
     }
 
 /// Executes one `DELETE /api/articles/{slug}/comments/{id}` command via `send`.
@@ -603,9 +577,8 @@ let execute_delete_with config send auth_token cmd =
   let raw_result =
     try classify_delete_response slug (send req) with
     | HttpClientError reason -> classify_delete_error slug (HttpClientError reason)
-  match raw_result with
-  | Ok outcome -> Ok outcome
-  | Err err -> Err (sanitize_op_error effective_token err)
+  let Some token = effective_token else raw_result
+  Result.map_err (redact_op_error token) raw_result
 
 /// Executes one `POST /api/articles/{slug}/comments` command over `Http.Client`.
 /// On Flick `0.5.0` `--target js --runtime effect`, supply a client from
